@@ -1832,6 +1832,15 @@ void vk_mem_use(u64* usage, u64* budget) {
     }
 #endif
 }
+/* what the frame rings may still take: the live budget's headroom (0 past it), or no limit without a live budget */
+u64 vk_mem_staging_room(void) {
+#if defined(UMA_LIVE_BUDGET)
+    u64 usage, budget;
+    vk_mem_use(&usage, &budget); /* first: it sets the reserve at its first call, and clears it when a read fails */
+    if (g_uma_budget.reserve) return vk_uma_room(usage, budget);
+#endif
+    return UINT64_MAX;
+}
 
 u64 vk_mem_heap_use(void) {
     DevMemBudget b[VK_MAX_MEMORY_HEAPS];
