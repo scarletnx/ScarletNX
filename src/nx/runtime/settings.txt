@@ -1482,6 +1482,15 @@ setting Pipeline stats
     help spills and the others that the driver reports, by the program hashes of the log's lines (a shader corpus file
     help of the program starts with the same first 8 hex digits). Draws that bind shader objects get no rows. On some
     help drivers, pipelines made with it are not the ones in the pipeline cache of runs without it. Empty: none
+setting Frame log
+    key frame_log
+    text 1024
+    default ""
+    startup
+    help A text file that gets a line for each game frame that the display showed or let go: its display time in ns,
+    help then 1 (the time is exact to a step), 0 (not exact) or 2 (let go, not shown in half a second). The
+    help first line, and a line every 600 frames, start with #: the settings of the run, and the frames not shown
+    help and not watched since the start. tools/frame_gate.py judges the file. Empty: none
 setting GL call census
     key gl_call_census
     text 1024
