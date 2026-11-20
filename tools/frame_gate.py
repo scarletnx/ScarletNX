@@ -76,7 +76,7 @@ def judge(paths, column, warmup_s=120, frames=12500):
             reasons.append('no frames')
 
         if reasons:
-            runs.append({'file': path, 'verdict': 'REFUSED', 'reasons': reasons,
+            runs.append({'file': str(path), 'verdict': 'REFUSED', 'reasons': reasons,
                          'frames': 0, 'mean_fps': None, 'p99_k': None,
                          'p999_k': None, 'over': 0, 'inexact': 0,
                          'give_ups': 0, 'extra': 0})
@@ -94,7 +94,7 @@ def judge(paths, column, warmup_s=120, frames=12500):
             reasons.append('not FIFO')
 
         if reasons:
-            runs.append({'file': path, 'verdict': 'REFUSED', 'reasons': reasons,
+            runs.append({'file': str(path), 'verdict': 'REFUSED', 'reasons': reasons,
                          'frames': 0, 'mean_fps': None, 'p99_k': None,
                          'p999_k': None, 'over': 0, 'inexact': 0,
                          'give_ups': 0, 'extra': 0})
@@ -107,7 +107,7 @@ def judge(paths, column, warmup_s=120, frames=12500):
         kept = [(t, e) for t, e in recs if t - t0 >= warmup_s * 1e9]
         if len(kept) < frames:
             reasons.append('%d frames after the warmup, %d needed' % (len(kept), frames))
-            runs.append({'file': path, 'verdict': 'REFUSED', 'reasons': reasons,
+            runs.append({'file': str(path), 'verdict': 'REFUSED', 'reasons': reasons,
                          'frames': 0, 'mean_fps': None, 'p99_k': None,
                          'p999_k': None, 'over': 0, 'inexact': 0,
                          'give_ups': 0, 'extra': 0})
@@ -166,7 +166,7 @@ def judge(paths, column, warmup_s=120, frames=12500):
             for r in reasons:
                 result_reasons.append('%s: %s' % (path, r))
 
-        runs.append({'file': path, 'verdict': verdict, 'reasons': reasons,
+        runs.append({'file': str(path), 'verdict': verdict, 'reasons': reasons,
                      'frames': len(kept), 'mean_fps': mean_fps,
                      'p99_k': p99_k, 'p999_k': p999_k, 'over': over,
                      'inexact': inexact, 'give_ups': give_ups, 'extra': extra})
@@ -215,7 +215,7 @@ def judge(paths, column, warmup_s=120, frames=12500):
     else:
         verdict = 'PASS'
 
-    worst = [{'k': k, 'file': file, 's': s}
+    worst = [{'k': k, 'file': str(file), 's': s}
              for k, file, s in sorted(worst_all, key=lambda x: x[0], reverse=True)[:10]]
 
     return {'column': column, 'verdict': verdict, 'reasons': result_reasons,

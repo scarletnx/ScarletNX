@@ -57,7 +57,7 @@ VERSION = re.compile(r'^(?:\[\s*\d+(?:\.\d+)?\]\s*)?game: [0-9a-fA-F]{16}, versi
 MODULE_SUFFIXES = ('_code.so', '_code.dll', '_code.snxobj')
 TAS_LINE = re.compile(r'(\d+):([0-9a-fA-F]{1,16}):(-?\d+),(-?\d+),(-?\d+),(-?\d+)')
 EXTERNAL_OUTPUT_SETTINGS = frozenset(('shader_corpus', 'renderdoc', 'renderdoc_frames', 'vita_shader_corpus',
-                                      'tracy_capture_tool'))
+                                      'tracy_capture_tool', 'frame_log'))
 
 
 def sha256(path):
