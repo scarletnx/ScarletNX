@@ -206,6 +206,40 @@ static int debugger_attached(void) {
     return sysctl(mib, 4, &kp, &n, NULL, 0) == 0 && (kp.kp_proc.p_flag & P_TRACED);
 }
 
+/* Where an iOS app's code can run: below the address space of an app without the jumbo one (arm64's
+   MACH_VM_MAX_ADDRESS without it). An app with 512 GiB got its arena from the debugger at 0x7c00000000, and a call into
+   it failed with KERN_CODESIGN_ERROR, in four runs and two builds. Arenas at 0x14580c000 and 0x300000000 ran.
+   shortcut: one device and one StikDebug version measured this, measure again on another device */
+#define IOS_EXEC_TOP 0xfc0000000ull
+
+/* the free runs below IOS_EXEC_TOP, for the log: how many there are, the largest and where it starts */
+static void ios_low_runs(size_t* runs, size_t* largest, size_t* largest_at) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    /* from the task's lowest address: the free run at 0 is __PAGEZERO's 4 GiB, which no mapping can take */
+    size_t end = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS
+                     ? (size_t)info.min_address
+                     : 0;
+    vm_address_t at = (vm_address_t)end;
+    *runs = *largest = *largest_at = 0;
+    while (end < IOS_EXEC_TOP) {
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t region;
+        mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object;
+        int found = vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&region,
+                                 &n, &object) == KERN_SUCCESS;
+        size_t stop = found && (size_t)at < IOS_EXEC_TOP ? (size_t)at : IOS_EXEC_TOP;
+        if (stop > end) {
+            ++*runs;
+            if (stop - end > *largest) *largest = stop - end, *largest_at = end;
+        }
+        if (!found) break;
+        end = (size_t)at + size;
+        at += size;
+    }
+}
+
 /* The arena on iOS. The debugger prepares the whole arena as one region (read-execute), and code and read-only data
    are written through a read-write alias of their part of it (vm_remap, then vm_protect), which every load goes
    through. The data region is the region's tail, given back and mapped again as ordinary memory at the same place:
@@ -225,11 +259,22 @@ static int ios_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
     fprintf(stderr, "jit arena: debugger attached, asking it for %lu MiB (CODE %lu, RODATA %lu, DATA %lu MiB)\n",
             (unsigned long)(loader->reserved >> 20), (unsigned long)(loader->region[CODE].size >> 20),
             (unsigned long)(loader->region[RODATA].size >> 20), (unsigned long)(loader->region[DATA].size >> 20));
+    size_t runs, largest, largest_at;
+    ios_low_runs(&runs, &largest, &largest_at);
+    fprintf(stderr, "jit arena: below %#llx, %lu free runs, the largest %lu MiB at %#lx\n", IOS_EXEC_TOP,
+            (unsigned long)runs, (unsigned long)(largest >> 20), (unsigned long)largest_at);
     unsigned char* base = (unsigned char*)ios_jit_prepare(NULL, loader->reserved);
     fprintf(stderr, "jit arena: the debugger answered %p\n", (void*)base);
     if (!base || base == (unsigned char*)(size_t)-1 || (size_t)base % loader->page) {
         snprintf(error, error_size, "the debugger did not prepare %lu MiB of code memory",
                  (unsigned long)(loader->reserved >> 20));
+        return -1;
+    }
+    if ((size_t)base + loader->reserved > IOS_EXEC_TOP) {
+        snprintf(error, error_size,
+                 "the debugger put the %lu MiB of code memory at %p, above %#llx, where iOS does not run code (the "
+                 "largest free run below it is %lu MiB)",
+                 (unsigned long)(loader->reserved >> 20), (void*)base, IOS_EXEC_TOP, (unsigned long)(largest >> 20));
         return -1;
     }
     loader->base = base;
