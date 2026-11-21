@@ -26,6 +26,7 @@
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat_apple.h"
+#include "common/utilities/ascii.h"
 #include "common/utilities/common.h"
 #include <math.h>
 #include <stdio.h>
@@ -159,10 +160,22 @@ static void stats_line(void) {
 static void frame_log(u64 t, int e) {
     if (!g_settings.frame_log[0] || g_dc.log_failed) return;
     if (!g_dc.log) {
-        g_dc.log = snx_fopen(g_settings.frame_log, "w");
+        char path[2048];
+        int n = snprintf(path, sizeof path, "%s%s",
+                         (snx_is_separator(g_settings.frame_log[0]) ||
+                          (snx_is_alpha(g_settings.frame_log[0]) &&
+                           g_settings.frame_log[1] == ':'))
+                             ? "" : g_statedir,
+                         g_settings.frame_log);
+        if (n >= (int)sizeof path) {
+            g_dc.log_failed = 1;
+            WARN("vulkan: frame_log: %s can't be written: no frame log\n", path);
+            return;
+        }
+        g_dc.log = snx_fopen(path, "w");
         if (!g_dc.log) {
             g_dc.log_failed = 1;
-            WARN("vulkan: frame_log: %s can't be written: no frame log\n", g_settings.frame_log);
+            WARN("vulkan: frame_log: %s can't be written: no frame log\n", path);
             return;
         }
         setvbuf(g_dc.log, NULL, _IOFBF, 1 << 20);
@@ -170,7 +183,7 @@ static void frame_log(u64 t, int e) {
                 atomic_load_explicit(&g_dc.fifo, memory_order_relaxed),
                 (unsigned long long)backend_display_refresh_ns(), (double)g_settings.resolution_scale,
                 g_settings.dlss_render_size, g_settings.fps_limit, g_settings.vsync);
-        LOG("vulkan: frame_log: a line for each game frame goes to %s\n", g_settings.frame_log);
+        LOG("vulkan: frame_log: a line for each game frame goes to %s\n", path);
     }
     fprintf(g_dc.log, "%llu %d\n", (unsigned long long)t, e);
     g_dc.nlog++;

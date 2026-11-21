@@ -1490,7 +1490,8 @@ setting Frame log
     help A text file that gets a line for each game frame that the display showed or let go: its display time in ns,
     help then 1 (the time is exact to a step), 0 (not exact) or 2 (let go, not shown in half a second). The
     help first line, and a line every 600 frames, start with #: the settings of the run, and the frames not shown
-    help and not watched since the start. tools/frame_gate.py judges the file. Empty: none
+    help and not watched since the start. tools/frame_gate.py judges the file.
+    help A relative path starts at the folder of the game's log. Empty: none
 setting GL call census
     key gl_call_census
     text 1024
