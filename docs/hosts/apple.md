@@ -12,6 +12,7 @@
   * [Installing from a Mac](#installing-from-a-mac)
 * [What is missing](#what-is-missing)
 * [A GPU lockup on MoltenVK](#a-gpu-lockup-on-moltenvk)
+* [Judging a game's frame pacing](#judging-a-games-frame-pacing)
 * [Building](#building)
 
 Both build on a Mac with Xcode, for Apple silicon (arm64), with Xcode's Clang, and the CI builds both on every push
@@ -310,6 +311,42 @@ A device loss from the recording thread also used to hang the process: `submit_r
 release waits for the recording thread in `vk_rec_sync`, so the thread waited for itself and the process spun at full
 speed instead of showing the error. `vk_rec_sync` now returns on the recording thread
 (`src/nx/gpu/vk/record.c`).
+
+## Judging a game's frame pacing
+
+A gate tells you if a game runs well on a Mac or an iPhone with a 120 Hz display. It returns
+a verdict (PASS, FAIL or REFUSED) and a JSON file. It uses real runs with FIFO present and vsync.
+
+The `frame_log` setting writes a line for each game frame. The line has the display time in ns,
+then 1 (exact), 0 (not exact) or 2 (let go, not shown in half a second). A relative path starts
+at the folder of the game's log.
+
+`tools/frame_gate.py FILE... --column C --warmup-s S --frames N [--json OUT]` judges the files.
+It counts each frame's time in display refreshes (k, 8.33 ms at 120 Hz). A frame two refreshes
+long is k = 2, not a time in ms near 16.67. It cuts the first S seconds of each file. It needs N
+frames after the warmup.
+
+| Column | Mean | p99 of k | p99.9 of k |
+| --- | --- | --- | --- |
+| unlocked | 90 to 120 fps | at most 2 | at most 2 |
+| 60 | at least 59.4 | at most 2 | at most 2 |
+| 30 | at least 29.7 | at most 5 | at most 5 |
+
+Every column has no frame let go. p99 of k is the 1% low, p99.9 is the 0.1% low.
+
+A game held at 60 uses the column 60. Only a game held at 30 uses the column 30.
+
+On a Mac, `tools/perf_gate.py --game GAME --runtime build/scarletnx --out DIR --column 60` runs
+the route one time to fill the shader cache, then 8 runs (`--runs`), each from a copy of that
+cache. The defaults are 2 minutes of warmup and 12500 frames for each run, 100,000 frames in all.
+`--script` gives the input. `DIR/results.json` keeps the commands, the hashes and the verdict. The
+exit code is 0 for PASS, 1 for FAIL and 2 for REFUSED or a run that failed. It refuses a game
+recompiled with another `SNX_ABI` than the runtime.
+
+On an iPhone, the app runs the game in its own process and takes no command line. Put
+`frame_log=frames.txt` in the `[Debug]` section of the game's `.ini`. The file comes next to the
+game's log. Copy it to the Mac and run `tools/frame_gate.py` on it. Add one run of 10 minutes for
+heat, judged alone with the same limits.
 
 ## Building
 

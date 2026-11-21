@@ -81,3 +81,5 @@ If a sampler disagrees with `ps` about the total, trust `ps` and use the sampler
 - When the rate swings, quote CPU seconds per frame, which does not follow the clock.
 - Keep the picture: `--shot=<stem>` writes the framebuffer. Faster and wrong is not faster.
 - A change is ready only when its mechanism shows in a counter, not only in the rate.
+- To decide if a game runs well on a Mac or an iPhone, use the frame gate (`frame_log`,
+  `tools/frame_gate.py`, `tools/perf_gate.py`). `docs/hosts/apple.md` gives the limits and the commands.
