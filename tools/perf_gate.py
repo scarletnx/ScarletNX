@@ -27,6 +27,7 @@ def main(argv=None):
     parser.add_argument('--step', default='')
     parser.add_argument('--script', default='')
     parser.add_argument('--replay', type=Path)
+    parser.add_argument('--setting', action='append', default=[], metavar='KEY=VALUE')
     parser.add_argument('--runs', type=int, default=8)
     parser.add_argument('--warmup-s', type=int, default=120)
     parser.add_argument('--frames', type=int, default=12500)
@@ -77,6 +78,9 @@ def main(argv=None):
         replay = args.replay.read_text() if args.replay else ''
         if args.replay and args.script:
             raise ValueError('--replay and --script cannot be used together')
+        for value in args.setting:
+            if '=' not in value or value.startswith('='):
+                raise ValueError(f'--setting needs KEY=VALUE, not {value}')
         runs = []
         report['runs'] = runs
         for name in ['prime'] + [f'run{i}' for i in range(1, args.runs + 1)]:
@@ -95,6 +99,8 @@ def main(argv=None):
                        f'--frame-log={run / "frames.txt"}']
             if args.replay:
                 command.append('--input-replay=9')
+            for value in args.setting:
+                command.append(f'--{value}')
             if args.script:
                 command.append(f'--script={args.script}')
             if sys.platform == 'darwin':
@@ -127,6 +133,7 @@ def main(argv=None):
         report = {'runtime': str(runtime), 'runtime_sha256': bench.sha256(runtime),
                   'game': str(args.game), 'step': args.step, 'column': args.column,
                   'fps_limit': args.fps_limit, 'script': args.script, 'replay': str(args.replay) if args.replay else None,
+                  'settings': args.setting,
                   'seconds': seconds,
                   'warmup_s': args.warmup_s, 'frames': args.frames, 'runs': runs,
                   'snapshot': evidence, 'prime': prime, 'verdict': result}

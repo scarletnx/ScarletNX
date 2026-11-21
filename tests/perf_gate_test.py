@@ -52,6 +52,8 @@ if frame_log.parent.name in ('run1', 'run2') and not warm:
     sys.exit(3)
 for arg in sys.argv[1:]:
     assert not arg.startswith('--script')
+    if arg.startswith('--swkbd_text='):
+        assert arg == '--swkbd_text=Tester'
 assert '--vsync=1' in sys.argv[1:]
 assert '--frame-pacing=1' in sys.argv[1:]
 if '--input-replay=9' in sys.argv:
@@ -131,6 +133,20 @@ with open(frame_log, 'w') as log:
         out = self.root / 'out'
         self.assertEqual(2, self.invoke(self.runtime, out, self.source,
                                         extra=('--replay', str(replay), '--script', '1000:1')))
+
+    def test_setting(self):
+        self.fixture()
+        out = self.root / 'out'
+        self.assertEqual(0, self.invoke(self.runtime, out, self.source,
+                                        extra=('--setting', 'swkbd_text=Tester')))
+        report = json.loads((out / 'results.json').read_text())
+        self.assertEqual(['swkbd_text=Tester'], report['settings'])
+
+    def test_bad_setting(self):
+        self.fixture()
+        out = self.root / 'out'
+        self.assertEqual(2, self.invoke(self.runtime, out, self.source,
+                                        extra=('--setting', 'swkbd_text')))
 
 
 if __name__ == '__main__':
