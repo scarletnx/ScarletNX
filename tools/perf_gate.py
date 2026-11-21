@@ -26,6 +26,7 @@ def main(argv=None):
     parser.add_argument('--fps-limit', default='game')
     parser.add_argument('--step', default='')
     parser.add_argument('--script', default='')
+    parser.add_argument('--replay', type=Path)
     parser.add_argument('--runs', type=int, default=8)
     parser.add_argument('--warmup-s', type=int, default=120)
     parser.add_argument('--frames', type=int, default=12500)
@@ -73,12 +74,15 @@ def main(argv=None):
                                                   {'prod.keys': args.keys, 'title.keys': args.title_keys})
         relative = Path(module.parent.name) / relative
 
+        replay = args.replay.read_text() if args.replay else ''
+        if args.replay and args.script:
+            raise ValueError('--replay and --script cannot be used together')
         runs = []
         report['runs'] = runs
         for name in ['prime'] + [f'run{i}' for i in range(1, args.runs + 1)]:
             run = output / name
             run.mkdir()
-            private_module, config = bench.prepare_run(seed, relative, run, '')
+            private_module, config = bench.prepare_run(seed, relative, run, replay)
             if name != 'prime':
                 shutil.copytree(output / 'prime' / '.scarletnx' / 'cache',
                                 run / '.scarletnx' / 'cache', dirs_exist_ok=True)
@@ -89,6 +93,8 @@ def main(argv=None):
                        '--resolution=1', '--dlss-render-size=0', '--vsync=1',
                        '--frame-pacing=1', f'--fps-limit={args.fps_limit}',
                        f'--frame-log={run / "frames.txt"}']
+            if args.replay:
+                command.append('--input-replay=9')
             if args.script:
                 command.append(f'--script={args.script}')
             if sys.platform == 'darwin':
@@ -120,7 +126,8 @@ def main(argv=None):
         prime = {'p999_k': prime_result['p999_k'], 'mean_fps': prime_result['mean_fps']}
         report = {'runtime': str(runtime), 'runtime_sha256': bench.sha256(runtime),
                   'game': str(args.game), 'step': args.step, 'column': args.column,
-                  'fps_limit': args.fps_limit, 'script': args.script, 'seconds': seconds,
+                  'fps_limit': args.fps_limit, 'script': args.script, 'replay': str(args.replay) if args.replay else None,
+                  'seconds': seconds,
                   'warmup_s': args.warmup_s, 'frames': args.frames, 'runs': runs,
                   'snapshot': evidence, 'prime': prime, 'verdict': result}
         bench.save_json(output / 'results.json', report)

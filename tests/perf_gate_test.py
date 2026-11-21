@@ -16,7 +16,7 @@ gate = importlib.util.module_from_spec(spec); spec.loader.exec_module(gate)
 
 
 class PerfGateTest(unittest.TestCase):
-    def fixture(self, abi=None, failure=''):
+    def fixture(self, abi=None, failure='', replay=''):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -54,6 +54,10 @@ for arg in sys.argv[1:]:
     assert not arg.startswith('--script')
 assert '--vsync=1' in sys.argv[1:]
 assert '--frame-pacing=1' in sys.argv[1:]
+if '--input-replay=9' in sys.argv:
+    replay_file = module.parent / 'tas' / (module.name[:-8] + '.9.snxtas')
+    assert replay_file.exists()
+    assert replay_file.read_text() == {replay!r}
 if {failure!r} == 'crash':
     sys.exit(1)
 t = 1000
@@ -72,12 +76,12 @@ with open(frame_log, 'w') as log:
         self.module = module
         self.runtime = runtime
 
-    def invoke(self, runtime, out, abi_root):
+    def invoke(self, runtime, out, abi_root, extra=()):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             return gate.main(['--game', str(self.module), '--runtime', str(runtime),
                               '--out', str(out), '--column', '60', '--runs', '2',
                               '--warmup-s', '0', '--frames', '100', '--seconds', '5',
-                              '--timeout', '30', '--user-data', str(self.source)])
+                              '--timeout', '30', '--user-data', str(self.source)] + list(extra))
 
     def test_pass(self):
         self.fixture()
@@ -107,6 +111,26 @@ with open(frame_log, 'w') as log:
         out = self.root / 'out'
         self.assertEqual(2, self.invoke(self.runtime, out, self.source))
         self.assertFalse((self.root / 'ran').exists())
+
+    def test_replay(self):
+        replay_text = '10:1:0,0,0,0\n20:0:0,0,0,0\n'
+        self.fixture(replay=replay_text)
+        replay = self.root / 'route.snxtas'
+        replay.write_text(replay_text)
+        out = self.root / 'out'
+        self.assertEqual(0, self.invoke(self.runtime, out, self.source,
+                                        extra=('--replay', str(replay))))
+        report = json.loads((out / 'results.json').read_text())
+        self.assertEqual(str(replay), report['replay'])
+
+    def test_replay_and_script(self):
+        replay_text = '10:1:0,0,0,0\n20:0:0,0,0,0\n'
+        self.fixture(replay=replay_text)
+        replay = self.root / 'route.snxtas'
+        replay.write_text(replay_text)
+        out = self.root / 'out'
+        self.assertEqual(2, self.invoke(self.runtime, out, self.source,
+                                        extra=('--replay', str(replay), '--script', '1000:1')))
 
 
 if __name__ == '__main__':
