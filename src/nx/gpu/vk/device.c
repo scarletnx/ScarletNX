@@ -31,6 +31,7 @@
 #include "common/gpu/vk/vk_common.h"
 #include "common/utilities/bits.h"
 #include "common/utilities/spirv_emit.h"
+#include "common/platform/thread.h"
 #include "common/platform/time.h"
 
 int g_vk_preserve_infnan;
