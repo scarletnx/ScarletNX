@@ -20,6 +20,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "common/utilities/common.h"
+#include "common/filesystem/romfs_layout.h"
 #include "nx/runtime/driver/container.h"
 #include "common/utilities/game_ini.h"
 #include "common/utilities/mods.h"
@@ -91,6 +92,26 @@ static void dump_exit(void* data) {
     snx_hac_error("fs: hactool stopped on the game's dump");
 }
 
+/* a read of a solid NCZ behind where its stream got to, which decodes it again from its start (snx_hac_on_restart):
+   the line that says how far, in the game's log, where a pause it makes is found */
+static void ncz_restart(const char* line, void* data) {
+    (void)data;
+    LOG("fs: %s\n", line);
+}
+
+/* what an NCA read in place, what names it ("The game's Program NCA"), costs when it is a solid NCZ: said once */
+static void solid_said(SnxDump* dump, const SnxNcaRef* nca, const char* what) {
+    const SnxHacEntry* entries;
+    if (!nca->found) return;
+    snx_hac_entries(dump->hac, nca->container, &entries);
+    if (entries[nca->entry].ncz == SNX_HAC_NCZ_SOLID)
+        WARN("fs: %s in %s is a solid NCZ (one zstd stream, nsz's default for an NSZ): a read behind where its "
+             "stream got to, and past the pages of it kept, decodes it again from its start, each said here as "
+             "\"decoded again\". With Extract dump on, or the dump compressed in blocks (nsz -B), it is read without "
+             "that\n",
+             what, dump->opened[nca->container]);
+}
+
 /* the game's title ID, which its folder and data are named by: 0 for a game named otherwise */
 static SnxU64 game_title(void) {
     SnxU64 id = 0;
@@ -110,6 +131,10 @@ static void dump_map(SnxDump* dump, PFileMap* base_map, PFileMap* addon_map, con
         (dump->patch.found && snx_nca_keys(dump, &dump->patch, "The update's Program NCA")) ||
         (dump->aoc.found && snx_nca_keys(dump, &dump->aoc, "The DLC's Data NCA")))
         fatal("A dump the game reads in place needs keys its keys file does not have: the line before says which");
+    snx_hac_on_restart(ncz_restart, NULL);
+    solid_said(dump, &dump->program, "The game's Program NCA");
+    solid_said(dump, &dump->patch, "The update's Program NCA");
+    solid_said(dump, &dump->aoc, "The DLC's Data NCA");
     if (base && (plat_file_map_sized(base_map, base, snx_file_size(base)) ||
                  snx_hac_map(dump->hac, dump->base, base_map->data, base_map->size)))
         fatal("Could not map the game's dump %s", base);
@@ -577,23 +602,33 @@ int fs_map_file(const char* path, PFileMap* map) {
     FsNode* node;
     char host[FS_TREE_PATH_MAX];
     int r = -1;
+    SNX_ZONE(z, "fs map file"); /* rare: why this path was or was not mapped */
     memset(map, 0, sizeof *map);
     if ((map->data = mod_exefs(path, &map->size)) || (map->data = dump_exefs(path, &map->size))) {
+        SNX_ZONE_TEXT(z, "mod or dump heap");
         /* a mod's, or read out of the dump: plat_file_unmap frees it */
         map->heap = 1;
         return 0;
     }
-    if (dump_has_exefs(path)) return -1;
+    if (dump_has_exefs(path)) {
+        SNX_ZONE_TEXT(z, "dump has no such file");
+        return -1;
+    }
     pm_lock(&g_hle.fs.tree.lock);
     if (!fs_tree_lookup(&g_hle.fs.tree, NULL, path, &node) && !node->is_dir) {
         if (fs_tree_mapped(node)) { /* already mapped for the rest of the run: lend that view */
+            SNX_ZONE_TEXT(z, "borrowed mapping");
             map->data = node->map;
             map->size = node->size;
             map->borrowed = 1;
             r = 0;
-        } else if (!node->is_virtual && !fs_tree_path(&g_hle.fs.tree, node, host, sizeof host))
+        } else if (!node->is_virtual && !fs_tree_path(&g_hle.fs.tree, node, host, sizeof host)) {
+            SNX_ZONE_TEXT(z, "mapped host file");
             r = plat_file_map_sized(map, host, node->size);
-    }
+        } else
+            SNX_ZONE_TEXT(z, "virtual or no path");
+    } else
+        SNX_ZONE_TEXT(z, "no file node");
     pm_unlock(&g_hle.fs.tree.lock);
     return r;
 }
@@ -602,24 +637,33 @@ u8* fs_read_file(const char* path, u64* size) {
     FsNode* node;
     u64 got;
     u8* data = NULL;
+    SNX_ZONE(z, "fs read whole"); /* value: 0 mod or dump heap, 2 mapped or virtual, 3 host file, 4 refused */
     if (size) *size = 0;
     if ((data = mod_exefs(path, &got)) || (data = dump_exefs(path, &got))) {
+        SNX_ZONE_VALUE(z, 0); /* a mod's or the dump's ExeFS, read into the heap */
+        SNX_ZONE_TEXT(z, "%s %llu bytes", path, (unsigned long long)got);
         if (size) *size = got;
         return data;
     }
-    if (dump_has_exefs(path)) return NULL;
+    if (dump_has_exefs(path)) {
+        SNX_ZONE_VALUE(z, 4);
+        return NULL;
+    }
     pm_lock(&g_hle.fs.tree.lock);
     if (!fs_tree_lookup(&g_hle.fs.tree, NULL, path, &node) && !node->is_dir && node->size <= SIZE_MAX) {
         data = malloc(node->size ? (size_t)node->size : 1);
         if (data) {
             int ok = 1;
             if (node_in_memory(node)) {
+                SNX_ZONE_VALUE(z, 2);
                 if (node->size) memcpy(data, node_memory(node), (size_t)node->size);
             } else {
+                SNX_ZONE_VALUE(z, 3);
                 FILE* f = node_open(node, "rb");
                 ok = f && fread(data, 1, (size_t)node->size, f) == node->size;
                 if (f) fclose(f);
             }
+            SNX_ZONE_TEXT(z, "%s %llu bytes", path, (unsigned long long)node->size);
             if (!ok) {
                 free(data);
                 data = NULL;
@@ -660,33 +704,9 @@ int fs_sd_write_new(const char* dir, const char* name, const void* data, u64 siz
     return (int)r;
 }
 
-/* The RomFS image's layout (Switchbrew's "RomFS"; the hash and bucket count as Eden's fsmitm_romfsbuild): a header of
-   ten u64s, then the directory hash table, the directory table, the file hash table and the file table, padded to
-   0x200, then the file data. Table entries refer to each other by their offset in their table */
-#define ROM_NONE      0xFFFFFFFFu
-#define ROM_DIR_ENTRY 0x18 /* parent, sibling, first child, first file, next in bucket, name length; the name */
-#define ROM_FILE_ENTRY                                                                                                 \
-    0x20 /* parent, sibling, u64 data offset, u64 size, next in bucket, name length; the name */
+/* The RomFS image's layout: common/filesystem/romfs_layout.h */
 static void put32(u8* p, u32 v) { snx_st_le32(p, v); } /* the image is the guest's: little-endian */
 static void put64(u8* p, u64 v) { snx_st_le64(p, v); }
-/* the bucket of an entry named name in the directory at table offset parent. The name's bytes count unsigned */
-/* The format fixes both the seed (the parent's offset xor 123456789) and the step (rotate right by 5, then xor in the
-   next byte): the game's own tables were built with it */
-static u32 rhash(u32 parent, const char* name) {
-    u32 h = parent ^ 123456789u;
-    const unsigned char* p;
-    for (p = (const unsigned char*)name; *p; p++) h = ((h >> 5) | (h << 27)) ^ *p;
-    return h;
-}
-/* the buckets of a hash table for n entries */
-static u32 hcount(u32 n) {
-    u32 c = n;
-    if (n < 3) return 3;
-    if (n < 19) return n | 1;
-    while (c % 2 == 0 || c % 3 == 0 || c % 5 == 0 || c % 7 == 0 || c % 11 == 0 || c % 13 == 0 || c % 17 == 0) c++;
-    return c;
-}
-static u64 entry_size(u32 fixed, const char* name) { return fixed + ((strlen(name) + 3) & ~(size_t)3); }
 /* A folder or file of the RomFS while its image is laid out: the game's, from the romfs/ folder (node) or from its own
    image (at base in it), or a mod's laid over it. Children in strcmp order, as the index keeps them */
 typedef struct RNode {
@@ -755,11 +775,11 @@ static void scan(const RNode* dir, u32* ndirs, u32* nfiles, u64* dir_bytes, u64*
         if (*ndirs >= INT32_MAX || *nfiles >= INT32_MAX) fatal("RomFS: too many entries in romfs/\n");
         if (c->is_dir) {
             ++*ndirs;
-            *dir_bytes += entry_size(ROM_DIR_ENTRY, c->name);
+            *dir_bytes += snx_romfs_entry_size(SNX_ROMFS_DIR_ENTRY, c->name);
             scan(c, ndirs, nfiles, dir_bytes, file_bytes);
         } else {
             ++*nfiles;
-            *file_bytes += entry_size(ROM_FILE_ENTRY, c->name);
+            *file_bytes += snx_romfs_entry_size(SNX_ROMFS_FILE_ENTRY, c->name);
         }
     }
 }
@@ -777,13 +797,14 @@ typedef struct {
    the next file) */
 static void romfs_build(const RNode* dir, const char* what) {
     u32 ndirs = 1, nfiles = 0, i, nd, nf, dbuckets, fbuckets;
-    u64 dir_bytes = ROM_DIR_ENTRY, file_bytes = 0, dhash, dtab, fhash, ftab, end, data = 0;
+    u64 dir_bytes = SNX_ROMFS_DIR_ENTRY, file_bytes = 0, dhash, dtab, fhash, ftab, end, data = 0;
     RDir* dirs;
     u8* m;
     scan(dir, &ndirs, &nfiles, &dir_bytes, &file_bytes);
-    if (dir_bytes >= ROM_NONE || file_bytes >= ROM_NONE) fatal("RomFS: the tables of romfs/ are too large\n");
-    dbuckets = hcount(ndirs);
-    fbuckets = hcount(nfiles);
+    if (dir_bytes >= SNX_ROMFS_NONE || file_bytes >= SNX_ROMFS_NONE)
+        fatal("RomFS: the tables of romfs/ are too large\n");
+    dbuckets = snx_romfs_buckets(ndirs);
+    fbuckets = snx_romfs_buckets(nfiles);
     dhash = 0x50;
     dtab = dhash + (u64)dbuckets * 4;
     fhash = dtab + dir_bytes;
@@ -805,18 +826,18 @@ static void romfs_build(const RNode* dir, const char* what) {
     dirs[0].off = 0;
     nd = 1;
     {
-        u32 off = ROM_DIR_ENTRY;
+        u32 off = SNX_ROMFS_DIR_ENTRY;
         for (i = 0; i < nd; i++) {
             const RNode* c;
-            dirs[i].child = dirs[i].file = ROM_NONE;
+            dirs[i].child = dirs[i].file = SNX_ROMFS_NONE;
             for (c = dirs[i].node->children; c; c = c->next) {
                 if (!c->is_dir) continue;
-                if (dirs[i].child == ROM_NONE) dirs[i].child = off;
+                if (dirs[i].child == SNX_ROMFS_NONE) dirs[i].child = off;
                 dirs[nd].node = c;
                 dirs[nd].parent = i;
                 dirs[nd].off = off;
                 nd++;
-                off += (u32)entry_size(ROM_DIR_ENTRY, c->name);
+                off += (u32)snx_romfs_entry_size(SNX_ROMFS_DIR_ENTRY, c->name);
             }
         }
     }
@@ -831,19 +852,19 @@ static void romfs_build(const RNode* dir, const char* what) {
                 u32 len = (u32)strlen(c->name), b;
                 if (c->is_dir) continue;
                 if (e) put32(e + 4, off); /* the previous file's sibling */
-                if (dirs[i].file == ROM_NONE) dirs[i].file = off;
+                if (dirs[i].file == SNX_ROMFS_NONE) dirs[i].file = off;
                 data = (data + 15) & ~(u64)15;
                 if (data > (u64)INT64_MAX - c->size) fatal("RomFS: romfs/ is too large\n");
                 e = m + ftab + off;
                 put32(e, dirs[i].off);
-                put32(e + 4, ROM_NONE);
+                put32(e + 4, SNX_ROMFS_NONE);
                 put64(e + 8, data);
                 put64(e + 16, c->size);
-                b = rhash(dirs[i].off, c->name) % fbuckets;
+                b = snx_romfs_hash(dirs[i].off, c->name) % fbuckets;
                 memcpy(e + 24, m + fhash + (u64)b * 4, 4);
                 put32(m + fhash + (u64)b * 4, off);
                 put32(e + 28, len);
-                memcpy(e + ROM_FILE_ENTRY, c->name, len);
+                memcpy(e + SNX_ROMFS_FILE_ENTRY, c->name, len);
                 g_hle.fs.rfiles[nf].node = c->node;
                 g_hle.fs.rfiles[nf].base = c->base;
                 g_hle.fs.rfiles[nf].size = c->size;
@@ -853,7 +874,7 @@ static void romfs_build(const RNode* dir, const char* what) {
                 if (c->node) fs_tree_retain(c->node);
                 nf++;
                 data += c->size;
-                off += (u32)entry_size(ROM_FILE_ENTRY, c->name);
+                off += (u32)snx_romfs_entry_size(SNX_ROMFS_FILE_ENTRY, c->name);
             }
         }
     }
@@ -864,14 +885,14 @@ static void romfs_build(const RNode* dir, const char* what) {
         u32 len = (u32)strlen(name), b, parent = dirs[dirs[i].parent].off;
         int last = i + 1 == nd || dirs[i + 1].parent != dirs[i].parent || !i;
         put32(e, parent);
-        put32(e + 4, last ? ROM_NONE : dirs[i + 1].off);
+        put32(e + 4, last ? SNX_ROMFS_NONE : dirs[i + 1].off);
         put32(e + 8, dirs[i].child);
         put32(e + 12, dirs[i].file);
-        b = rhash(parent, name) % dbuckets;
+        b = snx_romfs_hash(parent, name) % dbuckets;
         memcpy(e + 16, m + dhash + (u64)b * 4, 4);
         put32(m + dhash + (u64)b * 4, dirs[i].off);
         put32(e + 20, len);
-        memcpy(e + ROM_DIR_ENTRY, name, len);
+        memcpy(e + SNX_ROMFS_DIR_ENTRY, name, len);
     }
     free(dirs);
 
@@ -901,7 +922,12 @@ static void romfs_build(const RNode* dir, const char* what) {
 static int image_read(u64 off, void* dst, u64 size, int locked, int quiet) {
     u8* out = dst;
     int rc;
+    /* one zone per read: the value is a small code for where the bytes came from, the text their count. A code stays
+       readable when the trace is filtered by value, where a formatted count would not be */
+    SNX_ZONE(z, "fs image read");
+    SNX_ZONE_TEXT(z, "%llu bytes", (unsigned long long)size);
     if (g_hle.fs.rimage) {
+        SNX_ZONE_VALUE(z, 0); /* mapped image: no host read */
         memcpy(out, g_hle.fs.rimage->map + off, (size_t)size);
         return 0;
     }
@@ -911,6 +937,7 @@ static int image_read(u64 off, void* dst, u64 size, int locked, int quiet) {
         rc = size > SIZE_MAX ? -1 : snx_hac_fs_read_romfs(g_hle.fs.dfs, off, out, (size_t)size);
         if (rc) snprintf(why, sizeof why, "%s", snx_hac_message()); /* hactool's, which the next read clears */
         pm_unlock(&g_host.fs.dlock);
+        SNX_ZONE_VALUE(z, rc ? 2 : 1); /* 1 dump read, 2 dump read failed */
         if (rc) {
             memset(out, 0, (size_t)size);
             if (!quiet)
@@ -925,11 +952,13 @@ static int image_read(u64 off, void* dst, u64 size, int locked, int quiet) {
         if (!locked) pm_lock(&g_hle.fs.tree.lock);
         got = plat_pread(g_hle.fs.rraw, out, size, off);
         if (!locked) pm_unlock(&g_hle.fs.tree.lock);
+        SNX_ZONE_VALUE(z, got == (i64)size ? 3 : 4); /* 3 raw image read whole, 4 short */
         if (got == (i64)size) return 0;
         if (got < 0) got = 0;
         memset(out + got, 0, (size_t)(size - (u64)got));
         return -1;
     }
+    SNX_ZONE_VALUE(z, 5); /* no source: the read answers zeros */
     memset(out, 0, (size_t)size);
     return -1;
 }
@@ -956,20 +985,21 @@ static char* image_name(const u8* p, u32 length) {
 static int image_dir(RImage* im, u32 off, RNode* into, unsigned depth) {
     u32 child, file;
     RNode* last = NULL;
-    if (depth > ROM_DEPTH_MAX || (u64)off + ROM_DIR_ENTRY > im->dir_bytes) return -1;
+    if (depth > ROM_DEPTH_MAX || (u64)off + SNX_ROMFS_DIR_ENTRY > im->dir_bytes) return -1;
     child = snx_ld_le32(im->dirs + off + 8);
     file = snx_ld_le32(im->dirs + off + 12);
-    while (file != ROM_NONE) {
+    while (file != SNX_ROMFS_NONE) {
         const u8* e = im->files + file;
         u64 at, size;
         u32 length;
         char* name;
         RNode* n;
-        if (!im->files_left-- || (u64)file + ROM_FILE_ENTRY > im->file_bytes) return -1;
+        if (!im->files_left-- || (u64)file + SNX_ROMFS_FILE_ENTRY > im->file_bytes) return -1;
         length = snx_ld_le32(e + 28);
         at = snx_ld_le64(e + 8);
         size = snx_ld_le64(e + 16);
-        if (length > im->file_bytes - file - ROM_FILE_ENTRY || !(name = image_name(e + ROM_FILE_ENTRY, length)))
+        if (length > im->file_bytes - file - SNX_ROMFS_FILE_ENTRY ||
+            !(name = image_name(e + SNX_ROMFS_FILE_ENTRY, length)))
             return -1;
         if (at > im->total - im->data || size > im->total - im->data - at) {
             free(name);
@@ -982,14 +1012,15 @@ static int image_dir(RImage* im, u32 off, RNode* into, unsigned depth) {
         n->size = size;
         file = snx_ld_le32(e + 4);
     }
-    while (child != ROM_NONE) {
+    while (child != SNX_ROMFS_NONE) {
         const u8* e = im->dirs + child;
         u32 length;
         char* name;
         RNode* n;
-        if (!im->dirs_left-- || (u64)child + ROM_DIR_ENTRY > im->dir_bytes) return -1;
+        if (!im->dirs_left-- || (u64)child + SNX_ROMFS_DIR_ENTRY > im->dir_bytes) return -1;
         length = snx_ld_le32(e + 20);
-        if (length > im->dir_bytes - child - ROM_DIR_ENTRY || !(name = image_name(e + ROM_DIR_ENTRY, length)))
+        if (length > im->dir_bytes - child - SNX_ROMFS_DIR_ENTRY ||
+            !(name = image_name(e + SNX_ROMFS_DIR_ENTRY, length)))
             return -1;
         n = last = rnode_child(into, last, name, 1);
         free(name);
@@ -1011,7 +1042,7 @@ static int rnode_image(RNode* root, u64 total) {
     /* the header's size, then each table's offset and size (the folder hash table, the folder table, the file hash
        table, the file table), then where the file data starts */
     if (h[0] != sizeof head || h[3] > total || h[4] > total - h[3] || h[7] > total || h[8] > total - h[7] ||
-        h[9] > total || h[4] < ROM_DIR_ENTRY || h[4] > UINT32_MAX || h[8] > UINT32_MAX)
+        h[9] > total || h[4] < SNX_ROMFS_DIR_ENTRY || h[4] > UINT32_MAX || h[8] > UINT32_MAX)
         return -1;
     dirs = malloc((size_t)h[4]);
     files = malloc(h[8] ? (size_t)h[8] : 1);
@@ -1023,8 +1054,8 @@ static int rnode_image(RNode* root, u64 total) {
         im.file_bytes = h[8];
         im.data = h[9];
         im.total = total;
-        im.dirs_left = h[4] / ROM_DIR_ENTRY;
-        im.files_left = h[8] / ROM_FILE_ENTRY;
+        im.dirs_left = h[4] / SNX_ROMFS_DIR_ENTRY;
+        im.files_left = h[8] / SNX_ROMFS_FILE_ENTRY;
         rc = image_dir(&im, 0, root, 0);
     }
     free(dirs);
@@ -1166,10 +1197,18 @@ static FILE* rf_open(FsNode* node) {
 static int rfile_read(RFile* rf, u64 rel, u8* dst, u64 size, int quiet) {
     FsNode* node = rf->node;
     i64 got = (i64)size;
-    if (!node) return image_read(rf->base + rel, dst, size, 0, quiet); /* the game's image's, under the mods' */
+    /* why this read did not take the host's path: 0 the image, 1 already mapped, 2 mapped now, 3 virtual,
+       4 the runtime's own open, 5 the game's cached open, 6 a short read. The text carries the bytes */
+    SNX_ZONE(z, "fs romfs read");
+    SNX_ZONE_TEXT(z, "%llu bytes", (unsigned long long)size);
+    if (!node) {
+        SNX_ZONE_VALUE(z, 0);
+        return image_read(rf->base + rel, dst, size, 0, quiet); /* the game's image's, under the mods' */
+    }
     if (!quiet && !atomic_exchange_explicit(&rf->logged, 1, memory_order_relaxed))
         LOG("RomFS: reading %s (%.1f KB)\n", node->name, (double)node->size / 1024.0);
     if (fs_tree_mapped(node)) { /* mapped for the rest of the run, and never changes */
+        SNX_ZONE_VALUE(z, 1);
         memcpy(dst, node->map + rel, (size_t)size);
         return 0;
     }
@@ -1177,10 +1216,12 @@ static int rfile_read(RFile* rf, u64 rel, u8* dst, u64 size, int quiet) {
     if (!quiet) romfs_map(node); /* the game's read: the runtime's own (the shader pass) maps nothing */
     if (fs_tree_mapped(node)) {
         pm_unlock(&g_hle.fs.tree.lock);
+        SNX_ZONE_VALUE(z, 2);
         memcpy(dst, node->map + rel, (size_t)size);
         return 0;
     }
     if (node->is_virtual && node->attached) {
+        SNX_ZONE_VALUE(z, 3);
         memcpy(dst, node->virtual_data + rel, (size_t)size);
         pm_unlock(&g_hle.fs.tree.lock);
     } else if (quiet) {
@@ -1190,13 +1231,16 @@ static int rfile_read(RFile* rf, u64 rel, u8* dst, u64 size, int quiet) {
         pm_unlock(&g_hle.fs.tree.lock);
         got = f ? plat_pread(f, dst, size, rel) : -1;
         if (f) fclose(f);
+        SNX_ZONE_VALUE(z, 4);
     } else {
         FILE* f = rf_open(node);
         got = f ? plat_pread(f, dst, size, rel) : -1;
         pm_unlock(&g_hle.fs.tree.lock);
+        SNX_ZONE_VALUE(z, 5);
     }
     if (got == (i64)size) return 0;
     if (got < 0) got = 0;
+    SNX_ZONE_VALUE(z, 6);
     memset(dst + got, 0, (size_t)(size - (u64)got));
     if (quiet) return -1; /* the runtime's own read says nothing: the game gets no zeros from it */
     if (!atomic_exchange_explicit(&rf->warned, 1, memory_order_relaxed))
@@ -1304,20 +1348,20 @@ int romfs_files(RomfsEach each, void* ctx) {
     for (at = 0; !rc && at < size;) {
         u32 len;
         u64 off, bytes;
-        if (size - at < ROM_FILE_ENTRY) {
+        if (size - at < SNX_ROMFS_FILE_ENTRY) {
             rc = -2; /* an entry cut short: the table ends there */
             break;
         }
         len = snx_ld_le32(t + at + 0x1C);
         off = snx_ld_le64(t + at + 8);
         bytes = snx_ld_le64(t + at + 0x10);
-        if (len >= sizeof name || len > size - at - ROM_FILE_ENTRY) {
+        if (len >= sizeof name || len > size - at - SNX_ROMFS_FILE_ENTRY) {
             rc = -2; /* a name past the table: no entry after it can be found */
             break;
         }
-        memcpy(name, t + at + ROM_FILE_ENTRY, len);
+        memcpy(name, t + at + SNX_ROMFS_FILE_ENTRY, len);
         name[len] = 0;
-        at += ROM_FILE_ENTRY + ((len + 3u) & ~3u);
+        at += SNX_ROMFS_FILE_ENTRY + ((len + 3u) & ~3u);
         if (off > g_hle.fs.rtotal - data || bytes > g_hle.fs.rtotal - data - off) {
             malformed = 1; /* its data past the image: left out, the others listed */
             continue;
@@ -1496,14 +1540,17 @@ u32 fs_file_read(FileData* f, u64 off, u64 a, u64 sz, u64* bytes_read) {
        opens, and stays open until the read is done) */
     own_acquire(a, sz);
     plat_ww_open(GP(a), sz);
-    SNX_ZONE_TV(z, "fs read", sz, "%s", f->node->name);
+    SNX_ZONE_V(z, "fs read", sz);
     u64 n = sz;
     int rc = 0;
     if (node_in_memory(f->node)) {
+        SNX_ZONE_TEXT(z, "%s mapped", f->node->name); /* the cache hit */
         if (sz) memcpy(GP(a), node_memory(f->node) + off, (size_t)sz);
-    } else if (file_seek(f->f, off))
+    } else if (file_seek(f->f, off)) {
+        SNX_ZONE_TEXT(z, "%s seek failed", f->node->name);
         rc = SNX_RC_FS_OUT_OF_RANGE;
-    else {
+    } else {
+        SNX_ZONE_TEXT(z, "%s host file", f->node->name); /* the cache miss */
         clearerr(f->f);
         n = fread(GP(a), 1, (size_t)sz, f->f);
         if (ferror(f->f)) rc = SNX_RC_FS_OUT_OF_RANGE;
@@ -1523,8 +1570,9 @@ u32 fs_file_write(FileData* f, u32 option, u64 off, u64 a, u64 sz) {
     if (off + sz > f->node->size && !(f->mode & 4)) R_THROW(SNX_RC_FS_FILE_EXTENSION_WITHOUT_OPEN_MODE_ALLOW_APPEND);
     R_UNLESS(!file_seek(f->f, off), SNX_RC_FS_OUT_OF_RANGE);
     own_acquire(a, sz); /* write() can't wait on memory the GPU holds: it lands first */
-    SNX_ZONE_TV(z, "fs write", sz, "%s", f->node->name);
+    SNX_ZONE_V(z, "fs write", sz);
     size_t n = fwrite(GP(a), 1, (size_t)sz, f->f);
+    SNX_ZONE_TEXT(z, "%s %s", f->node->name, n == sz ? "whole" : "short");
     atomic_fetch_add_explicit(&g_fs_bytes_written, n, memory_order_relaxed);
     if (n && off + n > f->node->size) f->node->size = off + n;
     R_UNLESS(n == sz && !fflush(f->f), SNX_RC_FS_USABLE_SPACE_NOT_ENOUGH);
@@ -1650,22 +1698,22 @@ i64 fs_root_space(int total) { return total ? 8ll << 30 : 4ll << 30; }
 /* the system archives' stand-in: a RomFS with an empty root folder and nothing else, 0x200 bytes */
 static void emptyrom_init(void) {
     u8* m = g_hle.fs.emptyrom;
-    u32 dbuckets = hcount(1), fbuckets = hcount(0);
-    u64 dtab = 0x50 + (u64)dbuckets * 4, fhash = dtab + ROM_DIR_ENTRY, ftab = fhash + (u64)fbuckets * 4;
+    u32 dbuckets = snx_romfs_buckets(1), fbuckets = snx_romfs_buckets(0);
+    u64 dtab = 0x50 + (u64)dbuckets * 4, fhash = dtab + SNX_ROMFS_DIR_ENTRY, ftab = fhash + (u64)fbuckets * 4;
     memset(m + 0x50, 0xFF, (size_t)(dtab - 0x50));
     memset(m + fhash, 0xFF, (size_t)(ftab - fhash));
-    put32(m + 0x50 + (u64)(rhash(0, "") % dbuckets) * 4, 0); /* the root, at offset 0 */
+    put32(m + 0x50 + (u64)(snx_romfs_hash(0, "") % dbuckets) * 4, 0); /* the root, at offset 0 */
     put32(m + dtab, 0);                                       /* its own parent */
-    put32(m + dtab + 4, ROM_NONE);
-    put32(m + dtab + 8, ROM_NONE);
-    put32(m + dtab + 12, ROM_NONE);
-    put32(m + dtab + 16, ROM_NONE);
+    put32(m + dtab + 4, SNX_ROMFS_NONE);
+    put32(m + dtab + 8, SNX_ROMFS_NONE);
+    put32(m + dtab + 12, SNX_ROMFS_NONE);
+    put32(m + dtab + 16, SNX_ROMFS_NONE);
     put32(m + dtab + 20, 0);
     put64(m, 0x50);
     put64(m + 8, 0x50);
     put64(m + 16, (u64)dbuckets * 4);
     put64(m + 24, dtab);
-    put64(m + 32, ROM_DIR_ENTRY);
+    put64(m + 32, SNX_ROMFS_DIR_ENTRY);
     put64(m + 40, fhash);
     put64(m + 48, (u64)fbuckets * 4);
     put64(m + 56, ftab);
@@ -1715,10 +1763,10 @@ static u32 miimodel_file_write(u32 i, u8* out) { return snx_mii_model_write(i, o
 #define FILESROM_MAX 64u
 static u64 filesrom_init(u8* m, size_t cap, u32 count, void (*file_name)(u32, char[32]), u32 (*file_room)(u32),
                          u32 (*file_write)(u32, u8*), u32 (*file_same)(u32), const char* what) {
-    u32 dbuckets = hcount(1), fbuckets = hcount(count);
+    u32 dbuckets = snx_romfs_buckets(1), fbuckets = snx_romfs_buckets(count);
     u64 dhash = 0x50;
     u64 dtab = dhash + (u64)dbuckets * 4;
-    u64 fhash = dtab + ROM_DIR_ENTRY;
+    u64 fhash = dtab + SNX_ROMFS_DIR_ENTRY;
     u64 ftab = fhash + (u64)fbuckets * 4;
     u64 fsize = 0, room = 0, dsize = 0, fdata, off = 0, at[FILESROM_MAX], sizes[FILESROM_MAX];
     u32 i;
@@ -1728,7 +1776,7 @@ static u64 filesrom_init(u8* m, size_t cap, u32 count, void (*file_name)(u32, ch
         fatal("%s: %u files, more than a synthesized archive holds (%u)\n", what, count, FILESROM_MAX);
     for (i = 0; i < count; i++) {
         file_name(i, name);
-        fsize += entry_size(ROM_FILE_ENTRY, name);
+        fsize += snx_romfs_entry_size(SNX_ROMFS_FILE_ENTRY, name);
         if (!file_same || file_same(i) == i) room = ((room + 15) & ~(u64)15) + file_room(i);
     }
     fdata = (ftab + fsize + 0x1FF) & ~(u64)0x1FF;
@@ -1756,12 +1804,12 @@ static u64 filesrom_init(u8* m, size_t cap, u32 count, void (*file_name)(u32, ch
     memset(m + dhash, 0xFF, (size_t)dbuckets * 4);
     memset(m + fhash, 0xFF, (size_t)fbuckets * 4);
     /* the root folder, its files starting at table offset 0 */
-    put32(m + dhash + (u64)(rhash(0, "") % dbuckets) * 4, 0);
+    put32(m + dhash + (u64)(snx_romfs_hash(0, "") % dbuckets) * 4, 0);
     put32(m + dtab, 0);
-    put32(m + dtab + 4, ROM_NONE);
-    put32(m + dtab + 8, ROM_NONE);
+    put32(m + dtab + 4, SNX_ROMFS_NONE);
+    put32(m + dtab + 8, SNX_ROMFS_NONE);
     put32(m + dtab + 12, 0);
-    put32(m + dtab + 16, ROM_NONE);
+    put32(m + dtab + 16, SNX_ROMFS_NONE);
     put32(m + dtab + 20, 0);
     for (i = 0; i < count; i++) {
         u32 len, b;
@@ -1770,21 +1818,21 @@ static u64 filesrom_init(u8* m, size_t cap, u32 count, void (*file_name)(u32, ch
         len = (u32)strlen(name);
         e = m + ftab + off;
         put32(e, 0); /* the root folder */
-        put32(e + 4, i + 1 < count ? (u32)(off + entry_size(ROM_FILE_ENTRY, name)) : ROM_NONE);
+        put32(e + 4, i + 1 < count ? (u32)(off + snx_romfs_entry_size(SNX_ROMFS_FILE_ENTRY, name)) : SNX_ROMFS_NONE);
         put64(e + 8, at[i]);
         put64(e + 16, sizes[i]);
-        b = rhash(0, name) % fbuckets;
+        b = snx_romfs_hash(0, name) % fbuckets;
         memcpy(e + 24, m + fhash + (u64)b * 4, 4);
         put32(m + fhash + (u64)b * 4, (u32)off);
         put32(e + 28, len);
-        memcpy(e + ROM_FILE_ENTRY, name, len);
-        off += entry_size(ROM_FILE_ENTRY, name);
+        memcpy(e + SNX_ROMFS_FILE_ENTRY, name, len);
+        off += snx_romfs_entry_size(SNX_ROMFS_FILE_ENTRY, name);
     }
     put64(m, 0x50);
     put64(m + 8, dhash);
     put64(m + 16, (u64)dbuckets * 4);
     put64(m + 24, dtab);
-    put64(m + 32, ROM_DIR_ENTRY);
+    put64(m + 32, SNX_ROMFS_DIR_ENTRY);
     put64(m + 40, fhash);
     put64(m + 48, (u64)fbuckets * 4);
     put64(m + 56, ftab);
@@ -2530,15 +2578,29 @@ u64 fs_storage_size(const FsStorage* st) {
 }
 int fs_storage_read(FsStorage* st, u64 off, void* dst, u64 size) {
     u64 total = fs_storage_size(st);
-    if (off > total || size > total - off || size > SIZE_MAX) return -1;
+    SNX_ZONE(z, "fs storage read"); /* value: 0 DLC image, 1 mapped, 2 host file, 3 failed */
+    SNX_ZONE_TEXT(z, "%llu bytes", (unsigned long long)size);
+    if (off > total || size > total - off || size > SIZE_MAX) {
+        SNX_ZONE_VALUE(z, 3);
+        return -1;
+    }
     if (!size) return 0;
-    if (st->aoc >= 0) return aoc_read(st->aoc, off, dst, size);
+    if (st->aoc >= 0) {
+        SNX_ZONE_VALUE(z, 0);
+        return aoc_read(st->aoc, off, dst, size);
+    }
     pm_lock(&g_hle.fs.tree.lock);
     int rc = 0;
-    if (node_in_memory(st->file.node))
+    if (node_in_memory(st->file.node)) {
+        SNX_ZONE_VALUE(z, 1);
         memcpy(dst, node_memory(st->file.node) + off, (size_t)size);
-    else if (file_seek(st->file.f, off) || fread(dst, 1, (size_t)size, st->file.f) != size)
-        rc = -1;
+    } else {
+        SNX_ZONE_VALUE(z, 2);
+        if (file_seek(st->file.f, off) || fread(dst, 1, (size_t)size, st->file.f) != size) {
+            SNX_ZONE_VALUE(z, 3);
+            rc = -1;
+        }
+    }
     pm_unlock(&g_hle.fs.tree.lock);
     return rc;
 }

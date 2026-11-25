@@ -125,6 +125,11 @@ int main(void) {
     assert(menu.selected == GUI_KEYS && menu.view == GUI_LOAD_KEYS);
     gui_menu_key(&menu, GUI_CANCEL);
     assert(menu.view == GUI_LOAD_NONE && !menu.quit);
+    /* Pack extracted as dXCI/dNSP, after the keys: its folder picked (main.c's pack_pick), no screen of its own */
+    gui_menu_key(&menu, GUI_RIGHT);
+    assert(menu.selected == GUI_PACK && strstr(gui_setting_description(&menu), "NCAs"));
+    assert(gui_menu_key(&menu, GUI_SELECT) == GUI_MENU_PACK && menu.active == GUI_PACK);
+    assert(menu.view == GUI_LOAD_NONE && !menu.running && !menu.quit);
     gui_menu_key(&menu, GUI_RIGHT);
     assert(menu.selected == GUI_SETTINGS);
     /* Settings opens the screens of the game's settings, the launcher's and its App (settings.h, gui_settings.c) */
@@ -575,7 +580,8 @@ int main(void) {
     free(path);
     /* the dumps the Android games/ list offers, to prepare first */
     assert(gui_is_dump("a.NRO") && gui_is_dump("b.xci") && gui_is_dump("c.nsp") && gui_is_dump("d.dxci"));
-    assert(!gui_is_dump("e_code.so") && !gui_is_dump("nro") && !gui_is_dump("f.nro.ini"));
+    assert(gui_is_dump("g.nsz") && gui_is_dump("h.XCZ")); /* nsz's: compressed NSPs and gamecards */
+    assert(!gui_is_dump("e_code.so") && !gui_is_dump("nro") && !gui_is_dump("f.nro.ini") && !gui_is_dump("i.ncz"));
     path = gui_document_path("C:\\Games\\a.nro"); /* Windows' */
     assert(path && !strcmp(path, "C:\\Games\\a.nro"));
     free(path);

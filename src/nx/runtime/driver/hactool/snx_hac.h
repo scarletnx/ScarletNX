@@ -1,13 +1,14 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 /* hactool as scarletnx --extract calls it, in its own process (snx_hac.c): the containers opened once, each NCA read
-   where it lies in them, and the ExeFS and RomFS written straight into the extraction. Plain C99, for the driver;
+   where it lies in them, and the ExeFS and RomFS written straight into the extraction. Plain C23, for the driver;
    hactool's own headers stay inside hactool_lib */
 #ifndef SNX_HAC_H
 #define SNX_HAC_H
 
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 typedef struct SnxHac SnxHac;
 
@@ -15,7 +16,14 @@ typedef struct SnxHac SnxHac;
 typedef struct {
     const char* name;
     uint64_t offset, size; /* in the container's file */
+    /* An NCZ, nsz's compressed NCA (named .ncz, in an NSZ or an XCZ): SNX_HAC_NCZ_SOLID or SNX_HAC_NCZ_BLOCK, read
+       everywhere below as the NCA it holds, of nca_size bytes; SNX_HAC_NCZ_BROKEN for one whose header cannot be read
+       (snx_hac_ncz_error). 0 for any other file, nca_size its size */
+    int ncz;
+    uint64_t nca_size;
 } SnxHacEntry;
+
+enum { SNX_HAC_NCZ_NONE, SNX_HAC_NCZ_SOLID, SNX_HAC_NCZ_BLOCK, SNX_HAC_NCZ_BROKEN };
 
 enum { SNX_HAC_OTHER, SNX_HAC_PROGRAM, SNX_HAC_CONTROL, SNX_HAC_DATA };
 
@@ -49,10 +57,13 @@ int snx_hac_newest_generation(SnxHac* hac);
 /* a container to read NCAs in place from, XCI or NSP: its number for the calls below, or -1. Two at most */
 int snx_hac_open(SnxHac* hac, const char* path, int xci);
 size_t snx_hac_entries(SnxHac* hac, int container, const SnxHacEntry** entries);
+/* why the container's first NCZ whose header cannot be read cannot be, naming where in it, with its entry in *entry:
+   NULL when every one can */
+const char* snx_hac_ncz_error(SnxHac* hac, int container, size_t* entry);
 /* the size of the file the container was opened from, a link's target's, which its entries must lie in, into *size:
    0, or -1 when the system can't tell it */
 int snx_hac_size(SnxHac* hac, int container, uint64_t* size);
-/* the first size bytes of an entry: 0, or -1 */
+/* the first size bytes of an entry, an NCZ's of the NCA it holds: 0, or -1 */
 int snx_hac_read(SnxHac* hac, int container, size_t entry, void* buffer, size_t size);
 /* 0, or -1 when its header cannot be decrypted (the keys are wrong or missing) */
 int snx_hac_nca(SnxHac* hac, int container, size_t entry, SnxHacNca* nca);
@@ -85,10 +96,28 @@ int snx_hac_fs_read_romfs(SnxHacFs* fs, uint64_t offset, void* buffer, size_t si
    *data (size bytes): 0, or -1 when the NCA cannot be read or holds none */
 int snx_hac_cnmt(SnxHac* hac, int container, size_t entry, unsigned char** data, size_t* size);
 
+/* An NCA as a plain one, which a reader opens with no keys: its 0xC00-byte header decrypted, its sections decrypted
+   where they lie, every other byte as the file has it. Nothing else changes: the size, the section table, the FS
+   headers (their encryption types too) and the header's signatures, which cover the plain header, stay. The NCA is
+   [offset, offset + size) of file, which stays open. An NCA plain already (a plain NCA3 or NCA2 header) comes as it
+   is, and a DNCA (the DNSP's and DXCI's) with the NCA3 magic in its place. *plain, when not NULL, says it was plain
+   already. header (0xC00 bytes, NULL to leave it) takes the plain header. write (NULL for the header alone) takes the
+   bytes in order, and returns 0 to go on. 0, else -1 with why in snx_hac_message: keys missing, an NCA0, a sparse
+   section, a write that failed */
+int snx_hac_plain(SnxHac* hac, FILE* file, uint64_t offset, uint64_t size, unsigned char* header,
+                  int (*write)(const void* bytes, size_t size, void* data), void* data, int* plain);
+
+/* an XCI header's gamecard info (0x70 bytes) encrypted as the card has it, AES-128-CBC under xci_header_key with iv
+   (the header's IV, its bytes reversed): 0, or -1 when prod.keys has no xci_header_key */
+int snx_hac_xci_info(SnxHac* hac, const unsigned char iv[16], const unsigned char plain[0x70], unsigned char out[0x70]);
+
 /* tick(written, data) as hactool writes the extraction, written the bytes so far */
 void snx_hac_progress(void (*tick)(uint64_t written, void* data), void* data);
 /* cleanup(data) before an exit hactool takes on a dump it cannot read, which ends the process */
 void snx_hac_on_exit(void (*cleanup)(void* data), void* data);
+/* said(line, data) each time a read of a solid NCZ (one zstd stream) lies before where its stream got to: the stream
+   is decoded again from its start, which the line says with how far. NULL for none */
+void snx_hac_on_restart(void (*said)(const char* line, void* data), void* data);
 /* what hactool said last on its error stream, runs of 16 or more hex digits (possible keys) left out, or "" */
 const char* snx_hac_message(void);
 

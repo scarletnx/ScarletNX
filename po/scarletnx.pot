@@ -27,6 +27,10 @@ msgstr ""
 msgid "MainActivity.%s did not run."
 msgstr ""
 
+#: src/gui/android.c src/gui/main.c
+msgid "Out of memory"
+msgstr ""
+
 #: src/gui/apple.m
 msgid "The document picker did not open."
 msgstr ""
@@ -448,6 +452,26 @@ msgid "Clear all debug options for performance"
 msgstr ""
 
 #: src/gui/gpu_driver.c
+msgid "Turnip's flags"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "The shader compiler's flags"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "The command stream's dumps"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "What Turnip's choice of GMEM or system memory weighs"
+msgstr ""
+
+#: src/gui/gpu_driver.c
+msgid "How Turnip chooses GMEM or system memory"
+msgstr ""
+
+#: src/gui/gpu_driver.c
 #, c-format
 msgid "Not added: %s is not a zip (%s)"
 msgstr ""
@@ -651,6 +675,12 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
+msgid "Settings."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
 msgid "AOT pack."
 msgstr ""
 
@@ -817,6 +847,12 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
+msgid "Tap: search, sync, forget or change. Back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
 msgid "Tap: use, add or remove."
 msgstr ""
 
@@ -830,6 +866,12 @@ msgstr ""
 #: src/gui/main.c
 #, snx-keys
 msgid "Tap: apply, type, remove or save."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Tap: search, sync, forget or change."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -904,6 +946,12 @@ msgstr ""
 #: src/gui/main.c
 #, snx-keys
 msgid "M: mods."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "M: settings."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -1071,6 +1119,12 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
+msgid "Up/Down: row. Left/Right: change. Enter: search or sync. Del: forget. ESC: back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
 msgid "Up/Down: queue."
 msgstr ""
 
@@ -1140,6 +1194,12 @@ msgstr ""
 #: src/gui/main.c
 #, snx-keys
 msgid "L3: mods."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "L3: settings."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -1272,6 +1332,12 @@ msgstr ""
 #: src/gui/main.c
 #, snx-keys
 msgid "D-pad: row. A: apply, type, remove or save. X: remove. B: back."
+msgstr ""
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "D-pad: row, change. A: search or sync. X: forget. B: back."
 msgstr ""
 
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
@@ -1813,6 +1879,18 @@ msgstr ""
 msgid "Import"
 msgstr ""
 
+#: src/gui/main.c
+msgid "NSP"
+msgstr ""
+
+#: src/gui/main.c
+msgid "XCI"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Forget"
+msgstr ""
+
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
@@ -1917,7 +1995,9 @@ msgstr ""
 msgid "Saves"
 msgstr ""
 
+#. A key of the foot's sentences, which a click finds by this word
 #: src/gui/main.c src/gui/ui.txt
+#, snx-key
 msgid "Settings"
 msgstr ""
 
@@ -1941,6 +2021,21 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
+msgid "Delete the old caches of %s? %s of BC7 cache files (.vkbc7) an earlier version left in %s. This version does not use them, and the game does not make them again; the caches it uses, its saves, settings and dump stay."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Could not delete %s: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Deleted the old caches of %s: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
 msgid "%s has no cache to delete: no %s, no %s"
 msgstr ""
 
@@ -1951,11 +2046,6 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "none"
-msgstr ""
-
-#: src/gui/main.c
-#, c-format
-msgid "Could not delete %s: %s"
 msgstr ""
 
 #: src/gui/main.c
@@ -2022,6 +2112,10 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "Clean Cache"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Delete Old Caches"
 msgstr ""
 
 #: src/gui/main.c
@@ -2230,7 +2324,7 @@ msgid "S lists the save states of a recompiled Switch game in focus."
 msgstr ""
 
 #: src/gui/main.c
-msgid "Settings of its own are a recompiled Switch game's, in focus."
+msgid "Settings of its own are a recompiled Switch or 3DS game's, in focus."
 msgstr ""
 
 #: src/gui/main.c
@@ -2289,6 +2383,11 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "SCARLETNX  /  SETTINGS  /  FREEDRENO SETTINGS"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "SCARLETNX  /  SETTINGS  /  FREEDRENO SETTINGS  /  %s"
 msgstr ""
 
 #: src/gui/main.c
@@ -2572,6 +2671,10 @@ msgid "Made with: O%c, AOT %s"
 msgstr ""
 
 #: src/gui/main.c
+msgid "Loading games"
+msgstr ""
+
+#: src/gui/main.c
 #, c-format
 msgid "Not found: %s"
 msgstr ""
@@ -2836,7 +2939,7 @@ msgstr ""
 msgid "%d set"
 msgstr ""
 
-#: src/gui/main.c
+#: src/gui/main.c src/gui/settings.c
 msgid "None"
 msgstr ""
 
@@ -3321,7 +3424,7 @@ msgid "Download Driver"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Drivers from GitHub releases: Turnip and a GPU maker's own for an Adreno (the maker's marked proprietary, no license), NX-Mali and FristOneRR's PanVK for a Mali, RADV for an Xclipse. One picked is downloaded and added as Add Driver adds a zip"
+msgid "Drivers from GitHub releases: Turnip and a GPU maker's own for an Adreno (the maker's marked proprietary, no license), NX-Mali, MaliSX2 and PanVK builds for a Mali, RADV for an Xclipse. One picked is downloaded and added as Add Driver adds a zip"
 msgstr ""
 
 #: src/gui/main.c
@@ -3710,6 +3813,11 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
+msgid "Not added: the variables take %d at most"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
 msgid "Not saved: the variables take over %d bytes"
 msgstr ""
 
@@ -3776,11 +3884,80 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "%s is no recompiled Switch game: only one has settings of its own"
+msgid "Recording devices cannot be read: %s"
 msgstr ""
 
 #: src/gui/main.c
-msgid "Out of memory"
+msgid "Cannot be read"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Room password: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Room password not changed: %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Room password: set"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Room password: none"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Room password not changed: nothing was typed (Del takes it off)"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "the picker could not open: %s. %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Ctrl+V pastes its path"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Enter on its row now types it"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "takes a path of up to %d bytes, not %s: it keeps %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s not changed to %s: its settings were closed while the picker was open"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "not changed: %s is not a folder or file of this device's storage"
+msgstr ""
+
+#: src/gui/main.c
+msgid "No folder was picked."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: a box an item, Enter turns it on or off"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s has no room for another item"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is no recompiled Switch or 3DS game: only they have settings of their own"
 msgstr ""
 
 #: src/gui/main.c
@@ -3816,6 +3993,206 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "Not saved: %s could not be removed (%s)"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Not nearby"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Nearby"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Waiting to sync"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Connecting"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Ready"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Known"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Known, nearby"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Pro Controller 2 %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Joy-Con 2 (%s) %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid ", %d.%02d V"
+msgstr ""
+
+#: src/gui/main.c
+msgid "known: a game with Joy-Con 2 on connects it as it starts, while it is awake, without pairing it, so it stays paired with its console. Enter or Del forgets it, asked first"
+msgstr ""
+
+#: src/gui/main.c
+msgid "waiting to sync, its sync button held: Enter syncs it, and a game with Joy-Con 2 on connects it from then on, without pairing it"
+msgstr ""
+
+#: src/gui/main.c
+msgid "paired with a console, which it stays paired with: hold its sync button, on its side, to sync it here"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid ". Serial %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid ". Signal %d dBm"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Joy-Con 2"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Mouse scale"
+msgstr ""
+
+#: src/gui/main.c
+msgid "This build has no Switch runtime, whose setting it is"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%d s left"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Search"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Listens 30 s for the Joy-Con 2 nearby, each shown with its state. Hold a controller's sync button, on its side, until its lights run: Enter on it syncs it. Nothing connects or pairs here"
+msgstr ""
+
+#: src/gui/main.c
+msgid "No config folder: controllers cannot be synced here"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s does not read"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Joy-Con 2 is Off: games connect no controller until it is On"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Search, then hold a controller's sync button: it shows here waiting to sync"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: %s. A game on this system runs the same whatever it says, and it stays %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Not taken: %s=%s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "The games read it as they start: one playing now keeps what it started with"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Search stopped"
+msgstr ""
+
+#: src/gui/main.c
+msgid "A game is running, which connects the controllers itself: Search once it ends"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "No search: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Searching %d s: hold a controller's sync button, then Enter on its row"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Forget Pro Controller 2 %s? Games no longer connect it; it stays paired with its console, and its sync button syncs it here again."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Forget Joy-Con 2 (%s) %s? Games no longer connect it; it stays paired with its console, and its sync button syncs it here again."
+msgstr ""
+
+#: src/gui/main.c
+msgid "Not known: nothing to forget"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Not forgotten: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Forgotten: Pro Controller 2 %s. Games no longer connect it; it stays paired with its console"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Forgotten: Joy-Con 2 (%s) %s. Games no longer connect it; it stays paired with its console"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Paired with a console: hold its sync button, on its side, to sync it here"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Not synced: %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "no config folder"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Synced: Pro Controller 2 %s. A game with Joy-Con 2 on connects it as it starts, without pairing it"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Synced: Joy-Con 2 (%s) %s. A game with Joy-Con 2 on connects it as it starts, without pairing it"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "The search stopped: %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "The search ended: Search again to look for more"
 msgstr ""
 
 #: src/gui/main.c
@@ -3857,6 +4234,25 @@ msgid "Player %d keeps %s"
 msgstr ""
 
 #: src/gui/main.c
+msgid "no key"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Press the key for %s (ESC keeps %s, Backspace: its default)"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s already does %s: %s keeps %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s keeps %s"
+msgstr ""
+
+#: src/gui/main.c
 msgid "Looking for controllers..."
 msgstr ""
 
@@ -3879,17 +4275,16 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "%s: %s. A game on this system runs the same whatever it says, and it stays %s"
-msgstr ""
-
-#: src/gui/main.c
-#, c-format
 msgid "%s: %s is its lowest"
 msgstr ""
 
 #: src/gui/main.c
 #, c-format
 msgid "%s: %s is its highest"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Paste one local path"
 msgstr ""
 
 #: src/gui/main.c
@@ -3946,6 +4341,10 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "A nickname, 1 to 32 bytes, no control character, no space at either end"
+msgstr ""
+
+#: src/gui/main.c
+msgid "The room's password, 1 to 255 bytes, no control character, no space at either end"
 msgstr ""
 
 #: src/gui/main.c
@@ -4149,10 +4548,6 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "No user written: %s"
-msgstr ""
-
-#: src/gui/main.c
-msgid "No folder was picked."
 msgstr ""
 
 #: src/gui/main.c
@@ -4779,10 +5174,6 @@ msgid "The run ended with status %d."
 msgstr ""
 
 #: src/gui/main.c
-msgid "Ready"
-msgstr ""
-
-#: src/gui/main.c
 #, c-format
 msgid "%s: into which folder of the recompiled library?"
 msgstr ""
@@ -4897,6 +5288,24 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "AOT Pack"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Add to Home Screen"
+msgstr ""
+
+#: src/gui/main.c
+msgid "No game in focus with a title ID to add."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "The home screen was asked to add %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is not on the home screen: %s"
 msgstr ""
 
 #: src/gui/main.c
@@ -5144,6 +5553,20 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "The Recompiled Library's Main is off and no Extra of it can take a game: Add to Library on its Main, or add a folder to it, in Settings > App > Folders"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Pack: the folder picker could not open: %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Pack"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Pack the NCAs of %s, decrypted, into an NSP or an XCI?"
 msgstr ""
 
 #: src/gui/main.c
@@ -5519,6 +5942,41 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "Not saved: Ctrl+S saves it, ESC again leaves without it"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is not a title ID: 16 hex digits in capitals"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s plays once the setup ends"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s did not start: a run is on the screen"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s did not start: a box is open on the screen"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s did not start: the theme edited is not saved"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "No recompiled game has the title ID %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s did not start: a game plays"
 msgstr ""
 
 #. A key of the foot's sentences, which a click finds by this word
@@ -5930,6 +6388,10 @@ msgid "Drop one local folder"
 msgstr ""
 
 #: src/gui/main.c
+msgid "Drop one local path"
+msgstr ""
+
+#: src/gui/main.c
 #, c-format
 msgid "Cannot find the folder ScarletNX runs from: %s"
 msgstr ""
@@ -5989,6 +6451,10 @@ msgstr ""
 
 #: src/gui/model.c
 msgid "Where the app keeps each kind of its files, and the libraries: each folder opened or changed"
+msgstr ""
+
+#: src/gui/model.c
+msgid "Packs a folder of NCAs, or an extracted game's folder (exefs/, romfs/), into an NSP or an XCI whose NCAs are decrypted, which needs no keys to read"
 msgstr ""
 
 #: src/gui/process_posix.c
@@ -6380,6 +6846,14 @@ msgid "Every row of this page at once"
 msgstr ""
 
 #: src/gui/settings.c
+msgid "Room password"
+msgstr ""
+
+#: src/gui/settings.c
+msgid "The Eden room's password, kept in users/online.ini, which only you can read; never in the launcher's settings nor on a run's line"
+msgstr ""
+
+#: src/gui/settings.c
 #, c-format
 msgid "%s=.ini is no longer a value of %s: %s=%s now"
 msgstr ""
@@ -6397,6 +6871,16 @@ msgstr ""
 #: src/gui/settings.c
 #, c-format
 msgid "%s=%s is deprecated and no value of %s: %s=%s now"
+msgstr ""
+
+#: src/gui/settings.c
+#, c-format
+msgid "%d on, %d other"
+msgstr ""
+
+#: src/gui/settings.c
+#, c-format
+msgid "%d on"
 msgstr ""
 
 #: src/gui/settings.c
@@ -6818,6 +7302,10 @@ msgstr ""
 msgid "Install Keys"
 msgstr ""
 
+#: src/gui/ui.txt
+msgid "Pack extracted as dXCI/dNSP"
+msgstr ""
+
 #: src/common/utilities/setup.c
 msgid "Game settings"
 msgstr ""
@@ -7066,6 +7554,30 @@ msgstr ""
 msgid "the save's last commit in its 0/, the copy the game works in in its 1/: Move Old Files moves them"
 msgstr ""
 
+#: src/common/utilities/setup.c
+msgid "The BC7 cache"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "shader_cache/<id>.vkbc7 and <id>.vkbc7.idx, a file each game kept"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "in memory while the game runs: a game's Delete Old Caches deletes the old files"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "The code units' cache"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "units/ of the cache folder, every recompile's code units"
+msgstr ""
+
+#: src/common/utilities/setup.c
+msgid "held in memory while ScarletNX runs: deleting the folder frees its room"
+msgstr ""
+
 #: src/nx/runtime/ini.c
 msgid "macOS only"
 msgstr ""
@@ -7080,6 +7592,14 @@ msgstr ""
 
 #: src/nx/runtime/ini.c
 msgid "arm64 Linux and Android only"
+msgstr ""
+
+#: src/nx/runtime/ini.c
+msgid "Not offered"
+msgstr ""
+
+#: src/nx/runtime/ini.c
+msgid "macOS and iOS only"
 msgstr ""
 
 #: src/nx/runtime/settings.txt
@@ -7167,11 +7687,11 @@ msgid "The instructions a code unit takes, whole functions at a time, when the g
 msgstr ""
 
 #: src/nx/runtime/settings.txt
-msgid "Unit cache limit"
+msgid "Unit cache ceiling"
 msgstr ""
 
 #: src/nx/runtime/settings.txt
-msgid "The most the cache of compiled code units may hold, in GB: units/ of the cache folder, where every recompile finds the units it compiled before. Past it the units reused longest ago are removed. 0 = no limit. Either way the cache always leaves a tenth of its disk free, at most 10 GB, removing its oldest units for a new one"
+msgid "The most memory, in MB, the x86-64 back end's code units are held in while ScarletNX runs, so that a unit made again (an NRO a game loads again, the launcher's next recompile) is copied rather than made. They take a hundredth of the machine's memory at most, and this ceiling over that; the ones used longest ago go first. 0 = none held. Nothing is kept on the disk"
 msgstr ""
 
 #: src/nx/runtime/settings.txt

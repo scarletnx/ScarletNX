@@ -27,9 +27,29 @@ int main(void) {
     int n;
     assert(strstr(fatal_hint("vulkan: the GPU device was lost (driver reset or crash)"), "driver reset it"));
     assert(strstr(fatal_hint("Unsupported instruction 0x1ee0f800 at 0x80021c4"), "does not translate"));
-    assert(strstr(fatal_hint("Vulkan could not start (see the log). ScarletNX needs a GPU and driver with Vulkan 1.3."),
+    /* the Vulkan version only where the start said the device lacks it; a swapchain the driver could not make,
+       another driver; a start the log alone explains, nothing */
+    assert(strstr(fatal_hint("Vulkan could not start: Mali-G610 has Vulkan 1.1.0, and ScarletNX needs Vulkan 1.3, or "
+                             "1.2 with the extensions 1.3 took in, and a graphics and presentation queue."),
                   "Vulkan 1.3"));
+    assert(strstr(fatal_hint("Vulkan could not start: the swapchain could not be made on Mali-G720 MC7 (panvk): "
+                             "VK_ERROR_INVALID_EXTERNAL_HANDLE (-1000072003)."),
+                  "another driver"));
+    assert(!fatal_hint("Vulkan could not start (see the log)."));
     assert(strstr(fatal_hint("kernel: out of memory mapping 0x10000000 bytes"), "ran out of memory"));
+    /* a 32-bit game of an SDK no declaration was read in (sm.c's stop): its way out is an update of the game */
+    assert(strstr(fatal_hint("sm: the program opened pctl, which the runtime answers only in the SDK's own functions, "
+                             "nn::pctl (nn/pctl.c). This 32-bit game's SDK is 4.4.0 (module sdk) and the runtime's "
+                             "declarations for a 32-bit game were read in SDK 0.12.16 alone, so 132 of its SDK "
+                             "functions run their own code (nn_fs 44), which needs services"),
+                  "64-bit update"));
+    /* the native functions turned off by a setting (sm.c's stop): which, and the way out */
+    assert(strstr(fatal_hint("sm: the program opened pctl, which the runtime answers only in the SDK's own functions, "
+                             "nn::pctl (nn/pctl.c). hooks=0 (its default is 1) runs every SDK function's own code"),
+                  "(hooks=0)"));
+    assert(strstr(fatal_hint("sm: the program opened pctl, which the runtime answers only in the SDK's own functions, "
+                             "nn::pctl (nn/pctl.c). hooks_off=nn_pctl (its default is \"\") names the nn_pctl family"),
+                  "Hook families off"));
     assert(!fatal_hint("svc 0x7f is not implemented"));
 
     /* at spaces, never past the width */

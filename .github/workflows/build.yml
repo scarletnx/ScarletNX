@@ -58,11 +58,12 @@ env:
 # and SPIRV-Tools' spirv-opt and spirv-val (cmake/spirv_tools.cmake) are built from the sources cpmfile.json pins, with
 # MSYS2 providing the shell, GNU make and NASM needed by FFmpeg and the Perl OpenSSL's Configure runs on. Downloads are
 # cached in .cache/cpm: one cache for the jobs that fetch the same sources (a Linux architecture's, the four cross
-# builds, a Windows architecture's, Apple, Android), named by cpmfile.json's hash, with the name before the hash as a
-# restore key, so a bump downloads only the packages it changed. Compiles go through ccache, whose .cache/ccache each
-# compiling job restores from the newest one a push saved; a push saves it again, trimmed to what the run used, and a
-# pull request's run saves none: it reads main's (the appimage job says why). The artifacts are what `cmake --install`
-# puts in place: the binaries with the licenses that go with them.
+# builds, a Windows architecture's, Apple, Android), named by the hash of cpmfile.json and of the patches (a patched
+# package's folder is named by its patches), with the name before the hash as a restore key, so a bump downloads only
+# the packages it changed. Compiles go through ccache, whose .cache/ccache each compiling job restores from the newest
+# one a push saved; a push saves it again, trimmed to what the run used, and a pull request's run saves none: it reads
+# main's (the appimage job says why). The artifacts are what `cmake --install` puts in place: the binaries with the
+# licenses that go with them.
 jobs:
   # A scheduled run of a commit that has its nightly already: the run cancels itself, this job with it, which fails
   # nothing
@@ -86,10 +87,10 @@ jobs:
               "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/cancel" ;;
           esac
   # Each Linux architecture's one job, on every event: the runtime installed into /usr and the AppImage made of it, then
-  # the same tree with its tests on (ninja builds only what they change), the headless Vulkan tree and, on x86-64, the
-  # sanitizers' tree, each in its own folder where its flags differ, all through one compiler cache; their tests; on a
-  # push the AppImage run as installed; and on x86-64 Amberlith's probes on the AppImage's runtime. pkgforge's Arch
-  # image and tools (https://github.com/pkgforge-dev/Anylinux-AppImages), see scripts/make-appimage.sh
+  # the same tree with its tests on (ninja builds only what they change) and the headless Vulkan tree, each in its own
+  # folder where its flags differ, all through one compiler cache; their tests; on a push the AppImage run as installed;
+  # and on x86-64 Amberlith's probes on the AppImage's runtime. pkgforge's Arch image and tools
+  # (https://github.com/pkgforge-dev/Anylinux-AppImages), see scripts/make-appimage.sh
   appimage:
     name: Linux AppImage (${{ matrix.arch }})
     runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-26.04' }}
@@ -107,9 +108,9 @@ jobs:
     # Another release or other mode words want its file written again
     env:
       # the release's tag and its NRO's name, which carries the version
-      EDENPROBE_VERSION: v1.0.0
-      EDENPROBE_NRO: amberlith-1.0.0.nro
-      EDENPROBE_SHA256: a5eb634b346ef3f357716b3690e2f21dbc53a14ae1ed08d08ad81b1f91bea018
+      EDENPROBE_VERSION: v1.0.4
+      EDENPROBE_NRO: amberlith-1.0.4.nro
+      EDENPROBE_SHA256: 3271c4af392cd21e842e1ea89b370eb376da154f039dbe9e7f5c5a2193a2bed0
       # every family that needs no person or network: headless, the audio family's sound is never played. Not graphics:
       # its suites write their own GPU command buffers, left out while the runtime had no Maxwell front end, and not
       # added back since it returned (docs/dev/edenprobe.md). hooks: the runtime answers nn::fs, time, pl, ngc and nsd
@@ -160,7 +161,7 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: .cache/cpm
-          key: cpmutil-linux-${{ matrix.arch }}-${{ hashFiles('cpmfile.json') }}
+          key: cpmutil-linux-${{ matrix.arch }}-${{ hashFiles('cpmfile.json', '.patch/**') }}
           restore-keys: cpmutil-linux-${{ matrix.arch }}-
       # ccache under every compile, FFmpeg's, OpenSSL's and SPIRV-Tools' too, of every tree this job builds: from the
       # newest cache of this job on this branch, else on main, as a pull request has none of its own (saved below). Each
@@ -207,8 +208,8 @@ jobs:
           d215f7676785f1a1bb8784e69085d66c1df81488ef31f1ba7198325a5be05130  /usr/local/bin/get-debloated-pkgs
           86afbf5045b78020c93fcd35bf0f642765a8dc339bb2dce534a0461ce3d3508d  /usr/local/bin/make-aur-package
           EOF
-      # llvm: Clang's own, the opt of the LLVM settings, and llvm-config and LLVM-C for the trees that link Arch's LLVM
-      # (the sanitizers', the SDL3 fallback); the runtime links LLVM's libraries statically (below). jdk21-openjdk:
+      # llvm: Clang's own, the opt of the LLVM settings, and llvm-config and LLVM-C for the tree that links Arch's LLVM
+      # (the SDL3 fallback); the runtime links LLVM's libraries statically (below). jdk21-openjdk:
       # javac and jni.h, which the Android app driver (src/android) builds with, and the JVM scarletnx-android loads for
       # Amberlith's APK. meson: dav1d's build (cmake/dav1d.cmake), FFmpeg's AV1 decoder; without it AV1 movies play
       # black.
@@ -219,8 +220,10 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
+          # poppler: pdftotext, which the x86-64 back end's instruction selection is derived with (cmake/sdm.cmake);
+          # without it the configure stops
           for try in 1 2 3; do
-            pacman -Syu --noconfirm --needed cmake ninja meson make patch nasm perl python clang llvm sdl3 libx11 mesa vulkan-icd-loader ccache glslang jdk21-openjdk && break
+            pacman -Syu --noconfirm --needed cmake ninja meson make patch nasm perl python clang llvm sdl3 libx11 mesa vulkan-icd-loader ccache glslang jdk21-openjdk poppler && break
             [ "$try" = 3 ] && exit 1
             sleep 5
           done
@@ -268,6 +271,22 @@ jobs:
           else
             echo "any=true" >> "$GITHUB_OUTPUT"
           fi
+      # Whether the native back ends of the other machines are tested under Unicorn (ctest -L unicorn), which takes long:
+      # a push, a tag, the nightly's schedule and a run by hand test them, a pull request only where it changes what they
+      # test, by the script that says so in recompiler-changes too. Not that job's output: this job would wait for it
+      - name: Look for what the tests under Unicorn test
+        id: unicorn
+        if: matrix.arch == 'x86_64'
+        shell: bash
+        run: |
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            echo "unicorn=true" >> "$GITHUB_OUTPUT"
+            echo "a $GITHUB_EVENT_NAME runs them"
+            exit 0
+          fi
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          python3 scripts/recompiler-changes.py <<<"$changed" >> "$GITHUB_OUTPUT"
       # LLVM's libraries linked into the runtime, with the host's code generator alone (scripts/linux-llvm.sh), where
       # Arch's libLLVM is one library with every target. Built once for each version, the image's LLVM's,
       # whose opt prints the pipelines of the LLVM settings (cmake/settings.cmake)
@@ -292,13 +311,15 @@ jobs:
           key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
       # A release leaves out scarletnx --mcp's A64 disassembler (SNX_A64_DISASM), which is for working on the runtime,
       # and the test programs, which the AppImage does not carry: they were half of this build's time. Each build
-      # step's compiler cache counts are its own: zeroed before, shown after
+      # step's compiler cache counts are its own: zeroed before, shown after. x86-64's nightlies and releases link with
+      # ThinLTO (cmake/lto.cmake), and its test tree, which is this folder, then tests that build; a pull request's do not
       - name: Build and install into /usr
         run: |
           git config --global --add safe.directory '*'
           ccache --zero-stats
           cmake --preset default -DSNX_DEPLOY=OFF -DCMAKE_INSTALL_PREFIX=/usr \
             -DLLVM_DIR="$PWD/.cache/llvm/${{ matrix.arch }}/lib/cmake/llvm" -DSNX_A64_DISASM=OFF -DBUILD_TESTING=OFF \
+            -DSNX_LTO=${{ github.event_name != 'pull_request' && matrix.arch == 'x86_64' && 'ON' || 'OFF' }} \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset default --parallel "$(getconf _NPROCESSORS_ONLN)"
           cmake --install build/default
@@ -346,29 +367,43 @@ jobs:
             [ "$try" = 3 ] && exit 1
             sleep 5
           done
-      # Unicorn 2.1.4, the A32 and Thumb differentials' reference (SNX_TEST_ARM_DIFF), in a venv: Arch's Python takes no
-      # pip install of its own. PyPI drops a connection now and then, so it is tried 3 times, 5 s apart
+      # Unicorn 2.1.4, the A32 and Thumb differentials' reference (SNX_TEST_ARM_DIFF), and the header and library the
+      # native back ends' tests link, in a venv: Arch's Python takes no pip install of its own. The wheels, by their
+      # SHA-256 on PyPI (x86-64's and AArch64's). PyPI drops a connection now and then, so it is tried 3 times, 5 s apart
       - name: Install Unicorn
         run: |
           python -m venv --system-site-packages .cache/unicorn
+          cat > .cache/unicorn/requirements.txt <<'EOF'
+          unicorn==2.1.4 \
+            --hash=sha256:9d6e6dea140560de4ebd8446661f7ef84a357d428c14a3ef09dacd306ec8c239 \
+            --hash=sha256:bd1fb0c9af5f57e356d8a96928b4fe045b2e18f308ef23b481d5f970008aa722
+          EOF
           for try in 1 2 3; do
-            .cache/unicorn/bin/pip install --quiet unicorn==2.1.4 && break
+            .cache/unicorn/bin/pip install --quiet --require-hashes --only-binary :all: -r .cache/unicorn/requirements.txt && break
             [ "$try" = 3 ] && exit 1
             sleep 5
           done
       # The test options on the AppImage's tree, its tests on, and the headless tree, whose options change what every
       # target builds, in a folder of its own with this job's LLVM. The A64 disassembler, which the AppImage leaves out,
-      # is back in AArch64's test tree; on x86-64 the sanitizers' tree has it
+      # is back in AArch64's test tree; on x86-64 linux-sanitizers' tree has it
       - name: Build the tests and the headless Vulkan tree
+        shell: bash
+        env:
+          UNICORN: ${{ steps.unicorn.outputs.unicorn }}
         run: |
           ccache --zero-stats
+          options=()
+          if [ "$UNICORN" = true ]; then
+            wheel=$(.cache/unicorn/bin/python -c 'import os, unicorn; print(os.path.dirname(os.path.abspath(unicorn.__file__)))')
+            options=(-DSNX_UNICORN_INCLUDE_DIR="$wheel/include" -DSNX_UNICORN_LIBRARY="$wheel/lib/libunicorn.so.2")
+          fi
           cmake build/default ${{ env.SNX_TEST_OPTIONS }} -DBUILD_TESTING=ON \
             -DSNX_A64_DISASM=${{ matrix.arch == 'aarch64' && 'ON' || 'OFF' }} \
-            -DPython3_EXECUTABLE="$PWD/.cache/unicorn/bin/python"
+            -DPython3_EXECUTABLE="$PWD/.cache/unicorn/bin/python" "${options[@]}"
           cmake --build build/default --parallel "$(getconf _NPROCESSORS_ONLN)"
           ccache --show-stats
           ccache --zero-stats
-          cmake --preset default -B build/headless ${{ env.SNX_HEADLESS_OPTIONS }} \
+          cmake --preset default -B build/headless ${{ env.SNX_HEADLESS_OPTIONS }} -DBUILD_TESTING=ON \
             -DLLVM_DIR="$PWD/.cache/llvm/${{ matrix.arch }}/lib/cmake/llvm" -DSNX_A64_DISASM=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build/headless --parallel "$(getconf _NPROCESSORS_ONLN)"
@@ -392,30 +427,6 @@ jobs:
             -DSNX_DEPLOY=OFF -DBUILD_TESTING=OFF -DSDL_WAYLAND=OFF \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build build/sdl-fallback --target scarletnx --parallel "$(getconf _NPROCESSORS_ONLN)"
-          ccache --show-stats
-      # x86-64 with ASan and UBSan (SNX_TEST_SANITIZERS): every test, and the programs and libraries of ours it runs or
-      # links, built with them (runtime_architecture names any left out), so our code reading memory after it was freed
-      # or past its end fails on every run, not only where it happens to crash. A report stops the program that made it,
-      # a code generator of the build or a test, and fails the job, printed whole. Its flags change every object, so it
-      # has a folder of its own, and the compiler cache keeps its objects beside the other trees'. The FFmpeg, OpenSSL
-      # and SPIRV-Tools builds are the other trees': the sanitizers leave them as they are
-      - name: Build with the sanitizers
-        if: matrix.arch == 'x86_64'
-        env: &sanitizers
-          ASAN_OPTIONS: halt_on_error=1
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-          # a block only a stale stack slot or register still points at is a leak, on every machine alike: with them
-          # read, what a leak check finds depends on what the stack happened to hold at exit
-          LSAN_OPTIONS: use_stacks=0:use_registers=0
-          # the loader keeps a driver loaded past vkDestroyInstance: what the driver made once stays reachable from its
-          # globals, where an unloaded driver's would read as a leak of an unknown module (lavapipe's 128 bytes,
-          # 3ds_addons)
-          VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING: 1
-        run: |
-          ccache --zero-stats
-          cmake --preset default -B build/sanitizers -DSNX_TEST_SANITIZERS=ON -DSNX_TEST_VP9_VECTORS=ON \
-            -DSNX_DEPLOY=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-          cmake --build build/sanitizers --parallel "$(getconf _NPROCESSORS_ONLN)"
           ccache --show-stats
       # Only what this run used is kept, so the cache saved is one build's worth of every tree. The disk left is said:
       # the trees share the runner's
@@ -457,19 +468,22 @@ jobs:
       - name: Check the ABI helpers compile
         run: clang -std=gnu23 -fsyntax-only -Wall -I src src/common/cpu/aarch64/cpu_helpers.c
       - name: Test native tooling and indexed filesystems
-        run: ctest --test-dir build/default --output-on-failure --parallel 4
+        run: ctest --test-dir build/default -LE '^unicorn$' --output-on-failure --parallel 4
+      # The code of the native back ends that no job runs, each test by its name, then what each machine ran: one that ran
+      # none fails (scripts/unicorn-tests.py), as ctest passes a test the build has not
+      - name: Test the native back ends under Unicorn
+        if: steps.unicorn.outputs.unicorn == 'true'
+        shell: bash
+        run: |
+          status=0
+          ctest --test-dir build/default -L '^unicorn$' --no-tests=error --output-on-failure --parallel 4 \
+            --output-junit "$PWD/unicorn.xml" || status=$?
+          python3 scripts/unicorn-tests.py unicorn.xml || status=1
+          exit "$status"
       - name: Check optional Python diagnostics
         run: |
           python -m compileall -q tools
           python tools/run_game.py --help > /dev/null
-      # The leaks of the system's libraries that are theirs to free (tests/lsan.supp), by the absolute path LSan needs:
-      # the tests start programs from folders of their own
-      - name: Test under the sanitizers
-        if: matrix.arch == 'x86_64'
-        env: *sanitizers
-        run: |
-          LSAN_OPTIONS="$LSAN_OPTIONS:suppressions=$PWD/tests/lsan.supp" \
-            ctest --test-dir build/sanitizers --output-on-failure --parallel 4
       # gh fetches through the REST API: the releases/download link answered 504 for hours on 2026-11-08. 3 tries each.
       # The nightly's NRO is named for its version and commit, amberlith-<version>-<commit>.nro; one that cannot be
       # fetched or checked is a warning, and its run is left out
@@ -603,10 +617,123 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  # A pull request runs the A64 differential on the cross builds (qemu-reference's recording, appimage-cross's run of
-  # it) only when it changes what the differential tests or how it is built there: the A64 front end and the
-  # recompiler, the differential and its reference, LLVM's build for the target, or this workflow. A push, a nightly
-  # and a run by hand run it whatever changed, and every Linux job's tests run it on their own host
+  # x86-64 with ASan and UBSan (SNX_TEST_SANITIZERS): every test, and the programs and libraries of ours it runs or
+  # links, built with them (runtime_architecture names any left out), so our code reading memory after it was freed or
+  # past its end fails on every run, not only where it happens to crash. A report stops the program that made it, a code
+  # generator of the build or a test, and fails the job, printed whole. A job of its own, so a run waits for the longer
+  # of the two and not for both. The sources and the FFmpeg, OpenSSL and SPIRV-Tools builds, which the sanitizers leave
+  # as they are, are x86-64's appimage job's, restored and not saved
+  linux-sanitizers:
+    name: Linux (x86_64, ASan + UBSan)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    container: archlinux:latest
+    env:
+      ASAN_OPTIONS: halt_on_error=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      # a block only a stale stack slot or register still points at is a leak, on every machine alike: with them
+      # read, what a leak check finds depends on what the stack happened to hold at exit
+      LSAN_OPTIONS: use_stacks=0:use_registers=0
+      # the loader keeps a driver loaded past vkDestroyInstance: what the driver made once stays reachable from its
+      # globals, where an unloaded driver's would read as a leak of an unknown module (lavapipe's 128 bytes,
+      # 3ds_addons)
+      VK_LOADER_DISABLE_DYNAMIC_LIBRARY_UNLOADING: 1
+    steps:
+      - name: Name the week
+        id: week
+        run: echo "week=$(date -u +%G-%V)" >> "$GITHUB_OUTPUT"
+      # pacman's packages, which it takes before its mirrors: this week's cache, else last week's
+      - uses: actions/cache/restore@v5
+        id: pacman
+        with:
+          path: /var/cache/pacman/pkg
+          key: pacman-${{ github.job }}-${{ steps.week.outputs.week }}
+          restore-keys: pacman-${{ github.job }}-
+      # the appimage job's build and test tools, without the AppImage's (poppler, as there, for the x86-64 back end)
+      - name: Install tools
+        run: |
+          for try in 1 2 3; do
+            pacman -Syu --noconfirm --needed cmake ninja meson make patch nasm perl python git clang lld mold llvm qemu-user pkgconf sdl3 libx11 libxtst libxrandr libxss mesa vulkan-icd-loader vulkan-swrast vulkan-validation-layers ccache gdb jq glslang jdk21-openjdk poppler && break
+            [ "$try" = 3 ] && exit 1
+            sleep 5
+          done
+      # Saved once a week, as in the appimage job
+      - name: Keep the installed packages
+        if: steps.pacman.outputs.cache-hit != 'true'
+        run: pacman -Sc --noconfirm >/dev/null
+      - if: steps.pacman.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: /var/cache/pacman/pkg
+          key: ${{ steps.pacman.outputs.cache-primary-key }}
+      # the whole history, which deprecations_check reads
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - *fail-fast-watch
+      - uses: actions/cache/restore@v5
+        with:
+          path: .cache/cpm
+          key: cpmutil-linux-x86_64-${{ hashFiles('cpmfile.json', '.patch/**') }}
+          restore-keys: cpmutil-linux-x86_64-
+      - uses: actions/cache/restore@v5
+        with:
+          path: .cache/deps
+          key: deps-appimage-x86_64-${{ github.run_id }}
+          restore-keys: deps-appimage-x86_64-
+      # this job's newest, else the appimage job's
+      - uses: actions/cache/restore@v5
+        with:
+          path: .cache/ccache
+          key: ccache-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-${{ github.job }}-
+            ccache-appimage-x86_64-
+      - name: Set up the caches
+        shell: bash
+        run: |
+          ws=${GITHUB_WORKSPACE//\\//}
+          {
+            echo "CCACHE_DIR=$ws/.cache/ccache"
+            echo "CCACHE_BASEDIR=$ws"
+            echo "CCACHE_NOHASHDIR=true"
+            echo "SNX_DEPS_CACHE=$ws/.cache/deps"
+            echo "SNX_CCACHE_START=$(date +%s)"
+          } >> "$GITHUB_ENV"
+      - name: Build with the sanitizers
+        run: |
+          git config --global --add safe.directory '*'
+          ccache --zero-stats
+          cmake --preset default -B build/sanitizers -DBUILD_TESTING=ON -DSNX_TEST_SANITIZERS=ON -DSNX_TEST_VP9_VECTORS=ON \
+            -DSNX_DEPLOY=OFF -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build build/sanitizers --parallel "$(getconf _NPROCESSORS_ONLN)"
+          ccache --show-stats
+      # Trimmed and saved as in the appimage job
+      - name: Trim the compiler cache
+        run: |
+          ccache --evict-older-than "$(( $(date +%s) - SNX_CCACHE_START ))s"
+          ccache --zero-stats
+          du -sh "$CCACHE_DIR"
+          df -h .
+      - if: github.event_name != 'pull_request'
+        uses: actions/cache/save@v5
+        with:
+          path: .cache/ccache
+          key: ccache-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+      # The leaks of the system's libraries that are theirs to free (tests/lsan.supp), by the absolute path LSan needs:
+      # the tests start programs from folders of their own
+      - name: Test under the sanitizers
+        run: |
+          LSAN_OPTIONS="$LSAN_OPTIONS:suppressions=$PWD/tests/lsan.supp" \
+            ctest --test-dir build/sanitizers --output-on-failure --parallel 4
+      - *fail-fast-file
+      - *fail-fast-mark
+
+  # Which of the recompiler's long tests a pull request changes what they test of (scripts/recompiler-changes.py): the A64
+  # differential on the cross builds (qemu-reference's recording, appimage-cross's run of it), which no pull request makes
+  # now, and the native back ends of the other machines under Unicorn (the appimage job, which asks the script itself). A
+  # push, a nightly and a run by hand run them whatever changed, and every Linux job's tests run the differential on their
+  # own host
   recompiler-changes:
     name: Recompiler changes
     if: github.event_name == 'pull_request'
@@ -614,29 +741,18 @@ jobs:
     timeout-minutes: 5
     outputs:
       differential: ${{ steps.changed.outputs.differential }}
+      unicorn: ${{ steps.changed.outputs.unicorn }}
     steps:
       # the pull request's merge commit and the base it is diffed against
       - uses: actions/checkout@v7
         with:
           fetch-depth: 2
-      # grep's 1 is no file matched; anything else it or git returns fails the step
-      - name: Look for what the A64 differential tests
+      - name: Look for what the recompiler's long tests test
         id: changed
+        shell: bash
         run: |
-          paths='^(src/common/cpu/|tests/(llvm_qemu_|llvm_steps\.c$|qemu_ref/)|'
-          paths+='cmake/(cross|decodetree|llvm|llvm_components|qemu_ref)\.cmake$|'
-          paths+='scripts/(linux-llvm\.sh$|llvm-libraries/)|\.github/workflows/build\.yml$)'
           changed=$(git diff --name-only HEAD^1 HEAD)
-          matched=$(grep -E "$paths" <<<"$changed") || [ $? = 1 ]
-          if [ -n "$matched" ]; then
-            printf 'The cross builds run the A64 differential, for:\n%s\n' "$matched"
-            echo "differential=true" >> "$GITHUB_OUTPUT"
-          else
-            count=0
-            [ -z "$changed" ] || count=$(wc -l <<<"$changed")
-            echo "None of the $count files changed is one the A64 differential tests: the cross builds run without it"
-            echo "differential=false" >> "$GITHUB_OUTPUT"
-          fi
+          python3 scripts/recompiler-changes.py <<<"$changed" >> "$GITHUB_OUTPUT"
       - *fail-fast-file
       - *fail-fast-mark
 
@@ -647,9 +763,8 @@ jobs:
   qemu-reference:
     name: A64 differential's QEMU reference
     needs: recompiler-changes
-    if: >-
-      ${{ !cancelled() && (github.event_name != 'pull_request' || needs.recompiler-changes.outputs.differential == 'true')
-      }}
+    # the cross builds' reference alone (appimage-cross), which a pull request does not run
+    if: ${{ github.event_name != 'pull_request' && !cancelled() }}
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     container: archlinux:latest
@@ -670,11 +785,12 @@ jobs:
           path: /var/cache/pacman/pkg
           key: pacman-${{ github.job }}-${{ steps.week.outputs.week }}
           restore-keys: pacman-${{ github.job }}-
-      # jdk21-openjdk: javac and jni.h, which the Android app driver (src/android) configures with
+      # jdk21-openjdk: javac and jni.h, which the Android app driver (src/android) configures with; poppler: pdftotext
+      # (cmake/sdm.cmake)
       - name: Install tools
         run: |
           for try in 1 2 3; do
-            pacman -Syu --noconfirm --needed cmake ninja make patch nasm perl python git clang lld llvm qemu-user pkgconf sdl3 libxtst libxrandr libxss vulkan-swrast vulkan-validation-layers ccache gdb jq glslang jdk21-openjdk && break
+            pacman -Syu --noconfirm --needed cmake ninja make patch nasm perl python git clang lld llvm qemu-user pkgconf sdl3 libxtst libxrandr libxss vulkan-swrast vulkan-validation-layers ccache gdb jq glslang jdk21-openjdk poppler && break
             [ "$try" = 3 ] && exit 1
             sleep 5
           done
@@ -691,7 +807,7 @@ jobs:
       - uses: actions/cache/restore@v5
         with:
           path: .cache/cpm
-          key: cpmutil-linux-x86_64-${{ hashFiles('cpmfile.json') }}
+          key: cpmutil-linux-x86_64-${{ hashFiles('cpmfile.json', '.patch/**') }}
           restore-keys: cpmutil-linux-x86_64-
       - uses: actions/cache/restore@v5
         with:
@@ -715,7 +831,7 @@ jobs:
           } >> "$GITHUB_ENV"
       - name: Build the differential and its runner
         run: |
-          cmake --preset default -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --preset default -DBUILD_TESTING=ON -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset default --parallel "$(getconf _NPROCESSORS_ONLN)" \
             --target snx-test-llvm-qemu-differential snx_qemu_ref_runner
           ccache --show-stats
@@ -742,10 +858,12 @@ jobs:
   appimage-cross:
     name: Linux AppImage (${{ matrix.arch }})
     needs: qemu-reference
-    # without a reference to run against (a pull request that changes nothing the differential tests), the build and
-    # the launcher's tests alone
+    # Not in a pull request: the nightlies' builds (a push, a schedule or a manual run). Pull requests left out
+    # big-endian ppc64, their one cross build, to make their runs shorter. Without a reference to run against, the
+    # build and the launcher's tests alone
     if: >-
-      ${{ !cancelled() && (needs.qemu-reference.result == 'success' || needs.qemu-reference.result == 'skipped') }}
+      ${{ !cancelled() && github.event_name != 'pull_request' &&
+      (needs.qemu-reference.result == 'success' || needs.qemu-reference.result == 'skipped') }}
     runs-on: ubuntu-26.04
     # LLVM's cross build (scripts/linux-llvm.sh) adds about half an hour where its cache misses
     timeout-minutes: 180
@@ -759,16 +877,12 @@ jobs:
       DEBLOATED_PACKAGES_SHA: d215f7676785f1a1bb8784e69085d66c1df81488ef31f1ba7198325a5be05130
     strategy:
       fail-fast: false
-      # A pull request builds big-endian ppc64's alone, and makes no AppImage of it: its build and tests run, its
-      # bundle where a nightly can come of the run (a push or a manual run), as ppc64le's, riscv64's and loongarch64's
       matrix:
-        include: >-
-          ${{ fromJSON(github.event_name == 'pull_request' && '[
-            {"arch": "ppc64", "platform": "ppc64", "preset": "linux-ppc64-elfv2-cross", "qemu": "ppc64"}]' || '[
-            {"arch": "ppc64le", "platform": "ppc64le", "preset": "linux-ppc64le-cross", "qemu": "ppc64le"},
-            {"arch": "riscv64", "platform": "riscv64", "preset": "linux-riscv64-cross", "qemu": "riscv64"},
-            {"arch": "loongarch64", "platform": "loong64", "preset": "linux-loongarch64-cross", "qemu": "loongarch64"},
-            {"arch": "ppc64", "platform": "ppc64", "preset": "linux-ppc64-elfv2-cross", "qemu": "ppc64"}]') }}
+        include:
+          - {arch: ppc64le, platform: ppc64le, preset: linux-ppc64le-cross, qemu: ppc64le}
+          - {arch: riscv64, platform: riscv64, preset: linux-riscv64-cross, qemu: riscv64}
+          - {arch: loongarch64, platform: loong64, preset: linux-loongarch64-cross, qemu: loongarch64}
+          - {arch: ppc64, platform: ppc64, preset: linux-ppc64-elfv2-cross, qemu: ppc64}
     steps:
       # Artifacts carry the commit they came from: the branch's head in a pull request, else the commit pushed
       - name: Name the commit
@@ -792,7 +906,7 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: .cache/cpm
-          key: cpmutil-linux-cross-${{ hashFiles('cpmfile.json') }}
+          key: cpmutil-linux-cross-${{ hashFiles('cpmfile.json', '.patch/**') }}
           restore-keys: cpmutil-linux-cross-
       # ccache and the dependency builds, as in the appimage job. The container builds as root: what it makes in them
       # goes back to the runner's user before each is saved
@@ -1211,7 +1325,7 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: .cache/cpm
-          key: cpmutil-windows-${{ matrix.arch }}-${{ hashFiles('cpmfile.json') }}
+          key: cpmutil-windows-${{ matrix.arch }}-${{ hashFiles('cpmfile.json', '.patch/**') }}
           restore-keys: cpmutil-windows-${{ matrix.arch }}-
       # ccache, set up as in the appimage job
       - uses: actions/cache/restore@v5
@@ -1238,7 +1352,7 @@ jobs:
             echo "SNX_CCACHE_START=$(date +%s)"
           } >> "$GITHUB_ENV"
       # llvm-mingw alone has no LLVM development libraries. Do not mix its C++ runtime with another LLVM build. meson:
-      # dav1d's build (cmake/dav1d.cmake), as in the appimage job
+      # dav1d's build (cmake/dav1d.cmake), as in the appimage job; poppler: pdftotext (cmake/sdm.cmake), x86-64's alone
       - name: Install Clang, LLVM development files and FFmpeg build tools
         uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
         with:
@@ -1262,6 +1376,7 @@ jobs:
             mingw-w64-clang-${{ matrix.arch }}-pkgconf
             mingw-w64-clang-${{ matrix.arch }}-python
             mingw-w64-clang-${{ matrix.arch }}-ccache
+            ${{ matrix.arch == 'x86_64' && 'mingw-w64-clang-x86_64-poppler' || '' }}
       - name: Check required dependencies
         run: |
           set -euo pipefail
@@ -1280,13 +1395,14 @@ jobs:
           # the JDK the Android app driver (src/android) builds with: the runner's 21, as the android job's Gradle takes
           jdk=JAVA_HOME_21_${{ matrix.arch == 'aarch64' && 'AARCH64' || 'X64' }}
           export JAVA_HOME="${!jdk:?the runner has no JDK 21 in $jdk}"
-          cmake --preset default \
+          # the nightlies and releases link with ThinLTO (cmake/lto.cmake), a pull request's build does not
+          cmake --preset default -DSNX_LTO=${{ github.event_name != 'pull_request' && 'ON' || 'OFF' }} \
             -DSNX_LLVM_CONFIG="$(cygpath -m "$(command -v llvm-config)")" \
             -DSNX_FFMPEG_SH="$(cygpath -m /usr/bin/sh.exe)" \
             -DSNX_FFMPEG_MAKE="$(cygpath -m /usr/bin/make.exe)" \
             -DPERL_EXECUTABLE="$(cygpath -m /usr/bin/perl.exe)" \
             -DSNX_OPENSSL_MAKE="$(cygpath -m /usr/bin/make.exe)" \
-            -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON -DSNX_DEPLOY=OFF -DSNX_TEST_VP9_VECTORS=ON \
+            -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON -DSNX_DEPLOY=OFF -DBUILD_TESTING=ON -DSNX_TEST_VP9_VECTORS=ON \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset default --parallel "$(getconf _NPROCESSORS_ONLN)"
           cmake --install build/default --prefix stage
@@ -1437,7 +1553,7 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: .cache/cpm
-          key: cpmutil-android-${{ hashFiles('cpmfile.json') }}
+          key: cpmutil-android-${{ hashFiles('cpmfile.json', '.patch/**') }}
           restore-keys: cpmutil-android-
       # Each ABI's LLVM is saved as soon as it is built, as the apple job saves its own: the hour of one is kept when
       # the other's build or a later step fails, or the run is cancelled
@@ -1491,6 +1607,14 @@ jobs:
           path: .cache/deps
           key: deps-${{ github.job }}-${{ github.run_id }}
           restore-keys: deps-${{ github.job }}-
+      # the plugin graph of the APK: AGP 9 and the Kotlin plugin that comes with it, which Gradle fetches into its home
+      # on every cold run. A fetch that fails stops the APK after the native build has passed, and nothing else in this
+      # job needs Maven Central, so the downloads stay between runs
+      - uses: actions/cache@v5
+        with:
+          path: .cache/gradle/caches
+          key: gradle-android-${{ hashFiles('dist/android/**') }}
+          restore-keys: gradle-android-
       - name: Set up the caches
         shell: bash
         run: |
@@ -1501,6 +1625,7 @@ jobs:
             echo "CCACHE_NOHASHDIR=true"
             # the NDK is installed afresh on each run: its version, not its files' dates, says which compiler it is
             echo "CCACHE_COMPILERCHECK=string:$ANDROID_NDK_ROOT"
+            echo "GRADLE_USER_HOME=$ws/.cache/gradle"
             echo "SNX_DEPS_CACHE=$ws/.cache/deps"
             echo "SNX_CCACHE_START=$(date +%s)"
           } >> "$GITHUB_ENV"
@@ -1523,8 +1648,11 @@ jobs:
           SNX_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
         run: |
           for abi in x86_64 arm64-v8a; do
+            # arm64-v8a's nightlies and releases link with ThinLTO (cmake/lto.cmake), x86_64's and a pull request's not
+            lto=OFF
+            [ "$GITHUB_EVENT_NAME" != pull_request ] && [ "$abi" = arm64-v8a ] && lto=ON
             JAVA_HOME=$JAVA_HOME_21_X64 scripts/android-apk.sh "$PWD/build/android-$abi" "$PWD/android-llvm" "$abi" -- \
-              -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+              -DSNX_LTO=$lto -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
             cp "build/android-$abi/stage/gradle/outputs/apk/debug/ScarletNX-debug.apk" \
               "ScarletNX-android-$abi-${{ steps.commit.outputs.short }}.apk"
           done
@@ -1653,7 +1781,7 @@ jobs:
       - uses: actions/cache@v5
         with:
           path: .cache/cpm
-          key: cpmutil-apple-${{ hashFiles('cpmfile.json') }}
+          key: cpmutil-apple-${{ hashFiles('cpmfile.json', '.patch/**') }}
           restore-keys: cpmutil-apple-
       # LLVM's libraries for each (scripts/apple-llvm.sh) with AArch64's code generator alone, the one the recompiler
       # uses, built once per script and Xcode. Saved as soon as they are built: actions/cache saves only a job that
@@ -1667,8 +1795,10 @@ jobs:
         with:
           path: apple-llvm
           key: macos-llvm-${{ hashFiles('scripts/apple-llvm.sh') }}-${{ steps.xcode.outputs.version }}
+      # iOS is the nightlies' alone: a pull request builds and tests macOS (the iOS steps below skip there too)
       - uses: actions/cache/restore@v5
         id: ios-llvm
+        if: github.event_name != 'pull_request'
         with:
           path: ios-llvm
           key: ios-llvm-${{ hashFiles('scripts/apple-llvm.sh') }}-${{ steps.xcode.outputs.version }}
@@ -1686,9 +1816,9 @@ jobs:
           key: ${{ steps.macos-llvm.outputs.cache-primary-key }}
       - name: Build LLVM's libraries for iOS
         id: ios-llvm-build
-        if: ${{ !cancelled() && steps.ios-llvm.outputs.cache-hit != 'true' }}
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.ios-llvm.outputs.cache-hit != 'true' }}
         run: scripts/apple-llvm.sh ios "$PWD/ios-llvm"
-      - if: ${{ !cancelled() && steps.ios-llvm.outputs.cache-hit != 'true' }}
+      - if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.ios-llvm.outputs.cache-hit != 'true' }}
         uses: actions/cache/save@v5
         with:
           path: ios-llvm
@@ -1730,7 +1860,7 @@ jobs:
           cmake --build --preset macos --parallel "$(getconf _NPROCESSORS_ONLN)"
       - name: Build the app for iOS
         id: ios-build
-        if: ${{ !cancelled() && steps.ios-llvm-build.outcome != 'failure' }}
+        if: ${{ !cancelled() && github.event_name != 'pull_request' && steps.ios-llvm-build.outcome != 'failure' }}
         run: |
           cmake --preset ios -DLLVM_DIR="$PWD/ios-llvm/lib/cmake/llvm" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache

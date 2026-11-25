@@ -59,6 +59,17 @@ else()
     target_link_libraries(scarletnx-common PUBLIC m)
 endif()
 
+# the GL layer that translates a guest's GL to Vulkan, shared by the Android bridge and the console (gpu/gl/gl_state.h):
+# its state machine, flat records a save state holds as they are; glslc compiles its shaders (gpu/gl/gl_program.h)
+add_library(snx_gl STATIC gpu/gl/gl_state.c gpu/gl/gl_program.c gpu/gl/gl_object.c gpu/gl/gl_format.c
+                           gpu/gl/gl_texture.c gpu/gl/gl_framebuffer.c
+                           gpu/gl/gl_sync.c)
+set_target_properties(snx_gl PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_compile_options(snx_gl PRIVATE -pedantic-errors -Wall -Wextra -Werror=missing-prototypes
+                                      -Werror=missing-variable-declarations)
+target_include_directories(snx_gl PUBLIC "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(snx_gl PRIVATE snx_glslc)
+
 # snx_demangle (utilities/demangle.h): C++ names through the C++ runtime's demangler, for the log summary. C, but what
 # links it links the C++ runtime (LINKER_LANGUAGE CXX)
 add_library(snx_demangle STATIC utilities/demangle.c)
@@ -97,6 +108,22 @@ if(WIN32)
     target_link_libraries(scarletnx-platform PUBLIC synchronization) # plat_wait_word's WaitOnAddress
 endif()
 
+# Bluetooth LE adverts a scan hears (platform/ble_scan.h): the scan over its backend, the fake backend and the Joy-Con
+# 2's advert, no OS. The system's backend is a library of its own, snx_ble_system, which only the launcher links (the
+# tests link a fake in its place, tests/support/ble_fake_system.c): BlueZ over libsystemd's sd-bus, opened at run time,
+# on Linux; none elsewhere yet (Windows' designed in ble_none.c)
+add_library(snx_ble STATIC platform/ble_scan.c)
+set_target_properties(snx_ble PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON)
+target_compile_options(snx_ble PRIVATE -Wall -Wextra -Werror=missing-prototypes)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(snx_ble_system STATIC platform/ble_bluez.c)
+else()
+    add_library(snx_ble_system STATIC platform/ble_none.c)
+endif()
+set_target_properties(snx_ble_system PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON)
+target_compile_options(snx_ble_system PRIVATE -Wall -Wextra -Werror=missing-prototypes)
+target_link_libraries(snx_ble_system PUBLIC snx_ble scarletnx-platform)
+
 # The same indexed host filesystem and shared immutable file views (platform/file.h) serve NX
 # and CTR. No guest ABI or runtime/platform dependency enters this target.
 add_library(scarletnx-filesystem STATIC filesystem/tree.c)
@@ -123,6 +150,20 @@ if(WIN32)
     target_link_libraries(scarletnx-net PUBLIC ws2_32 iphlpapi)
 elseif(APPLE) # the system resolver's DNS servers (network/net_iface.c)
     target_link_libraries(scarletnx-net PUBLIC resolv)
+endif()
+
+# The DS's and the 3DS's online services through their communities' replacements (online/, its README.md): the WFC
+# services and the DS firmware's connection slot, a DNS resolver, NASC's login on Pretendo Network and the 3DS
+# console's files. Strict ISO C23 on the host's own sockets
+if(SNX_BUILD_NDS OR SNX_BUILD_3DS OR BUILD_TESTING)
+    add_library(snx_online STATIC online/wfc.c online/dns.c online/resolve.c online/socket.c online/nasc.c
+        online/ctr.c online/hosts.c)
+    set_target_properties(snx_online PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+        POSITION_INDEPENDENT_CODE ON)
+    target_compile_options(snx_online PRIVATE -pedantic-errors -Wall -Wextra -Werror=missing-prototypes)
+    if(WIN32)
+        target_link_libraries(snx_online PUBLIC ws2_32)
+    endif()
 endif()
 
 # Local wireless for nx's ldn and bsd (network/net_ldn.h): over the LAN, or through an Eden room (network/net_room.h),
@@ -189,6 +230,9 @@ if(TARGET Vulkan::Headers AND TARGET SDL3::SDL3)
                    DEFINES NIS_OUTPUT_RGBA8)
     snx_glsl_spirv(snx_vk_common SOURCE gpu/vk/fx/sgsr1.vert NAME fx_sgsr_vert_spv HEADER common/gpu/vk/fx_spv.h)
     snx_glsl_spirv(snx_vk_common SOURCE gpu/vk/fx/sgsr1.frag NAME fx_sgsr_frag_spv HEADER common/gpu/vk/fx_spv.h)
+    # SMAA's area and search textures, which tools/areatexgen writes (cmake/areatex.cmake)
+    include("${PROJECT_SOURCE_DIR}/cmake/areatex.cmake")
+    target_sources(snx_vk_common PRIVATE "${snx_areatex_h}" "${snx_searchtex_h}")
     # a notice's band drawn in a window's rendering (gpu/vk/notice.c), over the effects' fullscreen triangle
     snx_glsl_spirv(snx_vk_common SOURCE gpu/vk/notice.frag NAME notice_frag_spv HEADER common/gpu/vk/notice_spv.h)
     # The GPU driver a run asks for (gpu/vk/gpu_driver_load.h), which the window's instance and surface are made through:

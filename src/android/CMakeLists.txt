@@ -55,6 +55,8 @@ target_link_libraries(snx_android_program PUBLIC snx_android_dex snx_zip snx_sql
 if(NOT WIN32)
     target_link_libraries(snx_android_program PUBLIC m)
 endif()
+# the Android group's tables (settings.txt's g_android_ini and g_android_debug_ini), which the command line takes
+target_link_libraries(snx_android_program PUBLIC snx_settings_runtime)
 target_compile_definitions(snx_android_program PRIVATE VK_NO_PROTOTYPES)
 set_source_files_properties("${volk_SOURCE_DIR}/volk.c" TARGET_DIRECTORY snx_android_program PROPERTIES
                             COMPILE_OPTIONS "${snx_third_party_flags}")
@@ -103,6 +105,7 @@ if(NOT TARGET scarletnx-gnuabi-kernel)
 endif()
 # scarletnx-net: the network stack's constants as the host's (common/network/net_host.h), for the guest's sockets,
 # which are the host's own. Windows: winpthreads for bionic's threads, Winsock for its sockets
+target_link_libraries(snx_android_bridge PUBLIC snx_gl) # GLES 2 and 3's fixed state (common/gpu/gl/gl_state.h)
 target_link_libraries(snx_android_bridge PUBLIC scarletnx-common scarletnx-recompiler scarletnx-gnuabi-kernel
                       scarletnx-net snx_zlib snx_glslc SDL3::SDL3 Vulkan::Headers)
 find_package(Threads REQUIRED)

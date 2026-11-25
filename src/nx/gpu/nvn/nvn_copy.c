@@ -22,12 +22,36 @@
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/log.h"
+#include "nx/runtime/platform/tracy.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+/* why a copy was skipped: the small code in its zone's value, 0 when the copy was launched */
+enum {
+    CP_OK = 0,         /* launched */
+    CP_NO_RENDERER = 1,/* no renderer, or no GPU copy path, yet */
+    CP_FAILED = 2,     /* the renderer could not do the copy */
+    CP_EMPTY = 3,      /* an empty source or destination region */
+    CP_NO_LAYOUT = 4   /* a texture the runtime cannot lay out */
+};
+#if defined(SNX_TRACY)
+/* the words of the codes above, for a copy's zone text. The zone value still holds the code itself. */
+static const char* copy_skip(u32 why) {
+    switch (why) {
+        case CP_NO_RENDERER: return "no renderer or GPU copy path";
+        case CP_FAILED: return "the GPU could not do the copy";
+        case CP_EMPTY: return "an empty source or destination region";
+        case CP_NO_LAYOUT: return "a texture the runtime cannot lay out";
+        default: return "launched";
+    }
+}
+#endif
 /* A texture's level as a surface plane: the snapshot t, its view v (NULL for none), the level's block dimensions
    (texels a block: bw x bh, bpb bytes), its blocks a row and rows, and which slice a copy's z names */
 typedef struct {
+    u64 tex;   /* the texture's first byte */
+    u32 level, layer0; /* the view's level, and its first layer */
     u64 base;  /* the level's first layer */
     u64 layer; /* bytes between layers */
     int bl, volume;
@@ -61,8 +85,13 @@ static int tex_plane(const NvnTexture* t, const NvnView* v, TexPlane* p) {
     p->wb = (w + (u32)p->bw - 1) / (u32)p->bw * (u32)bpb;
     p->rows = (h + (u32)p->bhp - 1) / (u32)p->bhp;
     p->layer = l.layer_size;
+    p->tex = t->gpu;
+    p->level = level;
     p->base = t->gpu + nvn_tex_level_offset(&t->d, level);
-    if (v && (v->set & NVN_VIEW_LAYERS)) p->base += (u64)v->min_layer * l.layer_size;
+    if (v && (v->set & NVN_VIEW_LAYERS)) {
+        p->layer0 = v->min_layer;
+        p->base += (u64)v->min_layer * l.layer_size;
+    }
     p->volume = t->d.target == NVN_TEXTURE_TARGET_3D;
     p->depth = p->volume ? (t->d.depth >> level ? t->d.depth >> level : 1) : 1;
     if (t->d.flags & NVN_TEX_LINEAR) {
@@ -94,12 +123,23 @@ static void tex_side(const TexPlane* p, i32 x, i32 y, i32 z, GpuDmaSide* s) {
 }
 /* the copy, on the GPU; a render target over the destination takes the new bytes */
 static void launch(const GpuDmaOp* o) {
+    SNX_ZONE(z, "nvn dma copy");
+    u32 why = CP_OK;
     if (!g_renderer_up || !g_renderer->dma_copy) {
+        why = CP_NO_RENDERER;
         LOG_LIMIT(4, "nvn: a copy before the renderer started, skipped\n");
-        return;
+        goto done;
     }
-    if (!g_renderer->dma_copy(o)) LOG_LIMIT(4, "nvn: the GPU could not do a copy, skipped\n");
-    if (g_renderer->rt_reload) g_renderer->rt_reload(o->dst.addr);
+    if (!gpu_renderer_now()->dma_copy(o)) {
+        why = CP_FAILED;
+        LOG_LIMIT(4, "nvn: the GPU could not do a copy, skipped\n");
+    }
+    if (g_renderer->rt_reload) gpu_renderer_now()->rt_reload(o->dst.addr);
+done:
+    SNX_ZONE_VALUE(z, why);
+#if defined(SNX_TRACY)
+    SNX_ZONE_TEXT(z, "copy dma bytes=%llu %s", (unsigned long long)o->line_out * o->lines, copy_skip(why));
+#endif
 }
 /* lines of a region w texels wide and h high on the plane */
 static void region_lines(const TexPlane* p, i32 w, i32 h, GpuDmaOp* o) {
@@ -135,27 +175,36 @@ static void copy_buffer_mirrored(const GpuDmaOp* o, u32 bpb, int to_tex, u32 fla
     b.src.ox = b.src.oy = b.dst.ox = b.dst.oy = 0;
     b.scol = table;
     b.srow = table + columns;
-    if (!g_renderer_up || !g_renderer->blit_mem || !g_renderer->blit_mem(&b))
+    if (!g_renderer_up || !g_renderer->blit_mem || !gpu_renderer_now()->blit_mem(&b))
         LOG_LIMIT(4, "nvn: the GPU could not mirror a buffer/texture copy\n");
     else if (g_renderer->rt_reload)
-        g_renderer->rt_reload(b.dst.addr);
+        gpu_renderer_now()->rt_reload(b.dst.addr);
 }
 
 /* between a buffer at buf and a texture's region, either way (to_tex: the buffer is the source) */
 static void copy_buffer_texture(const NvnPCopyB2T* r, const NvnTexture* t, int to_tex, const i64 stride[2],
                                 const u8* snap) {
+    SNX_ZONE(z, "nvn buffer texture copy");
+    [[maybe_unused]] u32 why = CP_OK;
+    [[maybe_unused]] u32 fmt = r->has_view && (r->view.set & NVN_VIEW_FORMAT) ? r->view.format : t->d.format;
+    [[maybe_unused]] u64 bytes = 0;
     NVNcopyRegion region = copy_region(t, &r->r);
     i32 depth = region.depth > 0 ? region.depth : 1;
-    if (region.width <= 0 || region.height <= 0) return;
+    if (region.width <= 0 || region.height <= 0) {
+        why = CP_EMPTY;
+        goto done;
+    }
     TexPlane p;
     if (!tex_plane(t, r->has_view ? &r->view : NULL, &p)) {
+        why = CP_NO_LAYOUT;
         LOG_LIMIT(4, "nvn: a copy of a texture of format %#x, which the runtime can't lay out\n", t->d.format);
-        return;
+        goto done;
     }
     GpuDmaOp o = {0};
     region_lines(&p, region.width, region.height, &o);
     u64 row = stride[0] ? (u64)stride[0] : o.width;
     u64 image = stride[1] ? (u64)stride[1] : row * o.lines;
+    bytes = image * (u64)depth;
     for (i32 k = 0; k < depth; k++) {
         u64 at = image * (u64)(r->flags & NVN_COPY_FLAGS_MIRROR_Z_BIT ? depth - 1 - k : k);
         GpuDmaSide* b = to_tex ? &o.src : &o.dst;
@@ -163,12 +212,23 @@ static void copy_buffer_texture(const NvnPCopyB2T* r, const NvnTexture* t, int t
         *b = (GpuDmaSide){0};
         b->addr = r->buffer + at;
         b->pitch = (u32)row;
+        if (to_tex && !p.volume) { /* the renderer copies the rows into that texture's image as well */
+            o.tex = p.tex;
+            o.tex_level = p.level;
+            o.tex_layer = p.layer0 + (u32)(region.zoffset + k);
+        }
         o.snap = snap ? snap + at : NULL;
         if (r->flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT))
             copy_buffer_mirrored(&o, p.bpb, to_tex, (u32)r->flags);
         else
             launch(&o);
     }
+done:
+    SNX_ZONE_VALUE(z, why);
+#if defined(SNX_TRACY)
+    SNX_ZONE_TEXT(z, "copy %s fmt=%#x bytes=%llu %s", to_tex ? "b2t" : "t2b", fmt, (unsigned long long)bytes,
+                  copy_skip(why));
+#endif
 }
 /* The 2D engine's format for a depth or stencil texture, by the zeta format of its target: the color format of the
    same bytes that the game's driver gives the engine (NVN 55.15's format table, the word at +0x18 of each entry:
@@ -186,20 +246,20 @@ static u32 depth_2d_format(u32 zeta) {
 /* A texture's slice z as a 2D engine surface (gpu.h Surf2D), the render target the 3D engine would bind there
    (gpu/nvn/nvn_draw.c): its format a target's (a depth texture's the driver's color format of its bytes), its bytes
    a pixel (0 for a depth format), a multisampled texture's size in samples, as the 2D engine sees one. 0 when it
-   takes no target */
-static int surf2d(u64 snapshot, const NvnView* v, int has_v, i32 z, Surf2D* o, u32* bpp) {
+   takes no target. The texture is a copy's own (the snapshot's bytes, or a front end's that has no NVN object in guest
+   memory, as the GL layer's textures) */
+static int surf2d(const NvnTexture* texture, const NvnView* v, int has_v, i32 z, Surf2D* o, u32* bpp) {
     DsSurf t;
     int depth;
     u32 msaa;
     *o = (Surf2D){0};
-    if (!nvn_draw_surface(snapshot, has_v ? v : NULL, &t, &depth, &msaa) || (t.mem >> 16 & 1) || z < 0) return 0;
+    if (!nvn_draw_surface_of(texture, has_v ? v : NULL, &t, &depth, &msaa) || (t.mem >> 16 & 1) || z < 0) return 0;
     *bpp = depth ? 0 : gpu_color_bpp(t.format);
     o->format = depth ? depth_2d_format(t.format) : t.format;
     if (!o->format) return 0;
     o->linear = t.mem >> 12 & 1;
     o->bh = t.mem >> 4 & 15;
     o->depth = 1;
-    const NvnTexture* texture = NVN_OBJ(const NvnTexture, snapshot);
     u32 level = has_v && (v->set & NVN_VIEW_LEVELS) ? v->base_level : 0;
     u32 width = texture->d.width >> level ? texture->d.width >> level : 1;
     u32 height = texture->d.target == NVN_TEXTURE_TARGET_1D_ARRAY ? 1
@@ -321,6 +381,7 @@ static int copy_memory(const NvnPCopyT2T* r, const TexPlane* source, const TexPl
         if (linear) {
             x -= 0.5;
             float at = x <= 0 ? 0 : x >= source->columns ? (float)(source->columns - 1) : (float)x;
+            /* x between the last column and the edge is past the last column: the sample takes that column whole */
             if (at > (float)(source->columns - 1)) at = (float)(source->columns - 1);
             memcpy(table + i, &at, sizeof at);
         } else
@@ -349,20 +410,29 @@ static int copy_memory(const NvnPCopyT2T* r, const TexPlane* source, const TexPl
                      .srow = table + columns};
         tex_side(source, 0, 0, source_slice(r, k), &b.src);
         tex_side(destination, 0, 0, r->dr.zoffset + k, &b.dst);
-        if (!g_renderer_up || !g_renderer->blit_mem || !g_renderer->blit_mem(&b))
+        if (!g_renderer_up || !g_renderer->blit_mem || !gpu_renderer_now()->blit_mem(&b))
             LOG_LIMIT(4, "nvn: the GPU could not gather a volume copy\n");
         else if (g_renderer->rt_reload)
-            g_renderer->rt_reload(b.dst.addr);
+            gpu_renderer_now()->rt_reload(b.dst.addr);
     }
     return 1;
+}
+/* surf2d of the texture whose snapshot is at guest address snapshot (0 for none) */
+static int surf2d_at(u64 snapshot, const NvnView* v, int has_v, i32 z, Surf2D* o, u32* bpp) {
+    NvnTexture t = {0}; /* past the snapshot's bytes */
+    *o = (Surf2D){0};
+    if (!snapshot) return 0;
+    memcpy(&t, GP(snapshot), NVN_TEX_SNAP);
+    return surf2d(&t, v, has_v, z, o, bpp);
 }
 /* slice k of the copy r as the renderer's image blit, on the GPU, which converts between two formats as the 2D engine
    does: 1 when it did it. 0 when either texture takes no target, or the renderer can't (the source isn't a render
    target): s and d are the slice's surfaces then, with their bytes a pixel in *bs and *bd, else their formats are 0 */
-static int blit_gpu(const NvnPCopyT2T* r, i32 k, Surf2D* s, Surf2D* d, u32* bs, u32* bd) {
+static int blit_gpu(const NvnPCopyT2T* r, const NvnTexture* source, const NvnTexture* destination, i32 k, Surf2D* s,
+                    Surf2D* d, u32* bs, u32* bd) {
     *bs = *bd = 0;
-    if (!surf2d(r->src, &r->sv, r->has_sv, source_slice(r, k), s, bs) ||
-        !surf2d(r->dst, &r->dv, r->has_dv, r->dr.zoffset + k, d, bd)) {
+    if (!surf2d(source, &r->sv, r->has_sv, source_slice(r, k), s, bs) ||
+        !surf2d(destination, &r->dv, r->has_dv, r->dr.zoffset + k, d, bd)) {
         s->format = d->format = 0;
         return 0;
     }
@@ -375,22 +445,20 @@ static int blit_gpu(const NvnPCopyT2T* r, i32 k, Surf2D* s, Surf2D* d, u32* bs, 
     /* Unscaled pixels of the same format retain the existing fast path: use an image already drawn there, else
        let DMA copy the bytes. Creating an image solely for an ordinary upload/copy would add needless work. */
     if (sdx == 1.0 && sdy == 1.0 && s->format == d->format && g_renderer->blit)
-        return g_renderer->blit(s, d, r->dr.xoffset, r->dr.yoffset, r->dr.width, r->dr.height, sx, sy, sdx, sdy);
+        return gpu_renderer_now()->blit(s, d, r->dr.xoffset, r->dr.yoffset, r->dr.width, r->dr.height, sx, sy, sdx, sdy);
     if (g_renderer->blit_filter)
-        return g_renderer->blit_filter(s, d, r->dr.xoffset, r->dr.yoffset, r->dr.width, r->dr.height, sx, sy, sdx, sdy,
+        return gpu_renderer_now()->blit_filter(s, d, r->dr.xoffset, r->dr.yoffset, r->dr.width, r->dr.height, sx, sy, sdx, sdy,
                                        !!(r->flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT));
     return g_renderer->blit &&
-           g_renderer->blit(s, d, r->dr.xoffset, r->dr.yoffset, r->dr.width, r->dr.height, sx, sy, sdx, sdy);
+           gpu_renderer_now()->blit(s, d, r->dr.xoffset, r->dr.yoffset, r->dr.width, r->dr.height, sx, sy, sdx, sdy);
 }
 /* A copy between textures' regions with scaling, conversion or axis reversal. The renderer's image path applies
    the explicit filter flag; its memory gather provides nearest sampling when no image path can take the source. */
-static void blit_texture(const NvnPCopyT2T* r) {
+static void blit_texture(const NvnPCopyT2T* r, const NvnTexture* source, const NvnTexture* destination) {
     i32 depth = r->sr.depth > 0 ? r->sr.depth : 1;
     if (r->sr.width <= 0 || r->sr.height <= 0 || r->dr.width <= 0 || r->dr.height <= 0) return;
     double sdx = (double)r->sr.width / r->dr.width;
     double sdy = (double)r->sr.height / r->dr.height;
-    const NvnTexture* source = NVN_OBJ(const NvnTexture, r->src);
-    const NvnTexture* destination = NVN_OBJ(const NvnTexture, r->dst);
     TexPlane ps, pd;
     int memory =
         tex_plane(source, r->has_sv ? &r->sv : NULL, &ps) && tex_plane(destination, r->has_dv ? &r->dv : NULL, &pd);
@@ -401,7 +469,7 @@ static void blit_texture(const NvnPCopyT2T* r) {
         Surf2D s, d;
         u32 bs, bd;
         /* the destination target holds the pixels: nothing to load from memory (fermi2d.c's too) */
-        if (blit_gpu(r, k, &s, &d, &bs, &bd)) continue;
+        if (blit_gpu(r, source, destination, k, &s, &d, &bs, &bd)) continue;
         if (memory) {
             NvnPCopyT2T slice = *r;
             slice.sr.zoffset = source_slice(r, k);
@@ -419,7 +487,9 @@ static void blit_texture(const NvnPCopyT2T* r) {
             LOG_LIMIT(4, "nvn: a texture blit from format %#x to %#x isn't replayed\n", s.format, d.format);
             continue;
         }
-        /* the destination rectangle within the destination, each column and row its source's, nearest */
+        /* the destination rectangle within the destination, each column and row its source's, nearest: one that ends
+           left of it or above it has no pixel there, and its end is no coordinate */
+        if ((i64)r->dr.xoffset + r->dr.width <= 0 || (i64)r->dr.yoffset + r->dr.height <= 0) continue;
         GpuBlit b = {0};
         b.x0 = r->dr.xoffset > 0 ? (u32)r->dr.xoffset : 0;
         b.y0 = r->dr.yoffset > 0 ? (u32)r->dr.yoffset : 0;
@@ -446,10 +516,10 @@ static void blit_texture(const NvnPCopyT2T* r) {
         b.bpp = bs;
         b.scol = tab;
         b.srow = tab + n;
-        if (!g_renderer->blit_mem(&b))
+        if (!gpu_renderer_now()->blit_mem(&b))
             LOG_LIMIT(4, "nvn: the GPU could not do a texture blit, skipped\n");
         else if (g_renderer->rt_reload)
-            g_renderer->rt_reload(d.addr);
+            gpu_renderer_now()->rt_reload(d.addr);
     }
 }
 /* between two textures' regions of the same size and block bytes */
@@ -469,7 +539,7 @@ static void copy_texture_texture(const NvnPCopyT2T* r, const NvnTexture* s, cons
         q.sr.width *= bx;
         q.sr.yoffset *= by;
         q.sr.height *= by;
-        blit_texture(&q);
+        blit_texture(&q, s, d);
         return;
     }
     TexPlane ps, pd;
@@ -492,7 +562,7 @@ static void copy_texture_texture(const NvnPCopyT2T* r, const NvnTexture* s, cons
     if (r->sr.width != r->dr.width || r->sr.height != r->dr.height || ps.bpb != pd.bpb || ps.bw != pd.bw ||
         ps.bhp != pd.bhp ||
         (r->flags & (NVN_COPY_FLAGS_MIRROR_X_BIT | NVN_COPY_FLAGS_MIRROR_Y_BIT | NVN_COPY_FLAGS_LINEAR_FILTER_BIT))) {
-        blit_texture(r);
+        blit_texture(r, s, d);
         return;
     }
     if (r->sr.width <= 0 || r->sr.height <= 0) return;
@@ -506,7 +576,7 @@ static void copy_texture_texture(const NvnPCopyT2T* r, const NvnTexture* s, cons
            Else it is the DMA engine's, through memory */
         Surf2D s2, d2;
         u32 bs, bd;
-        if (blit_gpu(r, k, &s2, &d2, &bs, &bd)) continue;
+        if (blit_gpu(r, s, d, k, &s2, &d2, &bs, &bd)) continue;
         if (source_format != destination_format) {
             /* A failed image conversion must not become a raw same-size byte copy. */
             NvnPCopyT2T slice = *r;
@@ -565,20 +635,22 @@ static int dlss_upscale(const NvnPDlss* r) {
         LOG_LIMIT(1, "nvn: a DLSS evaluation of inputs away from their textures' corner: the filtered copy stands in\n");
         return 0;
     }
-    if (!surf2d(r->tex[NVN_DLSS_INPUT], &r->view[NVN_DLSS_INPUT], r->has_view[NVN_DLSS_INPUT], 0, &u.color, &bpp) ||
-        !surf2d(r->tex[NVN_DLSS_OUTPUT], &r->view[NVN_DLSS_OUTPUT], r->has_view[NVN_DLSS_OUTPUT], 0, &u.output, &bpp) ||
-        !surf2d(r->tex[NVN_DLSS_DEPTH], &r->view[NVN_DLSS_DEPTH], r->has_view[NVN_DLSS_DEPTH], 0, &u.depth, &bpp) ||
-        !surf2d(r->tex[NVN_DLSS_MOTION], &r->view[NVN_DLSS_MOTION], r->has_view[NVN_DLSS_MOTION], 0, &u.motion, &bpp)) {
+    if (!surf2d_at(r->tex[NVN_DLSS_INPUT], &r->view[NVN_DLSS_INPUT], r->has_view[NVN_DLSS_INPUT], 0, &u.color, &bpp) ||
+        !surf2d_at(r->tex[NVN_DLSS_OUTPUT], &r->view[NVN_DLSS_OUTPUT], r->has_view[NVN_DLSS_OUTPUT], 0, &u.output,
+                   &bpp) ||
+        !surf2d_at(r->tex[NVN_DLSS_DEPTH], &r->view[NVN_DLSS_DEPTH], r->has_view[NVN_DLSS_DEPTH], 0, &u.depth, &bpp) ||
+        !surf2d_at(r->tex[NVN_DLSS_MOTION], &r->view[NVN_DLSS_MOTION], r->has_view[NVN_DLSS_MOTION], 0, &u.motion,
+                   &bpp)) {
         LOG_LIMIT(1, "nvn: a DLSS evaluation's textures aren't surfaces the renderer takes: the filtered copy stands "
                      "in\n");
         return 0;
     }
-    u.has_exposure = r->tex[NVN_DLSS_EXPOSURE] &&
-                     surf2d(r->tex[NVN_DLSS_EXPOSURE], &r->view[NVN_DLSS_EXPOSURE], r->has_view[NVN_DLSS_EXPOSURE], 0,
-                            &u.exposure, &bpp);
-    u.has_reactive = r->tex[NVN_DLSS_BIAS] && !r->base[3][0] && !r->base[3][1] &&
-                     surf2d(r->tex[NVN_DLSS_BIAS], &r->view[NVN_DLSS_BIAS], r->has_view[NVN_DLSS_BIAS], 0, &u.reactive,
-                            &bpp);
+    u.has_depth = u.has_motion = 1;
+    u.has_exposure = r->tex[NVN_DLSS_EXPOSURE] && surf2d_at(r->tex[NVN_DLSS_EXPOSURE], &r->view[NVN_DLSS_EXPOSURE],
+                                                            r->has_view[NVN_DLSS_EXPOSURE], 0, &u.exposure, &bpp);
+    u.has_reactive =
+        r->tex[NVN_DLSS_BIAS] && !r->base[3][0] && !r->base[3][1] &&
+        surf2d_at(r->tex[NVN_DLSS_BIAS], &r->view[NVN_DLSS_BIAS], r->has_view[NVN_DLSS_BIAS], 0, &u.reactive, &bpp);
     u.render[0] = (u32)r->in[0], u.render[1] = (u32)r->in[1];
     u.render_max[0] = r->render_max[0] > 0 ? (u32)r->render_max[0] : 0;
     u.render_max[1] = r->render_max[1] > 0 ? (u32)r->render_max[1] : 0;
@@ -590,7 +662,81 @@ static int dlss_upscale(const NvnPDlss* r) {
     u.reset = r->reset;
     u.flags = (u32)r->flags;
     if (r->in[0] <= 0 || r->in[1] <= 0 || r->out[0] <= 0 || r->out[1] <= 0) return 0;
-    return g_renderer->upscale(&u);
+    return gpu_renderer_now()->upscale(&u);
+}
+/* A hook module's upscale (OP_UPSCALE) given to the renderer's upscaler: 1 when it wrote the output, *ran then the
+   upscaler's name. The color and output as the renderer addresses them go in *color and *output (zeroed when not
+   surfaces it takes). The color, and depth and motion vectors when given, are read from their corner. A render_max of
+   0 is the color's size */
+static int module_upscale(const NvnPUpscale* r, Surf2D* color, Surf2D* output, const char** ran) {
+    GpuUpscale u = {0};
+    u32 bpp;
+    /* each on its own, so the log says which one the renderer doesn't take */
+    int has_color = surf2d_at(r->tex[NVN_UPSCALE_COLOR], &r->view[NVN_UPSCALE_COLOR], r->has_view[NVN_UPSCALE_COLOR], 0,
+                              color, &bpp);
+    int has_output = surf2d_at(r->tex[NVN_UPSCALE_OUTPUT], &r->view[NVN_UPSCALE_OUTPUT],
+                               r->has_view[NVN_UPSCALE_OUTPUT], 0, output, &bpp);
+    int surfaces = has_color && has_output;
+    if (!g_renderer_up || !g_renderer->upscale) return 0;
+    if (!surfaces) {
+        LOG_LIMIT(1,
+                  "nvn: a hook module's upscale whose textures aren't surfaces the renderer takes: the filtered copy "
+                  "stands in\n");
+        return 0;
+    }
+    static const int k_more[4] = {NVN_UPSCALE_DEPTH, NVN_UPSCALE_MOTION, NVN_UPSCALE_EXPOSURE, NVN_UPSCALE_REACTIVE};
+    Surf2D* more[4] = {&u.depth, &u.motion, &u.exposure, &u.reactive};
+    int* has[4] = {&u.has_depth, &u.has_motion, &u.has_exposure, &u.has_reactive};
+    for (u32 i = 0; i < 4; i++)
+        *has[i] = r->tex[k_more[i]] &&
+                  surf2d_at(r->tex[k_more[i]], &r->view[k_more[i]], r->has_view[k_more[i]], 0, more[i], &bpp);
+    u.color = *color, u.output = *output;
+    memcpy(u.render, r->render, sizeof u.render);
+    memcpy(u.out, r->out, sizeof u.out);
+    memcpy(u.render_max, r->render_max, sizeof u.render_max);
+    if (!u.render_max[0] || !u.render_max[1]) u.render_max[0] = u.color.width, u.render_max[1] = u.color.height;
+    memcpy(u.out_base, r->out_base, sizeof u.out_base);
+    memcpy(u.jitter, r->jitter, sizeof u.jitter);
+    memcpy(u.motion_scale, r->motion_scale, sizeof u.motion_scale);
+    memcpy(u.reprojection, r->reprojection, sizeof u.reprojection);
+    u.pre_exposure = r->pre_exposure;
+    u.reset = r->reset;
+    u.flags = r->flags;
+    u.ran = ran;
+    return gpu_renderer_now()->upscale(&u);
+}
+/* a surface of a recorded upscale for the log: as the renderer addresses it, or, when it doesn't take it, the
+   texture's own address, NVN format and size from its snapshot */
+static void describe(char* out, size_t n, const Surf2D* s, u64 snapshot) {
+    if (s->addr) {
+        snprintf(out, n, "%llx (format %#x, %ux%u)", (unsigned long long)s->addr, s->format, s->width, s->height);
+        return;
+    }
+    NvnTexture t = {0};
+    memcpy(&t, GP(snapshot), NVN_TEX_SNAP);
+    snprintf(out, n, "%llx, which isn't a surface the renderer takes (NVN format %#x, %ux%u)",
+             (unsigned long long)t.gpu, (unsigned)t.d.format, (unsigned)t.d.width, (unsigned)t.d.height);
+}
+/* what a hook module's recorded upscale ran, and its color and output: said the first 4 times, then each time one of
+   them changes, 32 changes at most (a game that alternates two targets would say one each frame). An upscaler's arm
+   that is silently the copy, or a texture the renderer doesn't take, shows here */
+static void say_upscale(const char* ran, const Surf2D* c, const Surf2D* o, const NvnPUpscale* r) {
+    static struct {
+        const char* ran;
+        Surf2D c, o;
+        u32 said;
+    } last;
+    enum { FIRST = 4, CHANGES = 32 };
+    int same = last.ran == ran && !memcmp(&last.c, c, sizeof *c) && !memcmp(&last.o, o, sizeof *o);
+    if ((last.said >= FIRST && same) || last.said >= FIRST + CHANGES) return;
+    last.ran = ran, last.c = *c, last.o = *o, last.said++;
+    char color[160], output[160];
+    describe(color, sizeof color, c, r->tex[NVN_UPSCALE_COLOR]);
+    describe(output, sizeof output, o, r->tex[NVN_UPSCALE_OUTPUT]);
+    LOG("nvn: a hook module's recorded upscale ran %s: color %s, render %ux%u from its corner, output %s, %ux%u at (%d, "
+        "%d)%s\n",
+        ran, color, r->render[0], r->render[1], output, r->out[0], r->out[1], r->out_base[0], r->out_base[1],
+        last.said == FIRST + CHANGES ? " (further changes are not said)" : "");
 }
 /* n bytes at dst filled with the 32-bit value, as the DMA engine fills: its remap writes constant A into every
    component, reading nothing */
@@ -616,8 +762,68 @@ static void fill_buffer(u64 dst, u64 n, u32 value) {
     }
 }
 
+#if defined(SNX_TRACY)
+/* the copy path the record asked for, with the bytes and format the record gives: the 2D-engine and DLSS paths have
+   no zone of their own, so their work is named here on the record's zone */
+static void copy_record_text(TracyCZoneCtx z, u32 op, u64 payload) {
+    if (!snx_tracy_attached()) return;
+    switch (op) {
+        case OP_COPY_STRIDE: {
+            const NvnPCopyStride* r = NVN_OBJ(const NvnPCopyStride, payload);
+            SNX_ZONE_TEXT(z, "copy stride image=%d bytes=%lld", r->image, (long long)r->stride);
+            break;
+        }
+        case OP_COPY_B2B: {
+            const NvnPCopyB2B* r = NVN_OBJ(const NvnPCopyB2B, payload);
+            SNX_ZONE_TEXT(z, "copy b2b bytes=%llu", (unsigned long long)r->size);
+            break;
+        }
+        case OP_CLEAR_BUF: {
+            const NvnPClearBuf* r = NVN_OBJ(const NvnPClearBuf, payload);
+            SNX_ZONE_TEXT(z, "copy clear bytes=%llu", (unsigned long long)r->size);
+            break;
+        }
+        case OP_COPY_B2T:
+        case OP_COPY_T2B: {
+            const NvnPCopyB2T* r = NVN_OBJ(const NvnPCopyB2T, payload);
+            u32 fmt = 0;
+            if (r->texture) {
+                NvnTexture t = {0};
+                memcpy(&t, GP(r->texture), NVN_TEX_SNAP);
+                fmt = r->has_view && (r->view.set & NVN_VIEW_FORMAT) ? r->view.format : t.d.format;
+            }
+            SNX_ZONE_TEXT(z, "copy %s fmt=%#x %dx%d", op == OP_COPY_B2T ? "b2t" : "t2b", fmt, r->r.width, r->r.height);
+            break;
+        }
+        case OP_COPY_T2T: {
+            const NvnPCopyT2T* r = NVN_OBJ(const NvnPCopyT2T, payload);
+            u32 fmt = 0;
+            if (r->src) {
+                NvnTexture s = {0};
+                memcpy(&s, GP(r->src), NVN_TEX_SNAP);
+                fmt = r->has_sv && (r->sv.set & NVN_VIEW_FORMAT) ? r->sv.format : s.d.format;
+            }
+            SNX_ZONE_TEXT(z, "copy t2t%s fmt=%#x %dx%d", r->flags & NVN_COPY_RESOLVE ? " resolve" : "", fmt,
+                          r->sr.width, r->sr.height);
+            break;
+        }
+        case OP_DLSS: {
+            const NvnPDlss* r = NVN_OBJ(const NvnPDlss, payload);
+            SNX_ZONE_TEXT(z, "copy dlss %dx%d to %dx%d, %u copies", r->in[0], r->in[1], r->out[0], r->out[1],
+                          (u32)r->n_copies);
+            break;
+        }
+    }
+}
+#endif
+
 int nvn_copy_record(u32 op, u64 payload, u32 size, i64 stride[2]) {
     (void)size;
+    /* the record's op stays the value: which kind of copy this is. A skip names why in the zone text instead */
+    SNX_ZONE_V(z, "nvn copy record", op);
+#if defined(SNX_TRACY)
+    copy_record_text(z, op, payload);
+#endif
     switch (op) {
         case OP_COPY_STRIDE: {
             const NvnPCopyStride* r = NVN_OBJ(const NvnPCopyStride, payload);
@@ -638,7 +844,10 @@ int nvn_copy_record(u32 op, u64 payload, u32 size, i64 stride[2]) {
         case OP_COPY_T2B: {
             NvnPCopyB2T r;
             memcpy(&r, GP(payload), sizeof r);
-            if (!r.texture) return 1;
+            if (!r.texture) {
+                SNX_ZONE_TEXT(z, "copy b2t/t2b: skipped: no texture");
+                return 1;
+            }
             NvnTexture t = {0}; /* past the snapshot's bytes */
             memcpy(&t, GP(r.texture), NVN_TEX_SNAP);
             copy_buffer_texture(&r, &t, op == OP_COPY_B2T, stride, NULL);
@@ -647,17 +856,49 @@ int nvn_copy_record(u32 op, u64 payload, u32 size, i64 stride[2]) {
         case OP_COPY_T2T: {
             NvnPCopyT2T r;
             memcpy(&r, GP(payload), sizeof r);
-            if (!r.src || !r.dst) return 1;
+            if (!r.src || !r.dst) {
+                SNX_ZONE_TEXT(z, "copy t2t: skipped: no source or destination");
+                return 1;
+            }
             NvnTexture s = {0}, d = {0}; /* past the snapshots' bytes */
             memcpy(&s, GP(r.src), NVN_TEX_SNAP);
             memcpy(&d, GP(r.dst), NVN_TEX_SNAP);
             copy_texture_texture(&r, &s, &d);
             return 1;
         }
+        case OP_UPSCALE: {
+            NvnPUpscale r;
+            memcpy(&r, GP(payload), sizeof r);
+            Surf2D color = {0}, output = {0};
+            const char* ran = "an upscaler";
+            if (!r.tex[NVN_UPSCALE_COLOR] || !r.tex[NVN_UPSCALE_OUTPUT]) return 1;
+            if (module_upscale(&r, &color, &output, &ran)) {
+                say_upscale(ran, &color, &output, &r);
+                return 1;
+            }
+            /* no upscaler took it: the color's render rectangle onto the output's, filtered, as the game's own pass
+               the module left out would have written it */
+            say_upscale("no upscaler, the filtered copy stands in", &color, &output, &r);
+            NvnTexture s = {0}, d = {0};
+            memcpy(&s, GP(r.tex[NVN_UPSCALE_COLOR]), NVN_TEX_SNAP);
+            memcpy(&d, GP(r.tex[NVN_UPSCALE_OUTPUT]), NVN_TEX_SNAP);
+            NvnPCopyT2T copy = {0};
+            copy.src = r.tex[NVN_UPSCALE_COLOR], copy.dst = r.tex[NVN_UPSCALE_OUTPUT];
+            copy.sv = r.view[NVN_UPSCALE_COLOR], copy.dv = r.view[NVN_UPSCALE_OUTPUT];
+            copy.has_sv = r.has_view[NVN_UPSCALE_COLOR], copy.has_dv = r.has_view[NVN_UPSCALE_OUTPUT];
+            copy.sr = (NVNcopyRegion){0, 0, 0, (i32)r.render[0], (i32)r.render[1], 1};
+            copy.dr = (NVNcopyRegion){r.out_base[0], r.out_base[1], 0, (i32)r.out[0], (i32)r.out[1], 1};
+            copy.flags = NVN_COPY_FLAGS_LINEAR_FILTER_BIT;
+            copy_texture_texture(&copy, &s, &d);
+            return 1;
+        }
         case OP_DLSS: {
             NvnPDlss r;
             memcpy(&r, GP(payload), sizeof r);
-            if (!r.tex[NVN_DLSS_INPUT] || !r.tex[NVN_DLSS_OUTPUT]) return 1;
+            if (!r.tex[NVN_DLSS_INPUT] || !r.tex[NVN_DLSS_OUTPUT]) {
+                SNX_ZONE_TEXT(z, "copy dlss: skipped: no input or output texture");
+                return 1;
+            }
             if (dlss_upscale(&r)) return 1;
             /* no upscaler took it: the stand-in copies */
             NvnTexture s = {0}, d = {0};
@@ -735,6 +976,33 @@ void nvn_write_texels(u64 t, u64 v, u64 region, u64 src, i64 row, i64 image) {
     gpu_call(texel_write, w, NULL, 0);
 }
 
+void nvn_copy_levels(const NvnTexture* t, unsigned from, unsigned to) {
+    u32 layers = t->d.target == NVN_TEXTURE_TARGET_CUBEMAP    ? 6u
+                 : t->d.target == NVN_TEXTURE_TARGET_2D_ARRAY ? t->d.depth
+                                                              : 1u;
+    for (unsigned l = from + 1; l <= to && l < t->d.levels; l++) {
+        u32 sw = t->d.width >> (l - 1), sh = t->d.height >> (l - 1), dw = t->d.width >> l, dh = t->d.height >> l;
+        NvnPCopyT2T r = {.has_sv = 1, .has_dv = 1, .flags = NVN_COPY_FLAGS_LINEAR_FILTER_BIT};
+        r.sv = (NvnView){.set = NVN_VIEW_LEVELS, .base_level = (u8)(l - 1), .levels = 1};
+        r.dv = (NvnView){.set = NVN_VIEW_LEVELS, .base_level = (u8)l, .levels = 1};
+        r.sr = (NVNcopyRegion){0, 0, 0, sw ? (int)sw : 1, sh ? (int)sh : 1, 1};
+        r.dr = (NVNcopyRegion){0, 0, 0, dw ? (int)dw : 1, dh ? (int)dh : 1, 1};
+        for (u32 z = 0; z < layers; z++) {
+            r.sr.zoffset = r.dr.zoffset = (int)z;
+            copy_texture_texture(&r, t, t);
+        }
+    }
+}
+int nvn_copy_texels_in(const NvnTexture* t, const NvnView* v, const NVNcopyRegion* region, const u8* bytes, i64 row,
+                       i64 image) {
+    NvnPCopyB2T r = {.r = *region};
+    TexPlane p;
+    if (v) r.view = *v, r.has_view = 1;
+    if (!tex_plane(t, v, &p)) return 0;
+    copy_buffer_texture(&r, t, 1, (const i64[2]){row, image}, bytes);
+    return 1;
+}
+
 /* A texel read: the copy, on the stack of the game's thread, which waits for the GPU thread's increment of syncpt
    after it */
 typedef struct {
@@ -745,13 +1013,13 @@ static void texel_read(void* arg) {
     const TexelRead* r = (const TexelRead*)arg;
     copy_buffer_texture(&r->c.r, &r->c.t, 0, r->c.stride, NULL);
     if (g_renderer->stream_incr) /* once the copy is done */
-        g_renderer->stream_incr(r->syncpt);
+        gpu_stream_incr(r->syncpt);
     else
         syncpt_incr(r->syncpt);
     /* The renderer holds a stream's releases until the stream stops (release.c), and this call runs between jobs,
        where no job's end lets them go. Held, the increment waited for the next job, which the waiting thread was
        often the one to submit: the game stopped with the releases queued and the GPU idle */
-    if (g_renderer->stream_end) g_renderer->stream_end();
+    if (g_renderer->stream_end) gpu_stream_end();
 }
 void nvn_read_texels(u64 t, u64 v, u64 region, u64 dst, i64 row, i64 image) {
     TexelRead r;

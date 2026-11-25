@@ -35,12 +35,10 @@ typedef struct {
     u16 stride, count;
 } ShTex;
 #define SH_HANDLE_IMM 255 /* ShTex.bl2_cbuf of a handle's half that is a constant (the sampler's, from a MOV32I) */
-/* An Ounce program's handle that it loads from memory (ShTex.flags): one game's material programs take each texture's
-   handle from a table whose address is in cbuf 0 (LDG.64, then R2UR into the uniform register pair of a TEX whose
-   handle is in a uniform register, or a TEX.B's handle register). The translation keeps the instructions that compute
-   it (ShaderInfo.memh) where all they read is the draw's, and the slot names the value the handle is, a probe
-   (SH_PROBE): cbuf_off the texture's word, and with bl2 set, bl2_off the sampler's index, a separate word (the uniform
-   register after the texture's). The renderer runs them (sm86_eval) and binds the handle as a constant buffer's */
+/* A handle that a program loads from memory (ShTex.flags). The translation keeps the instructions that compute it
+   (ShaderInfo.memh) where all they read is the draw's, and the slot names the value the handle is, a probe
+   (SH_PROBE): cbuf_off the texture's word, and with bl2 set, bl2_off the sampler's index. The renderer runs them with
+   the evaluator for the program's instruction set and binds the handle as a constant buffer's. */
 #define SNX_TEX_MEMORY   8
 /* a value of ShaderInfo.memh: the register (uniform or not) as instruction insn of the list leaves it */
 #define SH_PROBE(insn, uniform, reg) ((u32)(insn) << 9 | (u32)(uniform) << 8 | (u32)(reg))
@@ -48,6 +46,21 @@ typedef struct {
 #define SH_PROBE_UNIFORM(p) ((p) >> 8 & 1u)
 #define SH_PROBE_REG(p)     ((p) & 0xffu)
 #define SH_MEMH_MAX         64 /* instructions of ShaderInfo.memh */
+/* nmemh keeps its size for the corpus format: the high bit selects the Maxwell evaluator, the low bits the count. */
+#define SH_MEMH_DIRECT    0x80000000u
+#define SH_MEMH_NUM(n)    ((n) & ~SH_MEMH_DIRECT)
+
+/* The input to the small CPU evaluators that recover a texture handle before a draw. */
+typedef struct Sm86EvalIo {
+    void* user;
+    u32 (*cbuf)(void* user, u32 bank, u32 offset);
+    int (*mem)(void* user, u64 addr, u32* out, u32 n);
+} Sm86EvalIo;
+
+/* Runs the compacted Maxwell memory-handle instructions. Outputs after an unsupported instruction or failed load
+   stay zero. */
+int direct_eval(const u64* insn, u32 n, const Sm86EvalIo* io, const u32* probes, u32 nprobes, u32* out);
+int direct_eval_memh(const u64 (*memh)[2], u32 n, const Sm86EvalIo* io, const u32* probes, u32 nprobes, u32* out);
 /* the probe of a handle whose instructions the renderer can't run before the draw (its address differs from invocation
    to invocation): the slot is bound as no texture, which samples zeros (ShaderInfo.memh_none counts them) */
 #define SH_PROBE_NONE       0xFFFFFFFEu
@@ -125,8 +138,11 @@ typedef struct {
     u16 payload;                      /* the task payload's bytes, its 16-byte header included (0x5a) */
     u16 max_vertices, max_primitives; /* a mesh program's (0x60, 0x62) */
     u8 has_task, primitive_vertices;  /* a mesh program's: after a task program (0x5e), and 3 (0x5f) */
-    u16 reserved;                     /* 0 */
-    u32 prim_sph[20];                 /* the per-primitive SPH's first 80 bytes (0x64, 0x68), all 0 for none */
+    /* The compute-task path (vk_mesh_path, vk/device.c): the task program is a compute dispatch that writes its
+       payload into a storage buffer, and the mesh program has no task stage and reads that buffer (sm86.h) */
+    u16 payload_stride : 15; /* words of one task workgroup's slot in the buffer (the two payloads' largest) */
+    u16 payload_buf : 1;
+    u32 prim_sph[20]; /* the per-primitive SPH's first 80 bytes (0x64, 0x68), all 0 for none */
 } ShMesh;
 /* A program's key state (set by the renderer before translating) and what translation found. The corpus stores it
    whole, so a corpus file only loads into a build where this struct has the same size. */
@@ -307,7 +323,7 @@ typedef struct {
     u32 cb_window;
     /* the program reads its plain texture slots through the texture table (ShCaps.tex_table): slot i's word,
        view slot | sampler slot << SNX_TABLE_SAMPLER_SHIFT, is word i of its words (SNX_VKB_TEXWORDS) */
-    u32 tex_table;
+    u32 tex_table; /* with SH_TEX_TABLE_MAP: its plain slots' view and sampler slots come from the pool map */
     /* the program reads its global buffers by device address (ShCaps.gbuf_address): each slot's address and length
        are words of its record, and no storage buffer descriptor is bound for them */
     u32 gbuf_address;
@@ -440,7 +456,17 @@ static inline void shader_query_hint_unpack(const u32 words[SH_QUERY_WORDS], u8 
 #define SNX_VKB_IMGBUF   (SNX_VKB_ROOT + 1)      /* 8 buffer images (compute, vertex, fragment) */
 #define SNX_VKB_BLEND    SNX_VKB_IMG             /* fragment: ordered blend uses IMG+nimg, after the guest images */
 #define SNX_VKB_CAPTURE  (SNX_VKB_IMGBUF + 8)    /* fragment: sparse capture tile flags and dispatch list */
-#define SNX_VKB_TEXARRAY (SNX_VKB_CAPTURE + 1)   /* up to SNX_TEX_ARRAY distinct indexed handles */
+/* A task program's payload and the mesh groups it launches, for the compute-task path: a flat array of words, a slot of
+   payload_stride words for each task workgroup, then a count of each, then the indirect mesh draw's record
+   (sm86.h's sm86_mesh_task_cap) */
+#define SNX_VKB_MESHBUF  (SNX_VKB_CAPTURE + 1)
+/* An Ounce program's per-draw block (a storage buffer the program only reads): the draw's pc[] words (SNX_DRAW_WORDS),
+   which the renderer copies into the frame's staging ring in place of the per-draw push constants. The binding is a
+   window of the ring's chunk (SNX_DRAW_WINDOW), and the push constant word 0 is where the draw's block starts in that
+   window, in 16-byte units. Every graphics stage reads its words there. A buffer before the texture arrays, which are
+   the last bindings: a layout with no arrays leaves out those at the end (pipeline.c) */
+#define SNX_VKB_DRAW     (SNX_VKB_MESHBUF + 1)
+#define SNX_VKB_TEXARRAY (SNX_VKB_DRAW + 1)      /* up to SNX_TEX_ARRAY distinct indexed handles */
 #define SNX_VKB_TEXFUNCS (SNX_VKB_TEXARRAY + 1)  /* their depth compare functions */
 #define SNX_VKB_TEXDEPTH (SNX_VKB_TEXFUNCS + 1)  /* their depth views */
 #define SNX_VKB_TEXMAP   (SNX_VKB_TEXDEPTH + 1)  /* table and element to compact descriptor index */
@@ -474,10 +500,58 @@ static inline void shader_query_hint_unpack(const u32 words[SH_QUERY_WORDS], u8 
    uvec4 at this byte, and the push block's size */
 #define SH_PUSH_TEX_WORDS       224
 #define SH_PUSH_BYTES_TABLE     240
+/* The per-draw block of SNX_VKB_DRAW: the push constants' words of a draw (pc[SH_PUSH_BYTES_TABLE / 4]). The window
+   that the binding gives is at most SNX_DRAW_WINDOW bytes (a ring chunk, vk_stage_chunk), which a program declares
+   whole, so that each block the push word 0 names is inside the declared array */
+#define SNX_DRAW_WORDS  (SH_PUSH_BYTES_TABLE / 4)
+#define SNX_DRAW_WINDOW (16u << 20)
 /* The texture table (ShCaps.tex_table): one descriptor set after the stages' (table_set), images at binding 0 and
    samplers at binding 1. A vertex or fragment program reads its words, one for each plain texture slot, from a window
    of the staging ring at SNX_VKB_TEXWORDS, the binding only compute programs use otherwise */
 #define SNX_VKB_TEXWORDS        SNX_VKB_FMT
+/* The pool map as a program reads it (ShCaps.pool_map), u32 words, little-endian, by word index from the map's start.
+   A version of the map is a header at word h (SH_DRAW_MAP + 2): word h + SH_MAP_TIC_DIR holds the word index of the
+   TIC directory, word h + SH_MAP_TSC_DIR that of the TSC directory. Entry p of a directory is the word index of page
+   p: the records of indices 256 p to 256 p + 255. A TIC record is SH_MAP_TIC_WORDS words: 16 bits for each view class
+   (SH_MAP_CLASS_*), the view's slot in the texture table's images, two a word, low half first; then a word of flags
+   (SH_MAP_FLAG_*), and words kept for later. A TSC record is SH_MAP_TSC_WORDS words of 16-bit sampler slots: the
+   plain sampler and the depth compare one, then the nearest one of an integer texture and the guest-size one.
+   Image slot 0 and sampler slot 0 (SH_MAP_NULL) are the renderer's null texture and default sampler, which a handle
+   past the pools' limits reads. A directory holds a page for every index to its pool's limit, so a read of index 0
+   is always in the map. Pages, directories and headers are written once and never changed while a draw may read
+   them: a change makes new pages and a new directory and header, and the draws after it name the new header */
+/* ShaderInfo.tex_table's bit of a program that finds the view and sampler slots of its plain texture slots in the pool
+   map, by the handle its constant buffer holds, not in the draw's texture words (a bit of a field the program has,
+   so that ShaderInfo's size, which the shader cache's key holds, stays) */
+#define SH_TEX_TABLE_MAP        2u
+#define SH_MAP_TIC_DIR          0u
+#define SH_MAP_TSC_DIR          1u
+#define SH_MAP_PAGE_SHIFT       8u
+#define SH_MAP_TIC_WORDS        8u
+#define SH_MAP_TSC_WORDS        2u
+#define SH_MAP_NULL             0u
+enum { SH_MAP_CLASS_2D, SH_MAP_CLASS_2D_ARRAY, SH_MAP_CLASS_3D, SH_MAP_CLASS_CUBE, SH_MAP_CLASS_CUBE_ARRAY,
+       SH_MAP_CLASS_MS, SH_MAP_CLASS_MS_ARRAY, SH_MAP_CLASSES };
+#define SH_MAP_FLAGS_WORD       4u      /* the record's word of flags */
+#define SH_MAP_FLAG_INT         1u      /* the format's numbers are integers */
+#define SH_MAP_FLAG_SINT        2u      /* signed ones */
+#define SH_MAP_FLAG_UNNORMALIZED 4u     /* the header takes coordinates in texels */
+#define SH_MAP_FLAG_SCALED      8u      /* a target at the resolution scale */
+/* Where the map is: the per-draw block's words SH_DRAW_MAP on (after the push constants' SNX_DRAW_WORDS, so a draw
+   that reads the map stages SH_DRAW_BYTES_MAP bytes): the map's device address, low and high, where the program reads
+   its global memory by address (ShCaps.gbuf_address), else the word index of the map's first word in the storage
+   buffer at the table set's binding SNX_TABLE_MAP (the high word 0); the word index of the version's header; the TIC
+   limit (the pool's last index, bits 0-19) and the TSC limit (bits 20-31); then for the vertex stage and for the
+   fragment stage the 64 bits (two words, low first) of the plain slots that take the draw's texture words, not the
+   map: those whose record the draw could not use */
+#define SH_DRAW_MAP             SNX_DRAW_WORDS
+#define SH_DRAW_MAP_HEADER      (SH_DRAW_MAP + 2u)
+#define SH_DRAW_MAP_LIMITS      (SH_DRAW_MAP + 3u)
+#define SH_DRAW_MAP_WORDS_VS    (SH_DRAW_MAP + 4u)
+#define SH_DRAW_MAP_WORDS_FS    (SH_DRAW_MAP + 6u)
+#define SH_DRAW_BYTES_MAP       ((SH_DRAW_MAP + 8u) * 4u)
+#define SNX_TABLE_MAP           2u
+#define SH_MAP_WINDOW           (16u << 20) /* the bytes of the storage buffer the program declares */
 #define SNX_TABLE_IMAGES        65536u
 #define SNX_TABLE_SAMPLERS      4096u
 #define SNX_TABLE_SAMPLER_SHIFT 20
@@ -522,6 +596,9 @@ typedef struct {
        table_set, by the words the renderer gives each draw (SH_PUSH_TEX_WORDS), not from its stage's set */
     unsigned tex_table : 1;
     u32 table_set;
+    /* with tex_table, an SM86 vertex or fragment program's plain texture slots (a handle in one word of a constant
+       buffer) take their view and sampler slots from the pool map (SH_MAP_*): docs/dev/draw-cost.md, item 7 */
+    unsigned pool_map : 1;
     /* with tex_table, an SM86 vertex or fragment program reads its global memory by device address: each slot's
        address and length are words of the draw's record (SH_RECORD_GBUF), not a storage buffer descriptor */
     unsigned gbuf_address : 1;
@@ -611,6 +688,12 @@ typedef struct {
        hmma_stage), and the partial sums meet by a butterfly of 12 xor shuffles. ucas's mma found it, proved over the
        32 lanes. 0 offline */
     unsigned hmma_astat : 1;
+    /* an SM86 LDSM's transposed gather (LDSM.T) reads each 16-bit element with a 32-bit shared load plus a shift and
+       a mask (g_spirv_translate's default). With this flag it loads the 16 bits directly (a narrow shared load,
+       Google's mixed-input trick), placing each half where the fragment wants it without the shift and mask, at the
+       cost of narrower LDS reads and of a second u16 view of shared memory that the stores keep in sync. 0 offline:
+       the default path */
+    unsigned hmma_narrow_lds : 1;
     /* an SM86 HMMA off the cooperative matrices takes A and B from the other lanes through shared memory, a slot a
        warp, where the driver compiles a shuffle whose index differs between lanes into a loop over the distinct indices
        (an "off" line on OpGroupNonUniformShuffle in vk/extension_bans.txt: Turnip, whose Adreno 610 ran the HMMA bench
@@ -658,11 +741,55 @@ extern ShCaps g_spirv_translate;
 const char* shader_hmma_f16_unused(void);
 /* the way a compute program's HMMA takes with the flags above, in words for the log, into out (n bytes) */
 void shader_hmma_way(char* out, size_t n);
-/* g_spirv_translate.hmma_pairs and g_spirv_translate.hmma_stage from what vk/device.c reads of the device: subgroup
-   operations in compute (subgroups), RADV with subgroups of 32 a pipeline can require (radv_warp32: its xor of 4 is a
-   DPP move where a shuffle at any other index is a permute through LDS), an "off" line on OpGroupNonUniformShuffle that
-   holds for its driver (shuffle_loops), and its maxComputeSharedMemorySize */
-void shader_hmma_choose(int subgroups, int radv_warp32, int shuffle_loops, int shared_max);
+/* The ways an SM86 compute program's HMMA takes off the device's matrix unit, the hmma_mode setting's 1 to 5: each lane
+   gathers its A and B words by shuffles; pairs of lanes share B's (hmma_pairs); A and B through a warp's slot of shared
+   memory (hmma_stage); each product formed in the lane that holds its A words (hmma_astat), B by shuffles, or through
+   the slot. hmma_mode's 0, Auto, takes the one the HMMA bench measures fastest on the device (vk/hmma_pick.c). Only the
+   order of the f32 sums differs between them, within hmma's bound; hmma_f16's half sums are no way of these */
+enum { SH_HMMA_AUTO, SH_HMMA_GATHER, SH_HMMA_PAIRS, SH_HMMA_STAGED, SH_HMMA_ASTAT, SH_HMMA_ASTAT_STAGED, SH_HMMA_WAYS };
+/* each way's name, in the log and in the bench's file: "auto", "gather", "pairs", "staged", "astat", "astat-staged" */
+extern const char* const g_shader_hmma_names[SH_HMMA_WAYS];
+/* the way of the device's rules, which Auto keeps where the bench cannot run: through shared memory where its driver
+   loops for a shuffle whose index differs between lanes (shuffle_loops: an "off" line on OpGroupNonUniformShuffle that
+   holds for it), pairs on RADV with subgroups of 32 a pipeline can require (radv_warp32: its xor of 4 is a DPP move
+   where a shuffle at any other index is a permute through LDS), else the gather. subgroups: subgroup operations in
+   compute, without which no way reads other lanes (the gather) */
+int shader_hmma_rule(int subgroups, int radv_warp32, int shuffle_loops);
+/* g_spirv_translate.hmma_pairs, hmma_stage and hmma_astat for a way (SH_HMMA_GATHER to SH_HMMA_ASTAT_STAGED), a staged
+   one's slots within shared_max, the device's maxComputeSharedMemorySize */
+void shader_hmma_take(int way, int shared_max);
+
+/* The HMMA bench (hmma_bench.c): a warp's 32x32 tile as a GEMM's inner loop keeps it. Each of 12 steps loads two A
+   fragments (LDSM.4) and four B fragments (two LDSM.T.4) from shared memory and multiplies each A by each B into its
+   accumulator, eight HMMA.16816.F32 whose C is that accumulator (RZ in the first step); the sum of the 32 accumulator
+   registers is the invocation's output. A workgroup is SH_HMMA_BENCH_LOCAL invocations with SH_HMMA_BENCH_SHARED
+   bytes of shared memory, and reads its inputs (SH_HMMA_BENCH_INPUT words, the same for every workgroup) from the
+   global address at cbuf 0's SH_HMMA_BENCH_CB_IN and writes a word an invocation at the one at SH_HMMA_BENCH_CB_OUT */
+#define SH_HMMA_BENCH_LOCAL  64u
+#define SH_HMMA_BENCH_SHARED 4096u
+#define SH_HMMA_BENCH_INPUT  (SH_HMMA_BENCH_LOCAL * 16u)
+#define SH_HMMA_BENCH_CB_IN  0x20u
+#define SH_HMMA_BENCH_CB_OUT 0x28u
+#define SH_HMMA_BENCH_STEPS  12u
+#define SH_HMMA_BENCH_BYTES  (16u * 256u) /* room for the program's instructions */
+/* the program into code (SH_HMMA_BENCH_BYTES), and its length in bytes */
+u32 shader_hmma_bench_program(u8* code);
+/* the inputs: pairs of f16 of [0.5, 2), either sign, so that no sum is exact and none overflows */
+void shader_hmma_bench_inputs(u32* in);
+/* The way Auto takes from the bench's microseconds a dispatch of each way (us[way], 0 for one not measured or left
+   out): the fastest, but the rule's way while no other is SH_HMMA_PICK_MARGIN percent faster than it, as two ways
+   that close are within the bench's noise and the rule's is the one the device's pipelines were made with. The rule's
+   way not measured, the fastest; none measured, the rule's */
+#define SH_HMMA_PICK_MARGIN 3.0
+int shader_hmma_bench_pick(const double* us, int rule);
+/* The file that keeps Auto's pick for a device and driver (vk/hmma_pick.c's hmma.<driver>.txt): a comment, then
+   "key KEY", "way NAME", "us NAME=US..." and "note TEXT" lines, KEY the bench's version, the driver's version and its
+   pipelineCacheUUID. shader_hmma_bench_format writes it into out (n bytes) and returns its length, or 0 when it does
+   not fit; shader_hmma_bench_parse gives the way of a file whose key is key, else SH_HMMA_AUTO with why (n bytes):
+   another key, no way, a way it does not know */
+#define SH_HMMA_BENCH_VERSION 1
+size_t shader_hmma_bench_format(char* out, size_t n, const char* key, int way, const double* us, const char* note);
+int shader_hmma_bench_parse(const char* text, const char* key, char* why, size_t n);
 /* in clip_enable: a later stage before rasterization (tessellation or geometry) follows, and the last one applies
    the depth mode and the clip distances */
 #define SNX_SH_NOT_LAST  (1u << 31)
@@ -719,6 +846,10 @@ static inline int shader_cb_fold_value(u32 word) { return word < 256 || word == 
 /* the translations of a program that fold by value (vk/cb_fold.h, vk_cb_fold_mode): the count past which one more
    costs more translations than it folds words in the draws (the same doc's table) */
 #define SH_CB_FOLD_VARIANTS 2u
+/* the submits in a row whose first draw of a program's translation found the same words a fold would take before a
+   translation that folds them is made, beside the draws: a word that changes from draw to draw makes none (vk/cb_fold.h,
+   vk_cb_stable_note) */
+#define SH_CB_FOLD_STABLE   4u
 /* The programs are SM86 (sm86.h), not Maxwell: an Ounce game's. nvn_direct sets it once, from the game's NVN API
    version, before the game's first draw */
 extern int g_shader_sm86;

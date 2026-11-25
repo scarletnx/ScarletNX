@@ -57,7 +57,7 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
 - A gamepad drives the menu as the keys do (`src/gui/pad_menu.c`): the D-pad and the left stick are the arrows, the
   button labelled A (or Cross) is Enter, B (or Circle) ESC, X (or Square) Del and Y (or Triangle) R, wherever the pad
   has them (a Switch pad's A is east, its X north), LB and RB are Shift+Tab and Tab, LT and RT are PgUp and PgDn, L3
-  and R3 are M and B (Games' mods and AOT pack), the right stick pushed any way is L (Games' Play, once until it is
+  and R3 are M and B (Games' mods, a 3DS game's own Settings, and AOT pack), the right stick pushed any way is L (Games' Play, once until it is
   back), Start is F5 and Back (View, Minus, Select) F1. On Games, X opens
   the focused game's save states, as S does, and in that box it deletes one, as Del does. A held arrow or
   page repeats. A press on the pad hides the mouse's cursor and the foot names the pad's buttons, a PlayStation pad's
@@ -171,6 +171,18 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   dead zone, background input, Joy-Cons). A player's *Controller* is *Any*, the next to connect, until Enter on it
   and a press on a controller give it that one (ESC leaves it as it was, Del makes it *Any* again); its *Button
   map* is the page above on its own keys, its A and B as its *Swap A/B* says.
+  Controllers' **Bluetooth** page is for the Joy-Con 2 and Pro Controller 2 that a game connects over Bluetooth itself (setting
+  `joycon2`, Linux only: [Settings](settings.md)), without pairing them, so each one stays paired with its console. Its
+  rows: **Joy-Con 2** and **Mouse scale**, the page's `joycon2` and `joycon2_mouse_scale` (Enter, Left and Right step
+  them, Del puts the default back, kept at once as the group keeps them), **Search**, then a row for each controller
+  known or heard: its side and the last two bytes of its address (`Joy-Con 2 (L) 34:56`, `Pro Controller 2 34:56`; the whole address is in the
+  row's help, with its signal) and its state: *Waiting to sync*, *Nearby* (paired with a console), *Known*, *Known,
+  nearby*. Search listens for 30 seconds (BlueZ on Linux, through libsystemd; nothing on other systems yet), refused
+  while a game runs, and stops when the page is left or a game starts; opening the page searches nothing. Hold a
+  controller's sync button, on its side, until its lights run: it shows *Waiting to sync*, and Enter on it syncs it,
+  which adds it to `joycon2.txt` of the user's config folder (`~/.config/scarletnx`), the list a game reads as it
+  starts. Enter or Del (a pad's X) on a known one asks to forget it, then takes its line out, the file's other lines
+  kept. The page never connects, pairs or trusts a controller, and the game connects only those the list names.
   **App** holds **Theme** and **Language**, which Left/Right or Enter go round either way, **UI scale**, a dialog
   (below), **Animations** (On by default, `animations = 1` in `app.ini`: a screen comes in from the
   page's colour and a box's shade comes and goes, 0.15 s each; Off shows each at once), **Side panel** (below, F2 too),
@@ -206,9 +218,11 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   value. A
   package's box has **Use** and **Remove** (Del removes too), which asks first; one added is picked where packages
   load. **Download Driver** lists the GitHub releases for the device's GPU: Eden's five repositories on an Adreno,
-  [NX-Mali](https://github.com/Slopinator99/NX-Mali) on a Mali, radv-xclipse's Android zips on an Xclipse; the one
-  recommended for its model is marked, a GPU maker's own *proprietary, no license*, and the one picked is downloaded
-  and added as Add Driver adds a zip. They load on Android 9 or newer, arm64, with an Adreno GPU
+  [NX-Mali](https://github.com/Slopinator99/NX-Mali), [MaliSX2](https://github.com/bmdhacks/malisx2) (which says
+  Vulkan 1.1, below the 1.2 ScarletNX needs) and builds of PanVK on a Mali, radv-xclipse's Android zips on an Xclipse,
+  each release's zips alone; the one recommended for its model is marked, a GPU maker's own *proprietary, no license*,
+  and the one picked is downloaded and added as Add Driver adds a zip. They load on Android 9 or newer, arm64, with an
+  Adreno GPU
   (`/dev/kgsl-3d0`), a Mali
   GPU (`/dev/mali0`) or an Xclipse GPU (a render node of the `amdgpu` kernel driver in `/dev/dri`, for [RADV's port to
   it](https://github.com/JimVulkan/radv-xclipse), whose package asks Android 14): the page's first line says what this
@@ -233,7 +247,9 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   on the setup's Last Run page ([Setup](#setup)). **Freedreno Settings** sets
   Mesa's Freedreno and Turnip
   variables (`TU_DEBUG`, `FD_MESA_DEBUG`, `IR3_SHADER_DEBUG`, `FD_RD_DUMP`...) every game starts with: Eden's presets
-  first (Debug - CPU Memory, `TU_DEBUG=sysmem`, and the others), a row a variable set (a press, or Del, takes it out),
+  first (Debug - CPU Memory, `TU_DEBUG=sysmem`, and the others), a row a variable Mesa reads out of a set it knows
+  (`TU_DEBUG`, `IR3_SHADER_DEBUG`, `FD_RD_DUMP`, `TU_AUTOTUNE_FLAGS`: Enter opens a box a flag; `TU_AUTOTUNE_ALGO`: Left
+  and Right step its names; Del leaves it to the driver), a row another variable set (a press, or Del, takes it out),
   **Variable Name** and **Variable Value** typed and **Add Variable**, **Clear All**, then **Save**, which keeps them.
   A name is capitals, digits and `_` starting `TU_`, `FD_` or `IR3_`. A game's box has both for that game alone.
 
@@ -290,7 +306,10 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   takes a letter out; a click off the dialog is Cancel. A phone's keyboard comes up with it, its number pad for a whole
   number never under 0 (SDL's pad has no point and no minus). Nothing changes before OK, and OK takes nothing the
   row does not take whole, a number past its range too: the dialog stays, saying the value typed and what holds
-  (`20 is not a number from 0.25 to 16, two decimals at most`, `Ab is not a nickname: ...`). A setting's words are
+  (`20 is not a number from 0.25 to 16, two decimals at most`, `Ab is not a nickname: ...`). A setting that is a path
+  (a shader corpus's folder, a branch profile's file, a stats file to write) is picked: Enter opens the system's
+  folder, file or save dialog over the path it has, Ctrl+V and a drop give it a path too, Del takes it off; on iOS, and
+  after a dialog that could not open (said), Enter types it. A setting's words are
   its values alone, the runtime's default marked `[default]` (*Off [default]*, *On*); one typed shows its default and
   `[default]` while it is empty (*1 [default]*). At its default the run takes the game's `.ini`'s, which starts as
   that. Where a row's default is none of its words (a control not yet shown or hidden, LLVM's own options),
@@ -591,7 +610,7 @@ executables (execute permission on UNIX, `.exe` on Windows), `.cia`, `.cci`, `.3
 directories are excluded.
 A library with Dumps on also lists each extracted game's folder in it (`exefs/` with its `main`), among the dumps and
 named by its folder with a `/` after it: shown by its `control.nacp`'s name, else by the title ID of its
-`exefs/main.npdm`. A game's update and DLC dumps go under **Updates and DLCs**, an item a game, by what the driver
+`exefs/main.npdm`, with the `icon.jpg` beside its `exefs/` when it has one, which the game made from it shows too. A game's update and DLC dumps go under **Updates and DLCs**, an item a game, by what the driver
 reads each is ([Usage](usage.md#updates-and-dlc)). The folders are looked at once a second while the menu is open (their
 names only), so a game put in or taken out shows in the open list; a folder that
 cannot be read is named and the others still listed.
@@ -663,7 +682,9 @@ cannot be read is named and the others still listed.
 - A finger held on a game half a second without moving, or a right click on it, opens its box: **Play** (**View
   Progress** for a game of the queue, which shows it on the Compile tab as Enter does), **Recompile** (R), and for a
   recompiled Switch game **Mods** (M), **Save States** (S) and **Settings**, its own (below), Back from them to
-  Games, then **AOT Pack** (B) where B builds one. The finger's lift then taps nothing.
+  Games, for a made 3DS game its own **Settings** (M, below), **Export Saves** and **Import Saves**, then **AOT Pack**
+  (B) where B builds one, and on Android **Add to Home Screen** for a game whose folder its
+  title ID names ([The Android app](../hosts/android-app.md)). The finger's lift then taps nothing.
 - **M** (on Android a tap on *Mods* at the foot) opens the box of the recompiled Switch game in focus, recent or on
   the page, that Enter opens for a game with updates, DLCs, mods, cheats or other programs beside it, and for a game
   with none of them too, whose **Add Mod** and **Add Cheats** copy a folder or a `.txt` the system's picker gives
@@ -675,11 +696,11 @@ cannot be read is named and the others still listed.
   game's own kept as `gpu_driver=` in its `.ini` (nothing: the system's driver); where no package loads the row is
   greyed, saying what the device lacks, unless the game is set to a package, to take that pick back. Freedreno
   Settings with none of its own takes the launcher's. **Settings** opens the Settings of that game alone, Back from
-  its groups to the box: a group a section of the runtime's (none of the launcher's own), each row **Global** and
-  the launcher's value (*Global (60%)*) until picked, a pick marked `*` and kept at once in the game's own picks
-  (`<id>.picks` beside its `.ini`, [Settings](settings.md)), which its runs take over the launcher's; Del puts a row
-  back to Global, the file going with its last pick, and **Reset to Global**, the last group, every row, asked first
-  with how many. A game with settings of its own, there or its GPU Driver and Freedreno Settings, has the sliders
+  its groups to the box: a group a section of the runtime's (none of the launcher's own, nor the 3DS's), each row
+  **Global** and the launcher's value (*Global (60%)*) until picked, a pick marked `*` and kept at once in the game's
+  own picks (`<id>.picks` beside its `.ini`, [Settings](settings.md)), which its runs take over the launcher's; Del puts
+  a row back to Global, the file going with its last pick, and **Reset to Global**, the last group, every row, asked
+  first with how many. A game with settings of its own, there or its GPU Driver and Freedreno Settings, has the sliders
   icon after its name in Games and Recent Games, and the side panel lists them (*Own settings: volume=40,
   gpu_driver=Turnip_v32*). A collection's game ([Usage](usage.md#collections)) has a
   **Play Program N** row for
@@ -689,6 +710,10 @@ cannot be read is named and the others still listed.
   game says how its code was made (`Made with: O2, AOT 81%`, `?` for one an older version made), or, in the failure
   colour, `Needs Recompile` when Play compiles it first: of the program Play runs, the checked update's when it has
   one.
+- On a made 3DS game **M** (on Android a tap on *Settings* at the foot) opens its own Settings, Back from them to
+  Games: **Console**, alone in the 3DS group, **Global** with the launcher's (*Global (Auto [default])*), Old 3DS or
+  New 3DS, which that game then runs on from the launcher and from a terminal ([Settings](settings.md)), and
+  **Reset to Global**, as a Switch game's.
 - The list is one page that scrolls, by pixels: past its height a scroll bar at its right, as every list has (below),
   which a click and a finger take. Up/Down move the focus
   and the rows glide to show it (at once with Animations off); Left/Right and PgUp/PgDn move it a screen of rows,
@@ -1079,16 +1104,15 @@ brings a translation up to the code; a phrase it leaves empty, or marks `fuzzy`,
   greyed (`~`, one its screen cannot do now) stays greyed;
 - has a letter the menu's font does not draw, which would show as `?`: the font is CP437, the Latin letters of
   U+00A0 to U+024F past it, the blocks game titles are written in and the wide letters the languages show, GNU
-  Unifont's. `scripts/build-glyphs.py --from` keeps them from a Unifont `.hex` (`unifont-<version>.hex` or
-  `unifont_all-<version>.hex`): the Latin ones in `src/gui/unifont-latin.hex`, which the build draws with the VGA
-  font's stems and baseline; in `src/gui/unifont-titles.hex` every code point of the CJK and Hangul blocks of its
-  `TITLE_RANGES` (CJK Unified Ideographs without Extension A, Hiragana, Katakana, Hangul Syllables, their punctuation
-  and the halfwidth and fullwidth forms), whatever the languages show; and in `src/gui/unifont-wide.hex` the 16x16
+  Unifont's. `scripts/build-glyphs.py` takes them all from the Unifont `.hex` the build downloads (`cpmfile.json`'s
+  `unifont`): the Latin ones, which the build draws with the VGA font's stems and baseline; every code point of the
+  CJK and Hangul blocks of its `TITLE_RANGES` (CJK Unified Ideographs without Extension A, Hiragana, Katakana, Hangul
+  Syllables, their punctuation and the halfwidth and fullwidth forms), whatever the languages show; and the 16x16
   glyphs of every other letter of `po/*.po` and `tests/po/*.po`. The menu draws a 16x16 one two columns wide: every
   width, cut, wrap and slide of its text counts them so (`src/gui/wide.h`), and a row breaks after one as at a space.
   The font's texture holds the others whole and 2048 of the 16x16 ones at a time, those drawn longest ago giving their
-  place to the next. A language that shows a new letter runs it again; the `gui_glyphs_kept` test checks the files
-  hold each of them once, and no other, and `--check --from` the `.hex` compares their glyphs with Unifont's too;
+  place to the next. A letter Unifont lacks, or draws 8 wide outside the Latin ones, stops the build, named; the
+  `gui_glyphs_kept` test checks the downloaded `.hex` the same way (`--check`);
 - has contexts (`msgctxt`), plurals (`msgid_plural`), a phrase twice, or is not UTF-8.
 
 The runtime's settings stay as the runtime names them (their groups, names, help and words come from

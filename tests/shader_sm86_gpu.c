@@ -8,6 +8,7 @@
    Also the Maxwell translators' write log (spirv_translate.c, emit_memory.c, spirv_compute.c): two Maxwell compute
    programs whose stores and atomics must log the bytes they write as the SM86 programs' do (maxwell_log).
    No word here comes from a game. */
+#include "snx_settings.h"
 #include "nx/gpu/shader/sm86.h"
 #include "support/sm86_ref.h"
 #include "common/utilities/endian.h"
@@ -455,6 +456,96 @@ static void wide_program(Prog* p) {
         f(&w, 73, 3, 4);
         f(&w, 84, 3, 1);
         emit(p, w);
+    }
+    epilogue(p);
+}
+
+/* the doubles: F2F.F64 from a float and back in each rounding, DADD, DMUL and DFMA of register pairs and of a constant
+   buffer's 8 bytes, with a negation and an absolute value. The floats come from the integers, so no input is a NaN */
+static Sm86Word dd(u32 op9, u32 form, u32 dst, u32 a) { return alu(op9, form, dst, a); }
+static void double_program(Prog* p) {
+    p->outputs = 18;
+    p->approx_from = p->outputs;
+    prologue(p);
+    Sm86Word w;
+    for (u32 k = 0; k < 2; k++) { /* I2F.F32.S32 R8, R4 and R9, R5 */
+        w = rr(0x106, 8 + k, 255, 4 + k);
+        f(&w, 74, 1, 1);
+        f(&w, 75, 2, 2);
+        f(&w, 84, 2, 2);
+        emit(p, w);
+    }
+    for (u32 k = 0; k < 2; k++) { /* F2F.F64.F32 R12:R13 = R8, R14:R15 = R9 */
+        w = rr(0x110, 12 + 2 * k, 255, 8 + k);
+        f(&w, 75, 2, 3);
+        f(&w, 84, 2, 2);
+        emit(p, w);
+    }
+    w = dd(0x029, 1, 16, 12); /* DADD R16, R12, R14 (c's place) */
+    f(&w, 32, 8, 255);
+    f(&w, 64, 8, 14);
+    emit(p, w);
+    w = dd(0x029, 3, 18, 12); /* DADD R18, R12, c[0][0x40] */
+    f(&w, 64, 8, 255);
+    sm86_cbuf(&w, 0, 0x40);
+    emit(p, w);
+    w = rr(0x028, 20, 12, 14); /* DMUL R20, R12, R14 */
+    emit(p, w);
+    w = dd(0x028, 5, 22, 12); /* DMUL R22, R12, c[0][0x48] */
+    f(&w, 64, 8, 255);
+    sm86_cbuf(&w, 0, 0x48);
+    emit(p, w);
+    w = dd(0x02b, 1, 24, 12); /* DFMA R24, R12, R14, R16 */
+    f(&w, 32, 8, 14);
+    f(&w, 64, 8, 16);
+    emit(p, w);
+    w = dd(0x02b, 5, 26, 14); /* DFMA R26, R14, c[0][0x48], R12 */
+    f(&w, 64, 8, 12);
+    sm86_cbuf(&w, 0, 0x48);
+    emit(p, w);
+    w = dd(0x02b, 1, 28, 12); /* DFMA R28, -R12, |R14|, R16 */
+    f(&w, 32, 8, 14);
+    f(&w, 64, 8, 16);
+    f(&w, 72, 1, 1);
+    f(&w, 62, 1, 1);
+    emit(p, w);
+    for (u32 k = 0; k < 4; k++) { /* F2F.F32.F64.RN, RM, RP, RZ R30 + k, R20 */
+        w = rr(0x110, 30 + k, 255, 20);
+        f(&w, 75, 2, 2);
+        f(&w, 84, 2, 3);
+        f(&w, 78, 2, k);
+        emit(p, w);
+    }
+    static const u8 pairs[7] = {16, 18, 20, 22, 24, 26, 28};
+    for (u32 k = 0; k < 7; k++) {
+        store(p, 2 * k, pairs[k]);
+        store(p, 2 * k + 1, pairs[k] + 1u);
+    }
+    for (u32 k = 0; k < 4; k++) store(p, 14 + k, 30 + k);
+    epilogue(p);
+}
+/* IMAD.WIDE with a constant buffer's 8 bytes as c, unsigned and signed, and the pair of registers beside it */
+static void wide_cbuf_program(Prog* p) {
+    p->outputs = 6;
+    p->approx_from = p->outputs;
+    prologue(p);
+    Sm86Word w;
+    for (u32 k = 0; k < 2; k++) { /* IMAD.WIDE(.U32) R8 + 2k = R4 * R5 + c[0][0x50] */
+        w = dd(0x025, 3, 8 + 2 * k, 4);
+        f(&w, 64, 8, 5);
+        sm86_cbuf(&w, 0, 0x50);
+        if (k) f(&w, 73, 1, 1);
+        f(&w, 81, 3, 7);
+        emit(p, w);
+    }
+    w = dd(0x025, 1, 12, 4); /* IMAD.WIDE.U32 R12 = R4 * R5 + R8 */
+    f(&w, 32, 8, 5);
+    f(&w, 64, 8, 8);
+    f(&w, 81, 3, 7);
+    emit(p, w);
+    for (u32 k = 0; k < 3; k++) {
+        store(p, 2 * k, 8 + 2 * k);
+        store(p, 2 * k + 1, 9 + 2 * k);
     }
     epilogue(p);
 }
@@ -910,6 +1001,10 @@ static int run_program(Gpu* g, const char* name, void (*build)(Prog*)) {
     cb0[0x24 / 4] = (u32)(VA_IN >> 32);
     cb0[0x28 / 4] = (u32)VA_OUT;
     cb0[0x2c / 4] = (u32)(VA_OUT >> 32);
+    static const double constants[3] = {1.5, -0.1, 0}; /* at 0x40 and 0x48 */
+    memcpy(&cb0[0x40 / 4], constants, 16);
+    cb0[0x50 / 4] = 0xfffffff0u; /* a pair: 0x1234_fffffff0, which a product's low word carries out of */
+    cb0[0x54 / 4] = 0x1234u;
     /* the reference */
     Sm86RefEnv env = {0};
     env.cbuf[0] = cb0;
@@ -1080,6 +1175,116 @@ static int run_fadd(Gpu* g) {
                native ? "OpAtomicFAddEXT" : "compare and exchange", out[0], out[1], bad, INVOCATIONS,
                ran ? "" : ", Vulkan failed");
         ok &= good;
+    }
+    return ok;
+}
+
+/* ---- lone lanes ---- */
+
+/* A combined add as a compiler writes it: VOTEU's ballot, its highest lane by UFLO, its count by POPC; the leader's
+   ATOMG adds the count to word 0 of the output, SHFL hands its old value out, and the lane's rank (POPC of the ballot
+   under LTMASK) beside it is a place, where the invocation stores its number. As lone lanes, with no subgroup in the
+   module, on any device, and as a warp's on one whose subgroups have 32 lanes: word 0 counts every invocation and each
+   has a place of its own */
+#define LONE_WORDS (1u + INVOCATIONS)
+static void lone_program(Prog* p) {
+    Sm86Word w = sm86_fix(0x919); /* S2R R0, TID.X */
+    f(&w, 72, 8, 0x21);
+    emit(p, w);
+    w = sm86_fix(0x919); /* S2R R1, CTAID.X */
+    f(&w, 16, 8, 1);
+    f(&w, 72, 8, 0x25);
+    emit(p, w);
+    emit(p, ri(0x024, 2, 1, LOCAL, 0)); /* IMAD R2, R1, 32, R0 */
+    w = sm86_fix(0xab9);                /* ULDC.64 UR6, c[0x0][0x28] */
+    f(&w, 16, 6, 6);
+    sm86_cbuf(&w, 0, 0x28);
+    f(&w, 73, 3, 5);
+    emit(p, w);
+    w = sm86_fix(0x919); /* S2R R14, LANEID */
+    f(&w, 16, 8, 14);
+    emit(p, w);
+    emit(p, (Sm86Word){{0x0000000000077886ull, 0x000fe400038e0100ull}}); /* VOTEU.ANY UR7 = the running lanes */
+    emit(p, (Sm86Word){{0x00000007000472bdull, 0x000fe200080e0000ull}}); /* UFLO UR4, UR7 */
+    emit(p, (Sm86Word){{0x0000000700047d09ull, 0x000e220008000000ull}}); /* POPC R4, UR7 */
+    emit(p, (Sm86Word){{0x000000040e007c0cull, 0x002fda000bf02070ull}}); /* ISETP.EQ.U32 P0, R14, UR4 */
+    w = sm86_fix(0x9a8);                                                 /* @P0 ATOMG.E.ADD R5, [UR6], R4 */
+    f(&w, 12, 3, 0);
+    f(&w, 16, 8, 5);
+    f(&w, 24, 8, 255);
+    f(&w, 32, 8, 4);
+    f(&w, 64, 6, 6);
+    f(&w, 72, 1, 1);
+    f(&w, 91, 1, 1);
+    emit(p, w);
+    w = sm86_fix(0x919); /* S2R R8, LTMASK */
+    f(&w, 16, 8, 8);
+    f(&w, 72, 8, 0x39);
+    emit(p, w);
+    emit(p, (Sm86Word){{0x0000000708087c12ull, 0x001fe2000f8ec0ffull}}); /* LOP3 R8 = R8 & UR7 */
+    emit(p, (Sm86Word){{0x0000000800097309ull, 0x000e240008000000ull}}); /* POPC R9, R8 */
+    emit(p, (Sm86Word){{0x00000007000a7d00ull, 0x001e7000080e0000ull}}); /* FLO R10, UR7 */
+    emit(p, (Sm86Word){{0x00001f0a050b7589ull, 0x014e2a00000e0000ull}}); /* SHFL.IDX R11, R5, R10, 0x1f */
+    w = rr(0x010, 12, 11, 9);                                            /* IADD3 R12, R11, R9, RZ */
+    f(&w, 77, 4, 7);
+    f(&w, 81, 3, 7);
+    f(&w, 84, 3, 7);
+    f(&w, 87, 4, 7);
+    emit(p, w);
+    emit(p, ri(0x024, 6, 12, 4, 255)); /* IMAD R6, R12, 4, RZ */
+    w = sm86_fix(0x986);               /* STG.E [R6.U32 + UR6 + 4], R2 */
+    f(&w, 24, 8, 6);
+    f(&w, 32, 8, 2);
+    f(&w, 40, 24, 4);
+    f(&w, 64, 6, 6);
+    f(&w, 72, 1, 1);
+    f(&w, 73, 3, 4);
+    f(&w, 91, 1, 1);
+    emit(p, w);
+    epilogue(p);
+}
+static int run_lone(Gpu* g) {
+    static Prog p;
+    memset(&p, 0, sizeof p);
+    lone_program(&p);
+    int ok = 1;
+    /* the module with no subgroup, then the warp's, in the device's own subgroups and in required ones of 32, whole */
+    for (int run = 0; run < 4; run++) {
+        const int lanes = run & 1 ? SM86_LANES_WARP : 0, warp32 = run >> 1;
+        const char *module = lanes ? "a warp's module" : "no subgroup in the module",
+                   *own = warp32 ? "required" : "its own";
+        const u32 size = warp32 ? 32 : g->subgroup;
+        if (warp32 ? !g->warp32 : lanes && g->subgroup < 32) {
+            printf("lone lanes (%s, subgroups of %u, %s): not run, the device cannot\n", module, size, own);
+            continue;
+        }
+        u32 cb0[64] = {0};
+        cb0[0x28 / 4] = (u32)VA_OUT;
+        cb0[0x2c / 4] = (u32)(VA_OUT >> 32);
+        static u32 out[LONE_WORDS], in[2];
+        memset(out, 0, sizeof out);
+        ShaderInfo si = {0};
+        si.cs_local[0] = LOCAL, si.cs_local[1] = si.cs_local[2] = 1;
+        size_t words = 0;
+        u32* spv = sm86_to_spirv_ftz(p.code, p.n * 16, ST_CS, NULL, &si, &words, SH_FTZ_EMULATE, lanes);
+        if (!spv) {
+            fprintf(stderr, "lone lanes: not translated: %s\n", si.first_unsupported);
+            return 0;
+        }
+        g_warp32 = warp32;
+        int ran = si.ngbuf == 1 && gpu_run(g, spv, words, &si, cb0, sizeof cb0, 0x28, in, sizeof in, out, sizeof out);
+        g_warp32 = 0;
+        free(spv);
+        u64 seen = 0;
+        u32 bad = 0;
+        for (u32 i = 0; i < INVOCATIONS; i++)
+            if (out[1 + i] >= INVOCATIONS || (seen >> out[1 + i] & 1))
+                bad++;
+            else
+                seen |= 1ull << out[1 + i];
+        printf("lone lanes (%s, subgroups of %u, %s): %u invocations counted of %u, %u places wrong%s\n", module, size,
+               own, out[0], INVOCATIONS, bad, ran ? "" : ", Vulkan failed");
+        ok &= ran && out[0] == INVOCATIONS && !bad;
     }
     return ok;
 }
@@ -1434,6 +1639,7 @@ static int run_tensor_with(Gpu* g, u32 local, int warp32, int quad, int mixed, u
    them, in workgroups of one warp and of two in subgroups of 32. 1 when every run matches, 0 when one does not, -1
    with no such device */
 static int fuse_value(Gpu* g);
+static int narrow_value(Gpu* g);
 static int run_tensor(void) {
     Gpu g = {0};
     if (!gpu_open(&g, 1)) {
@@ -1459,6 +1665,7 @@ static int run_tensor(void) {
                 for (int exact = 1; exact >= 0; exact--)
                     ok &= run_tensor_with(&g, run ? 64 : 32, 1, g.quad, g.mixed_dot, 1u << shape, 0, 0, exact);
     ok &= fuse_value(&g);
+    ok &= narrow_value(&g);
     vkDestroyDevice(g.device, NULL);
     vkDestroyInstance(g.instance, NULL);
     return ok;
@@ -1585,22 +1792,13 @@ static int fuse_value(Gpu* g) {
     return ok;
 }
 
-/* ---- the HMMA bench (SNX_HMMA_BENCH=ROUNDS: only it runs) ----
-   A warp's 32x32 tile as a GEMM's inner loop keeps it: each of BENCH_STEPS steps loads two A fragments (LDSM.4) and
-   four B fragments (two LDSM.T.4) from shared memory and multiplies each A by each B into its accumulator, eight
-   HMMA.16816.F32 whose C is that accumulator (RZ in the first step); the sum of the 32 accumulator registers is the
-   invocation's output. SNX_HMMA_BENCH_GROUPS workgroups of 64 (BENCH_GROUPS where unset), in subgroups of 32 where
-   the device lets a pipeline require them, as vk/compute.c asks for programs that read other lanes, else in the
-   device's own (64 on Adreno, two warps a subgroup, as the renderer runs them there). Each round times each form of
-   hmma in turn, 30 dispatches of which the first 10 only bring the GPU's clock up from an idle device's (an RX 6700 XT
-   ran the first ones several times slower), the forms' order alternating, and prints the median of each as an
-   HMMA_BENCH line */
-#define BENCH_STEPS  12u
-#define BENCH_GROUPS 65536u
-#define BENCH_LOCAL  64u
-static void bench_program(Prog* p) {
-    p->outputs = 1;
-    p->approx_from = 1;
+/* ---- narrow LDSM value ----
+   The program below gathers A (LDSM.4) and B (LDSM.T.4) from shared memory and multiplies them with HMMA.16816.
+   Translating it with hmma_narrow_lds off (a 32-bit shared load, shift and mask per half) and on (a direct 16-bit
+   shared load) must give bit-identical D words. */
+static void narrow_program(Prog* p, int subword) {
+    p->outputs = 32;
+    p->approx_from = 32;
     Sm86Word w = sm86_fix(0x919); /* S2R R0, TID.X */
     f(&w, 72, 8, 0x21);
     emit(p, w);
@@ -1608,20 +1806,20 @@ static void bench_program(Prog* p) {
     f(&w, 16, 8, 1);
     f(&w, 72, 8, 0x25);
     emit(p, w);
-    emit(p, ri(0x024, 2, 1, BENCH_LOCAL, 0)); /* IMAD R2, R1, 64, R0 */
-    for (u32 k = 0; k < 2; k++) {
-        w = sm86_fix(0xab9); /* ULDC.64 */
+    emit(p, ri(0x024, 2, 1, 32, 0)); /* IMAD R2, R1, 32, R0 */
+    for (u32 k = 0; k < 2; k++) { /* ULDC.64: input and output bases */
+        w = sm86_fix(0xab9);
         f(&w, 16, 6, 4 + 2 * k);
         sm86_cbuf(&w, 0, 0x20 + 8 * k);
         f(&w, 73, 3, 5);
         emit(p, w);
     }
-    w = rr(0x011, 3, 0, 255); /* LEA R3, R0, RZ, 6: the lane's 64 bytes of inputs, the same in every workgroup */
+    w = rr(0x011, 3, 0, 255); /* LEA R3, R0, RZ, 6: the lane's 64 input bytes */
     f(&w, 75, 5, 6);
     f(&w, 81, 3, 7);
     emit(p, w);
-    for (u32 k = 0; k < 4; k++) {
-        w = sm86_fix(0x981); /* LDG.E.128 R8 + 4k, [R3.U32 + UR4 + 16k] */
+    for (u32 k = 0; k < 4; k++) { /* LDG.E.128 R8 + 4k */
+        w = sm86_fix(0x981);
         f(&w, 16, 8, 8 + 4 * k);
         f(&w, 24, 8, 3);
         f(&w, 32, 6, 4);
@@ -1634,42 +1832,121 @@ static void bench_program(Prog* p) {
         emit(p, w);
     }
     emit(p, ri(0x024, 7, 0, 16, 255)); /* IMAD R7, R0, 16, RZ */
-    for (u32 q = 0; q < 4; q++) {
-        w = sm86_fix(0x388); /* STS.128 [R7 + 1024q], R8 + 4q: four sets of rows */
-        f(&w, 24, 8, 7);
-        f(&w, 32, 8, 8 + 4 * q);
-        f(&w, 40, 24, 1024 * q);
-        f(&w, 73, 3, 6);
-        emit(p, w);
-    }
-    emit(p, sm86_fix(0xb1d)); /* BAR.SYNC 0 */
-    for (u32 step = 0; step < BENCH_STEPS; step++) {
-        for (u32 m = 0; m < 4; m++) { /* A0 R24, A1 R28 (LDSM.4); B0-B1 R32, B2-B3 R36 (LDSM.T.4) */
-            w = sm86_fix(0x83b);
-            f(&w, 16, 8, 24 + 4 * m);
+    for (u32 q = 0; q < 4; q++) { /* the tile: one STS.128, or four STS.U16 that must take the general path */
+        for (u32 h = 0; h < (subword ? 8u : 1u); h++) { /* eight halves of the four words, low then high */
+            w = sm86_fix(0x388);
             f(&w, 24, 8, 7);
-            f(&w, 40, 24, 1024 * ((step + m) % 4));
-            f(&w, 72, 2, 2);
-            f(&w, 78, 1, m >= 2);
+            f(&w, 32, 8, 8 + 4 * q + (subword ? h / 2 : 0));
+            f(&w, 40, 24, 1024 * q + (subword ? 2 * h : 0));
+            f(&w, 73, 3, subword ? 2 : 6);
             emit(p, w);
         }
-        for (u32 i = 0; i < 2; i++)
-            for (u32 j = 0; j < 4; j++) { /* HMMA.16816.F32 R40 + 4(4i + j), A_i, B_j, the same or RZ */
-                u32 d = 40 + 4 * (4 * i + j);
-                w = sm86_fix(0x23c);
-                f(&w, 16, 8, d);
-                f(&w, 24, 8, 24 + 4 * i);
-                f(&w, 32, 8, 32 + 2 * j);
-                f(&w, 64, 8, step ? d : 255);
-                f(&w, 72, 19, 0x18);
-                emit(p, w);
-            }
     }
-    emit(p, rr(0x021, 72, 40, 41)); /* FADD R72, R40, R41, then R72 plus each of R42 to R71 */
-    for (u32 r = 42; r < 72; r++) emit(p, rr(0x021, 72, 72, r));
-    emit(p, ri(0x024, 6, 2, 4, 255)); /* IMAD R6, R2, 4, RZ */
-    store(p, 0, 72);
+    emit(p, sm86_fix(0xb1d)); /* BAR.SYNC */
+    for (u32 m = 0; m < 4; m++) { /* A0 R24, A1 R28 (LDSM.4); B0 R32, B1 R36 (LDSM.T.4) */
+        w = sm86_fix(0x83b);
+        f(&w, 16, 8, 24 + 4 * m);
+        f(&w, 24, 8, 7);
+        f(&w, 40, 24, 1024 * m);
+        f(&w, 72, 2, 2);
+        f(&w, 78, 1, m >= 2);
+        emit(p, w);
+    }
+    for (u32 i = 0; i < 2; i++)
+        for (u32 j = 0; j < 4; j++) { /* 8 HMMA.16816.F32 into R40 + 4(4i + j) */
+            u32 d = 40 + 4 * (4 * i + j);
+            w = sm86_fix(0x23c);
+            f(&w, 16, 8, d);
+            f(&w, 24, 8, 24 + 4 * i);
+            f(&w, 32, 8, 32 + 2 * j);
+            f(&w, 64, 8, 255);
+            f(&w, 72, 19, 0x18);
+            emit(p, w);
+        }
+    emit(p, ri(0x024, 6, 2, 32 * 4, 255)); /* IMAD R6, R2, 128, RZ: the lane's 32 output words */
+    for (u32 k = 0; k < 32; k++) store(p, k, 40 + k);
     epilogue(p);
+}
+static int narrow_value(Gpu* g) {
+    static u32 in[32 * 16], got[2][2][32 * 32]; /* subword store, narrow */
+    u32 cb0[64] = {0};
+    cb0[0x20 / 4] = (u32)VA_IN;
+    cb0[0x24 / 4] = (u32)(VA_IN >> 32);
+    cb0[0x28 / 4] = (u32)VA_OUT;
+    cb0[0x2c / 4] = (u32)(VA_OUT >> 32);
+    u32 seed = 0x2545f491u;
+    for (u32 k = 0; k < 32 * 16; k++) { /* two f16 of [0.5, 2), either sign */
+        u32 h[2];
+        for (u32 j = 0; j < 2; j++) {
+            seed = seed * 1664525u + 1013904223u;
+            h[j] = (seed >> 31) << 15 | (14u + (seed >> 20 & 1)) << 10 | (seed >> 8 & 0x3ffu);
+        }
+        in[k] = h[0] | h[1] << 16;
+    }
+    int quad_was = g_spirv_translate.quad_compute, mixed_was = g_spirv_translate.mixed_dot, f16_was = g_spirv_translate.float16,
+        coop_was = g_spirv_translate.hmma_coop, narrow_was = g_spirv_translate.hmma_narrow_lds;
+    u32 shapes_was = g_spirv_translate.hmma_coop_shapes;
+    int ok = 1;
+    for (int subword = 0; subword < 2 && ok; subword++)
+    for (int narrow = 0; narrow < 2 && ok; narrow++) {
+        Prog p = {0};
+        narrow_program(&p, subword);
+        ShaderInfo si = {0};
+        si.cs_local[0] = 32, si.cs_local[1] = si.cs_local[2] = 1;
+        si.shared_size = 4096;
+        g_spirv_translate.quad_compute = g->quad, g_spirv_translate.mixed_dot = g->mixed_dot,
+        g_spirv_translate.float16 = g->float16;
+        g_spirv_translate.hmma_coop = 0, g_spirv_translate.hmma_coop_shapes = 0;
+        g_spirv_translate.hmma_narrow_lds = narrow;
+        size_t words = 0;
+        u32* spv = sm86_to_spirv(p.code, p.n * 16, ST_CS, NULL, &si, &words);
+        if (!spv) {
+            fprintf(stderr, "narrow value, subword %d, narrow %d: %s\n", subword, narrow, si.first_unsupported);
+            ok = 0;
+            break;
+        }
+        u32* out = got[subword][narrow];
+        for (u32 i = 0; i < 32 * 32; i++) out[i] = FILL;
+        g_groups = 1, g_warp32 = g->warp32;
+        int ran = si.ngbuf == 2 && gpu_run(g, spv, words, &si, cb0, sizeof cb0, 0x28, in, sizeof in, out, sizeof got[0][0]);
+        g_groups = GROUPS, g_warp32 = 0;
+        free(spv);
+        if (!ran) {
+            fprintf(stderr, "narrow value, subword %d, narrow %d: Vulkan failed\n", subword, narrow);
+            ok = 0;
+        }
+    }
+    g_spirv_translate.quad_compute = quad_was, g_spirv_translate.mixed_dot = mixed_was,
+    g_spirv_translate.float16 = f16_was;
+    g_spirv_translate.hmma_coop = coop_was, g_spirv_translate.hmma_coop_shapes = shapes_was;
+    g_spirv_translate.hmma_narrow_lds = narrow_was;
+    if (ok) {
+        u32 bad = 0;
+        for (u32 i = 0; i < 32 * 32; i++) {
+            bad += got[0][0][i] == FILL || got[0][1][i] != got[0][0][i];
+            /* the sub-word program stores a different tile; what matters is that the narrow flag cannot change it */
+            bad += got[1][0][i] == FILL || got[1][1][i] != got[1][0][i];
+        }
+        printf("narrow value: %u of %u D words differ between the general and narrow LDSM paths, with whole-word and\n"
+               "              sub-word stores (%08x and %08x at word 0)\n", bad, 2 * 32 * 32, got[0][0][0], got[1][0][0]);
+        ok = bad == 0;
+    }
+    return ok;
+}
+
+/* ---- the HMMA bench (SNX_HMMA_BENCH=ROUNDS: only it runs) ----
+   shader.h's HMMA bench program, as hmma_mode's Auto times it (vk/hmma_pick.c), by hand: SNX_HMMA_BENCH_GROUPS
+   workgroups (BENCH_GROUPS where unset), in subgroups of 32 where the device lets a pipeline require them, as
+   vk/compute.c asks for programs that read other lanes, else in the device's own (64 on Adreno, two warps a subgroup,
+   as the renderer runs them there). Each round times each form of hmma in turn, 30 dispatches of which the first 10
+   only bring the GPU's clock up from an idle device's (an RX 6700 XT ran the first ones several times slower), the
+   forms' order alternating, and prints the median of each as an HMMA_BENCH line, then the way Auto picks from them */
+#define BENCH_GROUPS 65536u
+#define BENCH_LOCAL  SH_HMMA_BENCH_LOCAL
+static void bench_program(Prog* p) {
+    p->outputs = 1;
+    p->approx_from = 1;
+    p->n = shader_hmma_bench_program(p->code) / 16;
 }
 static int cmp_double(const void* a, const void* b) {
     double x = *(const double*)a, y = *(const double*)b;
@@ -1680,7 +1957,8 @@ static int cmp_double(const void* a, const void* b) {
    (g_spirv_translate.hmma_stage), the device's cooperative matrices (g_spirv_translate.hmma_coop), and f16 half sums
    (g_spirv_translate.hmma_f16). A form the device cannot take is skipped: coop without the matrices, half where the mixed dot
    product already sums two products an instruction */
-static const char* const bench_forms[] = {"gather", "pairs", "stage", "coop", "half", "astat", "astat-stage"};
+static const char* const bench_forms[] = {"gather", "pairs", "stage", "coop", "half", "astat", "astat-stage",
+                                          "narrow"};
 #define BENCH_FORMS (sizeof bench_forms / sizeof *bench_forms)
 static void bench_form(u32 form, const Gpu* g) {
     g_spirv_translate.hmma_pairs = form == 1;
@@ -1689,6 +1967,7 @@ static void bench_form(u32 form, const Gpu* g) {
     g_spirv_translate.hmma_coop = form == 3 ? g->coop : 0;
     g_spirv_translate.hmma_coop_shapes = form == 3 ? g->coop_shapes : 0;
     g_spirv_translate.hmma_f16 = form == 4;
+    g_spirv_translate.hmma_narrow_lds = form == 7;
 }
 static int bench_form_usable(u32 form, const Gpu* g) {
     if (form == 3) return g->coop != 0;
@@ -1707,16 +1986,8 @@ static int run_hmma_bench(u32 rounds, u32 groups) {
            g.mixed_dot, g.coop != 0);
     Prog p = {0};
     bench_program(&p);
-    static u32 in[BENCH_LOCAL * 16];
-    u32 seed = 0x2545f491u;
-    for (u32 k = 0; k < BENCH_LOCAL * 16; k++) { /* two f16 of [0.5, 2), either sign */
-        u32 h[2];
-        for (u32 j = 0; j < 2; j++) {
-            seed = seed * 1664525u + 1013904223u;
-            h[j] = (seed >> 31) << 15 | (14u + (seed >> 20 & 1)) << 10 | (seed >> 8 & 0x3ffu);
-        }
-        in[k] = h[0] | h[1] << 16;
-    }
+    static u32 in[SH_HMMA_BENCH_INPUT];
+    shader_hmma_bench_inputs(in);
     u32 out_words = groups * BENCH_LOCAL;
     u32* out = calloc(out_words, 4);
     u32* first = calloc(out_words, 4);
@@ -1736,7 +2007,7 @@ static int run_hmma_bench(u32 rounds, u32 groups) {
             if (!bench_form_usable(form, &g)) continue;
             ShaderInfo si = {0};
             si.cs_local[0] = (int)BENCH_LOCAL, si.cs_local[1] = si.cs_local[2] = 1;
-            si.shared_size = 4096;
+            si.shared_size = (int)SH_HMMA_BENCH_SHARED;
             int quad_was = g_spirv_translate.quad_compute, mixed_was = g_spirv_translate.mixed_dot, f16_was = g_spirv_translate.float16;
             g_spirv_translate.quad_compute = g.quad, g_spirv_translate.mixed_dot = g.mixed_dot, g_spirv_translate.float16 = g.float16;
             bench_form(form, &g);
@@ -1771,13 +2042,24 @@ static int run_hmma_bench(u32 rounds, u32 groups) {
             }
         }
     /* a warp's HMMAs a dispatch: its 8 a step, BENCH_GROUPS workgroups of two warps */
-    double hmmas = (double)groups * (BENCH_LOCAL / 32) * BENCH_STEPS * 8;
+    double hmmas = (double)groups * (BENCH_LOCAL / 32) * SH_HMMA_BENCH_STEPS * 8;
+    /* each form's median by hmma_mode's way, for the pick: coop and half are none of them */
+    static const int form_way[BENCH_FORMS] = {SH_HMMA_GATHER, SH_HMMA_PAIRS,       SH_HMMA_STAGED, 0, 0,
+                                              SH_HMMA_ASTAT,  SH_HMMA_ASTAT_STAGED};
+    double us[SH_HMMA_WAYS] = {0};
     for (u32 k = 0; k < BENCH_FORMS && ok; k++) {
         if (!nsamples[k]) continue;
         qsort(samples[k], nsamples[k], sizeof **samples, cmp_double);
         double median = samples[k][nsamples[k] / 2];
+        if (form_way[k]) us[form_way[k]] = median / 1000;
         printf("HMMA_BENCH form=%s dispatches=%u median_us=%.1f warp_hmma_ns=%.4f (%u steps, %u workgroups)\n",
-               bench_forms[k], nsamples[k], median / 1000, median / hmmas, BENCH_STEPS, groups);
+               bench_forms[k], nsamples[k], median / 1000, median / hmmas, SH_HMMA_BENCH_STEPS, groups);
+    }
+    if (ok) { /* what Auto takes from these times where the device's rules give each way */
+        printf("HMMA_BENCH pick:");
+        for (int rule = SH_HMMA_GATHER; rule < SH_HMMA_WAYS; rule++)
+            printf(" rules %s -> %s%s", g_shader_hmma_names[rule],
+                   g_shader_hmma_names[shader_hmma_bench_pick(us, rule)], rule + 1 < SH_HMMA_WAYS ? "," : "\n");
     }
     printf("HMMA_BENCH outputs: the largest relative difference from form %s's is %.3g\n", bench_forms[0], worst);
     free(out);
@@ -1938,6 +2220,9 @@ static int maxwell_log(Gpu* g) {
 }
 
 int main(void) {
+    /* SNX_HMMA_NARROW_LDS: force the narrow LDSM shared loads on for every translation, so a bench run can be
+       compared against one without the flag (the value test overrides it for its own two runs) */
+    g_spirv_translate.hmma_narrow_lds = g_settings.hmma_narrow_lds;
     const char* bench = getenv("SNX_HMMA_BENCH");
     if (bench) {
         char* end = NULL;
@@ -1972,8 +2257,11 @@ int main(void) {
         ok &= run_program(&g, "flow", flow_program);
         ok &= run_program(&g, "wide", wide_program);
         ok &= run_program(&g, "stores", stores_program);
+        ok &= run_program(&g, "doubles", double_program);
+        ok &= run_program(&g, "wide with a constant buffer", wide_cbuf_program);
         ok &= maxwell_log(&g);
         ok &= run_fadd(&g);
+        ok &= run_lone(&g);
     } else /* a phone's GPU: the warp's instructions below still run there */
         printf("no Vulkan 1.3 device with shaderFloat64 and shaderInt64: the scalar programs skipped\n");
     if (g.device) vkDestroyDevice(g.device, NULL);

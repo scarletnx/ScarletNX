@@ -74,7 +74,20 @@ static int count_copy(const GpuDmaOp* o) {
     return 1;
 }
 static void no_reload(u64 gva) { (void)gva; }
-static Renderer g_counting = {.blit = count_blit,
+/* the upscaler: what it was asked, and whether it takes it */
+static GpuUpscale g_up;
+static int g_upscales, g_upscale_ok;
+extern int g_front_stub_waits; /* tests/support/gpu_front_stub.c */
+static int g_waits_at_upscale;
+static int count_upscale(const GpuUpscale* u) {
+    g_up = *u;
+    g_upscales++;
+    g_waits_at_upscale = g_front_stub_waits;
+    if (g_upscale_ok && u->ran) *u->ran = "the test's upscaler";
+    return g_upscale_ok;
+}
+static Renderer g_counting = {.upscale = count_upscale,
+                              .blit = count_blit,
                               .blit_filter = count_blit_filter,
                               .blit_mem = count_blit_mem,
                               .dma_copy = count_copy,
@@ -98,8 +111,7 @@ u32 nvn_rt_format(u32 format, int* depth) {
     *depth = 0;
     return rt_format(format);
 }
-int nvn_draw_surface(u64 snapshot, const NvnView* v, DsSurf* s, int* depth, u32* msaa) {
-    const NvnTexture* t = NVN_OBJ(const NvnTexture, snapshot);
+int nvn_draw_surface_of(const NvnTexture* t, const NvnView* v, DsSurf* s, int* depth, u32* msaa) {
     memset(s, 0, sizeof *s);
     s->gva = t->gpu;
     s->width = t->d.width;
@@ -166,7 +178,15 @@ int syncpt_wait(u32 id, u32 thresh, i64 timeout_ns) {
     (void)id, (void)thresh, (void)timeout_ns;
     return 1;
 }
-void logf_(int lvl, const char* fmt, ...) { (void)lvl, (void)fmt; }
+static char g_log[4096];
+void logf_(int lvl, const char* fmt, ...) {
+    va_list a;
+    size_t n = strlen(g_log);
+    (void)lvl;
+    va_start(a, fmt);
+    vsnprintf(g_log + n, sizeof g_log - n, fmt, a);
+    va_end(a);
+}
 void fatal(const char* fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
@@ -255,6 +275,12 @@ static void check_array1d_copies(void) {
                   "1D array buffer copy layer %u has five RGBA8 texels in one row", k);
             check(texture_side->addr == 0x10000 + (u64)(3 + k) * 512 && texture_side->ox == 12 && !texture_side->oy,
                   "1D array buffer copy layer %u includes the view and region layer offsets", k);
+            if (i)
+                check(!o->tex, "1D array copy to a buffer names no texture");
+            else
+                check(o->tex == 0x10000 && !o->tex_level && o->tex_layer == 3 + k,
+                      "1D array buffer copy layer %u names its texture, level and layer: %llx, %u, %u", k,
+                      (unsigned long long)o->tex, o->tex_level, o->tex_layer);
             check(buffer_side->addr == 0x80000 + (u64)k * 128 && buffer_side->pitch == 32,
                   "1D array buffer copy layer %u advances the buffer by image stride", k);
         }
@@ -316,6 +342,40 @@ static void check_array1d_copies(void) {
     for (u32 k = 0; k < 3 && k < (u32)g_seen.blits; k++)
         check(g_seen.blit_src[k] == 0x10000 + (u64)(4 - k) * 512 && g_seen.blit_dst[k] == 0x20000 + (u64)(4 + k) * 512,
               "mirrored 1D array image blit layer %u reverses source slices only", k);
+}
+
+/* a buffer copied into a level of a layer of a 2D array, through a view: the copy names the texture by its first byte,
+   the view's level, and the view's first layer past the region's. Into a volume it names none */
+static void check_buffer_names(void) {
+    texture(DST_TEX, NVN_FORMAT_RGBA8, 0x20000);
+    NvnTexture* t = NVN_OBJ(NvnTexture, DST_TEX);
+    t->d.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+    t->d.flags = 0;
+    t->d.levels = 4;
+    t->d.depth = 8;
+    NvnPCopyB2T r = {.buffer = 0x80000, .texture = DST_TEX, .r = {1, 2, 3, 4, 2, 2}, .has_view = 1};
+    r.view.set = NVN_VIEW_LAYERS | NVN_VIEW_LEVELS;
+    r.view.min_layer = 2;
+    r.view.layers = 6;
+    r.view.base_level = 2;
+    r.view.levels = 1;
+    i64 stride[2] = {0};
+    memcpy(GP(RECORD), &r, sizeof r);
+    memset(&g_seen, 0, sizeof g_seen);
+    check(nvn_copy_record(OP_COPY_B2T, RECORD, sizeof r, stride), "array buffer copy accepted");
+    check(g_seen.copies == 2, "array buffer copy has two layers, found %d", g_seen.copies);
+    for (u32 k = 0; k < 2 && k < (u32)g_seen.copies; k++) {
+        const GpuDmaOp* o = &g_seen.dma[k];
+        check(o->tex == 0x20000 && o->tex_level == 2 && o->tex_layer == 5 + k,
+              "array buffer copy %u names its texture, level and layer: %llx, %u, %u", k, (unsigned long long)o->tex,
+              o->tex_level, o->tex_layer);
+    }
+    t->d.target = NVN_TEXTURE_TARGET_3D;
+    r.view.set = 0;
+    memcpy(GP(RECORD), &r, sizeof r);
+    memset(&g_seen, 0, sizeof g_seen);
+    nvn_copy_record(OP_COPY_B2T, RECORD, sizeof r, stride);
+    check(g_seen.copies == 2 && !g_seen.dma[0].tex && !g_seen.dma[1].tex, "a volume's buffer copy names no texture");
 }
 
 static void check_buffer_mirrors(void) {
@@ -460,8 +520,88 @@ static void check_memory_conversions(void) {
     }
 }
 
+/* glGenerateMipmap's level copies (nvn_copy_levels) of a texture with no NVN object in guest memory, as the GL layer's
+   are: each level filtered from the one above it by the renderer's blit, of the texture given. Guest address 0 holds
+   another texture here, which a copy that read its textures from the record's (absent) addresses would take */
+static void check_level_copies(void) {
+    NvnTexture t = {0};
+    memset(&g_seen, 0, sizeof g_seen);
+    g_seen.blit_ok = 1;
+    texture(0, NVN_FORMAT_RGBA8, 0xdead0000);
+    t.magic = NVN_MAGIC('T', 'E', 'X', 0);
+    t.d.target = NVN_TEXTURE_TARGET_2D;
+    t.d.format = NVN_FORMAT_RGBA8;
+    t.d.width = t.d.height = 8;
+    t.d.depth = 1;
+    t.d.levels = 3;
+    t.d.flags = NVN_TEX_LINEAR;
+    t.gpu = 0x40000;
+    nvn_copy_levels(&t, 0, 2);
+    check(g_seen.blits == 2 && g_seen.linear == 1 && g_seen.copies == 0,
+          "levels 1 and 2 from the ones above: expected 2 filtered blits, found %d (filter %d) and %d copies",
+          g_seen.blits, g_seen.linear, g_seen.copies);
+    check(g_seen.blit_src[0] == 0x40000 && g_seen.blit_dst[1] == 0x40000,
+          "the level copies blit the texture given (0x40000), found %#llx to %#llx",
+          (unsigned long long)g_seen.blit_src[0], (unsigned long long)g_seen.blit_dst[1]);
+    check(g_seen.src_width == 4 && g_seen.dst_width == 2, "level 2 from level 1: 4 to 2 wide, found %u to %u",
+          g_seen.src_width, g_seen.dst_width);
+}
+
+/* A hook module's recorded upscale (OP_UPSCALE): the renderer's upscaler gets the color and the output as surfaces,
+   the render and output sizes, a render_max of 0 as the color's size and the flags as recorded, and the log names what
+   ran with both surfaces. Refused, the filtered copy of the color's render rectangle onto the output stands in, and
+   the log says so */
+static void check_module_upscales(void) {
+    NvnPUpscale r = {0};
+    i64 stride[2] = {0, 0};
+    texture(SRC_TEX, NVN_FORMAT_R11G11B10F, 0x10000);
+    texture(DST_TEX, NVN_FORMAT_R11G11B10F, 0x20000);
+    r.tex[NVN_UPSCALE_COLOR] = SRC_TEX, r.tex[NVN_UPSCALE_OUTPUT] = DST_TEX;
+    r.render[0] = 48, r.render[1] = 27, r.out[0] = 64, r.out[1] = 32, r.pre_exposure = 1;
+    r.flags = GPU_UPSCALE_MODULE | GPU_UPSCALE_SPATIAL_OK | GPU_UPSCALE_RANGE_GIVEN;
+    memcpy(GP(RECORD), &r, sizeof r);
+    memset(&g_seen, 0, sizeof g_seen);
+    g_upscale_ok = 1, g_log[0] = 0;
+    int waits = g_front_stub_waits;
+    check(nvn_copy_record(OP_UPSCALE, RECORD, sizeof r, stride) == 1, "the upscale record wasn't taken");
+    check(g_waits_at_upscale == waits + 1,
+          "a recorded upscale: the renderer's upscale expected after the front end waited for its queue once, found %d "
+          "waits",
+          g_waits_at_upscale - waits);
+    check(g_upscales == 1 && g_seen.blits == 0 && g_up.color.addr == 0x10000 && g_up.output.addr == 0x20000 &&
+              g_up.color.format == 0xE0 && g_up.output.format == 0xE0 && g_up.render[0] == 48 && g_up.render[1] == 27 &&
+              g_up.out[0] == 64 && g_up.out[1] == 32 && g_up.render_max[0] == 64 && g_up.render_max[1] == 32 &&
+              g_up.flags == r.flags && !g_up.has_depth && !g_up.has_motion,
+          "a recorded upscale: the upscaler expected the color, output, sizes and flags as recorded (render_max the "
+          "color's 64x32), found %d upscales of %llx to %llx, render_max %ux%u",
+          g_upscales, (unsigned long long)g_up.color.addr, (unsigned long long)g_up.output.addr, g_up.render_max[0],
+          g_up.render_max[1]);
+    check(strstr(g_log,
+                 "nvn: a hook module's recorded upscale ran the test's upscaler: color 10000 (format 0xe0, "
+                 "64x32), render 48x27 from its corner, output 20000 (format 0xe0, 64x32), 64x32 at (0, 0)") != NULL,
+          "a recorded upscale: the log expected what ran, found: %s", g_log);
+    g_upscale_ok = 0, g_log[0] = 0;
+    check(nvn_copy_record(OP_UPSCALE, RECORD, sizeof r, stride) == 1 && g_upscales == 2 && g_seen.blits == 1,
+          "a refused upscale: expected the filtered copy's blit, found %d blits", g_seen.blits);
+    check(strstr(g_log, "recorded upscale ran no upscaler, the filtered copy stands in: color 10000") != NULL,
+          "a refused upscale: the log expected the stand-in, found: %s", g_log);
+    /* a color the renderer doesn't take (RGB9E5F, which no color target is): the stand-in, the line naming that
+       texture's own address, NVN format and size, and the output as it resolved */
+    texture(SRC_TEX, 0x40, 0x10000);
+    g_upscale_ok = 1, g_log[0] = 0;
+    check(nvn_copy_record(OP_UPSCALE, RECORD, sizeof r, stride) == 1 && g_upscales == 2,
+          "a color the renderer doesn't take: no upscale expected, found %d", g_upscales);
+    check(strstr(g_log, "ran no upscaler, the filtered copy stands in: color 10000, which isn't a surface the renderer "
+                        "takes (NVN format 0x40, 64x32), render 48x27 from its corner, output 20000 (format 0xe0, "
+                        "64x32)") != NULL,
+          "a color the renderer doesn't take: the log expected it named, found: %s", g_log);
+}
+
 int main(void) {
+    check_level_copies();
+    check_module_upscales();
     check_array1d_copies();
+    check_buffer_names();
     check_buffer_mirrors();
     check_texture_filters();
     check_volume_mirrors();

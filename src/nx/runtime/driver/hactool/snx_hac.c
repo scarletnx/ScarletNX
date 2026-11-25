@@ -9,6 +9,7 @@
 #include "filepath.h"
 #include "hfs0.h"
 #include "nca.h"
+#include "ncz.h"
 #include "pfs0.h"
 #include "pki.h"
 #include "storage.h"
@@ -29,6 +30,8 @@ typedef struct {
     pfs0_ctx_t *pfs0; /* an NSP's */
     SnxHacEntry *entries;
     size_t count;
+    ncz_t **ncz; /* each entry's NCZ, read as the NCA it holds; NULL for any other file, and one that cannot be read */
+    char ncz_why[256]; /* why the first NCZ that cannot be read (SNX_HAC_NCZ_BROKEN) cannot be */
     const unsigned char *map; /* the file mapped (snx_hac_map), map_size bytes, or NULL */
     uint64_t map_size;
 } Container;
@@ -104,6 +107,8 @@ void snx_hac_on_exit(void (*cleanup)(void *data), void *data) {
     io.cleanup_data = data;
 }
 
+void snx_hac_on_restart(void (*said)(const char *line, void *data), void *data) { ncz_on_restart(said, data); }
+
 
 const char *snx_hac_message(void) {
     static char said[sizeof io.message];
@@ -165,9 +170,38 @@ static void container_close(Container *c) {
         free(c->pfs0->npdm);
         free(c->pfs0);
     }
+    for (size_t i = 0; c->ncz && i < c->count; i++) ncz_free(c->ncz[i]);
+    free(c->ncz);
     free(c->entries);
     if (c->file) fclose(c->file);
     memset(c, 0, sizeof *c);
+}
+
+/* an NCZ by its name: <content ID>.ncz, whatever its case */
+static int ncz_named(const char *name) {
+    size_t n = strlen(name);
+    return n > 4 && name[n - 4] == '.' && snx_to_lower(name[n - 3]) == 'n' && snx_to_lower(name[n - 2]) == 'c' &&
+           snx_to_lower(name[n - 1]) == 'z';
+}
+
+/* each entry named .ncz opened as the NCZ it is, which is read as the NCA it holds: 0, or -1 out of memory */
+static int ncz_entries(Container *c) {
+    if (!(c->ncz = calloc(c->count ? c->count : 1, sizeof *c->ncz))) return -1;
+    for (size_t i = 0; i < c->count; i++) {
+        SnxHacEntry *e = &c->entries[i];
+        char why[sizeof c->ncz_why];
+        e->nca_size = e->size;
+        if (!ncz_named(e->name)) continue;
+        c->ncz[i] = ncz_open(storage_file_new(c->file, e->offset, e->size), why, sizeof why);
+        if (!c->ncz[i]) {
+            e->ncz = SNX_HAC_NCZ_BROKEN;
+            if (!c->ncz_why[0]) memcpy(c->ncz_why, why, sizeof why);
+            continue;
+        }
+        e->ncz = ncz_kind(c->ncz[i]) == NCZ_BLOCK ? SNX_HAC_NCZ_BLOCK : SNX_HAC_NCZ_SOLID;
+        e->nca_size = ncz_storage(c->ncz[i])->size;
+    }
+    return 0;
 }
 
 void snx_hac_free(SnxHac *hac) {
@@ -228,6 +262,7 @@ int snx_hac_open(SnxHac *hac, const char *path, int xci) {
         }
         c->count = h->num_files;
     }
+    if (ncz_entries(c)) goto fail;
     return hac->open++;
 fail:
     container_close(c);
@@ -237,6 +272,16 @@ fail:
 size_t snx_hac_entries(SnxHac *hac, int container, const SnxHacEntry **entries) {
     *entries = hac->containers[container].entries;
     return hac->containers[container].count;
+}
+
+const char *snx_hac_ncz_error(SnxHac *hac, int container, size_t *entry) {
+    const Container *c = &hac->containers[container];
+    for (size_t i = 0; i < c->count; i++)
+        if (c->entries[i].ncz == SNX_HAC_NCZ_BROKEN) {
+            *entry = i;
+            return c->ncz_why;
+        }
+    return NULL;
 }
 
 int snx_hac_size(SnxHac *hac, int container, uint64_t *size) {
@@ -256,6 +301,8 @@ int snx_hac_size(SnxHac *hac, int container, uint64_t *size) {
 
 int snx_hac_read(SnxHac *hac, int container, size_t entry, void *buffer, size_t size) {
     Container *c = &hac->containers[container];
+    if (c->ncz[entry])
+        return size <= c->entries[entry].nca_size && storage_read(ncz_storage(c->ncz[entry]), 0, buffer, size) ? 0 : -1;
     if (size > c->entries[entry].size || fseeko64(c->file, c->entries[entry].offset, SEEK_SET) ||
         fread(buffer, 1, size, c->file) != size)
         return -1;
@@ -264,15 +311,23 @@ int snx_hac_read(SnxHac *hac, int container, size_t entry, void *buffer, size_t 
 
 /* ------------------------------------------------------------------ NCAs */
 
-static void nca_open(SnxHac *hac, hactool_ctx_t *tool, nca_ctx_t *nca, int container, size_t entry) {
+/* nca set to read the NCA at entry, an NCZ's through the NCA it holds: 0, or -1 said why for an NCZ that cannot be
+   read */
+static int nca_open(SnxHac *hac, hactool_ctx_t *tool, nca_ctx_t *nca, int container, size_t entry) {
     Container *c = &hac->containers[container];
     nca_init(nca);
+    if (c->entries[entry].ncz == SNX_HAC_NCZ_BROKEN) {
+        snx_hac_fprintf(stderr, "%s cannot be read as the NCA it compresses: %s\n", c->entries[entry].name, c->ncz_why);
+        return -1;
+    }
     nca->tool_ctx = tool;
     nca->file = c->file;
     nca->base_offset = c->entries[entry].offset;
-    nca->file_size = (size_t)c->entries[entry].size;
+    nca->file_size = (size_t)c->entries[entry].nca_size;
     nca->map = c->map;
     nca->map_size = c->map_size;
+    nca->source = c->ncz[entry] ? ncz_storage(c->ncz[entry]) : NULL;
+    return 0;
 }
 
 int snx_hac_newest_generation(SnxHac *hac) {
@@ -310,8 +365,7 @@ static int has_key(SnxHac *hac, const nca_ctx_t *nca, int rights, int generation
 int snx_hac_nca(SnxHac *hac, int container, size_t entry, SnxHacNca *out) {
     nca_ctx_t nca;
     memset(out, 0, sizeof *out);
-    nca_open(hac, &hac->tool, &nca, container, entry);
-    if (!nca_decrypt_header(&nca)) return -1;
+    if (nca_open(hac, &hac->tool, &nca, container, entry) || !nca_decrypt_header(&nca)) return -1;
     out->type = nca.header.content_type == NCACONTENTTYPE_PROGRAM   ? SNX_HAC_PROGRAM
                 : nca.header.content_type == NCACONTENTTYPE_CONTROL ? SNX_HAC_CONTROL
                 : nca.header.content_type == NCACONTENTTYPE_DATA || nca.header.content_type == NCACONTENTTPYE_PUBLICDATA
@@ -353,7 +407,7 @@ static int program_process(SnxHac *hac, hactool_ctx_t *tool, nca_ctx_t *nca, hac
     if (base_container >= 0) { /* --basenca: the base's RomFS under the update's */
         base_tool->settings.keyset = hac->tool.settings.keyset;
         base_tool->settings.known_titlekeys = hac->tool.settings.known_titlekeys;
-        nca_open(hac, base_tool, base, base_container, base_entry);
+        if (nca_open(hac, base_tool, base, base_container, base_entry)) return -1;
         base->is_cli_target = false;
         if (!nca_decrypt_header(base)) return -1;
         tool->base_file = base->file;
@@ -367,7 +421,7 @@ static int program_process(SnxHac *hac, hactool_ctx_t *tool, nca_ctx_t *nca, hac
             alone = 1;
         }
     }
-    nca_open(hac, tool, nca, container, entry);
+    if (nca_open(hac, tool, nca, container, entry)) return -1;
     nca->is_cli_target = true;
     if (!nca_decrypt_header(nca)) return -1;
     if (alone && patches_romfs(nca)) {
@@ -431,6 +485,8 @@ int snx_hac_map(SnxHac *hac, int container, const void *data, uint64_t size) {
         if (c->entries[i].offset > size || c->entries[i].size > size - c->entries[i].offset) return -1;
     c->map = data;
     c->map_size = size;
+    for (size_t i = 0; i < c->count; i++) /* an NCZ reads its bytes there too */
+        if (c->ncz[i]) ncz_set_packed(c->ncz[i], storage_memory_new(data, size, c->entries[i].offset, c->entries[i].size));
     return 0;
 }
 
@@ -455,6 +511,7 @@ SnxHacFs *snx_hac_fs_open(SnxHac *hac, int container, size_t entry, int base_con
                 fs->files[j].name = pfs0_get_file_name(h, j);
                 fs->files[j].offset = data + e->offset;
                 fs->files[j].size = e->size;
+                fs->files[j].nca_size = e->size;
             }
             fs->count = h->num_files;
         } else if ((section->type == ROMFS || section->type == BKTR) && !fs->romfs) {
@@ -555,4 +612,189 @@ int snx_hac_fs_read_romfs(SnxHacFs *fs, uint64_t offset, void *buffer, size_t si
         return -1;
     }
     return storage_read(fs->romfs, fs->romfs_offset + offset, buffer, size) ? 0 : -1;
+}
+
+/* ------------------------------------------------------------------ an NCA as a plain one */
+
+#define PLAIN_CHUNK 0x400000u
+
+/* n bytes of file at offset to write through buffer (PLAIN_CHUNK bytes): 0, or -1 said */
+static int plain_copy(FILE *file, uint64_t offset, uint64_t n, unsigned char *buffer,
+                      int (*write)(const void *, size_t, void *), void *data) {
+    if (n && fseeko64(file, (int64_t)offset, SEEK_SET)) {
+        snx_hac_fprintf(stderr, "Cannot seek to 0x%"PRIx64" in the NCA's file\n", offset);
+        return -1;
+    }
+    while (n) {
+        size_t chunk = n < PLAIN_CHUNK ? (size_t)n : PLAIN_CHUNK;
+        if (fread(buffer, 1, chunk, file) != chunk) {
+            snx_hac_fprintf(stderr, "The NCA's file ends before its 0x%"PRIx64" bytes\n", offset);
+            return -1;
+        }
+        if (write(buffer, chunk, data)) {
+            snx_hac_fprintf(stderr, "Cannot write the plain NCA\n");
+            return -1;
+        }
+        n -= chunk;
+    }
+    return 0;
+}
+
+/* 1 when the 0xC00 bytes of a header are plain already as nca_decrypt_header tells one: a DNCA, or an NCA3 or NCA2
+   magic with the padding at 0x340 zero */
+static int plain_already(const unsigned char *raw) {
+    static const unsigned char zero[0xC0];
+    if (!memcmp(raw + 0x200, "DNCA", 4)) return 1;
+    return (!memcmp(raw + 0x200, "NCA3", 4) || !memcmp(raw + 0x200, "NCA2", 4)) && !memcmp(raw + 0x340, zero, 0xC0);
+}
+
+/* 0 when the keyset opens nca's sections (no key needed when each is unencrypted), else -1 said */
+static int plain_keys(SnxHac *hac, const nca_ctx_t *nca) {
+    static const unsigned char zero[0x10];
+    int generation = nca->header.crypto_type2 > nca->header.crypto_type ? nca->header.crypto_type2 : nca->header.crypto_type;
+    int rights = memcmp(nca->header.rights_id, zero, 0x10) != 0, encrypted = 0;
+    for (unsigned int i = 0; i < 4; i++)
+        encrypted |= nca->header.section_entries[i].media_start_offset && nca->header.fs_headers[i].crypt_type != CRYPT_NONE;
+    if (!encrypted) return 0;
+    if (generation) generation--;
+    if (rights && !settings_has_titlekey(&hac->tool.settings, nca->header.rights_id)) {
+        snx_hac_fprintf(stderr, "No title key for its rights ID: put its ticket (.tik) beside it, or its key in title.keys\n");
+        return -1;
+    }
+    if (generation >= 0x20 || !has_key(hac, nca, rights, generation)) {
+        snx_hac_fprintf(stderr, "prod.keys has no %s for master key %d\n", rights ? "titlekek" : "key area key", generation);
+        return -1;
+    }
+    return 0;
+}
+
+int snx_hac_plain(SnxHac *hac, FILE *file, uint64_t offset, uint64_t size, unsigned char *header,
+                  int (*write)(const void *, size_t, void *), void *data, int *plain) {
+    unsigned char raw[0xC00];
+    unsigned char *buffer = NULL;
+    hactool_ctx_t *tool = NULL;
+    nca_ctx_t *nca = NULL;
+    int rc = -1;
+    io.message[0] = 0;
+    if (plain) *plain = 0;
+    if (size < sizeof raw || fseeko64(file, (int64_t)offset, SEEK_SET) || fread(raw, 1, sizeof raw, file) != sizeof raw) {
+        snx_hac_fprintf(stderr, "The NCA is shorter than its 0xC00-byte header\n");
+        return -1;
+    }
+    if (plain_already(raw)) {
+        if (plain) *plain = 1;
+        if (!memcmp(raw + 0x200, "DNCA", 4)) memcpy(raw + 0x200, "NCA3", 4); /* the plain NCA3 it stands for */
+        if (header) memcpy(header, raw, sizeof raw);
+        if (!write) return 0;
+        if (!(buffer = malloc(PLAIN_CHUNK))) {
+            snx_hac_fprintf(stderr, "Out of memory\n");
+            return -1;
+        }
+        rc = write(raw, sizeof raw, data) ? (snx_hac_fprintf(stderr, "Cannot write the plain NCA\n"), -1)
+                                          : plain_copy(file, offset + sizeof raw, size - sizeof raw, buffer, write, data);
+        free(buffer);
+        return rc;
+    }
+    tool = calloc(1, sizeof *tool);
+    nca = calloc(1, sizeof *nca);
+    if (!tool || !nca) {
+        snx_hac_fprintf(stderr, "Out of memory\n");
+        goto done;
+    }
+    tool->settings = hac->tool.settings;
+    tool->action = 0;
+    nca_init(nca);
+    nca->tool_ctx = tool;
+    nca->file = file;
+    nca->base_offset = offset;
+    nca->file_size = (size_t)size;
+    if (!nca_decrypt_header(nca)) {
+        snx_hac_fprintf(stderr, "Its header cannot be decrypted: prod.keys' header_key is missing or wrong\n");
+        goto done;
+    }
+    if (nca->format_version != NCAVERSION_NCA3 && nca->format_version != NCAVERSION_NCA2) {
+        snx_hac_fprintf(stderr, "An NCA0, which has no plain form\n");
+        goto done;
+    }
+    for (unsigned int i = 0; i < 4; i++)
+        if (nca->header.section_entries[i].media_start_offset && nca->header.fs_headers[i].sparse_info.generation) {
+            snx_hac_fprintf(stderr, "Section %u is sparse, which has no plain form\n", i);
+            goto done;
+        }
+    if (plain_keys(hac, nca)) goto done;
+    if (header) {
+        nca_header_t copy = nca->header;
+        nca_header_swap(&copy); /* as the file has it */
+        memcpy(header, &copy, 0xC00);
+    }
+    if (!write) {
+        rc = 0;
+        goto done;
+    }
+    nca->raw_only = 1;
+    nca_process(nca); /* the header again, then each section's raw storage */
+    {
+        nca_header_t copy = nca->header;
+        uint64_t at = 0xC00;
+        nca_header_swap(&copy);
+        if (!(buffer = malloc(PLAIN_CHUNK))) {
+            snx_hac_fprintf(stderr, "Out of memory\n");
+            goto done;
+        }
+        if (write(&copy, 0xC00, data)) {
+            snx_hac_fprintf(stderr, "Cannot write the plain NCA\n");
+            goto done;
+        }
+        for (;;) { /* the sections in the order they lie, the bytes between them as they are */
+            nca_section_ctx_t *next = NULL;
+            for (unsigned int i = 0; i < 4; i++) {
+                nca_section_ctx_t *s = &nca->section_contexts[i];
+                if (s->is_present && s->offset >= at && (!next || s->offset < next->offset)) next = s;
+            }
+            uint64_t end = next ? next->offset : size;
+            if (end > size) end = size;
+            if (plain_copy(file, offset + at, end - at, buffer, write, data)) goto done;
+            at = end;
+            if (!next) break;
+            if (!next->raw_storage || next->size > size - next->offset) {
+                snx_hac_fprintf(stderr, "Section %"PRIu32" cannot be read\n", next->section_num);
+                goto done;
+            }
+            for (uint64_t done_bytes = 0; done_bytes < next->size;) {
+                uint64_t left = next->size - done_bytes;
+                size_t chunk = left < PLAIN_CHUNK ? (size_t)left : PLAIN_CHUNK;
+                if (!storage_read(next->raw_storage, done_bytes, buffer, chunk)) {
+                    snx_hac_fprintf(stderr, "Section %"PRIu32" cannot be read at 0x%"PRIx64"\n", next->section_num,
+                                    done_bytes);
+                    goto done;
+                }
+                if (write(buffer, chunk, data)) {
+                    snx_hac_fprintf(stderr, "Cannot write the plain NCA\n");
+                    goto done;
+                }
+                done_bytes += chunk;
+            }
+            at += next->size;
+        }
+    }
+    rc = 0;
+done:
+    if (nca) nca_free_section_contexts(nca);
+    if (nca) memset(nca, 0, sizeof *nca); /* its keys */
+    if (tool) memset(tool, 0, sizeof *tool);
+    free(nca);
+    free(tool);
+    free(buffer);
+    return rc;
+}
+
+int snx_hac_xci_info(SnxHac *hac, const unsigned char iv[16], const unsigned char plain[0x70], unsigned char out[0x70]) {
+    static const unsigned char zero[0x10];
+    aes_ctx_t *aes;
+    if (!memcmp(hac->tool.settings.keyset.xci_header_key, zero, 0x10)) return -1;
+    aes = new_aes_ctx(hac->tool.settings.keyset.xci_header_key, 0x10, AES_MODE_CBC);
+    aes_setiv(aes, iv, 0x10);
+    aes_encrypt(aes, out, plain, 0x70);
+    free_aes_ctx(aes);
+    return 0;
 }

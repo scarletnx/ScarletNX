@@ -1,17 +1,24 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 /* The trim of the renderer's caches (gpu/vk/surface.c vk_mem_trim) and the render targets that later ones drew all
-   over (rt_superseded). Such a target holds no one's pixels, and a trim takes it before anything else. Where the
+   over (rt_superseded), and the textures that took targets' pixels where later targets drew all over
+   (tex_superseded). Such a target holds no one's pixels, and a trim takes it before anything else. Where the
    driver moves memory by priority (g_vk.has_pageable), a trim for headroom leaves it for a second and eight presents,
    as the sweep every 30 presents does: targets have the highest priority, and the driver moves textures first. A trim
-   for an allocation (force), or one where the driver does not move memory, takes it after two presents. No Vulkan
-   loader, device or GPU is used: the rest of the renderer is stubs, and a call that the trim must not make aborts */
+   for an allocation (force), or one where the driver does not move memory, takes it after two presents, and so does
+   one while the heap itself is at its budget, though the caches count room in the free space inside the blocks. A
+   target whose pixels exist only on the GPU and can't move into system memory stays for its age and goes under the
+   pressure; one set aside reads its memory again where its bytes changed; targets in system memory go while the
+   system heap is short (surface.c rt_give_way, rt_aside, vk_rt_sys_frame). A parked target's storage result lands
+   nowhere (flush_land). No Vulkan loader, device or GPU is used:
+   the rest of the renderer is stubs, and a call that the trim must not make aborts */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #pragma GCC diagnostic ignored "-Wmissing-field-initializers" /* surface.c builds without -Wextra */
 #include "nx/gpu/vk/surface.c"
+ShCaps g_spirv_translate; /* the translator's caps: the pool map off (surface.c written_on) */
 
 #define CHECK(c)                                                                                                       \
     do {                                                                                                               \
@@ -38,20 +45,39 @@ u8* gmem_ptr(u64 gva, u64 size) { stub_hit("gmem_ptr"); }
 int gmem_read(u64 gva, void* dst, u64 size) { stub_hit("gmem_read"); }
 int gmem_write(u64 gva, const void* src, u64 size) { stub_hit("gmem_write"); }
 void gmmu_aliases(u64 cpu, u64 size, void (*fn)(void* ctx, u64 gva, u64 n), void* ctx) { stub_hit("gmmu_aliases"); }
-u64 gmmu_run(u64 gva, u64 max, u64* cpu) { stub_hit("gmmu_run"); }
-u64 gmmu_translate(u64 gva) { stub_hit("gmmu_translate"); }
+/* the guest memory behind a target set aside (rt_aside), for the checks that ask: 1 none mapped, 2 the GPU's
+   [GUEST_GPU, +GUEST_SIZE) mapped at guest address 0x1000 (g_mem), with no write tracking; 0 for the trim, which
+   asks nothing of it */
+#define GUEST_GPU  0x70000000ull
+#define GUEST_SIZE 0x2000ull
+static int g_guest;
+u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
+    if (!g_guest) stub_hit("gmmu_run");
+    if (g_guest != 2 || gva < GUEST_GPU || gva >= GUEST_GPU + GUEST_SIZE) return 0;
+    *cpu = 0x1000 + (gva - GUEST_GPU);
+    return max < GUEST_GPU + GUEST_SIZE - gva ? max : GUEST_GPU + GUEST_SIZE - gva;
+}
+u64 gmmu_translate(u64 gva) {
+    if (!g_guest) stub_hit("gmmu_translate");
+    return g_guest == 2 && gva >= GUEST_GPU && gva < GUEST_GPU + GUEST_SIZE ? 0x1000 + (gva - GUEST_GPU) : 0;
+}
 int gpu_mem_dirty_since(u64 since, u64 a, u64 sz) { stub_hit("gpu_mem_dirty_since"); }
 u64 gpu_mem_generation(void) { stub_hit("gpu_mem_generation"); }
 void gpu_mem_written(u64 gva, u64 size) { stub_hit("gpu_mem_written"); }
 int gpu_texture_live(u64 gva) { stub_hit("gpu_texture_live"); }
 u64 gpu_textures_added(void) { stub_hit("gpu_textures_added"); }
 int own_covered(u64 addr, u64 size) { stub_hit("own_covered"); }
-int own_hash(u64 addr, u64 size, u64* h) { stub_hit("own_hash"); }
+int own_hash(u64 addr, u64 size, u64* h) {
+    if (!g_guest) stub_hit("own_hash");
+    return 0; /* no page the GPU holds */
+}
 u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) { stub_hit("own_lookup"); }
 int own_owed_take(u64* addr, u64* size) { stub_hit("own_owed_take"); }
 int own_traps(void) { stub_hit("own_traps"); }
 int pend_hit_va(const PendPages* t, u64 gva, u64 size) { stub_hit("pend_hit_va"); }
 u8* plat_alias_mirror(void) { stub_hit("plat_alias_mirror"); }
+void pm_lock(PMutex* m) { stub_hit("pm_lock"); }
+void pm_unlock(PMutex* m) { stub_hit("pm_unlock"); }
 void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) { stub_hit("rec_CmdBeginRendering"); }
 void rec_CmdBlitImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
                       const VkImageBlit* r, VkFilter filter) {
@@ -109,7 +135,12 @@ const VkPhysicalDeviceMemoryProperties* vk_devmem_props(void) { stub_hit("vk_dev
 void vk_finish_at(const char* file, int line) { stub_hit("vk_finish_at"); }
 void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) { stub_hit("vk_guest_read"); }
 int vk_guest_read_device(u64 gva, u64 size, VkBuffer buf, u64 at) { stub_hit("vk_guest_read_device"); }
-u64 vk_hash(const void* p, u64 size) { stub_hit("vk_hash"); }
+u64 vk_hash(const void* p, u64 size) {
+    if (!g_guest) stub_hit("vk_hash");
+    u64 h = 1469598103934665603ull;
+    for (u64 i = 0; i < size; i++) h = (h ^ ((const u8*)p)[i]) * 1099511628211ull;
+    return h;
+}
 int vk_image_create(const VkImageCreateInfo* ii, VkImage* img, DevMem* mem) { stub_hit("vk_image_create"); }
 int vk_image_create_r(const VkImageCreateInfo* ii, VkImage* img, DevMem* mem, u32 owner, VkResult* res) {
     stub_hit("vk_image_create_r");
@@ -121,6 +152,8 @@ VkResult vk_image_view_create(VkDevice device, const VkImageViewCreateInfo* info
 void vk_lock(void) { stub_hit("vk_lock"); }
 int vk_mem_heap(void) { stub_hit("vk_mem_heap"); }
 void vk_mem_track(DevMem a, u32 owner) { stub_hit("vk_mem_track"); }
+u64 vk_memory_blocks(void) { stub_hit("vk_memory_blocks"); }
+u64 vk_bc7_cache_release(u32 before) { stub_hit("vk_bc7_cache_release"); }
 int vk_ms_moves(const Surf* s) { stub_hit("vk_ms_moves"); }
 int vk_ms_pack(VkCommandBuffer cb, Surf* s, u32 layer, VkBuffer buf, u64 off, u32 pitch) { stub_hit("vk_ms_pack"); }
 int vk_ms_supported(VkFormat f, VkImageUsageFlags usage, VkImageCreateFlags flags, u32 msaa) {
@@ -139,6 +172,8 @@ VkFormat vk_raw_format(u32 bpp) { stub_hit("vk_raw_format"); }
 u8* vk_readback_buffer(u64 size, VkBuffer* buf) { stub_hit("vk_readback_buffer"); }
 void vk_readback_ready(void) { stub_hit("vk_readback_ready"); }
 void vk_render_end_at(const char* file, int line) { stub_hit("vk_render_end_at"); }
+int vk_render_begun(void) { stub_hit("vk_render_begun"); }
+void vk_rt_copy_count(int why, int ended, u64 bytes, VkFormat from, VkFormat to) { stub_hit("vk_rt_copy_count"); }
 void vk_result_begin(void) { stub_hit("vk_result_begin"); }
 void vk_result_end(void) { stub_hit("vk_result_end"); }
 VkFmt vk_rt_format(u32 fmt) { stub_hit("vk_rt_format"); }
@@ -158,7 +193,9 @@ int vk_tc_blit(VkCommandBuffer cb, u32 bpp, u32 fmt, u32 nb, u32 rows, VkBuffer 
 int vk_tex_can_coarsen(const Surf* t) { stub_hit("vk_tex_can_coarsen"); }
 u64 vk_tex_coarser(Surf* t) { stub_hit("vk_tex_coarser"); }
 u64 vk_tex_demote(Surf* t) { stub_hit("vk_tex_demote"); }
-void vk_tex_evicted(const Surf* t) { stub_hit("vk_tex_evicted"); }
+u32 vk_mem_owner_prio(u32 owner) { stub_hit("vk_mem_owner_prio"); }
+static u32 g_tex_evictions; /* textures the cache let go (tex_superseded_takes) */
+void vk_tex_evicted(const Surf* t) { g_tex_evictions++; }
 int vk_tex_finer(Surf* t) { stub_hit("vk_tex_finer"); }
 void vk_tex_note_writeback(Surf* s) { stub_hit("vk_tex_note_writeback"); }
 int vk_tex_promote(Surf* t) { stub_hit("vk_tex_promote"); }
@@ -169,7 +206,10 @@ void vk_write_changed(u64 addr, const u8* res, const u8* org, u32 size) { stub_h
 void vk_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, u64), void* user) {
     stub_hit("vk_written_runs");
 }
-int vk_written_since(const u8* host, u64 len, u32 since) { stub_hit("vk_written_since"); }
+int vk_written_since(const u8* host, u64 len, u32 since) {
+    if (!g_guest) stub_hit("vk_written_since");
+    return -1; /* no write tracking */
+}
 void vk_ww_cool(const u8* host, u64 len) { stub_hit("vk_ww_cool"); }
 void vk_ww_landed(u64 cpu, u64 size, const u8* bytes) { stub_hit("vk_ww_landed"); }
 u32 vk_ww_now(void) { stub_hit("vk_ww_now"); }
@@ -183,6 +223,8 @@ u32 gpu_textures_ended(u64* out, u32 cap) { return 0; }
 /* the buffer cache and the ASTC and BC7 forms of textures: nothing held there */
 u64 vk_buf_reclaim(u32 before, u64 want) { return 0; }
 void vk_astc_auto_trimmed(u64 usage, u64 left, u64 budget, int force) {}
+void vk_stamp_runtime_begin(void) {}
+void vk_stamp_runtime_end(void) {}
 int vk_astc_bc7(void) { return 0; }
 void vk_astc_forget(const Surf* t, u32 level) {}
 u64 vk_astc_rgba8_bytes(void) { return 0; }
@@ -195,12 +237,21 @@ void vk_defer_image(VkImage img, DevMem a, VkImageView v1, VkImageView v2) {}
 void pend_add_va(PendPages* t, u64 gva, u64 size, int delta) {}
 void vk_devmem_reserve_use(int on) {}
 
+/* the system heap's use and budget as the driver tells them (devmem.c), heap 0 here */
+static u64 g_sys_use, g_sys_budget;
+void vk_devmem_budgets(DevMemBudget* b) {
+    memset(b, 0, sizeof *b * VK_MAX_MEMORY_HEAPS);
+    b[0].usage = g_sys_use;
+    b[0].budget = g_sys_budget;
+}
 /* what the trim reads: the heap's use and budget, and the presents before now (memory.c) */
-static u64 g_use, g_budget, g_deferred;
+static u64 g_use, g_budget, g_deferred, g_heap_use;
 void vk_mem_use(u64* usage, u64* budget) {
     *usage = g_use;
     *budget = g_budget;
 }
+/* the heap's use with the free space inside the blocks (memory.c) */
+u64 vk_mem_heap_use(void) { return g_heap_use; }
 /* the present `presents` ago, or 60 more where a time is asked too: a second is 60 presents here */
 u32 vk_present_before(u64 ago_ns, u32 presents) { return g_vk_present - presents - (ago_ns ? 60 : 0); }
 u64 vk_deferred_bytes(void) { return 0; }
@@ -267,6 +318,158 @@ static int trim_takes(int pageable, int force, u32 ago) {
     return held == 1;
 }
 
+/* A target last used `ago` presents ago that a later one drew all over, and a trim for headroom where the driver
+   pages, with the caches' use (the free space inside the blocks counted as room) under the trim's start and the
+   heap's own use at its budget (heap_full) or under the start: 1 when the trim took it */
+static int heap_full_takes(int heap_full, u32 ago) {
+    g_vk_present += 1000;
+    g_vk.has_pageable = 1;
+    Surf* old = target(0x40000000, 1 << 20, 1);
+    old->last_used = g_vk_present - ago;
+    Surf* over = target(0x40000000, 1 << 20, 2);
+    drawn_over(over);
+    g_use = vk_mem_trim_start(g_budget) - trim_head(g_budget);
+    g_heap_use = heap_full ? g_budget : g_use;
+    g_deferred = 0;
+    vk_mem_trim(0, 0);
+    const u32 held = targets_held();
+    CHECK(held == 1 ? g_deferred == 1 << 20 : held == 2 && !g_deferred);
+    while (g_rows.lists[VK_LRU_RT].head) surf_evict(g_rows.surf[g_rows.lists[VK_LRU_RT].head]);
+    CHECK(targets_held() == 0 && !g_ndrawn);
+    g_heap_use = 0;
+    return held == 1;
+}
+
+/* A texture of 1 MB at 0x50000000 that took pixels from targets when the surfaces' write count was 10, last used
+   five presents ago, and targets drawn over its memory: (over_from, over_size, over_wseq) each. 1 when it is no one's
+   (tex_superseded) and the sweep (vk_tex_reclaim_superseded) let it go, 0 when it stayed, -1 when the two disagree */
+typedef struct {
+    u64 from, size;
+    u32 wseq;
+} Over;
+static int tex_superseded_takes(int took, const Over* over, u32 n) {
+    g_vk_present += 1000;
+    Surf* t = calloc(1, sizeof *t);
+    CHECK(t);
+    t->gva = 0x50000000;
+    t->size = t->bytes = 1 << 20;
+    t->took_drawn = took;
+    g_wseq = 10;
+    if (took) vk_tex_took(t);
+    row_take(t);
+    lru_add(t, VK_LRU_TEX);
+    t->last_used = g_vk_present - 5;
+    for (u32 i = 0; i < n; i++) {
+        Surf* o = target(over[i].from, over[i].size, over[i].wseq);
+        drawn_over(o);
+    }
+    const int gone = tex_superseded(t), lost = lossless(t);
+    const u32 evictions = g_tex_evictions;
+    g_deferred = 0;
+    /* used two presents ago or more: five here */
+    const u64 freed = vk_tex_reclaim_superseded(vk_present_before(0, 2), ~0ull);
+    const int went = g_tex_evictions == evictions + 1 && freed == 1 << 20 && g_deferred == freed;
+    if (!went) surf_evict(t);
+    while (g_rows.lists[VK_LRU_RT].head) surf_evict(g_rows.surf[g_rows.lists[VK_LRU_RT].head]);
+    CHECK(!g_ndrawn && !g_rows.lists[VK_LRU_TEX].head);
+    if (gone != went || (took && lost != gone)) return -1;
+    return went;
+}
+
+/* A target whose pixels exist only on the GPU, where its image can't move into system memory (in pieces here: no
+   memory of its own) or where the GPU shares the system's memory (VK_MEM_UMA): the age's walk (VK_RECLAIM_IDLE) keeps
+   it and sets it aside, the pressure's (VK_RECLAIM_ANY) takes it, counted as lost. 1 when that held */
+static int aside_or_lost(int model) {
+    g_vk.mem_model = model;
+    g_vk_present += 1000;
+    Surf* s = target(0x50000000, 1 << 20, 1);
+    s->last_used = g_vk_present - 100;
+    CHECK(!lossless(s) && !keeps_drawn(s));
+    const u64 kept = g_rt_sys.kept, lost = g_rt_sys.lost;
+    g_guest = 1;
+    vk_surf_reclaim(VK_LRU_RT, g_vk_present, ~0ull, VK_RECLAIM_IDLE);
+    g_guest = 0;
+    const int stayed = targets_held() == 1 && s->aside && g_rt_sys.kept == kept + 1 && g_rt_sys.lost == lost;
+    g_deferred = 0;
+    vk_surf_reclaim(VK_LRU_RT, g_vk_present, 1, VK_RECLAIM_ANY);
+    const int went =
+        targets_held() == 0 && g_deferred == 1 << 20 && g_rt_sys.lost == lost + 1 && g_rt_sys.lost_bytes >= 1 << 20;
+    g_vk.mem_model = VK_MEM_SMALL_BAR;
+    return stayed && went;
+}
+/* Without write tracking a target set aside keeps its memory's hash (rt_aside), and its next use loads memory again
+   once a byte of it changed (rt_aside_check). 1 when no change loaded nothing and a change loaded it */
+static int aside_hash(void) {
+    static u8 mem[0x1000 + GUEST_SIZE];
+    for (u32 i = 0; i < sizeof mem; i++) mem[i] = (u8)(i * 7);
+    g_mem = mem;
+    g_guest = 2;
+    Surf* s = target(GUEST_GPU, GUEST_SIZE, 1);
+    const u64 reloads = g_rt_sys.reloads;
+    rt_aside(s);
+    const int hashed = s->aside && !s->aside_wseen;
+    rt_aside_check(s);
+    const int unchanged = !s->aside && g_rt_sys.reloads == reloads;
+    rt_aside(s);
+    mem[0x1000 + GUEST_SIZE - 1] ^= 1; /* its last byte */
+    rt_aside_check(s);
+    const int changed = !s->aside && g_rt_sys.reloads == reloads + 1;
+    g_guest = 0;
+    g_mem = NULL;
+    surf_evict(s);
+    return hashed && unchanged && changed;
+}
+/* A parked target (rt_create_ parks the one at an address that another size takes, its address with bit 63 set) whose
+   storage image's result lands (flush_land, from image_out.c's landing): memory there is no longer its own, so nothing
+   is read, written or stamped (each of those calls aborts here) and the result is settled. A write stamped at the
+   parked address read as one over every page, and loaded every target again. 1 when that held */
+static int parked_lands_nothing(void) {
+    static u8 pixels[GUEST_SIZE], original[GUEST_SIZE];
+    Surf* s = target(GUEST_GPU | 1ull << 63, GUEST_SIZE, 1);
+    g_parked++; /* as rt_create_ counts it */
+    s->wgen = 7;
+    s->mem_wgen = 3;
+    u8* keep = NULL;
+    u64 keep_size = 0;
+    flush_land(s, pixels, original, s->wgen, &keep, &keep_size);
+    const int settled = s->mem_wgen == 7 && !keep && !keep_size;
+    surf_evict(s);
+    return settled && targets_held() == 0;
+}
+/* Targets in system memory (rt_demote) while the system heap they went to is past its budget less a head: every 30
+   presents the least recently used go until it is within, their pixels with them; one the last two presents used
+   stays, however far past the heap is. 1 when the oldest alone went for an excess within its size, and the other old
+   one, not the one used lately, for an excess past all three */
+static int sys_heap_short(void) {
+    g_vk_present = (g_vk_present / 30 + 1) * 30 + 30; /* a present the check runs at */
+    Surf* s[3];
+    for (int i = 0; i < 3; i++) {
+        s[i] = target(0x60000000 + (u64)i * 0x1000000, 1 << 20, 1);
+        s[i]->last_used = g_vk_present - (i < 2 ? 100 - (u32)i : 0); /* the first the oldest, the last used now */
+        s[i]->demoted = 1;
+        s[i]->sys_bytes = 4u << 20;
+        vk_surf_bytes(s[i], 0);
+        g_rt_sys.n++;
+        g_rt_sys.bytes += 4u << 20;
+    }
+    g_rt_sys.heap = 1;
+    g_sys_budget = 1ull << 30;
+    g_sys_use = g_sys_budget - trim_head(g_sys_budget) + (2u << 20); /* 2 MiB past: the oldest's 4 MiB covers it */
+    g_use = g_budget;                                                /* no room in the GPU's memory: none goes back */
+    const u64 lost = g_rt_sys.lost;
+    vk_rt_sys_frame();
+    const int oldest = targets_held() == 2 && g_rt_sys.lost == lost + 1 && g_rt_sys.n == 2 &&
+                       g_rt_sys.bytes == 8u << 20 && g_rows.surf[g_rows.lists[VK_LRU_RT].head] == s[1];
+    g_vk_present += 30;
+    s[2]->last_used = g_vk_present;
+    g_sys_use = g_sys_budget - trim_head(g_sys_budget) + (64u << 20); /* past them all */
+    vk_rt_sys_frame();
+    const int hot_stays = targets_held() == 1 && g_rt_sys.lost == lost + 2 && g_rt_sys.n == 1 &&
+                          g_rows.surf[g_rows.lists[VK_LRU_RT].head] == s[2] && s[2]->demoted;
+    while (g_rows.lists[VK_LRU_RT].head) surf_evict(g_rows.surf[g_rows.lists[VK_LRU_RT].head]);
+    return oldest && hot_stays && g_rt_sys.n == 0 && g_rt_sys.bytes == 0;
+}
+
 int main(void) {
     g_budget = 1ull << 30;
     g_vk_present = 1000;
@@ -275,6 +478,28 @@ int main(void) {
     CHECK(trim_takes(1, 1, 5) && !trim_takes(1, 1, 1)); /* for an allocation: taken after two presents */
     /* where the driver does not page: taken after two presents */
     CHECK(trim_takes(0, 0, 5) && !trim_takes(0, 0, 1) && trim_takes(0, 1, 5));
-    printf("vk_mem_trim: the trims kept and took the targets drawn over as they should\n");
+    /* the caches count room in the blocks, but the heap itself is at its budget: taken after two presents, the hold
+       of a second and eight presents aside; with the heap under the trim's start, nothing runs */
+    CHECK(heap_full_takes(1, 5) && !heap_full_takes(1, 1) && !heap_full_takes(0, 5) && !heap_full_takes(0, 69));
+    /* a texture that took targets' pixels goes once targets drawn after the take cover all its memory: one target, or
+       two that meet; not where they leave a gap or one was drawn before the take, nor one loaded from memory alone
+       (lossless anyway: the trim's steps take it) */
+    const Over whole[] = {{0x50000000, 1 << 20, 11}}, two[] = {{0x4ff00000, 0x180000, 11}, {0x50080000, 1 << 20, 12}},
+               gap[] = {{0x50000000, 0x80000, 11}, {0x50090000, 1 << 20, 12}}, before[] = {{0x50000000, 1 << 20, 9}},
+               mixed[] = {{0x50000000, 0x80000, 9}, {0x50080000, 0x80000, 11}};
+    CHECK(tex_superseded_takes(1, whole, 1) == 1 && tex_superseded_takes(1, two, 2) == 1);
+    CHECK(tex_superseded_takes(1, gap, 2) == 0 && tex_superseded_takes(1, before, 1) == 0);
+    CHECK(tex_superseded_takes(1, mixed, 2) == 0 && tex_superseded_takes(0, whole, 1) == 0);
+    /* a target with pixels memory lacks: kept for its age, taken by the pressure, where it can't move */
+    CHECK(aside_or_lost(VK_MEM_UMA) && aside_or_lost(VK_MEM_SMALL_BAR));
+    CHECK(aside_hash());
+    CHECK(parked_lands_nothing());
+    CHECK(sys_heap_short());
+    printf(
+        "vk_mem_trim: the trims kept and took the targets drawn over as they should, and the sweep took the textures "
+        "whose memory targets drew all over after their take and left the others; a target with pixels memory "
+        "lacks stayed for its age and went under the pressure where it can't move, loaded memory again where its bytes "
+        "changed meanwhile, targets in system memory went oldest first while the system heap was short, and a parked "
+        "target's storage result landed nothing\n");
     return 0;
 }

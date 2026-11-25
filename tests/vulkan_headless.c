@@ -7,7 +7,12 @@
 #include "nx/runtime/cli.h"
 #include "nx/runtime/ini.h"
 #include "nx/runtime/options.h"
+#include "common/gpu/gl/gl_program.h"
+#include "common/gpu/gl/gl_state.h"
+#include "glslc/glslc.h"
+#include "nx/gpu/gl/gl_host_program.h"
 #include "nx/gpu/maxwell/draw_state.h"
+#include "nx/gpu/vk/host_program.h"
 #include "nx/gpu/guest_textures.h"
 #include "nx/gpu/renderer.h"
 #include "common/gpu/vk/vk_common.h"
@@ -17,6 +22,7 @@
 #include "nx/gpu/vk/pagespace.h"
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/descriptors.h"
+#include "nx/gpu/vk/cb_dynamic.h"
 #include "common/gpu/vk/extension_bans.h"
 #include "common/gpu/vk/extension_commands.h"
 #include "nx/gpu/vk/pipeline_parts.h"
@@ -99,7 +105,7 @@ static u32 later_drain(void) {
 
 /* The fatal path of a lost device runs on the recording thread: record.c's submit_run calls fatal(), whose window
    release asks the ring to drain (vk_rec_sync). A wait there waits for the thread that runs it, so the process spun at
-   full speed instead of showing the error (Super Mario Bros. Wonder on MoltenVK). A call that the recording thread
+   full speed instead of showing the error (a game on MoltenVK). A call that the recording thread
    makes into the ring must return at once, and the packet after it must still run */
 static void recorder_self_sync(void* arg) {
     vk_rec_sync();
@@ -114,6 +120,113 @@ static int check_recorder_self_sync(void) {
     vk_rec_run(recorder_self_sync, &ran);
     CHECK(ran == 1);
     printf("The recording thread's own vk_rec_sync returns\n");
+    return 0;
+}
+
+/* A submission to the graphics queue from outside the ring (a compute batch's where the queue is shared, a landing's)
+   waits for the ring's submissions before it (vk_rec_queue), not for the commands queued after the last of them: a
+   packet after the submission blocks until a thread lets it go, 10 s on, and vk_rec_queue returns before that. The
+   recording thread is held in a packet of its own until the submission and the packet after it are both published,
+   so it finds them in one batch, as a slow runner did: its position went to the producer only at a batch's end, and
+   vk_rec_queue waited for the blocked packet too */
+static _Atomic int g_rq_go, g_rq_held, g_rq_hold;
+static _Atomic u64 g_rq_behind;
+static void rq_block(const void* arg) {
+    (void)arg;
+    while (!atomic_load_explicit(&g_rq_go, memory_order_acquire)) plat_sleep_ns(100000);
+}
+static void rq_hold(const void* arg) {
+    (void)arg;
+    atomic_store_explicit(&g_rq_held, 1, memory_order_release);
+    while (atomic_load_explicit(&g_rq_hold, memory_order_acquire)) plat_sleep_ns(100000);
+}
+/* lets the recording thread go once the packet after the submission is published (vk_rec_queue publishes first), and
+   the blocked packet 10 s on */
+static void rq_go_later(void* arg) {
+    (void)arg;
+    const u64 end = plat_ns() + 10000000000ull;
+    while (plat_ns() < end && vk_rec_behind() <= atomic_load_explicit(&g_rq_behind, memory_order_acquire))
+        plat_sleep_ns(100000);
+    atomic_store_explicit(&g_rq_hold, 0, memory_order_release);
+    while (plat_ns() < end && !atomic_load_explicit(&g_rq_go, memory_order_acquire)) plat_sleep_ns(1000000);
+    atomic_store_explicit(&g_rq_go, 1, memory_order_release);
+}
+static int check_rec_queue_submissions(void) {
+    if (!vk_rec_threaded()) {
+        puts("SKIP the ring's submissions before a queue's: vk_record=0 runs the commands on the GPU thread");
+        return 0;
+    }
+    const u8 nothing = 0;
+    vk_lock();
+    vk_finish();
+    (void)vk_cmd();
+    atomic_store_explicit(&g_rq_hold, 1, memory_order_release);
+    vk_rec_call(rq_hold, &nothing, sizeof nothing);
+    vk_rec_queue(g_vk.gfx); /* publishes the hold alone: every submission before it is done */
+    for (const u64 end = plat_ns() + 10000000000ull; !atomic_load_explicit(&g_rq_held, memory_order_acquire);) {
+        if (plat_ns() >= end) {
+            atomic_store_explicit(&g_rq_hold, 0, memory_order_release);
+            vk_unlock();
+            fprintf(stderr, "ring before a queue: the recording thread never ran the hold packet in 10 s\n");
+            CHECK(0);
+        }
+        plat_sleep_ns(100000);
+    }
+    vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+    const u64 submitted = vk_last_submit();
+    atomic_store_explicit(&g_rq_behind, vk_rec_behind(), memory_order_release);
+    vk_rec_call(rq_block, &nothing, sizeof nothing);
+    CHECK(!plat_thread(rq_go_later, NULL, 1u << 16));
+    const u64 t0 = plat_ns();
+    vk_rec_queue(g_vk.gfx);
+    const int early = !atomic_load_explicit(&g_rq_go, memory_order_acquire);
+    const u64 took = plat_ns() - t0;
+    const u64 queued = vk_rec_gfx_queued();
+    atomic_store_explicit(&g_rq_go, 1, memory_order_release);
+    vk_rec_sync();
+    vk_unlock();
+    if (!early || queued < submitted)
+        fprintf(stderr,
+                "ring before a queue: vk_rec_queue returned %s the packet after the submission ran, in %llu ms, with "
+                "submission %llu on the queue (%llu made)\n",
+                early ? "before" : "after", (unsigned long long)(took / 1000000), (unsigned long long)queued,
+                (unsigned long long)submitted);
+    CHECK(early && queued >= submitted);
+    puts("ring before a queue: its submissions on the queue, not the commands after them");
+    return 0;
+}
+
+/* A slot whose use took every command buffer it had gets as many again at its next recycle, when its pool is reset and
+   no thread records in it: that use, as busy plus one submission, grows none in use, each of which waited for the
+   recording thread first (g_vk_cb_grows_waited). Before, it grew in use at its last submission */
+static int check_cb_grow_at_recycle(void) {
+    vk_lock();
+    vk_finish();
+    vk_frame_next(); /* a slot of its own: its first vk_cmd recycles it */
+    const u32 slot = vk_frame_slot();
+    (void)vk_cmd();
+    const u32 had = vk_frame_cbs();
+    for (u32 i = 0; i < had; i++) {
+        (void)vk_cmd();
+        vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+    }
+    CHECK(vk_frame_cbs() == had);
+    for (u32 k = 0; k < VK_FRAMES; k++) vk_frame_next();
+    CHECK(vk_frame_slot() == slot);
+    const u64 grows = g_vk_cb_grows_waited;
+    for (u32 i = 0; i <= had; i++) {
+        (void)vk_cmd();
+        vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+    }
+    vk_finish();
+    vk_unlock();
+    if (g_vk_cb_grows_waited != grows)
+        fprintf(stderr,
+                "command buffers at the recycle: a slot of %u that used them all grew %llu times in its next "
+                "use of %u submissions\n",
+                had, (unsigned long long)(g_vk_cb_grows_waited - grows), had + 1);
+    CHECK(g_vk_cb_grows_waited == grows && vk_frame_cbs() > had);
+    puts("command buffers at the recycle: a slot that used them all grew before its next use");
     return 0;
 }
 
@@ -177,6 +290,81 @@ static int check_release_stopped_recorder(void) {
     return 0;
 }
 
+/* A full ring sleeps: with the recording thread held in a packet (a read of a slow disk held it 184 s in a race, #2487),
+   the producer that finds no room waits on a condition, where it spun on sched_yield and took a whole core. The
+   producer here, with vk_lock as the GPU thread has it, adds 5 MiB to the 4 MiB ring past a held packet: its own CPU
+   time over the 1.5 s it waits stays far under that while, and its packets all run once the packet lets go */
+#if !defined(_WIN32) && defined(CLOCK_THREAD_CPUTIME_ID)
+#define FULL_RING_PACKET (64u << 10)
+static _Atomic u32 g_full_ring_done; /* 0 adding, 1 all added */
+static _Atomic u32 g_full_ring_ran;  /* the producer's packets the recording thread ran */
+static u64 g_full_ring_cpu_ns;       /* the producer's CPU time while it added them */
+static u64 thread_cpu_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+}
+static void full_ring_packet(const void* arg) {
+    (void)arg;
+    atomic_fetch_add_explicit(&g_full_ring_ran, 1, memory_order_relaxed);
+}
+static void full_ring_producer(void* arg) {
+    static u8 bytes[FULL_RING_PACKET];
+    const u32 n = *(const u32*)arg;
+    const u64 t0 = thread_cpu_ns();
+    vk_lock();
+    for (u32 i = 0; i < n; i++) vk_rec_call(full_ring_packet, bytes, sizeof bytes);
+    vk_unlock();
+    g_full_ring_cpu_ns = thread_cpu_ns() - t0;
+    atomic_store_explicit(&g_full_ring_done, 1, memory_order_release);
+    plat_wake_word(&g_full_ring_done);
+}
+/* what a drain costs (vk_rec_run: the packet published, run and waited for), printed to compare builds: the wait
+   spins a while before it sleeps (record.c's REC_ROOM_SPIN_NS) */
+static void drain_run(void* arg) { (void)arg; }
+static void drain_time(void) {
+    const u64 t0 = plat_ns();
+    for (int i = 0; i < 20000; i++) vk_rec_run(drain_run, NULL);
+    printf("The recording ring drained in %.2f us on average over 20,000 runs\n",
+           (double)(plat_ns() - t0) / 20000 / 1e3);
+}
+static int check_full_ring_sleeps(void) {
+    static const int no_queue = 0;
+    drain_time();
+    static const u32 packets = (5u << 20) / FULL_RING_PACKET;
+    if (!vk_rec_threaded()) {
+        puts("SKIP the full ring's wait: vk_record=0 has no ring");
+        return 0;
+    }
+    atomic_store_explicit(&g_rec_stop, 0, memory_order_release);
+    atomic_store_explicit(&g_full_ring_done, 0, memory_order_release);
+    atomic_store_explicit(&g_full_ring_ran, 0, memory_order_release);
+    vk_lock();
+    vk_rec_call(recorder_stops, &no_queue, sizeof no_queue); /* the producer's packets publish it */
+    vk_unlock();
+    CHECK(plat_thread(full_ring_producer, (void*)&packets, 0) == 0);
+    plat_sleep_ns(1500000000ull);
+    const u32 added_early = atomic_load_explicit(&g_full_ring_done, memory_order_acquire);
+    const u32 stop = atomic_load_explicit(&g_rec_stop, memory_order_acquire);
+    atomic_store_explicit(&g_rec_stop, 2, memory_order_release);
+    plat_wake_word(&g_rec_stop);
+    while (!atomic_load_explicit(&g_full_ring_done, memory_order_acquire)) plat_wait_word(&g_full_ring_done, 0, -1);
+    vk_rec_sync();
+    printf("The full ring's producer used %.1f ms of CPU while it waited 1.5 s for room\n",
+           (double)g_full_ring_cpu_ns / 1e6);
+    CHECK(stop == 1);                         /* the recording thread was held in the packet */
+    CHECK(!added_early);                      /* the ring had no room for 5 MiB past it */
+    CHECK(g_full_ring_cpu_ns < 300000000ull); /* asleep: spinning on sched_yield took the whole 1.5 s */
+    CHECK(atomic_load_explicit(&g_full_ring_ran, memory_order_relaxed) == packets);
+    return 0;
+}
+#else
+static int check_full_ring_sleeps(void) {
+    puts("SKIP the full ring's wait: no CPU clock for a thread here");
+    return 0;
+}
+#endif
+
 /* A frame's descriptor pool holds VK_POOL_ARRAY_SETS sets of the arrays layouts, not 1024: a driver may make a pool's
    memory for all it can hold as the pool is made (Qualcomm's: 470 MiB for 1024 sets that all could hold the arrays).
    Its 1024 sets are for the layouts without them; a pool made because a set with the arrays didn't fit holds
@@ -202,10 +390,10 @@ static int check_desc_pool_arrays(void) {
     /* each kind of frame pool as vk_desc_pool_new makes it, and how many sets of each fragment layout it holds */
     u32 held[2][2];
     for (int kind = 0; kind < 2; kind++) {
-        vk_pool_sizes(sz, 1024, kinds[kind]);
+        const u32 types = vk_pool_sizes(sz, 1024, kinds[kind]);
         VkDescriptorPoolCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
                                          .maxSets = 1024,
-                                         .poolSizeCount = VK_POOL_TYPES,
+                                         .poolSizeCount = types,
                                          .pPoolSizes = sz};
         for (int arrays = 0; arrays < 2; arrays++) {
             VkDescriptorPool pool;
@@ -451,8 +639,9 @@ static int check_uma(void) {
 
 /* uma_copies (gpu/vk/uma.c's vk_uma_imports_dear): 2 copies a vertex range and a constant buffer, so no import is made
    for them and the GPU reads the bytes of the binding; 1 reads them in place, a CPU write after the binding included;
-   0 copies them on amdgpu's drivers only, where each import costs every submission. A range a write in place is
-   pending over stays in place either way (buffer.c's IN_DEAR) */
+   0 copies them on amdgpu's drivers, where each import costs every submission, and on a discrete GPU with host
+   imports, whose reads cross the bus. There read-only storage is copied too (vk_uma_storage_copied), with 2 as well,
+   and never with 1. A range a write in place is pending over stays in place either way (buffer.c's IN_DEAR) */
 static int check_uma_copies(void) {
     const u64 gva = 0x7400000, cpu = HEAP_BASE + 0x3400000, span = 0x10000;
     const int was = g_settings.guest_buffers_copied;
@@ -470,7 +659,9 @@ static int check_uma_copies(void) {
     g_settings.guest_buffers_copied = 0;
     const int amd =
         g_vk.driver_id == VK_DRIVER_ID_MESA_RADV || g_vk.driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE || linux_amd;
-    CHECK(vk_uma_imports_dear() == amd);
+    const int host_discrete = g_vk.mem_model != VK_MEM_UMA && !vk_uma_through_dmabuf();
+    CHECK(vk_uma_imports_dear() == (g_vk.mem_model != VK_MEM_UMA ? host_discrete : amd));
+    CHECK(vk_uma_storage_copied() == host_discrete);
     CHECK(mem_map(cpu, span, MS_NORMAL, PERM_RW) == 0);
     gmmu_map(gva, cpu, span);
     memset(GP(cpu), 0x11, (size_t)span);
@@ -479,6 +670,7 @@ static int check_uma_copies(void) {
     /* copied: no import, and the bytes of the binding */
     g_settings.guest_buffers_copied = 2;
     CHECK(vk_uma_imports_dear() == 1);
+    CHECK(vk_uma_storage_copied() == host_discrete);
     vk_lock();
     CHECK(vk_buf_get_input(gva + 0x100, 256, 4, &b, &off));
     CHECK(vk_uma_imports(cpu, span) == 0);
@@ -494,6 +686,7 @@ static int check_uma_copies(void) {
     /* in place: the import, and the write after the binding */
     g_settings.guest_buffers_copied = 1;
     CHECK(vk_uma_imports_dear() == 0);
+    CHECK(!vk_uma_storage_copied());
     vk_lock();
     CHECK(vk_buf_get_input(gva + 0x2000, 256, 4, &b, &off));
     CHECK(vk_uma_imports(cpu + 0x2000, 256) == 1);
@@ -870,6 +1063,68 @@ static int check_gpuprof_small_pool(void) {
     printf("gpu profile pool of 1024 queries: a frame of 1000 passes wrote %llu timestamps\n",
            (unsigned long long)stamps);
     CHECK(stamps > 0 && stamps <= 1024);
+    return 0;
+}
+
+/* vk_gpu_profile's fill (gpuprof_gap.h): the GPU idle while the next submission held recorded commands. A copy of 32
+   MiB recorded, then 20 ms with the GPU idle before it goes: that idle held the copy, so it counts, up to the copy's own
+   GPU time. Then 20 ms idle before anything is recorded, and the copy recorded and submitted at once: the idle held
+   nothing, and only the moment between the command buffer's begin and its submit counts. The first is four times the
+   second at least: a copy's GPU time against a few microseconds of the CPU's (on RADV, 0.21 ms against 0.011). The
+   frames after them read the times back (frame_recycle) */
+static int gpuprof_fill_case(VkBuffer from, VkBuffer to, u64 size, int record_first, u64* fill, u64* busy) {
+    VkBufferCopy copy = {0, 0, size};
+    u64 subs0, fill0, subs, after;
+    vk_finish();
+    vk_frame_next();
+    vk_gpuprof_fill_totals(&subs0, &fill0);
+    *busy = vk_gpuprof_busy_ns();
+    if (record_first) rec_CmdCopyBuffer(vk_cmd(), from, to, 1, &copy);
+    plat_sleep_ns(20000000);
+    if (!record_first) rec_CmdCopyBuffer(vk_cmd(), from, to, 1, &copy);
+    vk_submit_recorded();
+    for (u32 i = 0; i <= VK_FRAMES; i++) {
+        vk_cmd();
+        vk_frame_next();
+    }
+    vk_finish();
+    vk_frame_next();
+    vk_gpuprof_fill_totals(&subs, &after);
+    *fill = after - fill0;
+    *busy = vk_gpuprof_busy_ns() - *busy;
+    return subs > subs0;
+}
+static int check_gpuprof_fill(void) {
+    const u64 size = 32ull << 20;
+    VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                              .size = size,
+                              .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                              .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
+    DevMemWant aci = {.at = DM_DEVICE};
+    DevMemInfo info;
+    VkBuffer buf[2];
+    DevMem mem[2];
+    u64 held, empty, held_busy, empty_busy;
+    if (!vk_gpuprof_timed()) {
+        printf("SKIP gpu profile fill: the graphics queue writes no timestamps (timestampValidBits %u)\n",
+               g_vk.gfx_timestamp_bits);
+        return 0;
+    }
+    for (int i = 0; i < 2; i++) CHECK(vk_buffer_create(&bci, &aci, &buf[i], &mem[i], &info) == VK_SUCCESS);
+    int placed = gpuprof_fill_case(buf[0], buf[1], size, 1, &held, &held_busy);
+    placed &= gpuprof_fill_case(buf[0], buf[1], size, 0, &empty, &empty_busy);
+    vk_finish();
+    for (int i = 0; i < 2; i++) vk_devmem_buffer_destroy(buf[i], mem[i]);
+    if (!placed) {
+        printf("SKIP gpu profile fill: no submission placed on the CPU's clock (calibrated timestamps: host %d, "
+               "monotonic %d)\n",
+               g_vk.has_calibrated_host, g_vk.has_calibrated_mono);
+        return 0;
+    }
+    printf("gpu profile fill: 20 ms idle with a 32 MiB copy recorded counts %.3f ms of the copy's %.3f ms; 20 ms idle "
+           "before it was recorded counts %.3f ms of its %.3f ms\n",
+           (double)held / 1e6, (double)held_busy / 1e6, (double)empty / 1e6, (double)empty_busy / 1e6);
+    CHECK(held && held <= held_busy && held >= 4 * empty);
     return 0;
 }
 
@@ -2088,6 +2343,60 @@ static int check_alias_newer_target(void) {
         return 1;
     }
     CHECK(mem_unmap(cpu, 0x10000) == 0);
+    free(ch);
+    return 0;
+}
+
+/* A render target whose GPU address the game maps to other memory: its pixels go to the memory it showed, and it goes,
+   as it describes memory that is gone. One game unmapped its scene targets, its movie player took their memory for
+   VIC's output and the game mapped that at the old targets' addresses: the targets stayed, and each movie frame
+   reached the scene through them read as floats. A mapping of the same memory again keeps its target */
+static int check_remapped_target(void) {
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    CHECK(ch);
+    u32* r = ch->r3d;
+    const u64 cpu = HEAP_BASE + 0xAA0000, other = HEAP_BASE + 0xAB0000, gva = 0x9A00000ull, kept = 0x9B00000ull;
+    CHECK(mem_map(cpu, 0x20000, MS_NORMAL, PERM_RW) == 0);
+    memset(GP(cpu), 0, 0x10000);
+    memset(GP(other), 0x40, 0x10000);
+    gmmu_map(gva, cpu, 0x10000);
+    gmmu_map(kept, cpu, 0x10000);
+    r[0x487] = 1;
+    r[0x202] = 64; /* 16 RGBA pixels, pitch linear */
+    r[0x203] = 16;
+    r[0x204] = 0xD5; /* A8B8G8R8 */
+    r[0x205] = 0x1000;
+    r[0x206] = 1;
+    const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1};
+    r[0x201] = (u32)gva;
+    memcpy(&r[0x360], red, sizeof red);
+    engine_clear(ch, 15 << 2);
+    vk_render_end();
+    CHECK(vk_rt_find(gva));
+    u64 went = g_vk_rt_remapped;
+    gmmu_map(gva, other, 0x10000); /* the same GPU address, other memory */
+    if (vk_rt_find(gva) || g_vk_rt_remapped != went + 1) {
+        fprintf(stderr, "a target whose GPU address shows other memory now stayed (%llu went)\n",
+                (unsigned long long)(g_vk_rt_remapped - went));
+        return 1;
+    }
+    const u8* old = GP(cpu);
+    CHECK(old[0] == 255 && old[1] == 0 && old[2] == 0 && old[3] == 255); /* its pixels, in the memory it showed */
+    CHECK(GP(other)[0] == 0x40); /* the other memory as it was */
+    /* the same memory mapped again: its target stays */
+    r[0x201] = (u32)kept;
+    memcpy(&r[0x360], green, sizeof green);
+    engine_clear(ch, 15 << 2);
+    vk_render_end();
+    Surf* k = vk_rt_find(kept);
+    CHECK(k);
+    went = g_vk_rt_remapped;
+    gmmu_map(kept, cpu, 0x10000);
+    CHECK(vk_rt_find(kept) == k && g_vk_rt_remapped == went);
+    u8 px[4];
+    CHECK(!read_pixel0(k, px));
+    CHECK(px[0] == 0 && px[1] == 255);
+    CHECK(mem_unmap(cpu, 0x20000) == 0);
     free(ch);
     return 0;
 }
@@ -4062,7 +4371,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL sc_submit(VkQueue q, u32 n, const VkSubmit
 }
 static void sc_waited(u64 t0, u64 timeout) {
     if (!timeout) return; /* a look, no wait */
-    if (plat_tid() == vk_timeline_tid()) return; /* the thread that follows the timeline waits on it by design */
     atomic_fetch_add_explicit(&g_sc.n.waits, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_sc.n.wait_ns, plat_ns() - t0, memory_order_relaxed);
 }
@@ -5315,10 +5623,49 @@ static int check_resident_texture_in_flight(void) {
     g_settings.astc_mode = had;
     return failed;
 }
+/* copies of the CPU's bytes one after another with no draw between them (a game's load through the GL layer, 256 MiB
+   in copies of 512 KiB) under a 64 MiB budget: their staging comes free as the submissions that read it end, so the
+   rings stay far below what the copies took in all; the last copy's bytes land */
+static int check_snapshot_uploads(void) {
+    enum { LINE = 4096, LINES = 128, COPIES = 512 };
+    GpuDmaOp o = {0};
+    u8* bytes = malloc((size_t)LINE * LINES);
+    u64 before, most = 0, saved_budget;
+    CHECK(bytes);
+    vk_finish();
+    vk_frame_next();
+    saved_budget = vk_mem_budget_cap(64u << 20);
+    before = vk_ring_bytes();
+    o.width = o.line_in = o.line_out = LINE;
+    o.lines = LINES;
+    o.src = pitch_side(0, LINE);
+    o.dst = pitch_side(DMA_GA + 0x80000, LINE);
+    o.snap = bytes;
+    for (u32 k = 0; k < COPIES; k++) {
+        u64 now;
+        memset(bytes, (int)(k & 0xff), (size_t)LINE * LINES);
+        CHECK(g_renderer->dma_copy(&o));
+        now = vk_ring_bytes();
+        if (now > most) most = now;
+    }
+    vk_finish();
+    vk_mem_budget_cap(saved_budget);
+    printf("%u copies of %u KiB of the CPU's bytes, no draw between them, a 64 MiB budget: rings %llu MiB at most, "
+           "%llu before\n",
+           (unsigned)COPIES, (unsigned)(LINE * LINES >> 10), (unsigned long long)(most >> 20),
+           (unsigned long long)(before >> 20));
+    CHECK(most - before < (u64)COPIES * LINE * LINES / 2);
+    guest_done(DMA_A + 0x80000, (u64)LINE * LINES);
+    CHECK(GP(DMA_A + 0x80000)[0] == (u8)((COPIES - 1) & 0xff) &&
+          GP(DMA_A + 0x80000)[LINE * LINES - 1] == (u8)((COPIES - 1) & 0xff));
+    free(bytes);
+    return 0;
+}
 static int check_dma(void) {
     GpuDmaOp o;
     gmmu_map(DMA_GA, DMA_A, DMA_SPAN);
     gmmu_map(DMA_GB, DMA_B, DMA_SPAN);
+    CHECK(!check_snapshot_uploads());
     /* a one-dimensional copy */
     memset(&o, 0, sizeof o);
     o.width = o.line_in = o.line_out = 1001;
@@ -5688,7 +6035,7 @@ static int check_dma_bands_frames(void) {
            (unsigned long long)(grown >> 10));
     CHECK(!failed && bands1 - bands0 >= 8);
     /* the frames the bands end, with the stream or without it (vk_stream_ring=0). The submissions are not theirs to
-       count: one comes after a millisecond of recording, which a fast GPU leaves none of here, and the stream's own
+       count: one comes after vk_submit_every bands of work, which the count since an earlier one decides, and the stream's own
        comes at a frame's worth of its bytes since the last submission of any kind, which one of those can put off.
        The rings' growth below is what must hold */
     CHECK(ended >= 2);
@@ -6511,6 +6858,89 @@ static int check_take_after_writes(void) {
     free(ch);
     return 0;
 }
+/* A guest write that covers every byte of a drawn target (vk_rt_before_write's whole) drops it instead of writing it
+   back: the image has nothing the write does not replace, so the round trip is gone, and memory is the truth that a
+   later read or draw loads. A write of a part of the target still writes it back first, and so does a range its caller
+   fills only in part (whole 0), as the copy engine's rows of blocks are. Each flush is one finish (vk_finishes_log) */
+static int check_rt_drop(void) {
+    const u64 gva = 0x4C0060000ull, cpu = HEAP_BASE + 0x540000, size = 0x400;
+    const u32 rgba8 = 0x08 | 2u << 7 | 2u << 10 | 2u << 13 | 2u << 16;
+    /* 16 by 16, blocks one GOB high: level 0 is the target's 1 KiB */
+    const u32 tic[8] = {rgba8, (u32)gva, (u32)(gva >> 32) | 3u << 21, 0, 15 | 1u << 23, 15, 0, 0};
+    static const u8 zero[4] = {0, 0, 0, 0}, zeros[0x400];
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    u64 dropped, finishes;
+    u8 px[4];
+    CHECK(ch);
+    gmmu_map(gva, cpu, 0x10000);
+    rt_clear(ch, gva, 16, 16, 0, 0); /* drawn and pending, red */
+    /* the program writes every byte of it, through the hook the runtime's own stores take: no write-back, so no
+       finish, and the pixels are dropped */
+    dropped = g_vk_rt_dropped;
+    finishes = g_vk_finishes;
+    CHECK(gmem_write(gva, zeros, size) == 0);
+    CHECK(g_vk_rt_dropped == dropped + 1 && g_vk_finishes == finishes);
+    /* a reader that binds the image before anything reloads it (a refresh of the last frame, a screenshot) leaves it
+       out of UNDEFINED, so the layout alone no longer keeps the image from going back to memory */
+    vk_lock();
+    Surf* s = vk_rt_find(gva);
+    CHECK(s);
+    vk_surf_use(vk_cmd(), s, VK_LAYOUT(TRANSFER_SRC_OPTIMAL), VK_PIPELINE_STAGE_2_COPY_BIT,
+                VK_ACCESS_2_TRANSFER_READ_BIT);
+    vk_unlock();
+    finishes = g_vk_finishes;
+    g_renderer->rt_flush(gva); /* the front end's write-back: there is nothing of the image to write */
+    CHECK(g_vk_finishes == finishes && all_bytes(GP(cpu), size, 0));
+    vk_lock();
+    vk_rt_note_read(s); /* a bind: it loads what the program wrote, not what the GPU drew */
+    CHECK(!read_pixel0(s, px) && !memcmp(px, zero, 4));
+    vk_unlock();
+    vk_lock();
+    Surf* t = vk_tex_from_tic(tic);
+    CHECK(t && !read_pixel0(t, px) && !memcmp(px, zero, 4)); /* a texture over it is memory's too */
+    vk_unlock();
+    /* a write of a part of the target covers no whole one: it goes to memory first */
+    rt_clear(ch, gva, 16, 16, 0, 1);
+    dropped = g_vk_rt_dropped;
+    finishes = g_vk_finishes;
+    vk_lock();
+    vk_rt_before_write(gva + 0x100, 0x10, 1);
+    vk_unlock();
+    CHECK(g_vk_rt_dropped == dropped && g_vk_finishes == finishes + 1);
+    CHECK(all_blue(GP(cpu), size));
+    /* a range its caller fills only in part, though it spans the target whole: written back, not dropped */
+    rt_clear(ch, gva, 16, 16, 0, 0);
+    dropped = g_vk_rt_dropped;
+    finishes = g_vk_finishes;
+    vk_lock();
+    vk_rt_before_write(gva - 0x100, size + 0x200, 0);
+    vk_unlock();
+    CHECK(g_vk_rt_dropped == dropped && g_vk_finishes == finishes + 1);
+    CHECK(GP(cpu)[0] == 255 && GP(cpu)[1] == 0 && GP(cpu)[2] == 0 && GP(cpu)[3] == 255);
+    /* what the drop saves on a target a game replaces each frame: 512 by 512, 1 MiB, drawn and written over again 16
+       times, with the write-back and without it. Both loops clear and end the frame, so the difference is the flush */
+    const u64 big = 0x4C0080000ull, big_cpu = HEAP_BASE + 0x900000, big_size = 512 * 512 * 4;
+    u64 drop_ns, flush_ns;
+    gmmu_map(big, big_cpu, big_size);
+    for (int pass = 0; pass < 2; pass++) {
+        u64 t0 = plat_ns();
+        for (int i = 0; i < 16; i++) {
+            rt_clear(ch, big, 512, 512, 4, 1);
+            vk_lock();
+            if (pass) vk_rt_before_write(big + 0x1000, 0x10, 1); /* a part of it: written back */
+            else vk_rt_before_write(big, big_size, 1);           /* all of it: dropped */
+            vk_unlock();
+        }
+        if (pass) flush_ns = (plat_ns() - t0) / 16;
+        else drop_ns = (plat_ns() - t0) / 16;
+    }
+    printf("render target drop: 512x512 (1 MiB) cleared and written over, 16 times: %.2f ms a frame dropped, %.2f ms "
+           "a frame written back first (%.2f ms of write-back, one finish each)\n",
+           drop_ns / 1e6, flush_ns / 1e6, (flush_ns - (double)drop_ns) / 1e6);
+    puts("render target drop: a write over all of a drawn target costs no finish, and memory is what a read loads");
+    free(ch);
+    return 0;
+}
 /* A clear whose targets' group (DsState.gen[DS_TARGETS]) and the surface table are as the last draw's or clear's keeps
    its targets (read_targets, g_vk_targets_kept) and clears them; another target, or the table changed under the same
    registers (a texture made elsewhere), looks them up again */
@@ -6672,7 +7102,7 @@ static int check_rt_watch(void) {
     CHECK(g_vk_rt_watch.publishes == w0.publishes + 1 && !own_watched(WATCH_A + t1, 1));
     CHECK(GP(WATCH_A + t1)[0] == 255 && GP(WATCH_A + t1)[2] == 0);
     vk_lock();
-    vk_rt_before_write(WATCH_GA, 0x200000); /* the targets go back to memory before it does */
+    vk_rt_before_write(WATCH_GA, 0x200000, 0); /* the targets go back to memory before it does */
     vk_unlock();
     CHECK(mem_unmap(WATCH_A, 0x200000) == 0);
     free(ch);
@@ -6746,9 +7176,91 @@ static int check_rt_watch_holder(void) {
     }
     puts("render target watch: the holder of vk_lock touched watched pages, and the CPU read the GPU's pixels");
     vk_lock();
-    vk_rt_before_write(HOLD_GA, 0x200000);
+    vk_rt_before_write(HOLD_GA, 0x200000, 0);
     vk_unlock();
     CHECK(mem_unmap(HOLD_A, 0x200000) == 0);
+    free(ch);
+    return 0;
+}
+/* A pitch-linear color target is watched at a release as a block linear one is: drawn over three releases and never
+   read, it is armed once, copied back never and lands nothing. The CPU's read publishes it and gets the last clear's
+   pixels, and once read, the next release publishes it at once. Before, every release copied it back */
+#define LWATCH_A  (HEAP_BASE + 0x7400000)
+#define LWATCH_GA 0x3A0800000ull
+static void lin_clear(GpuChannel* ch, u64 gva, const float color[4]) {
+    u32* r = ch->r3d;
+    r[0x487] = 1;
+    r[0x200] = (u32)(gva >> 32);
+    r[0x201] = (u32)gva;
+    r[0x202] = 256; /* 64 RGBA pixels a row, pitch linear */
+    r[0x203] = 16;
+    r[0x204] = 0xD5;
+    r[0x205] = 0x1000;
+    r[0x206] = 1;
+    r[0x207] = 0;
+    r[0x43E] &= ~0x100u;
+    r[0x380] = 0;
+    memcpy(&r[0x360], color, 16);
+    engine_clear(ch, 15 << 2);
+    vk_lock();
+    vk_render_end();
+    vk_unlock();
+}
+static int check_rt_watch_linear(void) {
+    const u64 size = 256 * 16;
+    const float blue[4] = {0, 0, 1, 1}, red[4] = {1, 0, 0, 1};
+    static const u8 px_blue[4] = {0, 0, 255, 255};
+    if (!own_traps() || vk_uma()) {
+        puts("pitch-linear target watch: needs traps and no unified memory, skipped");
+        return 0;
+    }
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    CHECK(ch);
+    CHECK(mem_map(LWATCH_A, 0x10000, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(LWATCH_GA, LWATCH_A, 0x10000);
+    memset(GP(LWATCH_A), 0x11, 0x10000);
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    vk_rt_publish_drawn(); /* the targets the tests before drew */
+    vk_unlock();
+    VkRtWatchStats w0 = g_vk_rt_watch;
+    u64 lands = own_landings();
+    for (int i = 0; i < 3; i++) {
+        lin_clear(ch, LWATCH_GA, i & 1 ? red : blue);
+        vk_lock();
+        vk_rt_publish_drawn();
+        vk_unlock();
+    }
+    if (g_vk_rt_watch.arms != w0.arms + 1 || g_vk_rt_watch.publishes != w0.publishes)
+        fprintf(stderr,
+                "pitch-linear target watch: %llu arms and %llu publishes over three releases (1 and 0 expected)\n",
+                (unsigned long long)(g_vk_rt_watch.arms - w0.arms),
+                (unsigned long long)(g_vk_rt_watch.publishes - w0.publishes));
+    CHECK(g_vk_rt_watch.arms == w0.arms + 1 && g_vk_rt_watch.publishes == w0.publishes);
+    CHECK(own_watched(LWATCH_A, size) && own_lookup(LWATCH_A, size, NULL, 0) == 0 && own_landings() == lands);
+    /* this thread holds no lock: its read faults, publishes the target and lands the GPU's pixels. The trap thread does
+       that work while the copy waits, so the compiler must not read the counters before the copy */
+    u8* got = malloc(size);
+    CHECK(got);
+    memcpy(got, GP(LWATCH_A), size);
+    atomic_signal_fence(memory_order_seq_cst);
+    CHECK(g_vk_rt_watch.hits == w0.hits + 1 && own_landings() > lands);
+    int same = 1;
+    for (u64 i = 0; i < size; i += 4) same &= !memcmp(got + i, px_blue, 4);
+    free(got);
+    CHECK(same);
+    /* read lately: the next release publishes it at once */
+    lin_clear(ch, LWATCH_GA, red);
+    vk_lock();
+    vk_rt_publish_drawn();
+    vk_unlock();
+    CHECK(g_vk_rt_watch.publishes == w0.publishes + 1 && !own_watched(LWATCH_A, 1));
+    CHECK(GP(LWATCH_A)[0] == 255 && GP(LWATCH_A)[2] == 0);
+    puts("pitch-linear target watch: armed once over three releases, published at the CPU's read and after it");
+    vk_lock();
+    vk_rt_before_write(LWATCH_GA, 0x10000, 0);
+    vk_unlock();
+    CHECK(mem_unmap(LWATCH_A, 0x10000) == 0);
     free(ch);
     return 0;
 }
@@ -6873,7 +7385,7 @@ static int check_zt_watch(void) {
         free(got);
     }
     vk_lock();
-    vk_rt_before_write(ZWATCH_GA, 0x200000); /* the targets go back to memory before it does */
+    vk_rt_before_write(ZWATCH_GA, 0x200000, 0); /* the targets go back to memory before it does */
     vk_unlock();
     CHECK(mem_unmap(ZWATCH_A, 0x200000) == 0);
     free(ch);
@@ -6934,8 +7446,8 @@ static int check_rt_superseded(void) {
     CHECK(!memcmp(GP(cpu + 0x4000), red, 4) && !memcmp(GP(cpu + 0x8000 - 4), red, 4));
     CHECK(all_blue(GP(cpu + 0x8000), 0x4000));
     vk_lock();
-    vk_rt_before_write(ga, span);
-    vk_rt_before_write(alias, span);
+    vk_rt_before_write(ga, span, 0);
+    vk_rt_before_write(alias, span, 0);
     vk_unlock();
     /* with every target back in memory, each byte has the last one drawn over it: the new layers' blue from where
        they start, the old first layer's bytes under them too (vk_rt_overlay publishes the new first layer inside the
@@ -6975,14 +7487,14 @@ static int check_rt_overlap(void) {
     CHECK(g_renderer->dma_copy(&o));
     guest_done(DMA_A + 0x40000, 160 * 128 * 4);
     CHECK(all_blue(GP(DMA_A + 0x40000), 160 * 128 * 4)); /* reading it lands it */
-    vk_rt_before_write(DMA_GA, 0x14000);
+    vk_rt_before_write(DMA_GA, 0x14000, 0);
     guest_done(DMA_A, 0x14000);
     CHECK(all_blue(GP(DMA_A), 0x14000));
     /* the newer one written back alone: the older one first, under it, and not again after */
     rt_clear(ch, DMA_GA + 0x10000, 64, 64, 3, 0);
     rt_clear(ch, DMA_GA, 160, 128, 4, 1);
     g_renderer->rt_flush(DMA_GA);
-    vk_rt_before_write(DMA_GA, 0x14000);
+    vk_rt_before_write(DMA_GA, 0x14000, 0);
     guest_done(DMA_A, 0x14000);
     CHECK(all_blue(GP(DMA_A), 0x14000));
     /* the older one written back alone: under the newer one, which keeps its pixels in a copy of it and goes on top
@@ -7001,7 +7513,7 @@ static int check_rt_overlap(void) {
     CHECK(g_renderer->dma_copy(&o));
     guest_done(DMA_A + 0x40000, 160 * 128 * 4);
     CHECK(all_blue(GP(DMA_A + 0x40000), 160 * 128 * 4));
-    vk_rt_before_write(DMA_GA, 0x14000);
+    vk_rt_before_write(DMA_GA, 0x14000, 0);
     guest_done(DMA_A, 0x14000);
     CHECK(all_blue(GP(DMA_A), 0x14000));
     /* a 160 by 256 target, the program's own bytes over its memory after it, and a copy of the 160 by 128 surface: the
@@ -7083,7 +7595,7 @@ static int check_rt_overlap(void) {
     guest_done(DMA_A + 0x8000, 0x2000); /* the GPU's writes there first, as the guest's fence has them */
     memset(GP(DMA_A + 0x8000), 0x5a, 0x2000);
     g_renderer->mem_may_have_changed();
-    vk_rt_before_write(DMA_GA + 0x20000, 16);
+    vk_rt_before_write(DMA_GA + 0x20000, 16, 0);
     if (tracking) CHECK(all_bytes(GP(DMA_A + 0x8000), 0x2000, 0x5a));
     guest_done(DMA_A, 0x8000);
     CHECK(all_blue(GP(DMA_A), 0x8000));
@@ -7091,7 +7603,7 @@ static int check_rt_overlap(void) {
     CHECK(all_blue(GP(DMA_A + 0xa000), 0x28000 - 0xa000));
     /* drawn over whole again: its next write-back is every pixel, the program's bytes no longer newer */
     rt_clear(ch, DMA_GA, 160, 256, 4, 1);
-    vk_rt_before_write(DMA_GA + 0x20000, 16);
+    vk_rt_before_write(DMA_GA + 0x20000, 16, 0);
     guest_done(DMA_A, 0x28000);
     CHECK(all_blue(GP(DMA_A), 0x28000));
     /* A target loaded from memory and then changed by a copy, with no draw since, so no draw baseline: the pages the
@@ -7108,7 +7620,7 @@ static int check_rt_overlap(void) {
     guest_done(DMA_A + 0x10000, 0x1000); /* the GPU's writes there first, as the guest's fence has them */
     memset(GP(DMA_A + 0x10000), 0x5b, 0x1000);
     g_renderer->mem_may_have_changed();
-    vk_rt_before_write(DMA_GA + 0x20000, 16);
+    vk_rt_before_write(DMA_GA + 0x20000, 16, 0);
     if (tracking) CHECK(all_bytes(GP(DMA_A + 0x10000), 0x1000, 0x5b));
     guest_done(DMA_A, 0x10000);
     CHECK(all_bytes(GP(DMA_A), 0x10000, 0x21));
@@ -7123,7 +7635,7 @@ static int check_rt_overlap(void) {
     guest_done(DMA_A + 0x41000, 0x1000); /* the GPU's writes there first, as the guest's fence has them */
     memset(GP(DMA_A + 0x41000), 0x6c, 0x1000);
     g_renderer->mem_may_have_changed();
-    vk_rt_before_write(split + 0x13000, 16);
+    vk_rt_before_write(split + 0x13000, 16, 0);
     if (tracking) CHECK(all_bytes(GP(DMA_A + 0x41000), 0x1000, 0x6c));
     guest_done(DMA_B, 0x10000);
     CHECK(all_blue(GP(DMA_B), 0x10000));
@@ -7313,6 +7825,9 @@ static void results_copied(u64 cpu, u64 len) { vk_own_cpu_touched(cpu, len); }
 #include "vulkan_shader_windows.inc"
 #include "vulkan_shared_clamp.inc"
 #include "vulkan_compute_arena.inc"
+#include "vulkan_compute_owned_input.inc"
+#include "vulkan_rt_aside.inc"
+#include "vulkan_so_note.inc"
 #include "vulkan_index_draws.inc"
 #include "vulkan_polygon_lines.inc"
 #include "vulkan_pass_breaks.inc"
@@ -7356,6 +7871,74 @@ static int check_pipeline_stats_compute(void) {
 #include "vulkan_compute_depth.inc"
 #include "vulkan_depth_state.inc"
 #include "vulkan_owned_readback.inc"
+/* A finish that lets go (vk_finish_letting_go, the GPU mirror's for a CPU read of pages it holds) lets go of vk_lock
+   while it waits for the GPU: another thread takes the lock meanwhile. So does the wait for one submission
+   (vk_wait_submit_letting_go, the mirror's where a submission made already wrote the pages). The submission waits for a
+   semaphore that thread signals once it held the lock, or after 5 s without it, so the wait cannot end first. Before,
+   the finish held the lock through its wait, and the other thread got it only after */
+static _Atomic int g_fl_got, g_fl_done;
+static VkSemaphore g_fl_gate;
+static void fl_thread(void* p) {
+    (void)p;
+    const u64 end = plat_ns() + 5000000000ull;
+    while (plat_ns() < end) {
+        if (vk_trylock()) {
+            vk_unlock();
+            atomic_store_explicit(&g_fl_got, 1, memory_order_release);
+            break;
+        }
+        plat_sleep_ns(100000);
+    }
+    VkSemaphoreSignalInfo signal = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = g_fl_gate, .value = 1};
+    VK_OK(vkSignalSemaphore(g_vk.dev, &signal));
+    atomic_store_explicit(&g_fl_done, 1, memory_order_release);
+}
+/* the gate, and the next submission waiting for it (vk_lock held) */
+static int fl_gate(void) {
+    VkSemaphoreTypeCreateInfo type = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                                      .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE};
+    VkSemaphoreCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &type};
+    CHECK(VK_OK(vkCreateSemaphore(g_vk.dev, &ci, NULL, &g_fl_gate)));
+    (void)vk_cmd(); /* a submission to make */
+    vk_submit_after(g_fl_gate, 1, 2);
+    atomic_store_explicit(&g_fl_got, 0, memory_order_relaxed);
+    atomic_store_explicit(&g_fl_done, 0, memory_order_relaxed);
+    return 0;
+}
+/* the thread done: 0 when it took the lock meanwhile */
+static int fl_ended(const char* what) {
+    while (!atomic_load_explicit(&g_fl_done, memory_order_acquire)) plat_sleep_ns(1000000);
+    const int got = atomic_load_explicit(&g_fl_got, memory_order_acquire);
+    if (!got) fprintf(stderr, "%s: the other thread did not get vk_lock in 5 s of the wait\n", what);
+    vkDestroySemaphore(g_vk.dev, g_fl_gate, NULL);
+    return !got;
+}
+static int check_finish_lets_go(void) {
+    vk_lock();
+    vk_finish();
+    CHECK(!fl_gate());
+    CHECK(!plat_thread(fl_thread, NULL, 1u << 16));
+    vk_finish_letting_go();
+    vk_unlock();
+    CHECK(!fl_ended("finish letting go"));
+    vk_lock();
+    vk_finish();
+    CHECK(!fl_gate());
+    vk_submit(VK_NULL_HANDLE, 0, VK_NULL_HANDLE);
+    const u64 at = vk_last_submit();
+    CHECK(!plat_thread(fl_thread, NULL, 1u << 16));
+    vk_wait_submit_letting_go(at);
+    u64 submitted, done;
+    vk_submit_progress(&submitted, &done);
+    vk_unlock();
+    CHECK(!fl_ended("a submission's wait letting go"));
+    CHECK(done >= at);
+    puts("finish letting go: another thread took vk_lock while the finish waited for the GPU, and while a submission's "
+         "wait did");
+    return 0;
+}
+
 #include "vulkan_own_trim.inc"
 #include "vulkan_wlog_again.inc"
 #include "vulkan_wlog_clear.inc"
@@ -7365,6 +7948,7 @@ static int check_pipeline_stats_compute(void) {
 #include "vulkan_storage_suffix.inc"
 #include "vulkan_storage_logged.inc"
 #include "vulkan_mirror.inc"
+#include "vulkan_mirror_batch.inc"
 #include "vulkan_pending_index.inc"
 #include "vulkan_unmapped_tail.inc"
 #include "vulkan_draw_storage_stages.inc"
@@ -7377,12 +7961,17 @@ static int check_pipeline_stats_compute(void) {
 #include "vulkan_vertex_input.inc"
 #include "vulkan_frag_coord.inc"
 #include "vulkan_varying.inc"
+#include "vulkan_perspective_fold.inc"
 #include "vulkan_vertex_restride.inc"
 #include "vulkan_msaa.inc"
 #include "vulkan_cross_stage_alias.inc"
 #include "vulkan_draw_texture.inc"
 #include "vulkan_lone_lane.inc"
+#include "vulkan_compute_lone_lane.inc"
+#include "vulkan_sm86_lanes.inc"
+#include "vulkan_memory_release.inc"
 #include "vulkan_descriptor_heaps.inc"
+#include "vulkan_link_presents.inc"
 #include "vulkan_cb_address.inc"
 #include "vulkan_descriptor_memo.inc"
 #include "vulkan_sample_raster.inc"
@@ -7398,15 +7987,119 @@ static int check_pipeline_stats_compute(void) {
 #include "vulkan_uma_imports.inc"
 #include "vulkan_uma_pages.inc"
 #include "vulkan_uma_region_reads.inc"
+#include "vulkan_uma_region_watch.inc"
 #include "vulkan_write_tracking.inc"
 #include "vulkan_poll_kick.inc"
 #include "vulkan_tex_partial.inc"
 #include "vulkan_texture_quiet.inc"
 #include "vulkan_cube_take.inc"
+#include "vulkan_rt_stride.inc"
 #include "vulkan_texture_quiet_other.inc"
 #include "vulkan_memo_over_target.inc"
 #include "vulkan_astc_later.inc"
+#include "vulkan_pool_map.inc"
+#include "vulkan_dma_named.inc"
 #include "vulkan_astc_kind.inc"
+
+/* hmma_mode at the renderer's start (vk/hmma_pick.c), on this device: 1 to 5 take that way; Auto with no file of the
+   bench's times it, keeps the way it picks in hmma.<driver>.txt and takes it, a file of its key is read and not timed
+   again (a way written over by hand is the one taken), and one of another key times it again. A device without
+   subgroup operations in compute (lavapipe) runs no way of HMMA's that reads other lanes, and writes no file */
+static int check_hmma_pick(void) {
+    int pairs_was = g_spirv_translate.hmma_pairs, stage_was = g_spirv_translate.hmma_stage,
+        astat_was = g_spirv_translate.hmma_astat, sm86_was = g_shader_sm86, mode_was = g_settings.hmma_mode;
+    int shared = (int)g_vk.props.limits.maxComputeSharedMemorySize;
+    char* dir = snx_temp_dir(NULL);
+    CHECK(dir);
+    char path[1024];
+    snx_vk_driver_path(path, sizeof path, dir, "hmma", "test", ".txt");
+    g_shader_sm86 = 1;
+    for (int way = SH_HMMA_GATHER; way < SH_HMMA_WAYS && (g_vk_subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT); way++) {
+        g_settings.hmma_mode = way;
+        vk_hmma_pick(dir, "test");
+        CHECK(g_spirv_translate.hmma_pairs == (way == SH_HMMA_PAIRS) &&
+              g_spirv_translate.hmma_astat == (way == SH_HMMA_ASTAT || way == SH_HMMA_ASTAT_STAGED) &&
+              g_spirv_translate.hmma_stage == (way == SH_HMMA_STAGED || way == SH_HMMA_ASTAT_STAGED ? shared : 0));
+    }
+    g_settings.hmma_mode = SH_HMMA_AUTO;
+    vk_hmma_pick(dir, "test");
+    size_t size = 0;
+    char* text = (char*)snx_read_file(path, &size);
+    if (!(g_vk_subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+        CHECK(!text);
+    } else {
+        CHECK(text && size);
+        char* z = realloc(text, size + 1);
+        CHECK(z);
+        text = z;
+        text[size] = 0;
+        printf("hmma pick: the bench's file on %s:\n%s", g_vk.props.deviceName, text);
+        char* key = strstr(text, "\nkey ");
+        char* way = strstr(text, "\nway ");
+        CHECK(key && way && strstr(text, "\nus gather="));
+        /* the file's way taken as it is: written over with another, the next start takes that one, timing nothing */
+        char* end = strchr(way + 1, '\n');
+        CHECK(end);
+        int now = g_spirv_translate.hmma_astat   ? (g_spirv_translate.hmma_stage ? SH_HMMA_ASTAT_STAGED : SH_HMMA_ASTAT)
+                  : g_spirv_translate.hmma_stage ? SH_HMMA_STAGED
+                  : g_spirv_translate.hmma_pairs ? SH_HMMA_PAIRS
+                                                 : SH_HMMA_GATHER;
+        CHECK(!strncmp(way + 5, g_shader_hmma_names[now], (size_t)(end - way - 5)));
+        int other = now == SH_HMMA_STAGED ? SH_HMMA_GATHER : SH_HMMA_STAGED;
+        char* edited = snx_format("%.*s\nway %s%s", (int)(way - text), text, g_shader_hmma_names[other], end);
+        CHECK(edited && !snx_write_file(path, edited, strlen(edited)));
+        vk_hmma_pick(dir, "test");
+        CHECK(g_spirv_translate.hmma_stage == (other == SH_HMMA_STAGED ? shared : 0) && !g_spirv_translate.hmma_pairs &&
+              !g_spirv_translate.hmma_astat);
+        free(edited);
+        /* another key: timed again, and written with its own */
+        edited = snx_format("%.*s\nkey another%s", (int)(key - text), text, strchr(key + 1, '\n'));
+        CHECK(edited && !snx_write_file(path, edited, strlen(edited)));
+        vk_hmma_pick(dir, "test");
+        free(text);
+        text = (char*)snx_read_file(path, &size);
+        CHECK(text && size && !strstr(text, "\nkey another"));
+        free(edited);
+    }
+    free(text);
+    remove(path);
+    snx_remove_tree(dir);
+    free(dir);
+    g_shader_sm86 = sm86_was, g_settings.hmma_mode = mode_was;
+    g_spirv_translate.hmma_pairs = pairs_was, g_spirv_translate.hmma_stage = stage_was,
+    g_spirv_translate.hmma_astat = astat_was;
+    return 0;
+}
+
+/* --bench-hmma-pick=N: hmma_mode's Auto at N starts of an Ounce game with no file of the bench's, each timed whole, as
+   it holds the renderer's start back. The first start of a run whose driver keeps no shaders of earlier runs
+   (MESA_SHADER_CACHE_DISABLE=true on Mesa) is a new driver build's; later ones make their pipelines from the driver's
+   cache */
+static int bench_hmma_pick(u32 starts) {
+    if (!(g_vk_subgroup_stages & VK_SHADER_STAGE_COMPUTE_BIT)) {
+        printf("HMMA pick bench: %s has no subgroup operations in compute, so no way of HMMA's runs there\n",
+               g_vk.props.deviceName);
+        return 77;
+    }
+    int sm86_was = g_shader_sm86, mode_was = g_settings.hmma_mode;
+    g_shader_sm86 = 1, g_settings.hmma_mode = SH_HMMA_AUTO;
+    printf("HMMA pick bench device: %s, driver version %08x\n", g_vk.props.deviceName,
+           (unsigned)g_vk.props.driverVersion);
+    for (u32 k = 0; k < starts; k++) {
+        char* dir = snx_temp_dir(NULL);
+        CHECK(dir);
+        u64 t0 = plat_ns();
+        vk_hmma_pick(dir, "bench");
+        double ms = (double)(plat_ns() - t0) / 1e6;
+        char way[256];
+        shader_hmma_way(way, sizeof way);
+        printf("HMMA_PICK start %u of %u: %.1f ms, %s\n", k + 1, starts, ms, way);
+        CHECK(!snx_remove_tree(dir));
+        free(dir);
+    }
+    g_shader_sm86 = sm86_was, g_settings.hmma_mode = mode_was;
+    return 0;
+}
 
 /* The file of earlier runs' pipelines keeps SPIR-V translated with the HMMA forms its key names: each form a run can
    choose (the device's matrix unit, the B gather by pairs of lanes, the hmma_f16 setting's half sums, A and B through
@@ -7457,6 +8150,7 @@ static int check_hmma_file_key(void) {
 #include "vulkan_nvn_copy_conversions.inc"
 #include "vulkan_nvn_xfb.inc"
 #include "vulkan_nvn_state.inc"
+#include "vulkan_host_program.inc"
 #include "vulkan_maxwell_fixed.inc"
 #include "vulkan_nvn_events.inc"
 #include "vulkan_nvn_subroutines.inc"
@@ -7488,6 +8182,7 @@ static int check_hmma_file_key(void) {
 #include "vulkan_capture_cap.inc"
 #include "vulkan_trim.inc"
 #include "vulkan_owned_page_reads.inc"
+#include "vulkan_writeback_sweep.inc"
 
 /* key's row among the settings the runtime applies itself (options.c's), or NULL */
 static const IniOpt* setting_row(const char* key) {
@@ -7612,9 +8307,22 @@ static int check_vk12_way(void) {
     char why[64] = "";
     CHECK(vk_api_setting("auto", &cap, why, sizeof why) && cap == 0);
     CHECK(vk_api_setting("1.2", &cap, why, sizeof why) && cap == VK_API_VERSION_1_2);
-    CHECK(!vk_api_setting("1.3", &cap, why, sizeof why) && !strcmp(why, "vk_api=1.3 is not auto or 1.2"));
+    CHECK(vk_api_setting("1.1", &cap, why, sizeof why) && cap == VK_API_VERSION_1_1);
+    CHECK(!vk_api_setting("1.3", &cap, why, sizeof why) && !strcmp(why, "vk_api=1.3 is not auto, 1.2 or 1.1"));
+    /* a swapchain the driver could not make, said with the device, its driver and the result's name and number */
+    {
+        char said[300];
+        vk_swapchain_failure(said, sizeof said, "Mali-G720 MC7", "panvk", VK_ERROR_INVALID_EXTERNAL_HANDLE);
+        CHECK(!strcmp(said, "the swapchain could not be made on Mali-G720 MC7 (panvk): "
+                            "VK_ERROR_INVALID_EXTERNAL_HANDLE (-1000072003)"));
+        vk_swapchain_failure(said, sizeof said, "Mali-G720 MC7", "", VK_ERROR_SURFACE_LOST_KHR);
+        CHECK(strstr(said, "(its driver): VK_ERROR_SURFACE_LOST_KHR (-1000000000)") != NULL);
+    }
     CHECK(!g_vk.api_cap == !strcmp(g_settings.vulkan_api, "auto"));
-    if (g_vk.api_cap) {
+    if (g_vk.api_cap == VK_API_VERSION_1_1) { /* lavapipe has 1.3 and more: it runs as auto */
+        CHECK(!strcmp(g_settings.vulkan_api, "1.1"));
+        CHECK(g_vk.api >= VK_API_VERSION_1_3 && version == 0x00010600u && g_vk.feat12.pNext == &g_vk.feat13);
+    } else if (g_vk.api_cap) {
         CHECK(!strcmp(g_settings.vulkan_api, "1.2"));
         CHECK(g_vk.api < VK_API_VERSION_1_3 && g_vk.api >= VK_API_VERSION_1_2);
         CHECK(version == 0x00010500u);
@@ -7697,6 +8405,22 @@ static int check_vk12_way(void) {
     snprintf(list[n - 1].extensionName, sizeof list[n - 1].extensionName, "VK_EXT_not_this");
     CHECK(vk_1_2_missing(&ext, names, sizeof names) == 2 &&
           !strcmp(names, VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME ", " VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME));
+    /* on a 1.1 device the timeline semaphore and the driver's identity before them, as 1.2 has them in its core;
+       the list cut to the room given */
+    {
+        char longer[512], cut[40];
+        CHECK(vk_1_1_missing(&ext, longer, sizeof longer) == 4 &&
+              !strcmp(longer, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME ", " VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME
+                                                                       ", " VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME
+                                                                       ", " VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME));
+        CHECK(vk_1_1_missing(&ext, cut, sizeof cut) == 4 && strlen(cut) == sizeof cut - 1);
+        snprintf(list[n - 1].extensionName, sizeof list[n - 1].extensionName, "%s",
+                 VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+        CHECK(vk_1_1_missing(&ext, longer, sizeof longer) == 3 &&
+              !strcmp(longer, VK_KHR_DRIVER_PROPERTIES_EXTENSION_NAME ", " VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME
+                                                                      ", " VK_KHR_LOAD_STORE_OP_NONE_EXTENSION_NAME));
+        snprintf(list[n - 1].extensionName, sizeof list[n - 1].extensionName, "VK_EXT_not_this");
+    }
     /* all of them on a driver the bans keep from dynamic rendering: the filter create_device runs first takes it out,
        and the device lacks it by name. The table and the device are put back after */
     ext.list = list;
@@ -7743,7 +8467,7 @@ static int run_headless(int argc, char** argv) {
     u32 benchmark_sets = 0, benchmark_count = 16, benchmark_images = 0, benchmark_indexed = 0;
     u32 benchmark_sparse = 0, benchmark_storage = 0, benchmark_image = 0;
     u32 benchmark_buffer = 0, benchmark_stage = 0;
-    u32 benchmark_passes = 0;
+    u32 benchmark_passes = 0, benchmark_hmma = 0;
     const char* pipeline_probe = NULL;
     int pipeline_probe_disable = 0;
     /* a game's .ini, opened as a run opens it, before the settings given here go over its values: a copy of it, which
@@ -7761,6 +8485,10 @@ static int run_headless(int argc, char** argv) {
             free(copy);
             free(text);
         }
+    /* the checks read each draw's counts and pixels right after the draw is made, on this thread: the renderer's side
+       runs here too unless an argument asks for its thread (--gpu-split=1), where a draw is done only once that
+       thread has taken it */
+    g_settings.gpu_split = 0;
     /* the checks of guest memory read in place bind vertices and constant buffers there, as the runtime did before
        uma_copies, whose auto copies them on amdgpu (vk_uma_imports_dear): in place unless the command line says
        otherwise (--uma_copies=0 or 2), and check_uma_copies takes each value itself */
@@ -7836,15 +8564,25 @@ static int run_headless(int argc, char** argv) {
             benchmark_passes = (u32)strtoul(argv[i] + 20, NULL, 10);
             continue;
         }
+        if (!strncmp(argv[i], "--bench-hmma-pick=", 18)) {
+            char* end;
+            unsigned long n = strtoul(argv[i] + 18, &end, 10);
+            if (*end || !n || n > 64) {
+                fprintf(stderr, "snx-test-vulkan: %s is not a count of starts from 1 to 64\n", argv[i]);
+                return 2;
+            }
+            benchmark_hmma = (u32)n;
+            continue;
+        }
         if (settings_arg(argv[i], key, sizeof key)) o = setting_row(key);
         if (!o) {
             fprintf(stderr,
                     "snx-test-vulkan: %s is not an option it takes: -H, --KEY=VALUE of the runtime's settings, "
                     "--bench-descriptors=N, --descriptor-images=N, --descriptor-indexed=N, --descriptor-count=N, "
                     "--bench-sparse-volume, --bench-sparse-texture, --bench-storage-lookup, --bench-storage-image, "
-                    "--bench-storage-buffer, --bench-stage-memory, --bench-pass-breaks=N, --nvn-draw-bench=N, "
-                    "--bench-indexed-map=N, --pipeline-probe=FILE, --pipeline-probe-disable-opt=0|1, "
-                    "--settings-ini=FILE\n",
+                    "--bench-storage-buffer, --bench-stage-memory, --bench-pass-breaks=N, --bench-hmma-pick=N, "
+                    "--nvn-draw-bench=N, --bench-indexed-map=N, --pipeline-probe=FILE, "
+                    "--pipeline-probe-disable-opt=0|1, --settings-ini=FILE\n",
                     argv[i]);
             return 2;
         }
@@ -7883,6 +8621,9 @@ static int run_headless(int argc, char** argv) {
         CHECK(start_log);
         t_plat.log_redirect = start_log;
     }
+    /* SNX_TEST_SM86_TABLE=1: the renderer starts with the SM86 frontend, and takes the texture table where the device
+       has it, for the cases of Ounce programs that read it alone (vulkan_pool_map.inc) */
+    if (getenv("SNX_TEST_SM86_TABLE")) g_shader_sm86 = 1;
     video_init("Headless Vulkan fixture", "");
     if (start_log) {
         t_plat.log_redirect = NULL;
@@ -7916,6 +8657,9 @@ static int run_headless(int argc, char** argv) {
     if (getenv("SNX_TEST_RECORDER_ONLY")) { /* the recording thread's own sync alone, on the driver the loader picks */
         CHECK(!check_recorder_self_sync());
         CHECK(!check_release_stopped_recorder());
+        CHECK(!check_full_ring_sleeps());
+        CHECK(!check_rec_queue_submissions());
+        CHECK(!check_cb_grow_at_recycle());
         vk_finish();
         vk_pipeline_quiesce();
         printf("PASS headless Vulkan recorder only: %u validation messages\n", g_vk_validation_messages);
@@ -7923,6 +8667,9 @@ static int run_headless(int argc, char** argv) {
     }
     CHECK(!check_recorder_self_sync());
     CHECK(!check_release_stopped_recorder());
+    CHECK(!check_full_ring_sleeps());
+    CHECK(!check_rec_queue_submissions());
+    CHECK(!check_cb_grow_at_recycle());
     viw_install();
     /* every check with each draw binding the pipeline linked from its parts and never the one made whole
        (SNX_TEST_GPL=linked), or with each pipeline made whole, with the dynamic state the libraries gave (whole) */
@@ -8020,6 +8767,15 @@ static int run_headless(int argc, char** argv) {
         free(ppm);
         return result;
     }
+    if (benchmark_hmma) {
+        int result = bench_hmma_pick(benchmark_hmma);
+        vk_pipeline_quiesce();
+        CHECK(!snx_remove_tree(root));
+        free(root);
+        free(shot);
+        free(ppm);
+        return result;
+    }
     if (benchmark_passes) {
         int result = bench_pass_breaks(120, benchmark_passes);
         vk_pipeline_quiesce();
@@ -8082,13 +8838,23 @@ static int run_headless(int argc, char** argv) {
         else if (!strcmp(name, "late_depth_shadow"))
             result = check_late_depth_shadow();
         else if (!strcmp(name, "shader_windows"))
-            result = check_shader_read_windows();
+            result = check_shader_read_windows() || check_sm86_long_window();
         else if (!strcmp(name, "texture_half"))
             result = check_texture_half_rounding();
         else if (!strcmp(name, "cross_stage_alias"))
             result = check_cross_stage_image_alias();
+        else if (!strcmp(name, "dma_named"))
+            result = check_dma_named();
+        else if (!strcmp(name, "writer_storage"))
+            result = check_writer_storage();
+        else if (!strcmp(name, "pool_map")) /* with SNX_TEST_SM86_TABLE=1 and --pool-map=1 (vulkan_pool_map.inc) */
+            result = check_pool_map_draws();
         else if (!strcmp(name, "lone_lane"))
             result = check_lone_lane();
+        else if (!strcmp(name, "compute_lone_lane"))
+            result = check_compute_lone_lane();
+        else if (!strcmp(name, "sm86_lanes"))
+            result = check_sm86_lanes();
         else if (!strcmp(name, "fragment_flow_lod"))
             result = check_fragment_flow_lod();
         else if (!strcmp(name, "fragment_quad"))
@@ -8101,6 +8867,10 @@ static int run_headless(int argc, char** argv) {
             result = check_targetless_stores();
         else if (!strcmp(name, "owned_page_reads"))
             result = check_owned_page_reads();
+        else if (!strcmp(name, "index_draws"))
+            result = check_index_draws();
+        else if (!strcmp(name, "memory_release"))
+            result = check_memory_release();
         else if (!strcmp(name, "cross_stage_blend"))
             result = check_cross_stage_blend_snapshots();
         else if (!strcmp(name, "txd_uniform"))
@@ -8125,6 +8895,10 @@ static int run_headless(int argc, char** argv) {
             result = check_texture_quiet_alias();
         else if (!strcmp(name, "cube_take"))
             result = check_cube_take();
+        else if (!strcmp(name, "rt_stride"))
+            result = check_rt_stride() || check_rt_stride_apart() || check_rt_stride_written();
+        else if (!strcmp(name, "rt_stride_written"))
+            result = check_rt_stride_written();
         else if (!strcmp(name, "cube_take_frames"))
             result = check_cube_take_frames();
         else if (!strcmp(name, "texture_quiet"))
@@ -8137,12 +8911,28 @@ static int run_headless(int argc, char** argv) {
             result = check_wlog_clear();
         else if (!strcmp(name, "poll_kick"))
             result = check_poll_kick();
+        else if (!strcmp(name, "mirror"))
+            result = check_mirror();
+        else if (!strcmp(name, "mirror_batch"))
+            result = check_mirror_batch();
+        else if (!strcmp(name, "finish_lets_go"))
+            result = check_finish_lets_go();
         else if (!strcmp(name, "descriptor_heaps"))
             result = check_descriptor_heaps();
+        else if (!strcmp(name, "heap_pipeline_flags"))
+            result = check_heap_pipeline_flags();
+        else if (!strcmp(name, "mesh_draws"))
+            result = check_mesh_draws();
+        else if (!strcmp(name, "vertex_restride"))
+            result = check_vertex_restride();
+        else if (!strcmp(name, "heap_shader_objects"))
+            result = check_heap_shader_objects();
         else if (!strcmp(name, "cb_address"))
             result = check_cb_address();
         else if (!strcmp(name, "indirect_dispatch"))
             result = check_indirect_dispatch_once();
+        else if (!strcmp(name, "compute_owned"))
+            result = check_compute_owned_input() || check_compute_owned_chain();
         else if (!strcmp(name, "integer_half"))
             result = check_shader_integer_half_rounding();
         else if (!strcmp(name, "integer_float"))
@@ -8178,6 +8968,7 @@ static int run_headless(int argc, char** argv) {
     if (getenv("SNX_TEST_RT_WATCH_ONLY")) { /* the watched targets' checks alone, for their mutants */
         CHECK(!check_rt_watch());
         CHECK(!check_zt_watch());
+        CHECK(!check_rt_watch_linear());
         vk_finish();
         vk_pipeline_quiesce();
         printf("PASS headless Vulkan watched targets only: %u validation messages\n", g_vk_validation_messages);
@@ -8298,6 +9089,7 @@ static int run_headless(int argc, char** argv) {
     }
     if (getenv("SNX_TEST_GPUPROF_POOL_ONLY")) { /* a smaller pool than the profile asks for, alone */
         CHECK(!check_gpuprof_small_pool());
+        CHECK(!check_gpuprof_fill());
         printf("PASS headless Vulkan profile pool only: %u validation messages\n", g_vk_validation_messages);
         return 0;
     }
@@ -8349,10 +9141,12 @@ static int run_headless(int argc, char** argv) {
         if (!strcmp(name, "way") && ++ran) CHECK(!check_uma_way());
         if (!strcmp(name, "region_writes") && ++ran) CHECK(!check_uma_region_writes());
         if (!strcmp(name, "region_merge") && ++ran) CHECK(!check_uma_region_merge());
+        if (!strcmp(name, "region_trap") && ++ran) CHECK(!check_uma_region_trap());
         if (!strcmp(name, "writes") && ++ran) CHECK(!check_uma_writes());
         if (!strcmp(name, "atlas_pending") && ++ran) CHECK(!check_uma_atlas_pending());
         if (!strcmp(name, "feedback") && ++ran) CHECK(!check_uma_feedback());
         if (!strcmp(name, "publish") && ++ran) CHECK(!check_uma_publish());
+        if (!strcmp(name, "nvdec") && ++ran) CHECK(!check_uma_nvdec());
         if (!strcmp(name, "dispatch") && ++ran) CHECK(!check_uma_dispatch());
         if (!strcmp(name, "dispatch_open") && ++ran) CHECK(!check_uma_dispatch_open());
         if (!strcmp(name, "texture_pending") && ++ran) CHECK(!check_uma_texture_pending());
@@ -8369,6 +9163,17 @@ static int run_headless(int argc, char** argv) {
         if (!strcmp(name, "pages_partial") && ++ran) CHECK(!check_uma_pages_partial());
         if (!strcmp(name, "texture_region") && ++ran) CHECK(!check_uma_texture_region());
         if (!strcmp(name, "dma_region") && ++ran) CHECK(!check_uma_dma_region());
+#if !defined(_WIN32)
+        if (!strcmp(name, "region_dmabuf_trap") && ++ran) CHECK(!check_uma_region_dmabuf_trap());
+        if (!strcmp(name, "region_watch") && ++ran) CHECK(!check_uma_region_watch());
+        if (!strcmp(name, "region_letgo") && ++ran) CHECK(!check_uma_region_letgo());
+        if (!strcmp(name, "region_dead_bind") && ++ran) CHECK(!check_uma_region_dead_bind());
+        if (!strcmp(name, "region_watch_frames") && ++ran) CHECK(!check_uma_region_watch_frames());
+        if (!strcmp(name, "region_watch_writes") && ++ran) CHECK(!check_uma_region_watch_writes());
+        if (!strcmp(name, "region_watch_engine") && ++ran) CHECK(!check_uma_region_watch_engine());
+        if (!strcmp(name, "region_table") && ++ran) CHECK(!check_uma_region_table());
+        if (!strcmp(name, "region_stays") && ++ran) CHECK(!check_uma_region_stays());
+#endif
         if (!strcmp(name, "storage_region") && ++ran) CHECK(!check_uma_storage_region());
         if (!strcmp(name, "storage_order") && ++ran) CHECK(!check_uma_storage_order());
         if (!strcmp(name, "alias_in_place") && ++ran) CHECK(!check_uma_alias_in_place());
@@ -8380,10 +9185,14 @@ static int run_headless(int argc, char** argv) {
         if (!ran) {
             fprintf(stderr,
                     "SNX_TEST_UMA_ONLY=%s names no check: 1, runtime_write, constants, constants_copied, migrate, way, "
-                    "region_writes, region_merge, writes, atlas_pending, feedback, publish, dispatch, dispatch_open, "
-                    "texture_pending, dispatch_constants, "
+                    "region_writes, region_merge, region_trap, writes, atlas_pending, feedback, publish, dispatch, "
+                    "dispatch_open, "
+                    "nvdec, texture_pending, dispatch_constants, "
                     "dispatch_table, header_words, placed, placed_view, logged_back, trapped_window, copies, "
-                    "pages_producers, pages_counts, pages_partial, texture_region, dma_region, storage_region, "
+                    "pages_producers, pages_counts, pages_partial, texture_region, dma_region, region_dmabuf_trap, "
+                    "region_watch, region_letgo, region_dead_bind, region_watch_frames, region_watch_writes, "
+                    "region_watch_engine, region_table, region_stays, "
+                    "storage_region, "
                     "storage_order, alias_in_place, alias_fallback, alias_merge, alias_cpu_read, alias_shader or "
                     "alias_order\n",
                     name);
@@ -8405,6 +9214,7 @@ static int run_headless(int argc, char** argv) {
         CHECK(!check_uma_atlas_pending());
         CHECK(!check_uma_feedback());
         CHECK(!check_uma_publish());
+        CHECK(!check_uma_nvdec());
         CHECK(!check_uma_dispatch());
         CHECK(!check_uma_dispatch_open());
         CHECK(!check_uma_texture_pending());
@@ -8421,6 +9231,7 @@ static int run_headless(int argc, char** argv) {
         CHECK(!check_uma_migrate());
         CHECK(!check_uma_region_writes());
         CHECK(!check_uma_region_merge());
+        CHECK(!check_uma_region_trap());
         CHECK(!check_uma_pages_counts());
         CHECK(!check_uma_pages_producers());
         CHECK(!check_uma_pages_partial());
@@ -8464,6 +9275,8 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_chunk_written_first());
     CHECK(!check_stream_epoch());
     CHECK(!check_owned_readback());
+    CHECK(!check_owned_landing_stages());
+    CHECK(!check_finish_lets_go());
     CHECK(!check_mapping_lock());
     CHECK(!check_landing_wait());
     CHECK(!check_frame_ready());
@@ -8492,6 +9305,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_storage_logged());
     CHECK(!check_need_unlocked());
     CHECK(!check_mirror());
+    CHECK(!check_mirror_batch());
     CHECK(!check_pending_index());
     CHECK(!check_unmapped_tail());
     CHECK(!check_draw_storage_stages());
@@ -8504,6 +9318,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_nvn_stencil_masks());
     CHECK(!check_nvn_xfb());
     CHECK(!check_nvn_fixed_state());
+    CHECK(!check_host_program());
     CHECK(!check_maxwell_point_size());
     CHECK(!check_maxwell_depth_bounds());
     CHECK(!check_maxwell_depth_range());
@@ -8526,6 +9341,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_nvn_blend_capture());
     CHECK(!check_late_depth_shadow());
     CHECK(!check_shader_read_windows());
+    CHECK(!check_sm86_long_window());
     CHECK(!check_texture_half_rounding());
     CHECK(!check_cross_stage_image_alias());
     CHECK(!check_cross_stage_blend_snapshots());
@@ -8548,6 +9364,10 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_texture_quiet_present());
     CHECK(!check_memo_over_target());
     CHECK(!check_descriptor_heaps());
+    CHECK(!check_heap_pipeline_flags());
+    CHECK(!check_heap_shader_objects());
+    CHECK(!check_link_optimized_after_presents());
+    CHECK(!check_blend_one_pipeline());
     CHECK(!check_cb_address());
     CHECK(!check_descriptor_memo());
     CHECK(!check_fragment_barrier_backend());
@@ -8573,14 +9393,17 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_fragment_flow_lod());
     CHECK(!check_fragment_quad());
     CHECK(!check_owned_page_reads());
+    CHECK(!check_memory_release());
     CHECK(!check_frag_coord_origin());
     CHECK(!check_varying_passes());
     CHECK(!check_sm86_perspective_fold());
+    CHECK(!check_perspective_fold());
     CHECK(!check_rt_other_layout());
     CHECK(!check_vertex_restride());
     CHECK(!check_vertex_input_layouts());
     CHECK(!check_vertex_input_file_key());
     CHECK(!check_hmma_file_key());
+    CHECK(!check_hmma_pick());
     CHECK(!check_targetless_stores());
     CHECK(!check_deko_vertex_storage());
     CHECK(!check_storage_image_keep());
@@ -8597,6 +9420,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_present_effects());
     CHECK(!check_clear_load_op());
     CHECK(!check_alias_newer_target());
+    CHECK(!check_remapped_target());
     CHECK(!check_sparse_while_submitting());
     CHECK(!check_multisample_shader_gate());
     CHECK(!check_translation_dead_code());
@@ -8614,6 +9438,10 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_shared_clamp());
     CHECK(!check_shared_spill());
     CHECK(!check_compute_arena_count());
+    CHECK(!check_compute_lone_lane());
+    CHECK(!check_sm86_lanes());
+    CHECK(!check_compute_owned_input());
+    CHECK(!check_compute_owned_chain());
     CHECK(!check_vic());
     CHECK(!check_vic_chain(shot));
     CHECK(!check_nvdec_vic());
@@ -8623,8 +9451,14 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_dma_owners());
     CHECK(!check_dma_bands());
     CHECK(!check_rt_superseded());
+    CHECK(!check_rt_aside());
+    CHECK(!check_rt_stride());
+    CHECK(!check_rt_stride_apart());
+    CHECK(!check_rt_stride_written());
+    CHECK(!check_so_note());
     CHECK(!check_dma_bands_frames());
     CHECK(!check_flush_parts());
+    CHECK(!check_writeback_sweep());
     CHECK(!check_publish_bands());
     CHECK(!check_vic_bands());
     CHECK(!check_publish_padding());
@@ -8654,6 +9488,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_blit());
     CHECK(!check_blit_bands());
     CHECK(!check_take_after_writes());
+    CHECK(!check_rt_drop());
     CHECK(!check_targets_kept());
     CHECK(!check_uma_in_flight());
     CHECK(!check_uma_trap_ranges());
@@ -8666,6 +9501,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_uma_atlas_pending());
     CHECK(!check_uma_feedback());
     CHECK(!check_uma_publish());
+    CHECK(!check_uma_nvdec());
     CHECK(!check_uma_dispatch());
     CHECK(!check_uma_dispatch_open());
     CHECK(!check_uma_texture_pending());
@@ -8679,12 +9515,14 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_rt_overlap());
     CHECK(!check_rt_watch());
     CHECK(!check_zt_watch());
+    CHECK(!check_rt_watch_linear());
     CHECK(!check_uma());
     CHECK(!check_uma_copies());
     CHECK(!check_uma_way());
     CHECK(!check_uma_migrate());
     CHECK(!check_uma_region_writes());
     CHECK(!check_uma_region_merge());
+    CHECK(!check_uma_region_trap());
     CHECK(!check_uma_pages_counts());
     CHECK(!check_uma_pages_producers());
     CHECK(!check_uma_pages_partial());
@@ -8710,6 +9548,17 @@ static int run_headless(int argc, char** argv) {
           snx_vk_pipeline_workers(0, 64) == 12);
     CHECK(snx_vk_pipeline_workers(5, 12) == 5 && snx_vk_pipeline_workers(32, 4) == 32 &&
           snx_vk_pipeline_workers(1, 64) == 1);
+    /* how a draw reads a target it writes at its own pixel: the interlock's capture where a prefer line of the
+       extension bans holds for the driver and the device has all it needs, else two draws with dynamic rendering
+       local read, else in place */
+    CHECK(vk_feedback_choice(1, 1, 1, 1, 1) == VK_FEEDBACK_INTERLOCK &&
+          vk_feedback_choice(1, 1, 1, 1, 0) == VK_FEEDBACK_INTERLOCK);
+    CHECK(vk_feedback_choice(0, 1, 1, 1, 1) == VK_FEEDBACK_PREDRAW &&
+          vk_feedback_choice(1, 1, 0, 1, 1) == VK_FEEDBACK_PREDRAW &&
+          vk_feedback_choice(1, 0, 1, 1, 1) == VK_FEEDBACK_PREDRAW &&
+          vk_feedback_choice(1, 1, 1, 0, 1) == VK_FEEDBACK_PREDRAW);
+    CHECK(vk_feedback_choice(0, 1, 1, 1, 0) == VK_FEEDBACK_IN_PLACE &&
+          vk_feedback_choice(1, 1, 0, 1, 0) == VK_FEEDBACK_IN_PLACE);
 #if defined(__linux__)
     if (vk_rec_threaded()) { /* the workers started with the first draws': two at the main thread's nice, the rest low */
         int n = snx_vk_pipeline_workers(g_settings.pipeline_threads, plat_cpu_count()), low, normal, other;
