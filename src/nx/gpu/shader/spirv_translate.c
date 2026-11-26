@@ -889,9 +889,12 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             if (B(insn[i], 48, 3) == 5 && d + 1 < 255) used[d + 1] = 1;
             u32 bank = B(insn[i], 36, 5);
             u32 end = B(insn[i], 44, 1) ? 18 : bank + 1;
+            /* When the offset index register 'a' is RZ (255) and not multi-bank,
+               we can bound the uniform buffer reach to the immediate offset instead of allocating full 64 KB */
+            u32 bound = (a == 255 && !B(insn[i], 44, 1)) ? (((u32)(i32)(i16)B(insn[i], 20, 16) | 15u) + 1) : 65536;
             for (u32 slot = bank; slot < end; slot++) {
                 cbuf_used[slot] = 1;
-                cbuf_max[slot] = 65536;
+                if (bound > cbuf_max[slot]) cbuf_max[slot] = bound;
             }
         }
         if (op->id == O_LDG || op->id == O_STG) {
