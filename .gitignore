@@ -53,6 +53,7 @@ vkshader_*.glsl
 
 # Build output, and the AppImage scripts/make-appimage.sh makes
 /build*/
+/out/
 # what ctest writes when it runs in the checkout
 /Testing/
 # Profiles of a running game: its memory and symbols
