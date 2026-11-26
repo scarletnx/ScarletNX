@@ -294,7 +294,10 @@ int main(void) {
     vkWriteSamplerDescriptorsEXT = NULL;
     refused(&props, 1, "the driver has no vkWriteSamplerDescriptorsEXT", "an entry point missing");
     props.maxPushDataSize = 100;
-    refused(&props, 0, "maxPushDataSize is 100 bytes, 168 needed", "too little push data");
+    char push_why[96];
+    snprintf(push_why, sizeof push_why, "maxPushDataSize is 100 bytes, %u needed",
+             (unsigned)VK_DESCRIPTOR_HEAP_PUSH_SIZE);
+    refused(&props, 0, push_why, "too little push data");
     props = good_properties();
     g_test.sampler_size = 0;
     refused(&props, 1,
