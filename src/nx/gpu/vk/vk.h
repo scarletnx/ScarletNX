@@ -2710,6 +2710,9 @@ VkDescriptorSet vk_table_set(void);
    when the table is full */
 int vk_table_words(const VkImageView* views, const VkImageLayout* layouts, const VkSampler* samplers, u32 n,
                    u32* words);
+/* vk_table_words where each view and sampler already has its near entry, with no share lock: 0 where one hasn't */
+int vk_table_words_near(const VkImageView* views, const VkImageLayout* layouts, const VkSampler* samplers, u32 n,
+                        u32* words);
 /* a view that is destroyed now (vk_image_view_destroy): its slots are free again */
 void vk_table_forget_view(VkImageView view);
 /* The pool map's use of the table (ShCaps.pool_map): image slot 0 and sampler slot 0 kept for the null texture and
