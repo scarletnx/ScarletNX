@@ -8034,6 +8034,7 @@ static struct {
     _Atomic int waiting;
     int serial;
     u64 splits, draws, serials, submitted; /* submitted: the splits the renderer thread's half submitted in */
+    u64 inplace; /* vk_mirror_inplace_count at the split's start */
     /* the ticks of render_split's steps and of the join, for the stats line: the batch's peek, the copies, the
        hold and the command buffers, the kick, the join */
     u64 t_peek, t_snap, t_cmd, t_kick, t_join, peeks;
@@ -8185,6 +8186,8 @@ static void render_split_join(void) {
     vk_prep_join_wait();
     atomic_store_explicit(&g_split.waiting, 0, memory_order_relaxed);
     vk_cmd_split(VK_NULL_HANDLE, VK_NULL_HANDLE);
+    /* a draw of either half that wrote the mirror in place: its writes before the other half's commands after them */
+    if (vk_mirror_inplace_count() != g_split.inplace) vk_mirror_order_join();
     cnt_fold();
     vk_share_active(0);
     if (!g_split.ok) fatal("vulkan: draw_batches=2: a worker's command list ran out of memory\n");
@@ -8249,6 +8252,7 @@ static void render_split(const DsState* running) {
     g_rdep.n = 0; /* the running draw's targets: the renderer thread's half's first (the worker adds the rest) */
     g_rdep.all = 0;
     rdep_add_targets(&running->tgt);
+    g_split.inplace = vk_mirror_inplace_count();
     vk_share_active(1); /* before the worker's first call */
     const u64 t3 = ph_now();
     g_split.t_snap += t2 - t1;
