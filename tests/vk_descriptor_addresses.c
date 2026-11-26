@@ -19,6 +19,7 @@ typedef int64_t i64;
 #define SNX_VKB_END                                            64
 #define VK_OK(result)                                          ((result) == VK_SUCCESS)
 #define DM_HOST                                                1
+#define DM_WINDOW                                              2
 typedef u32 DevMem;
 typedef struct {
     u32 at;
