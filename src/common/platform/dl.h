@@ -23,4 +23,7 @@ void plat_dl_fallback(void* (*open)(const char* path));
    MADV_WILLNEED, which only starts them), so its code never waits on the disk the first time it runs. Returns the
    bytes it covered, 0 for none; said gets one line of what it did, or why it did nothing */
 size_t plat_dl_resident(const void* inside, char* said, size_t size);
+/* name=value in the environment of this process and of what it loads (a Vulkan layer the loader enables by one): 0 on
+   success */
+int plat_setenv(const char* name, const char* value);
 #endif

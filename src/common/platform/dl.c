@@ -187,3 +187,11 @@ size_t plat_dl_resident(const void* inside, char* said, size_t size) {
     return 0;
 }
 #endif
+
+int plat_setenv(const char* name, const char* value) {
+#if defined(_WIN32)
+    return _putenv_s(name, value) ? -1 : 0;
+#else
+    return setenv(name, value, 1);
+#endif
+}
