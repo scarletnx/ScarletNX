@@ -8438,6 +8438,7 @@ static struct {
        into the ring itself (vk_split_go_serial). serial: the worker did, and may have submitted */
     _Atomic int waiting;
     int serial;
+    VkOwnHeld held; /* the worker's held results, which the renderer thread takes at the join (vk_own_held_hand) */
     u64 splits, draws, serials, submitted; /* submitted: the splits the renderer thread's half submitted in */
     u64 inplace;    /* vk_mirror_inplace_count at the split's start */
     VkOwnHeld held; /* the worker's held results, which the renderer thread takes at the join (vk_own_held_hand) */
@@ -8676,6 +8677,7 @@ static void render_split_join(void) {
     if (vk_submit_number() != g_split.submit && !g_split.serial) g_split.submitted++; /* the splice renames */
     g_split.serial = 0;
     vk_rec_list_splice(g_split.list);
+    vk_own_held_take(&g_split.held); /* its reads are in the ring: released when the split's hold of vk_lock ends */
     jn_apply(); /* the worker's target writes, after the renderer thread's half's */
     vk_own_held_take(&g_split.held); /* its reads are in the ring: released when the split's hold of vk_lock ends */
     vk_vrs_forget(); /* the worker's binds are the command buffer's now */
