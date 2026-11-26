@@ -61,8 +61,8 @@
    uses (t_rc). Every thread uses slot 0 today. The workers of parallel batches (docs/dev/parallel-draw-batches.md)
    will each take one, so that their memos stay apart and warm on their own cores */
 #define RC_SLOTS VK_RC_SLOTS
-static _Thread_local u32 t_rc;
-u32 vk_render_slot(void) { return t_rc; }
+_Thread_local u32 g_vk_slot;
+#define t_rc g_vk_slot
 /* The statistics counters that a draw adds to: a worker's draws (t_rc) add to its own copy of each (w_ beside it, on a
    cache line of its own), which the renderer thread folds in at the join (cnt_fold). Both threads adding to one count
    at each draw moved its line between the two cores */

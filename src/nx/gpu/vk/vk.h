@@ -455,7 +455,8 @@ void vk_surf_view_reset(void);
 void vk_surf_before_reset(const struct Surf* s);
 /* the slot of the per-draw memos this thread uses (render.c's RC_SLOTS): 0 but on a batch's worker */
 #define VK_RC_SLOTS 4
-u32 vk_render_slot(void);
+extern _Thread_local u32 g_vk_slot; /* render.c's t_rc */
+static inline u32 vk_render_slot(void) { return g_vk_slot; }
 /* a split run's worker (draw_batches=2) that needs the recording ring itself: back when the renderer thread's half is
    in the ring and it waits in the join (render.c) */
 void vk_split_go_serial(void);
