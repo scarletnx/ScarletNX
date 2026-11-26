@@ -133,9 +133,10 @@ void rec_CmdBindDescriptorSets(VkCommandBuffer a, VkPipelineBindPoint b, VkPipel
     (void)g;
     (void)h;
 }
-void rec_CmdBindDescriptorBuffersEXT(VkCommandBuffer cb, VkDeviceAddress a) {
+void rec_CmdBindDescriptorBuffersEXT(VkCommandBuffer cb, VkDeviceAddress a, VkDeviceAddress table) {
     (void)cb;
     (void)a;
+    (void)table;
 }
 void rec_CmdSetDescriptorBufferOffsetsEXT(VkCommandBuffer cb, VkPipelineLayout layout, u32 first, u32 count,
                                           const VkDeviceSize* offsets) {
@@ -146,13 +147,14 @@ void rec_CmdSetDescriptorBufferOffsetsEXT(VkCommandBuffer cb, VkPipelineLayout l
     (void)offsets;
 }
 void rec_CmdSetDescriptorBufferOffsetsBP(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, u32 first,
-                                         u32 count, const VkDeviceSize* offsets) {
+                                         u32 count, const VkDeviceSize* offsets, u32 buffer) {
     (void)cb;
     (void)bp;
     (void)layout;
     (void)first;
     (void)count;
     (void)offsets;
+    (void)buffer;
 }
 VKAPI_ATTR VkDeviceAddress VKAPI_CALL vkGetBufferDeviceAddress(VkDevice device, const VkBufferDeviceAddressInfo* info) {
     (void)device;
