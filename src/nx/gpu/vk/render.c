@@ -8021,9 +8021,10 @@ static void render_batch(void) {
    passes over those draws. Each draw on either thread holds the share lock: the structures both use are not yet safe
    for two threads, so the two take turns. A step to batches in parallel (docs/dev/parallel-draw-batches.md) */
 #define SPLIT_MIN 16
+#define SPLIT_MAX 64 /* records a split run takes at most */
 static struct {
-    const void* recs[BATCH_MAX];
-    u8 defer[BATCH_MAX]; /* a record the worker leaves to the splice (gpu_ds_batch): a reset or a report */
+    const void* recs[SPLIT_MAX];
+    u8 defer[SPLIT_MAX]; /* a record the worker leaves to the splice (gpu_ds_batch): a reset or a report */
     u32 apply, n;
     VkRecList* list;
     int ok, pending;
@@ -8220,7 +8221,7 @@ static void render_split_join(void) {
 static void render_split(const DsState* running) {
     if (g_settings.draw_batches != 2 || g_split.pending || g_draw_depth || !gpu_ds_running()) return;
     const u64 t0 = ph_now();
-    const u32 n = gpu_ds_batch(g_split.recs, g_split.defer, BATCH_MAX);
+    const u32 n = gpu_ds_batch(g_split.recs, g_split.defer, SPLIT_MAX);
     const u64 t1 = ph_now();
     g_split.t_peek += t1 - t0;
     g_split.peeks++;
