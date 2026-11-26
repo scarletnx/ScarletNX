@@ -8035,6 +8035,7 @@ static struct {
     int serial;
     u64 splits, draws, serials, submitted; /* submitted: the splits the renderer thread's half submitted in */
     u64 inplace; /* vk_mirror_inplace_count at the split's start */
+    VkOwnHeld held; /* the worker's held results, which the renderer thread takes at the join (vk_own_held_hand) */
     /* the ticks of render_split's steps and of the join, for the stats line: the batch's peek, the copies, the
        hold and the command buffers, the kick, the join */
     u64 t_peek, t_snap, t_cmd, t_kick, t_join, peeks;
@@ -8159,6 +8160,7 @@ static void render_split_run(void) {
     t_rdep = 0;
     vk_rec_list_parallel(0);
     g_split.ok = vk_rec_list_end();
+    vk_own_held_hand(&g_split.held);
     vk_surf_view_reset();
     t_rc = 0;
     t_in_batch = 0;
@@ -8195,6 +8197,7 @@ static void render_split_join(void) {
     g_split.serial = 0;
     vk_rec_list_splice(g_split.list);
     jn_apply(); /* the worker's target writes, after the renderer thread's half's */
+    vk_own_held_take(&g_split.held); /* its reads are in the ring: released when the split's hold of vk_lock ends */
     vk_vrs_forget(); /* the worker's binds are the command buffer's now */
     /* each stage's last set: the worker's, where it drew the stage, is the one the next draws are like */
     for (u32 st = 0; st < 2 * DS_GFX_STAGES; st++) {
