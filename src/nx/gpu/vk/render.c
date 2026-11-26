@@ -12470,7 +12470,7 @@ resolved:
         g_mesh_groups = task_groups > g_mesh_cap ? g_mesh_cap : task_groups;
         if (task_groups > g_mesh_cap)
             LOG_LIMIT(4,
-                      "vulkan: a mesh draw of %u task workgroups keeps the first %u, the most the compute-task path's "
+                      "vulkan: a mesh draw of %u task workgroups keeps the first %llu, the most the compute-task path's "
                       "buffer holds for its payload\n",
                       task_groups, g_mesh_cap);
         if (host) {
