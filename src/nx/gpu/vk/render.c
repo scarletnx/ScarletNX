@@ -8390,6 +8390,9 @@ static struct {
     u32 apply, n;
     VkRecList* list;
     int ok, pending;
+    /* the worker waits for the ring or for the renderer thread's half: it adds no more uses before it
+       (vk_pages_split_end) */
+    _Atomic u32 asked;
     u64 submit; /* the submission the worker's commands name their command buffer in */
     /* waiting: the renderer thread set up its half, ended its pass and waits in the join, so the worker may record
        into the ring itself (vk_split_go_serial). serial: the worker did, and may have submitted */
@@ -8483,6 +8486,9 @@ static void split_log(void) {
    g_split.waiting), with none of its takes of the share lock held, which that half needs. Then it reads the half's
    writes whole, as the GPU will have them before its own draws */
 static void rdep_wait(void) {
+    /* no more uses in place before the wait: the join orders the ones so far (vk_pages_split_end) before it raises
+       g_split.waiting */
+    atomic_store_explicit(&g_split.asked, 1, memory_order_release);
     const u32 held = vk_share_release_all();
     for (u32 spins = 0; !atomic_load_explicit(&g_split.waiting, memory_order_acquire); spins++)
         if (spins & 255)
@@ -8561,6 +8567,8 @@ void vk_split_go_serial(void) {
        the pass its list went on in ends there, and the join knows that none is open (render_split_join) */
     vk_render_end();
     g_split.took = 1;
+    /* it adds no more uses in place before the ring: the join orders the ones so far (vk_pages_split_end) */
+    atomic_store_explicit(&g_split.asked, 1, memory_order_release);
     /* the share lock let go meanwhile: the renderer thread's draws to the join take it, and they come before this
        one in the order */
     const u32 held = vk_share_release_all();
@@ -8605,6 +8613,13 @@ static void render_split_join(void) {
         }
     } else
         vk_render_end();
+    /* The worker's uses of guest memory in place before the ring are all noted once it is done, or waits for the
+       ring or for this half (asked): its first ones get a barrier after this half's where they need one, before its
+       list. That barrier ends the pass, which the worker's commands go on in when they inherit it. The worker then
+       orders its uses after that with those of both halves */
+    while (!vk_prep_done() && !atomic_load_explicit(&g_split.asked, memory_order_acquire)) plat_spin_hint();
+    const int open = g_rp[0].open;
+    if (vk_pages_split_end() && g_split.inherit && open) split_pass_again();
     atomic_store_explicit(&g_split.waiting, 1, memory_order_release);
     vk_prep_join_wait();
     atomic_store_explicit(&g_split.waiting, 0, memory_order_relaxed);
@@ -8691,11 +8706,14 @@ static void render_split(const DsState* running) {
     g_split.inherit = g_rp[0].open && g_rp[0].begun && !g_rp[0].rate && (g_rp[0].n || g_rp[0].zt);
     if (g_split.inherit) g_split.pass = g_rp[0];
     g_split.took = 0;
+    atomic_store_explicit(&g_split.asked, 0, memory_order_relaxed);
+    vk_pages_split_begin(); /* the worker's uses in place, apart from this half's */
     vk_share_active(1); /* before the worker's first call */
     const u64 t3 = ph_now();
     g_split.t_snap += t2 - t1;
     g_split.t_cmd += t3 - t2;
     if (!vk_prep_kick_work(render_split_run)) {
+        vk_pages_split_end(); /* no use noted */
         vk_share_active(0);
         gpu_ds_batch_end(); /* the queue's hold */
         vk_unlock();
