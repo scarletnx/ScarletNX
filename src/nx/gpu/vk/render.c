@@ -6042,6 +6042,15 @@ u64 vk_drawn(void) {
     return n;
 }
 u64 g_vk_skipped, g_vk_mesh_draws, g_vk_mesh_drawn, g_vk_mesh_task_compute;
+/* The work each slot set up (t_rc): its draws, each on a line of its own. With g_vk_dispatches (the renderer thread's
+   alone), they number the work being set up for the checks that ask whether a use is the same work's (vk_work_id).
+   vk_drawn() + g_vk_dispatches did that before, but in a split run (draw_batches=2) the two threads' draws could
+   have one number. Apart from g_drawn_n, which a feedback draw's save draw and a capture's slices set back */
+static struct {
+    alignas(64) u64 n;
+} g_work_n[RC_SLOTS];
+u64 vk_work_id(void) { return (g_vk_dispatches + g_work_n[t_rc].n) << 2 | t_rc; }
+static_assert(RC_SLOTS <= 4, "vk_work_id keeps the slot in two bits");
 static alignas(64) typeof(g_vk_skipped) w_g_vk_skipped;
 static alignas(64) typeof(g_vk_mesh_draws) w_g_vk_mesh_draws;
 static alignas(64) typeof(g_vk_mesh_drawn) w_g_vk_mesh_drawn;
@@ -10679,6 +10688,7 @@ static void draw_commit(const DsState* ds, const DrawOwner* o, const DrawShaders
         target_written(zt);
     vk_share_unlock();
     vk_drawn_one();
+    g_work_n[t_rc].n++;
     if (mesh) CNT(g_vk_mesh_drawn)++;
     if (sh->task_compute) CNT(g_vk_mesh_task_compute)++;
 }
