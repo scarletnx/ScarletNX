@@ -45,6 +45,7 @@ static inline int sh_vk_buf_draw_has_alias(const VkDrawStorage* draw) {
 }
 static inline int sh_vk_buf_draw_prepare(VkDrawStorage* draw) {
     if (!vk_share_on()) return vk_buf_draw_prepare(draw);
+    if (vk_buf_draw_prepare_plain(draw)) return 1;
     vk_share_lock_at(6);
     int const r = vk_buf_draw_prepare(draw);
     vk_share_unlock();
