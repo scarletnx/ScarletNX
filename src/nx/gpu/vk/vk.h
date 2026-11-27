@@ -391,6 +391,8 @@ int vk_lock_held(void);  /* this thread holds vk_lock */
 void vk_lock_lend(int on);
 /* the share lock of split runs (draw_batches=2, share_wrap.h): on while a run is split, and each call's take */
 void vk_share_active(int on);
+/* the split that turned the share lock on last, counted from 1 (draw_batches=2) */
+u32 vk_share_serial(void);
 /* this thread's record of the shading rate state bound in the command buffer is gone: the next draw binds it */
 void vk_vrs_forget(void);
 /* a run is split now: inline, as each wrapped call of share_wrap.h reads it first and calls straight through while

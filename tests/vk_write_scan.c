@@ -294,4 +294,5 @@ _Atomic int g_vk_share_on;
 u32 vk_render_slot(void) { return 0; }
 void vk_shared_note(u32 which) { (void)which; }
 void vk_share_lock(void) {}
+u32 vk_share_serial(void) { return 0; } /* device.c's: no split runs here */
 u32 vk_uma_prep_mark(void) { return 0; }
