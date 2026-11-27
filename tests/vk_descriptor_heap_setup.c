@@ -74,6 +74,7 @@ VkCommandBuffer vk_cmd(void) { return VK_NULL_HANDLE; }
 u32 vk_cb_begun(void) { return 1; }
 u64 vk_frame_id(void) { return g_test.frame; }
 u32 vk_frame_slot(void) { return 0; }
+int g_shader_sm86; /* no SM86 programs: the texture table needs no table features here */
 Settings g_settings;
 int vk_lock_held(void) { return 1; }
 u64 vk_submit_number(void) { return g_test.submit; }

@@ -52,6 +52,7 @@ int vk_own_make_room(void) { return 0; } /* no kept results here: the device rin
 /* Synthetic upload sources have no guest GPU mappings, ownership or pending in-place writes. */
 OwnState g_own;
 int vk_uma_pending(u64 gva, u64 size) { (void)gva; (void)size; return 0; }
+int g_shader_sm86; /* shader.c isn't here: no SM86 programs, so the texture table needs no table features */
 u64 gmmu_run(u64 gva, u64 size, u64* cpu) { (void)gva; (void)size; *cpu = 0; return 0; }
 u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
     (void)addr; (void)size; (void)out; (void)max;
