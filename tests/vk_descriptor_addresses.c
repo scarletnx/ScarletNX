@@ -57,6 +57,7 @@ void logf_(int, const char*, ...);
 void rec_CmdBindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, u32, u32, const VkDescriptorSet*,
                                u32, const u32*);
 #define LOG(...) logf_(1, __VA_ARGS__)
+static inline VkDeviceSize vk_table_descriptor_bytes(void) { return 0; } /* no texture table */
 #include "nx/gpu/vk/descriptors.c"
 
 #define HANDLE(type, value) ((type)(uintptr_t)(value))
@@ -91,6 +92,12 @@ void vk_descriptor_heaps_bind(VkCommandBuffer cb, u32 first, u32 count, const Vk
 }
 void vk_descriptor_heaps_buffer_bound(u32 begun) { (void)begun; abort(); }
 void vk_descriptor_heaps_stats(void) { abort(); }
+/* the generations of the objects that a lasting table names: the test forgets none */
+u32 vk_descriptor_object_index(u64 object) { return (u32)object; }
+u32 vk_descriptor_object_gen(u32 index) {
+    (void)index;
+    return 0;
+}
 void vk_descriptor_heaps_get_stats(VkDescriptorHeapStats* stats) {
     (void)stats;
     abort();
