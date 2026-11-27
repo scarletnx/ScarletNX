@@ -1435,13 +1435,16 @@ typedef struct Surf {
     /* a copy's (a crop or a snapshot): its target's wgen when it was copied, or after the last draw that sampled the
        copy and wrote the target (vk_rt_copy_drawn) */
     u32 fb_gen;
-    /* a copy's: the split (vk_share_serial) of its last copy, 0 outside a split, and 1 where the worker made it
-       (crop_slot). crop_worker: the last split the worker made it in (texture.c copy_reusable) */
-    u32 crop_split, crop_worker;
-    u8 crop_slot;
-    /* render targets: the copy the draw g_vk_drawing samples of it, while that draw is recorded */
-    struct Surf* fb_snap;
-    u64 fb_draw;
+    /* a copy's: the split (vk_share_serial) where the renderer thread last copied it, 0 when it copied it outside a
+       split or the copy is the worker's. crop_made: the split of its last copy by either thread, 0 outside a split.
+       crop_thread: the draw thread whose copy it is (vk_render_slot, texture.c rt_copy) */
+    u32 crop_split, crop_made;
+    u8 crop_thread;
+    /* render targets: for each draw thread (vk_render_slot), the copy the draw g_vk_drawing samples of it, while that
+       draw is recorded */
+    struct Surf* fb_snap[VK_RC_SLOTS];
+    u64 fb_draw[VK_RC_SLOTS];
+    u32 wgen_prev; /* wgen before the last write (vk_surf_wrote) */
     u8 predraw;     /* a copy in crop that is a feedback draw's save attachment of set predraw - 1 (vk_rt_save) */
     u8 copy_why;    /* a copy in crop: the VK_RT_COPY_ reason it was made for (a later bind may reuse it), a feedback
                        draw's save copy VK_RT_COPY_FEEDBACK */
@@ -1579,7 +1582,7 @@ Surf* vk_rt_snapshot(Surf* rt, int pixels);
    as well */
 void vk_rt_copy_drawn(Surf* rt);
 /* the same for a write of the draw draw (render.c's journal: the worker's writes, applied at the join) */
-void vk_rt_copy_drawn_by(Surf* rt, u64 draw);
+void vk_rt_copy_drawn_by(Surf* rt, u64 draw, u32 slot);
 extern _Thread_local u64 g_vk_drawing; /* the draw being recorded (render.c render_draw), counted from 1; 0 outside one */
 Surf* vk_rt_save(Surf* rt, u32 set);
 Surf* vk_rt_for_cpu(u64 cpu_addr, u32 w, u32 h); /* the render target the guest presents from that memory */

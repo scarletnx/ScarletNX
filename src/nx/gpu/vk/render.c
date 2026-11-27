@@ -674,6 +674,7 @@ static struct {
     struct {
         Surf* s;
         u64 draw; /* g_vk_drawing when it wrote: the draw a copy of the target is for (vk_rt_copy_drawn_by) */
+        u32 slot; /* the draw thread that wrote (t_rc): its copies are the ones the write changes */
     } e[JN_MAX];
     u32 n, nt;
     struct {
@@ -688,7 +689,7 @@ static void jn_apply(void) {
         Surf* s = g_jn.e[i].s;
         vk_surf_wrote(s);
         vk_rt_drawn(s);
-        vk_rt_copy_drawn_by(s, g_jn.e[i].draw);
+        vk_rt_copy_drawn_by(s, g_jn.e[i].draw, g_jn.e[i].slot);
     }
     g_jn.entries += g_jn.n;
     g_jn.n = g_jn.nt = 0;
@@ -708,7 +709,7 @@ static void jn_add(Surf* s) {
         k = 0;
     }
     if (k == g_jn.nt) g_jn.t[g_jn.nt++] = (typeof(g_jn.t[0])){s, s->gva, s->gva + vk_rt_bytes(s)};
-    g_jn.e[g_jn.n++] = (typeof(g_jn.e[0])){s, g_vk_drawing};
+    g_jn.e[g_jn.n++] = (typeof(g_jn.e[0])){s, g_vk_drawing, t_rc};
 }
 /* t's bytes meet a target of this thread's journal */
 static int jn_meets(const Surf* t) {
