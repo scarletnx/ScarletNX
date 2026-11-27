@@ -4889,6 +4889,8 @@ static _Thread_local u64 g_mesh_payload_bytes, g_mesh_groups, g_mesh_cap;
 /* make the frame's buffer, once (it holds the most slots any task program's payload takes) */
 static VkBuffer mesh_payload(void) {
     const u32 slot = vk_frame_slot();
+    VkBuffer b;
+    vk_share_lock(); /* a worker's draw and the renderer thread's may both find it not made yet */
     if (!g_mesh_payload_slot[slot]) {
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                  .size = SNX_MESH_PAYLOAD_BYTES,
@@ -4897,10 +4899,12 @@ static VkBuffer mesh_payload(void) {
                                  .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
         DevMemWant ai = {.at = DM_DEVICE};
         DevMem mem;
-        if (!VK_OK(vk_buffer_create(&bi, &ai, &g_mesh_payload_slot[slot], &mem, NULL))) return VK_NULL_HANDLE;
-        vk_mem_track(mem, VK_OWN_ENCODER);
+        if (VK_OK(vk_buffer_create(&bi, &ai, &g_mesh_payload_slot[slot], &mem, NULL)))
+            vk_mem_track(mem, VK_OWN_ENCODER);
     }
-    return g_mesh_payload_slot[slot];
+    b = g_mesh_payload_slot[slot];
+    vk_share_unlock();
+    return b;
 }
 /* the compute pipelines of the path's task programs: a program's compute module, in the layout a draw's sets bind
    (vk_playout of its arrays), which a pipeline keeps the sample of while a program is drawn */
@@ -4911,7 +4915,15 @@ typedef struct {
 } MeshTaskPipe;
 static MeshTaskPipe g_mesh_task_pipes[64];
 static u32 g_mesh_task_pipe_n;
+static VkPipeline mesh_task_pipe_made(const VkSh* sh, u32 arrays);
+/* under the share lock: a worker's draw and the renderer thread's may make or look the list up at once */
 static VkPipeline mesh_task_pipe(const VkSh* sh, u32 arrays) {
+    vk_share_lock();
+    VkPipeline p = mesh_task_pipe_made(sh, arrays);
+    vk_share_unlock();
+    return p;
+}
+static VkPipeline mesh_task_pipe_made(const VkSh* sh, u32 arrays) {
     for (u32 i = 0; i < g_mesh_task_pipe_n; i++)
         if (g_mesh_task_pipes[i].sh == sh && g_mesh_task_pipes[i].arrays == arrays) return g_mesh_task_pipes[i].pipe;
     if (!sh || !sh->spv || g_mesh_task_pipe_n == sizeof g_mesh_task_pipes / sizeof g_mesh_task_pipes[0]) {
