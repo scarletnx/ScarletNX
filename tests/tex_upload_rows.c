@@ -839,6 +839,9 @@ void vk_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, 
 static struct {
     u64 gen, at, len;
 } g_gpu_writes;
+_Atomic int g_vk_share_on;
+_Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
+u32 vk_share_serial(void) { return 0; }
 int gpu_mem_dirty_since(u64 since, u64 a, u64 sz) {
     return g_gpu_writes.gen > since && g_gpu_writes.at < a + sz && a < g_gpu_writes.at + g_gpu_writes.len;
 }
