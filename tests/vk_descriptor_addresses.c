@@ -57,6 +57,8 @@ void logf_(int, const char*, ...);
 void rec_CmdBindDescriptorSets(VkCommandBuffer, VkPipelineBindPoint, VkPipelineLayout, u32, u32, const VkDescriptorSet*,
                                u32, const u32*);
 #define LOG(...) logf_(1, __VA_ARGS__)
+/* devmem.h's: the tables in the mapped window (no small BAR) */
+static inline int vk_devmem_tables_at(void) { return DM_WINDOW; }
 static inline VkDeviceSize vk_table_descriptor_bytes(void) { return 0; } /* no texture table */
 #include "nx/gpu/vk/descriptors.c"
 

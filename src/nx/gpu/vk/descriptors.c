@@ -28,14 +28,15 @@
 #define ARENA_LEAST (16ull << 20)
 typedef struct {
     u64 h0, h1;
-    u64 used_frame; /* the frame (vk_frame_id) that used it last, 0 for none */
+    u64 used_frame; /* the frame (vk_frame_id) that used it last plus 1, 0 for none: frame 0 is a frame */
     u32 used_slot;  /* and that frame's slot */
     u32 n;          /* the objects it names, 0 for an empty slot */
     u32 obj[LASTING_OBJECTS], gen[LASTING_OBJECTS];
 } LastingTable;
 /* the arenas' memory: the CPU writes the tables into it in order and never reads it (the encodings it copies from
-   are in images and buffers, in the CPU's memory). In the GPU's memory where the CPU can map it (DM_WINDOW): in
-   system memory, each descriptor the shaders read crossed the bus, 30% more GPU time in the passes of one game */
+   are in images and buffers, in the CPU's memory). In the GPU's memory where the CPU can map it (DM_WINDOW, where
+   that window is all of it: vk_devmem_tables_at): in system memory, each descriptor the shaders read crossed the
+   bus, 30% more GPU time in the passes of one game */
 #define ARENA_MEMORY (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)
 #define IMAGE_ENCODINGS 4096
 #define BUFFER_ENCODING_BUCKETS 1024
@@ -137,39 +138,48 @@ int vk_descriptors_room(u32 slot) {
     return g_descriptors.frame[slot].capacity - g_descriptors.frame[slot].used >= 5 * g_descriptors.largest;
 }
 static VkDeviceSize least(VkDeviceSize a, VkDeviceSize b) { return a < b ? a : b; }
-/* One buffer for every frame's part and the lasting tables', where the device's limits let one binding reach all of
-   it: the smallest of the largest allocation, the binding ranges of resources and samplers, and their address spaces
-   (the tables hold combined image samplers), less the texture table's buffer, which vk_table_init made before the
-   first draw and which is in both address spaces too. The reported limits go from 128 KiB to 1 TiB, so the parts take their
-   size from them: 64 MiB each where it fits, else an equal share. 0: a buffer for each frame, as before */
-static int arena_shared(void) {
+/* the bytes of both descriptor buffer address spaces less the texture table's buffer: 0 where the table fills them */
+static VkDeviceSize arena_spaces(void) {
     const VkPhysicalDeviceDescriptorBufferPropertiesEXT* p = &g_vk.descriptor_props;
     const VkDeviceSize table = vk_table_descriptor_bytes(),
                        spaces = least(p->resourceDescriptorBufferAddressSpaceSize,
                                       p->samplerDescriptorBufferAddressSpaceSize);
+    return spaces > table ? spaces - table : 0;
+}
+/* One buffer for every frame's part and the lasting tables', where the device's limits let one binding reach all of
+   it: the smallest of the largest allocation, the binding ranges of resources and samplers, and their address spaces
+   (the tables hold combined image samplers), less the texture table's buffer, which vk_table_init made before the
+   first draw and which is in both address spaces too (arena_spaces). The reported limits go from 128 KiB to 1 TiB,
+   so the parts take their size from them: 64 MiB each where it fits, else an equal share. 0: a buffer for each
+   frame, as before */
+static int arena_shared(void) {
+    const VkPhysicalDeviceDescriptorBufferPropertiesEXT* p = &g_vk.descriptor_props;
     VkDeviceSize limit = least(least(g_vk.alloc_cap, p->maxResourceDescriptorBufferRange),
-                               least(p->maxSamplerDescriptorBufferRange, spaces > table ? spaces - table : 0));
+                               least(p->maxSamplerDescriptorBufferRange, arena_spaces()));
     const VkDeviceSize align = p->descriptorBufferOffsetAlignment ? p->descriptorBufferOffsetAlignment : 1;
     VkDeviceSize part = DESCRIPTOR_BYTES, lasting = LASTING_BYTES;
     if (part * VK_FRAMES + lasting > limit) part = lasting = limit / (VK_FRAMES + 1) / align * align;
     const VkDeviceSize stride = snx_align_up(g_descriptors.largest, align);
     if (part < ARENA_LEAST || !stride || lasting / stride < 64) {
         LOG("vulkan: descriptor buffers: a buffer for each frame and no tables that last: the device's limit is %llu "
-            "bytes (allocations %llu, binding ranges %llu and %llu, address spaces %llu and %llu)\n",
+            "bytes (allocations %llu, binding ranges %llu and %llu, address spaces %llu and %llu, less the texture "
+            "table's %llu)\n",
             (unsigned long long)limit, (unsigned long long)g_vk.alloc_cap,
             (unsigned long long)p->maxResourceDescriptorBufferRange,
             (unsigned long long)p->maxSamplerDescriptorBufferRange,
             (unsigned long long)p->resourceDescriptorBufferAddressSpaceSize,
-            (unsigned long long)p->samplerDescriptorBufferAddressSpaceSize);
+            (unsigned long long)p->samplerDescriptorBufferAddressSpaceSize,
+            (unsigned long long)vk_table_descriptor_bytes());
         return 0;
     }
     const u32 n = (u32)least(lasting / stride, UINT32_MAX - 1) & ~1u; /* two ways for each hash */
     LastingTable* t = calloc(n, sizeof *t);
     if (!t) return 0;
     VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = part * VK_FRAMES + lasting,
-        .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+        .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                 VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
-    DevMemWant allocation = {.at = DM_WINDOW, .mapped = 1, .need = ARENA_MEMORY};
+    DevMemWant allocation = {.at = vk_devmem_tables_at(), .mapped = 1, .need = ARENA_MEMORY};
     DevMemInfo details;
     VkBuffer buffer;
     DevMem memory;
@@ -206,9 +216,10 @@ static void arena(u32 slot) {
     }
     VkDeviceSize capacity = DESCRIPTOR_BYTES < g_vk.alloc_cap ? DESCRIPTOR_BYTES : g_vk.alloc_cap;
     VkBufferCreateInfo info = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = capacity,
-        .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT | VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
+        .usage = VK_BUFFER_USAGE_RESOURCE_DESCRIPTOR_BUFFER_BIT_EXT |
+                 VK_BUFFER_USAGE_SAMPLER_DESCRIPTOR_BUFFER_BIT_EXT |
                  VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
-    DevMemWant allocation = {.at = DM_WINDOW, .mapped = 1, .need = ARENA_MEMORY};
+    DevMemWant allocation = {.at = vk_devmem_tables_at(), .mapped = 1, .need = ARENA_MEMORY};
     DevMemInfo details;
     if (!VK_OK(vk_devmem_buffer(&info, &allocation, &g_descriptors.frame[slot].buffer,
                                 &g_descriptors.frame[slot].memory, &details)))
@@ -341,7 +352,7 @@ static u32 lasting_objects(u32 count, const VkWriteDescriptorSet* writes, u32* o
 /* whether a lasting slot's last frame is done, so that the slot can take another table */
 static int lasting_free(const LastingTable* e) {
     return !e->used_frame ||
-           (g_descriptors.done[e->used_slot] >= e->used_frame && e->used_frame + VK_FRAMES <= vk_frame_id());
+           (g_descriptors.done[e->used_slot] + 1 >= e->used_frame && e->used_frame - 1 + VK_FRAMES <= vk_frame_id());
 }
 static VkDescriptorSet descriptors_write(VkDescriptorSetLayout layout, u32 count, const VkWriteDescriptorSet* writes,
                                          u32 cb_addr, const u64* hash);
@@ -402,7 +413,7 @@ static VkDescriptorSet descriptors_write(VkDescriptorSetLayout layout, u32 count
     /* a table that lasts: bound again where an earlier frame wrote it and no object it names was forgotten since,
        else written into a free slot of the two for its hash, else into the frame's part */
     LastingTable* keep = NULL;
-    u32 obj[LASTING_OBJECTS], nobj = 0;
+    u32 obj[LASTING_OBJECTS] = {0}, nobj = 0;
     if (hash && g_descriptors.lasting && size <= g_descriptors.lasting_stride &&
         (nobj = lasting_objects(count, writes, obj))) {
         const u32 way = (u32)(hash[0] >> 20) % (g_descriptors.lasting_n / 2) * 2;
@@ -417,10 +428,11 @@ static VkDescriptorSet descriptors_write(VkDescriptorSetLayout layout, u32 count
                 g_descriptors.stats.lasting_stale++;
                 continue;
             }
-            e->used_frame = vk_frame_id();
+            e->used_frame = vk_frame_id() + 1;
             e->used_slot = slot;
             g_descriptors.stats.lasting_hits++;
-            return (VkDescriptorSet)(uintptr_t)(g_descriptors.lasting_at + (way + k) * g_descriptors.lasting_stride + 1);
+            return (VkDescriptorSet)(uintptr_t)(g_descriptors.lasting_at +
+                                                (way + k) * g_descriptors.lasting_stride + 1);
         }
         LastingTable* a = &g_descriptors.lasting[way];
         LastingTable* b = a + 1;
@@ -433,7 +445,8 @@ static VkDescriptorSet descriptors_write(VkDescriptorSetLayout layout, u32 count
     u8* dest;
     if (keep) {
         const u32 k = (u32)(keep - g_descriptors.lasting);
-        *keep = (LastingTable){.h0 = hash[0], .h1 = hash[1], .used_frame = vk_frame_id(), .used_slot = slot, .n = nobj};
+        *keep = (LastingTable){
+            .h0 = hash[0], .h1 = hash[1], .used_frame = vk_frame_id() + 1, .used_slot = slot, .n = nobj};
         for (u32 j = 0; j < nobj && j < LASTING_OBJECTS; j++) {
             keep->obj[j] = obj[j];
             keep->gen[j] = vk_descriptor_object_gen(obj[j]);
@@ -563,7 +576,9 @@ void vk_descriptors_bind_compute(VkCommandBuffer cb, VkPipelineLayout layout, u3
         rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, first, 1, &set, 0, NULL);
         return;
     }
-    rec_CmdBindDescriptorBuffersEXT(cb, g_descriptors.frame[vk_frame_slot()].address, g_descriptors.table);
+    /* the buffers are the bind points' together: bound again only where they are not, as a bind of them disturbs
+       the graphics offsets, the texture table's too, which the draws set only when the table changes (render.c) */
+    buffers_bound(cb);
     VkDeviceSize offset = (u64)(uintptr_t)set - 1;
     rec_CmdSetDescriptorBufferOffsetsBP(cb, VK_PIPELINE_BIND_POINT_COMPUTE, layout, first, 1, &offset, 0);
 }
@@ -585,7 +600,8 @@ void vk_descriptors_stats(void) {
         (unsigned long long)(s->image_driver_calls - p->image_driver_calls),
         (unsigned long long)(s->image_hits - p->image_hits),
         (unsigned long long)(s->image_replicas - p->image_replicas),
-        (unsigned long long)(s->lasting_hits - p->lasting_hits), (unsigned long long)(s->lasting_made - p->lasting_made),
+        (unsigned long long)(s->lasting_hits - p->lasting_hits),
+        (unsigned long long)(s->lasting_made - p->lasting_made),
         (unsigned long long)(s->lasting_stale - p->lasting_stale),
         (unsigned long long)(s->lasting_full - p->lasting_full));
     g_descriptors.reported = *s;

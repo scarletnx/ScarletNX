@@ -1885,7 +1885,6 @@ static _Thread_local u64 g_memo_miss[MEMO_CAUSES]; /* TEST */
    found no entry of their key in the table (HOLD_NONE) */
 enum {
     HOLD_PATH,
-    HOLD_SHADER_GEN,
     HOLD_FOLD,
     HOLD_HEAPS,
     HOLD_KEY,
@@ -1895,6 +1894,7 @@ enum {
     HOLD_SWIZZLE,
     HOLD_CHOSEN,
     HOLD_CB,
+    HOLD_CODE,
     HOLD_NONE,
     HOLD_N
 };
@@ -2027,16 +2027,17 @@ void vk_render_stats_log(void) {
         (unsigned long long)(n->hashed - w->hashed), (double)(submits - was_submits) / (double)presents,
         (double)(periodic - g_stats.submits[VK_SUB_PERIODIC]) / (double)presents,
         (double)(u32)(epoch - g_stats.ww_epoch) / (double)presents, (double)(n->epochs - w->epochs) / (double)presents);
-    LOG("vulkan: kept draws' checks that failed in the last %llu presents: path %llu, shader generation %llu, "
-        "folds %llu, heaps %llu, owner, topology or epoch %llu, vertex format %llu, capture %llu, window %llu, "
-        "swizzle %llu, translation chosen %llu, constant buffer words %llu; no entry of the key %llu\n",
+    LOG("vulkan: kept draws' checks that failed in the last %llu presents: path %llu, folds %llu, "
+        "heaps %llu, owner or topology %llu, vertex format %llu, capture %llu, window %llu, "
+        "swizzle %llu, translation chosen %llu, constant buffer words %llu, shader code written %llu; no entry of "
+        "the key %llu\n",
         (unsigned long long)presents, (unsigned long long)g_hold_fail[HOLD_PATH],
-        (unsigned long long)g_hold_fail[HOLD_SHADER_GEN], (unsigned long long)g_hold_fail[HOLD_FOLD],
+        (unsigned long long)g_hold_fail[HOLD_FOLD],
         (unsigned long long)g_hold_fail[HOLD_HEAPS], (unsigned long long)g_hold_fail[HOLD_KEY],
         (unsigned long long)g_hold_fail[HOLD_VFORMAT], (unsigned long long)g_hold_fail[HOLD_XFB],
         (unsigned long long)g_hold_fail[HOLD_WINDOW], (unsigned long long)g_hold_fail[HOLD_SWIZZLE],
         (unsigned long long)g_hold_fail[HOLD_CHOSEN], (unsigned long long)g_hold_fail[HOLD_CB],
-        (unsigned long long)g_hold_fail[HOLD_NONE]);
+        (unsigned long long)g_hold_fail[HOLD_CODE], (unsigned long long)g_hold_fail[HOLD_NONE]);
     memset(g_hold_fail, 0, sizeof g_hold_fail);
     LOG("vulkan: index buffer binds in the last %llu presents: %llu, and %llu draws kept the last binding\n",
         (unsigned long long)presents, (unsigned long long)g_ib_binds, (unsigned long long)g_ib_kept);
@@ -3735,11 +3736,12 @@ static int root_get(const DsState* ds, u32 sz, VkBuffer* buf, u64* off) {
     return 1;
 }
 /* constant buffer i of a stage, at an offset that is a multiple of align: 16 for a bank bound through a window
-   (cb_window_place), vk_stage_align() for one bound alone. A kept entry at another offset is not taken by a bank that
-   binds alone */
+   (cb_window_place, windowed 1), vk_stage_align() for one bound alone. A kept entry at another offset is not taken by a
+   bank that binds alone. windowed says which, as align can't: vk_stage_align() is 16 on some devices */
 static int cb_epoch_refuses(VkBuffer b, u64 o);
-static int cb_window_refuses(int stage, int bank, VkBuffer b, u64 o, u32 sz, u64 align);
-static int cb_get_(const DsState* ds, int stage, int i, u32 sz, u64 align, VkBuffer* buf, u64* off) {
+static int cb_window_refuses(int stage, int bank, VkBuffer b, u64 o, u32 sz, int windowed);
+static int cb_get_(const DsState* ds, int stage, int i, u32 sz, int windowed, VkBuffer* buf, u64* off) {
+    const u64 align = windowed ? 16 : vk_stage_align();
     int check = g_settings.draw_state_check != 0;
     DsCbBlock in = ds_cb_inline(ds, stage, (u32)i);
     if (in.bytes) {
@@ -3793,9 +3795,9 @@ static int cb_get_(const DsState* ds, int stage, int i, u32 sz, u64 align, VkBuf
                         vk_uma_pending(a, sz) || /* written in place too */
                         pend_hit(&g_pend_any, a, sz));
     if (!pending && ((cb_kept(e, a, sz, 0, epoch) && !(e->off % align) && !cb_epoch_refuses(e->buf, e->off) &&
-                      !cb_window_refuses(stage, i, e->buf, e->off, sz, align)) ||
+                      !cb_window_refuses(stage, i, e->buf, e->off, sz, windowed)) ||
                      (cb_kept(x, a, sz, 0, epoch) && !(x->off % align) && !cb_epoch_refuses(x->buf, x->off) &&
-                      !cb_window_refuses(stage, i, x->buf, x->off, sz, align) && (*e = *x, 1)))) {
+                      !cb_window_refuses(stage, i, x->buf, x->off, sz, windowed) && (*e = *x, 1)))) {
         /* no result of any kind is over the bytes it holds: the next draw takes it at the first check, while no
            result is added */
         if (e->sz == sz) {
@@ -3861,9 +3863,9 @@ static int cb_get_(const DsState* ds, int stage, int i, u32 sz, u64 align, VkBuf
     }
     return 1;
 }
-static int cb_get(const DsState* ds, int stage, int i, u32 sz, u64 align, VkBuffer* buf, u64* off) {
+static int cb_get(const DsState* ds, int stage, int i, u32 sz, int windowed, VkBuffer* buf, u64* off) {
     const u64 t0 = g_ph.in_sets ? ph_now() : 0;
-    int r = cb_get_(ds, stage, i, sz, align, buf, off);
+    int r = cb_get_(ds, stage, i, sz, windowed, buf, off);
     if (t0) g_ph.lk[0] += ph_now() - t0;
     return r;
 }
@@ -4751,7 +4753,7 @@ typedef struct {
 #define CB_WINDOW_WORDS 18
 static CbWindow g_cb_windows[RC_SLOTS][2][19];
 static u16 g_cb_offsets[RC_SLOTS][2][19]; /* the draw's offsets, by the stage's set (0 vertex, 1 fragment) and bank */
-/* and each bank's guest size in 16-byte units, which an SM86 program reads 0 past (ShCaps.cb_sizes) */
+/* and each bank's guest size in 4-byte words, which an SM86 program reads 0 past (ShCaps.cb_sizes) */
 static u16 g_cb_sizes[RC_SLOTS][2][18];
 /* the draw's dynamic offsets of the constant buffers that the vertex and fragment sets bind as dynamic uniform buffers
    (cb_dynamic.h), by the stage's set and slot: 0 for a slot the program has not, whose descriptor no draw reads */
@@ -4818,12 +4820,12 @@ static u32 cb_dyn_offsets(u32* dyn, int fs) {
    once. A kept copy below the base (cb_get, cb_epoch_refuses) is copied again, at the head, so no bank pulls a window
    back. The GPU mirror's banks keep a window of their own */
 static CbWindow g_cb_epoch;
-/* whether a kept copy of a windowed bank (align 16) is out of the bank's window of this frame, where a fresh copy
+/* whether a kept copy of a windowed bank is out of the bank's window of this frame, where a fresh copy
    lands in it: binding the kept copy moved the window back, and the next fresh copy moved it on again, and with
    descriptor buffers or heaps each move is a new table (in one game's world a kept copy below the window was 294k of
    the 690k moves a 600 presents). A copy costs less than the table */
-static int cb_window_refuses(int stage, int bank, VkBuffer b, u64 o, u32 sz, u64 align) {
-    if (align != 16 || (!g_vk.has_descriptor_buffers && !g_vk.has_descriptor_heaps) || (u32)bank >= 18) return 0;
+static int cb_window_refuses(int stage, int bank, VkBuffer b, u64 o, u32 sz, int windowed) {
+    if (!windowed || (!g_vk.has_descriptor_buffers && !g_vk.has_descriptor_heaps) || (u32)bank >= DS_CBUFS) return 0;
     const int vs_fs = stage == 0 ? 0 : stage == 4 ? 1 : -1; /* the DS stages of the vertex and fragment sets */
     if (vs_fs < 0) return 0;
     const CbWindow* w = &g_cb_windows[t_rc][vs_fs][bank];
@@ -5092,9 +5094,9 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         /* a windowed bank takes its bytes where the GPU mirror has them at any 16 bytes, which a descriptor of its
            own can't: the mirror copied them out instead, and ended the rendering pass for it (most of one game's
            pass ends). One whose window can't be placed takes them again at the descriptor's alignment */
-        if (!cb_get(ds, stage, i, sz, windowed ? 16 : vk_stage_align(), &b, &o)) return VK_NULL_HANDLE;
+        if (!cb_get(ds, stage, i, sz, windowed, &b, &o)) return VK_NULL_HANDLE;
         const int placed = windowed && cb_window_place(vs_fs, i, b, o, sz, &base, &range);
-        if (!placed && o % vk_stage_align() && !cb_get(ds, stage, i, sz, vk_stage_align(), &b, &o))
+        if (!placed && o % vk_stage_align() && !cb_get(ds, stage, i, sz, 0, &b, &o))
             return VK_NULL_HANDLE;
         if (vs_fs < 2 && g_draw_depth == 1 && !gpu_spec()) { /* the offsets probe (cb_move_log) */
             const int why = placed                                   ? 0
@@ -5111,14 +5113,14 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
             if (!placed) g_cb_move.slot[vs_fs][i]++;
         }
         if (vs_fs < 2) /* a bank that binds alone: its descriptor's range ends it */
-            g_cb_sizes[t_rc][vs_fs][i] = (u16)(placed ? (guest_size + 15) >> 4 : 4096);
+            g_cb_sizes[t_rc][vs_fs][i] = (u16)(placed ? (guest_size + 3) >> 2 : 16384);
         if (placed) {
             g_cb_offsets[t_rc][vs_fs][i] = (u16)((o - base) >> 4);
             dw_cbuf(&d, set, vs_fs, i, b, base, (u32)range);
         } else {
             if (vs_fs < 2) g_cb_offsets[t_rc][vs_fs][i] = 0;
-            /* by address (with heaps, which take no windows), every byte the shader reads is in the binding: past a
-               short one, zeros */
+            /* by address (with heaps, a bank that takes no window), every byte the shader reads is in the binding:
+               past a short one, zeros */
             if ((d.cb_addr >> i & 1) && sz < vk_cb_range(s->si.cbuf_max[i]) &&
                 !cb_pad(&b, &o, sz, vk_cb_range(s->si.cbuf_max[i])))
                 return VK_NULL_HANDLE;
@@ -6151,25 +6153,24 @@ typedef struct {
     u32 mesh, heaps;
 } DrawKey;
 /* What a draw made from its state, kept for later draws while nothing it was made from changed: the state's owner and
-   its groups (g_draw_groups and the vertex format), the draw's topology, the shaders' code (trusted within an epoch and
-   shader generation, as vk_shader_get trusts it) and the constant buffer words their translation read (checked each
-   draw, as vk_shader_get checks them on a hit). What else goes into it is found each draw and compared: the fragment
-   variant's key (its textures' formats), the targets' formats, which vertex streams are empty, and whether the draw
-   samples a target it renders to. Draws made all of it again, a 1 KiB key built and compared included, for each of
-   the ~3,400 draws a frame in one game, most of them with the state of the draw before. draw_state_check=1 makes it
-   again for each draw that keeps it, and warns of any difference: a register missing from a group, or an input that
-   isn't compared */
+   its groups (g_draw_groups and the vertex format), the draw's topology, the shaders' code (trusted while nothing wrote
+   it since the entry's marks, as vk_shader_get trusts it: draw_code_quiet) and the constant buffer words their
+   translation read (checked each draw, as vk_shader_get checks them on a hit). What else goes into it is found each
+   draw and compared: the fragment variant's key (its textures' formats), the targets' formats, which vertex streams
+   are empty, and whether the draw samples a target it renders to. Draws made all of it again, a 1 KiB key built and
+   compared included, for each of the ~3,400 draws a frame in one game, most of them with the state of the draw
+   before. draw_state_check=1 makes it again for each draw that keeps it, and warns of any difference: a register
+   missing from a group, or an input that isn't compared */
 typedef struct {
     DrawKey key;           /* owner, topology and the groups' hashes */
     u64 gen[DS_GENS];      /* the state's generations at the last draw that made or took it */
     u32 epoch;             /* vk_ww_epoch */
     u32 used;              /* g_draw[t_rc].use when last made or taken: of a set's ways, the one used longest ago makes room */
     /* g_vk.shader_generation when made or last found to hold, and the write tracking's marks before its shaders were
-       found. Its shaders are trusted within an epoch and a generation, as vk_shader_get trusts them. A new epoch (3 a
-       frame) or a game's shader cache invalidation (NVN_BARRIER_INVALIDATE_SHADER_BIT, about 22 a frame in one game's
-       town) keeps the entry while nothing wrote its programs' code since the marks (draw_code_quiet), as vk_shader_get
-       keeps the shader it found at an address. Without it, each made every kept draw again: 300 of a frame's 2,700
-       draws on the renderer thread, at 8 us each */
+       found. A new epoch (3 a frame) or a game's shader cache invalidation (NVN_BARRIER_INVALIDATE_SHADER_BIT, about
+       22 a frame in one game's town) keeps the entry while nothing wrote its programs' code since the marks
+       (draw_code_quiet), as vk_shader_get keeps the shader it found at an address. Without it, each made every kept
+       draw again: 300 of a frame's 2,700 draws on the renderer thread, at 8 us each */
     u64 shader_generation;
     u64 code_gw;
     u32 code_wseen;
@@ -6365,7 +6366,7 @@ static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u3
     if (s->window_xy != !ds->vp.transform_on) return hold_no(HOLD_WINDOW);  /* the viewports' group keys no shader */
     if (s->swizzle != vk_viewport_swizzle_key(&ds->vp)) return hold_no(HOLD_SWIZZLE);
     if (e->epoch != epoch || e->shader_generation != g_vk.shader_generation) { /* last: it reads the write tracking */
-        if (!draw_code_quiet(e, ds)) return hold_no(e->epoch != epoch ? HOLD_KEY : HOLD_SHADER_GEN);
+        if (!draw_code_quiet(e, ds)) return hold_no(HOLD_CODE);
         e->epoch = epoch;
         e->shader_generation = g_vk.shader_generation;
         e->code_gw = t_code_marks.gw;
@@ -10376,7 +10377,9 @@ resolved:
     } else if (g_vk.has_descriptor_heaps) {
         /* around the stage sets' address slots, which the block leaves free (vk_descriptor_heap_push_at) */
         const u32 n = vk_push_bytes();
-        static const u32 piece[3][2] = {{0, 168}, {176, 216}, {224, 232}};
+        const u32 piece[3][2] = {{0, vk_descriptor_heap_push_at(0)},
+                                 {vk_descriptor_heap_push_at(0) + 8, vk_descriptor_heap_push_at(1)},
+                                 {vk_descriptor_heap_push_at(1) + 8, vk_descriptor_heap_push_at(2)}};
         for (u32 i = 0; i < 3 && piece[i][0] < n; i++) {
             const u32 end = piece[i][1] < n ? piece[i][1] : n;
             rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, piece[i][0], end - piece[i][0],
