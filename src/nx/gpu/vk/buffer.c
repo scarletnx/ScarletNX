@@ -385,6 +385,9 @@ typedef struct GfxOut {
        guest memory without them until each lands (out_rebase) */
     int composed;
     u32 wseen; /* the write tracking clock before its input was read (vk_ww_now): copyable_span skips comparing pages since */
+    /* a merge with its landing kept (gfx_rebase) put guest bytes of then into buf and kept org: org no longer tells
+       the bytes buf holds, so a write since wseen makes it land */
+    int kept_merged;
     /* of a logged result, its writers' logs, each holding a reference: part of log gives the bytes that writer wrote
        of [at, at + len) */
     struct OutLog {
@@ -1453,7 +1456,8 @@ static int out_copyable(const GfxOut* o, u64 lo, u64 hi) {
     if (o->frame_id + 1 < vk_frame_id() || !host) return 0;
     int written = vk_written_since(host, hi - lo, o->wseen);
     if (written == 0) return 1;
-    if (o->initial || !o->org) return 0; /* the baseline is still being produced by the GPU, or there is none */
+    /* the baseline is still being produced by the GPU, or there is none, or buf no longer holds it */
+    if (o->initial || !o->org || o->kept_merged) return 0;
     const u8* untracked = gmem_ptr_untracked(lo, hi - lo);
     if (untracked) g_checks.compares++;
     return org_holds(host, untracked, o->org + (lo - o->addr), hi - lo, o->wseen, written);
@@ -1482,7 +1486,8 @@ static void copyable_span(void* user, u64 at, u64 from, u64 n) {
     }
     int written = vk_written_since(host, n, c->o->wseen);
     if (written == 0) return;
-    if (c->o->initial || !c->o->org) { /* no original bytes to tell the guest's writes by: it lands first */
+    /* no original bytes to tell the guest's writes by, or buf no longer holds them: it lands first */
+    if (c->o->initial || !c->o->org || c->o->kept_merged) {
         c->ok = 0;
         return;
     }
@@ -1647,7 +1652,7 @@ static int out_still_copyable(const GfxOut* o, u64 gva, u64 len, RangeMap* rm) {
    result took its bytes as they were and lands before it, and it would land over those bytes as written since. A
    game binding a suffix of a storage buffer for each of its passes, about thirty submits a frame, made a new result
    for nearly every one: half a megabyte copied from guest memory and compared at landing each time */
-static int out_take_into_submit(GfxOut* m) {
+static int out_take_into_submit(GfxOut* m, int* later_out) {
     RangePages q;
     OutList l;
     RangeMap rm = {0};
@@ -1662,6 +1667,7 @@ static int out_take_into_submit(GfxOut* m) {
     out_list_free(&l);
     for (GfxOut* o = g_prep; o && !later; o = o->next) later = out_meets(o, m->addr, m->size, &q, &rm);
     range_map_free(&rm);
+    if (later_out) *later_out = later;
     if (later) return 0;
     m->frame = vk_submit_number();
     m->frame_id = vk_frame_id();
@@ -1746,7 +1752,7 @@ static GfxOut* out_absorb(GfxOut* h) {
     }
     g_out_tail = NULL;
     for (GfxOut* o = g_out; o; o = o->next) g_out_tail = o;
-    if (h->frame < vk_submit_number() && !out_take_into_submit(h))
+    if (h->frame < vk_submit_number() && !out_take_into_submit(h, NULL))
         fatal("vulkan: a storage result that took the later ones' bytes could not be written in this submission");
     /* After every earlier read or write of h's buffer (it is read in place, as a vertex or index buffer too), and
        after the later results' writes. In g_out's order: a newer result's bytes over an older one's */
@@ -1799,6 +1805,9 @@ static int gfx_rebase(GfxOut* o) {
        before its merge. A batch of draw_batches=1 records in slot 1 too, while the renderer thread waits: it lands o
        as before, which costs a submit but never the order */
     if (vk_render_slot()) return 0;
+    /* after a merge with its landing kept, buf holds guest bytes of then where org says the draw's: another merge would
+       take them for the draw's, and a byte the CPU wrote back to its original value since would keep the old one */
+    if (o->kept_merged) return 0;
     const int gpu_base = o->initial && baseline_on_gpu(o);
     if (o->cpu == ~0ull || !o->org || (o->initial && !gpu_base) || o->keep || o->no_input || (o->off & 3) ||
         !gmem_host(o->addr, o->size) || vk_uma_pending(o->addr, o->size) || vk_release_pending(o->addr, o->size) ||
@@ -1812,7 +1821,16 @@ static int gfx_rebase(GfxOut* o) {
     VkBuffer in;
     u64 in_off;
     u8* p = vk_stage(gap + words * 4, a, &in, &in_off);
-    if (!p || (o->frame != vk_submit_number() && !out_take_into_submit(o))) return 0;
+    if (!p) return 0;
+    /* A result that a later one meets cannot move to land at this submit's end: it would land over the later one's
+       bytes. Its landing stays as recorded at its own submit's end, and org with it: it lands the bytes its draw
+       changed over guest memory, as a landing here would have. The merge gives this frame's readers the CPU's bytes
+       in its buffer. In one run, 415 of the 475 landings for a draw came from this refusal */
+    int later = 0, landing_kept = 0;
+    if (o->frame != vk_submit_number() && !out_take_into_submit(o, &later)) {
+        if (!later) return 0;
+        landing_kept = 1;
+    }
     if (!gpu_base) memcpy(p, o->org, o->size);
     vk_render_end();
     if (gpu_base) { /* the original bytes from the baseline's copy, with no wait for the fence */
@@ -1830,12 +1848,18 @@ static int gfx_rebase(GfxOut* o) {
                  out_stages() | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
                  VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     /* guest memory into o's original bytes, and from them into the merge's input: the staging ring can be memory
-       that the CPU writes only (a BAR heap), never one that it reads back */
+       that the CPU writes only (a BAR heap), never one that it reads back. A kept landing keeps org: guest memory
+       goes into the input alone */
     o->wseen = vk_ww_now(); /* before guest memory is read: a write in between only makes out_copyable compare */
-    read_untracked(o->addr, o->org, o->size);
-    memcpy(p + gap, o->org, o->size);
-    o->initial = NULL; /* org is the new baseline: guest memory as the merge read it */
-    o->initial_buf = VK_NULL_HANDLE;
+    if (landing_kept) {
+        read_untracked(o->addr, p + gap, o->size);
+        o->kept_merged = 1;
+    } else {
+        read_untracked(o->addr, o->org, o->size);
+        memcpy(p + gap, o->org, o->size);
+        o->initial = NULL; /* org is the new baseline: guest memory as the merge read it */
+        o->initial_buf = VK_NULL_HANDLE;
+    }
     g_buffer.wstat.copied += o->size;
     if (copy_stats_on()) {
         g_merges++;
@@ -1937,7 +1961,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
            that doesn't composes a result of its own over it. One whose input was not copied (a write-only binding)
            has no guest memory in its staging either, so a reader of it composes too */
         (match->org || !match->no_input) && (!writable || match->org || g_bind_log) &&
-        (!writable || match->frame == vk_submit_number() || out_take_into_submit(match))) {
+        (!writable || match->frame == vk_submit_number() || out_take_into_submit(match, NULL))) {
         /* Draws may overlap, and the game supplies their storage dependencies through explicit barriers (render.c
            stage_set_): a writable view alone does not create a dependency, unless the setting asks for the
            conservative order (ordered). Read-only consumers and new submissions retain their automatic visibility
