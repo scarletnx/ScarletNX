@@ -3839,6 +3839,7 @@ extern u64 g_vk_skipped; /* draws skipped (unsupported topology, failed shader) 
 /* the draws recorded, by every thread that sets up draws (render.c: each one counts its own, draw_batches=2) */
 u64 vk_drawn(void);
 void vk_drawn_one(void); /* a draw recorded, counted on this thread's own count */
+u64 vk_work_id(void); /* the draw or dispatch being set up on this thread: a number no other work has (render.c) */
 /* vertex streams restrided on the GPU for a draw so far (render.c's restride): a stride that isn't a multiple of its
    attributes' components, without VK_EXT_legacy_vertex_attributes */
 u64 vk_render_restrided(void);
