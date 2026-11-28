@@ -326,8 +326,10 @@ void vk_surf_changed(u64 gva) { surf_changed(gva); }
    back. A surface made, freed or moved moves g_vk_surf_epoch. So a hit takes no lock */
 static _Atomic u32 g_note_epoch;
 static void note_changed(void) { atomic_fetch_add_explicit(&g_note_epoch, 1, memory_order_release); }
-#define NOTE_MEMO 64
-/* by draw thread (vk_render_slot), not thread-local: every thread's thread-local storage comes out of its stack on
+#define NOTE_BITS 9
+#define NOTE_MEMO (1u << NOTE_BITS)
+/* 512 slots: with 64, one game's world missed 900 of its 38,000 reads a present for another surface in the slot.
+   By draw thread (vk_render_slot), not thread-local: every thread's thread-local storage comes out of its stack on
    glibc (tests/runtime_tls.py), and only the draw threads use it. The prep thread keeps none (gpu_spec) */
 typedef struct {
     const Surf* s;
@@ -335,7 +337,7 @@ typedef struct {
     u32 present, epoch, surf_epoch;
 } NoteMemo;
 static NoteMemo g_note[VK_RC_SLOTS][NOTE_MEMO];
-static u32 note_at(const Surf* s) { return (u32)(((uintptr_t)s >> 6 ^ (uintptr_t)s >> 12) & (NOTE_MEMO - 1)); }
+static u32 note_at(const Surf* s) { return (u32)(((uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull >> (64 - NOTE_BITS)); }
 static void note_keep(const Surf* s, u64 gen) {
     if (!vk_share_on() || gpu_spec()) return;
     g_note[vk_render_slot()][note_at(s)] =
