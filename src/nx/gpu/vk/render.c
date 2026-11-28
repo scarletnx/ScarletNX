@@ -875,7 +875,8 @@ static _Thread_local struct {
 } g_map_draw;
 /* the bytes of a draw's block: the push constants' words, and with the pool map its words (SH_DRAW_MAP) */
 static u32 draw_block_bytes(void) {
-    return g_spirv_translate.cb_sizes   ? SH_DRAW_BYTES_SIZES
+    return g_spirv_translate.cb_address ? SH_DRAW_BYTES_BASES
+           : g_spirv_translate.cb_sizes ? SH_DRAW_BYTES_SIZES
            : g_spirv_translate.pool_map ? SH_DRAW_BYTES_MAP
                                         : SH_PUSH_BYTES_TABLE;
 }
@@ -4814,7 +4815,7 @@ static int vin_kept(u64 gva, u64 len) {
    result over it waits to land, and the mirror has its bytes (vk_mirror_serve) */
 static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu) {
     if (!g_settings.gpu_mirror_sync || g_draw_depth != 1 || !gva) return 0;
-    if (!vk_mirror_read(gva, len, align, kind, cpu)) return 0;
+    if (!vk_mirror_read(gva, len, align, kind, 1, cpu)) return 0;
     if ((atomic_load_explicit(&g_gfx_any, memory_order_relaxed) && vk_buf_pending(gva, len)) ||
         vk_uma_pending(gva, len) || vk_compute_pending(gva, len) || pend_hit(&g_pend_any, gva, len)) {
         vk_mirror_read_pending(kind);
@@ -6053,6 +6054,40 @@ static CbWindow g_cb_windows[RC_SLOTS][2][19];
 static u16 g_cb_offsets[RC_SLOTS][2][19]; /* the draw's offsets, by the stage's set (0 vertex, 1 fragment) and bank */
 /* and each bank's guest size in 4-byte words, which an SM86 program reads 0 past (ShCaps.cb_sizes) */
 static u16 g_cb_sizes[RC_SLOTS][2][18];
+/* and with ShCaps.cb_address, each bank's device address (SH_DRAW_CB_BASE), and the banks that have one in this draw */
+static u64 g_cb_base[RC_SLOTS][2][18];
+static u32 g_cb_base_mask[RC_SLOTS][2];
+/* the device address of buffer b, the last one asked for each slot kept */
+static u64 cb_buffer_address(VkBuffer b) {
+    static VkBuffer last[RC_SLOTS];
+    static u64 at[RC_SLOTS];
+    if (last[t_rc] != b) {
+        at[t_rc] = vk_buffer_address(b);
+        last[t_rc] = b;
+    }
+    return at[t_rc];
+}
+static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu);
+/* docs/dev/gpu-draw-path.md step 3: bank i of a stage that its program reads by device address (si.cb_sizes 2), its
+   base and its size in words for the per-draw block. A bank in guest memory that the mirror serves takes the mirror's
+   address of its bytes (gpu_mirror_sync=3), with no copy. Any other takes the address of the copy that cb_get makes:
+   an inline bank, a bank written in this submission, or one under a GPU result. sz is cb_range's */
+static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_size, int vs_fs) {
+    const u64 a = ds->bind.cb_inline[stage][i] == DS_CB_MEMORY ? ds->bind.cb_addr[stage][i] : 0;
+    u64 cpu = 0, at;
+    if (g_settings.gpu_mirror_sync == 3 && a && mirror_read(a, sz, 4, 0, &cpu)) {
+        at = vk_mirror_address() + cpu;
+    } else {
+        VkBuffer b;
+        u64 o;
+        if (!cb_get(ds, stage, i, sz, 0, &b, &o)) return 0;
+        at = cb_buffer_address(b) + o;
+    }
+    g_cb_base[t_rc][vs_fs][i] = at;
+    g_cb_base_mask[t_rc][vs_fs] |= 1u << i;
+    g_cb_sizes[t_rc][vs_fs][i] = (u16)((sz < guest_size ? sz : guest_size) >> 2);
+    return 1;
+}
 /* the draw's dynamic offsets of the constant buffers that the vertex and fragment sets bind as dynamic uniform buffers
    (cb_dynamic.h), by the stage's set and slot: 0 for a slot the program has not, whose descriptor no draw reads */
 static u32 g_cb_dyn[RC_SLOTS][2][VK_CB_DYNAMIC_SLOTS];
@@ -6853,7 +6888,10 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     /* the profiler's zones of a stage's set: its constant buffers, storage buffers, textures and the set itself */
     SNX_ZONE_TV(zcb, "shader: stage set constants", s->si.cbuf_mask,
                  "stage %d, cb mask %08x, hash %016llx", stage, s->si.cbuf_mask, (unsigned long long)s->hash);
-    if ((u32)shader_vk_set(s->stage) < 2) memset(g_cb_dyn[t_rc][shader_vk_set(s->stage)], 0, sizeof g_cb_dyn[t_rc][0]);
+    if ((u32)shader_vk_set(s->stage) < 2) {
+        memset(g_cb_dyn[t_rc][shader_vk_set(s->stage)], 0, sizeof g_cb_dyn[t_rc][0]);
+        g_cb_base_mask[t_rc][shader_vk_set(s->stage)] = 0;
+    }
     if (s->si.cb_bda && !(g_settings.draw_slots ? cb_table_slots : cb_table)(ds, stage, s, shader_vk_set(s->stage)))
         return VK_NULL_HANDLE;
     for (u32 banks = s->si.cb_bda ? 0 : s->si.cbuf_mask & 0x3FFFFu; banks;
@@ -6872,6 +6910,10 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                                    ? ds->bind.cb_size[stage][i]
                                    : 65536,
                   reads = s->si.cbuf_max[i] ? s->si.cbuf_max[i] : 65536;
+        if (s->si.cb_sizes == 2 && vs_fs < 2 && (u32)i < g_spirv_translate.uniform_cbufs) { /* by address */
+            if (!cb_address(ds, stage, i, sz, guest_size, vs_fs)) return VK_NULL_HANDLE;
+            continue;
+        }
         /* a program that reads 0 past the bank's size (si.cb_sizes) takes the window whatever the guest's size */
         const int windowed = s->si.cb_window && vs_fs < 2 && (u32)i < g_spirv_translate.uniform_cbufs &&
                              (guest_size >= reads || s->si.cb_sizes);
@@ -12422,11 +12464,18 @@ resolved:
                               (u32)(g_map_draw.own[1] >> 32)};
             for (u32 k = 0; k < 8; k++) snx_st_le32(block + SH_PUSH_BYTES_TABLE + 4 * k, w[k]);
         }
-        if (g_spirv_translate.cb_sizes) /* each windowed bank's guest size (SH_DRAW_CB_SIZES) */
+        if (g_spirv_translate.cb_sizes || g_spirv_translate.cb_address) /* each bank's guest size (SH_DRAW_CB_SIZES) */
             for (u32 st = 0; st < 2; st++)
                 for (u32 w = 0; w < 9; w++)
                     snx_st_le32(block + 4 * ((st ? SH_DRAW_CB_SIZES_FS : SH_DRAW_CB_SIZES) + w),
                                 (u32)g_cb_sizes[t_rc][st][2 * w] | (u32)g_cb_sizes[t_rc][st][2 * w + 1] << 16);
+        if (g_spirv_translate.cb_address) /* each bank's device address (SH_DRAW_CB_BASE) */
+            for (u32 st = 0; st < 2; st++)
+                for (u32 m = g_cb_base_mask[t_rc][st]; m; m &= m - 1) {
+                    const u32 k = snx_ctz32(m), w = 4 * ((st ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2 * k);
+                    snx_st_le32(block + w, (u32)g_cb_base[t_rc][st][k]);
+                    snx_st_le32(block + w + 4, (u32)(g_cb_base[t_rc][st][k] >> 32));
+                }
         const u32 at[4] = {block_at, 0, 0, 0};
         rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof at, at);
     } else if (vk_heaps()) {
