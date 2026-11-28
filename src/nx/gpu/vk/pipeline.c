@@ -672,9 +672,9 @@ static void cbufs_fit_limits(void) {
 /* the push constant bytes of a draw's layouts: the window offsets (cb_windows) and the texture words' offsets
    (tex_table) past the 128 bytes that every layout has */
 u32 vk_push_bytes(void) {
-    return g_spirv_translate.tex_table    ? SH_PUSH_BYTES_TABLE
-           : g_spirv_translate.cb_windows ? SH_PUSH_BYTES_WINDOWS
-                                          : 128;
+    return g_spirv_translate.tex_table || g_spirv_translate.cb_address ? SH_PUSH_BYTES_TABLE
+           : g_spirv_translate.cb_windows                              ? SH_PUSH_BYTES_WINDOWS
+                                                                       : 128;
 }
 /* the bindings of a stage's textures, which split sets (ShCaps.split_sets) put in a set of their own (shader_vk_tex_set) */
 int vk_binding_is_texture(u32 i) {
@@ -854,13 +854,17 @@ void vk_pipeline_init(void) {
     if (g_spirv_translate.cb_sizes)
         LOG("vulkan: SM86 constant banks shorter than their reads in windows, with their sizes in the draw's block\n");
     /* and read by device address from bases in the block (docs/dev/gpu-draw-path.md, step 3) */
-    g_spirv_translate.cb_address =
-        g_settings.constant_banks_by_address && g_shader_sm86 && g_spirv_translate.cb_windows && g_vk.has_gbuf_address;
+    /* A Maxwell program finds its block at the push's byte SH_PUSH_BLOCK_AT, which its push block has free, where
+       the push is plain: descriptor heaps take push words of their own */
+    const int cb_address_push = g_shader_sm86 || (!g_vk.has_descriptor_heap_support &&
+                                                  g_vk.props.limits.maxPushConstantsSize >= SH_PUSH_BYTES_TABLE);
+    g_spirv_translate.cb_address = g_settings.constant_banks_by_address && cb_address_push &&
+                                   g_spirv_translate.cb_windows && g_vk.has_gbuf_address;
     if (g_settings.constant_banks_by_address)
         LOG("vulkan: cb_address=1: %s\n", g_spirv_translate.cb_address
-                                              ? "SM86 constant banks read by device address from the draw's block"
-                                              : "off, as it needs SM86 programs, constant buffer windows, "
-                                                "bufferDeviceAddress and shaderInt64");
+                                              ? "constant banks read by device address from the draw's block"
+                                              : "off, as it needs constant buffer windows, bufferDeviceAddress and "
+                                                "shaderInt64, and for Maxwell programs a plain push of 240 bytes");
     /* SM86 programs' plain textures through the texture table (table.c), a set after the stages' sets: where the
        constant buffers are in windows (the words take one), and the device pushes the words' offsets and binds one
        more set. With descriptor buffers the table has a buffer of its own, which lasts from frame to frame: without
