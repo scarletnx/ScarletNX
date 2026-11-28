@@ -104,8 +104,9 @@ skip in its notes keep that work for draws that repeat.
 - **CPU writes inside one submit.** A periodic submit comes about 13 times a present. A CPU write that lands between
   two draws of one submit goes to the next submit's sync. Today the draw's lookup reads the bytes at its setup, which
   is also after the game submitted. Measure the writes that hit a range read in the same submit (below) before step 2.
-- **The shaders' cost.** A load by address goes through the GPU's L1, not its constant cache. Bank reads in uniform
-  control flow on NVIDIA are fast either way, but this is a guess. The GPU has room (27% busy), and step 2 measures it.
+- **The shaders' cost.** A load by address goes through the GPU's L1, not its constant cache. A scratch test on the
+  RTX 4090 found it as fast for small banks and faster for large ones (below). Other GPUs can differ, so step 3
+  measures the GPU's busy time again.
 - **Memory.** The mirror binds only granules that bindings touch. A sync at each submit copies only the changed bytes,
   but needs a host shadow of each granule it holds, as now.
 - **Devices.** The path needs sparse buffers, `bufferDeviceAddress` and `shaderInt64`. UMA keeps its reads in place.
@@ -123,8 +124,10 @@ resolve mark come on top. Each number here is an estimate from the phase timers,
 Each step keeps `draw_state_check=1` as clean as the base, keeps the picture of the scene, and shows its gain in the
 phase line of `draw_timing=1` and in the renderer thread's ms a present.
 
-1. **The sync at each submit**, with the current lookups still on. A check mode compares the mirror's bytes with
-   guest memory at each draw's binding and counts the differences. Gate: no difference in the world scene.
+1. **The sync at each submit**, with the current lookups still on. Each queued write of the front end (`gq_run`'s
+   `GQ_WRITE` and `GQ_WRITE_CB`) also goes into the mirror in its place in the stream. A check mode compares the
+   mirror's bytes with guest memory at each draw's binding and counts the differences. Gate: no difference in the
+   world scene.
 2. **Bindings from the mirror** for the vertex, index and storage ranges of SM86 draws, through the fetch path and
    the record. Gate: the vertex buffer and storage phases drop.
 3. **Constant banks by address** in the translator and the draw block, for the banks that no upload in the submit
@@ -135,13 +138,33 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
 
 ## Measurements before step 1
 
-Each is a probe in one world run, not a build of the path:
+Measured on 2026-11-28 in one world run (`draw_batches=0`), with a probe that is not committed. Each count is a
+present.
 
-- The constant bank bindings by source: memory that the CPU wrote, uploads in the same submit, GPU results.
-- The bytes the CPU writes a submit in the ranges that draws read, and how many of those writes land between two
-  draws of one submit that read them.
-- How many of a present's lookups the mirror would serve today (one GMMU run, aligned, no other owner).
-- The cost of a load by address against a uniform buffer read, in one translated program on the GPU.
+| Bindings | Count | The mirror could serve them | Why not |
+| --- | --- | --- | --- |
+| constant banks in memory | 35,432 | 99.5% | 0.4% not one GMMU run, 0.1% owned, 0% under a result |
+| inline banks | 4,423 | no (windows) | the command stream holds their bytes |
+| vertex and index | 21,729 | 93.3% | 6.7% under a GPU result that has not landed |
+| read-only storage | 3,913 | 93.4% | 6.6% under such a result |
+
+- **Writes in the command stream.** This game makes no constant buffer uploads (it writes its constants with the
+  CPU). It makes about 498 other queued writes a present: the NVN uniform updates (`nvn_draw.c`) and the
+  inline-to-memory engine. 461 of them land on a page that a draw of the same submit read before. 2.1% of the bank
+  bindings (about 740) come after such a write in their submit. So these writes must reach the mirror in their place
+  in the stream (a copy into the mirror and a barrier before the next draw that reads the pages), or the banks on
+  those pages keep the windows.
+- **CPU writes inside one submit.** The write tracking learns of CPU writes at its epochs (about 3 a present), and
+  the memos of today's path check again only at an epoch too (`cb_kept` compares it). A sync at each submit sees a
+  CPU write as soon as today's path does. No probe was needed.
+- **A load by address against a uniform buffer** (a scratch compute test on the RTX 4090, the same index in each
+  invocation, 512 loads each, 2 M invocations): for a bank of 256 bytes both take 0.44 ms. For 4 KiB the load by
+  address takes 0.44 ms and the uniform buffer 0.85 ms. For 64 KiB they take 0.44 and 1.80 ms. On this GPU the reads by
+  address cost nothing more, and are faster for large banks.
+
+These results change two parts of the design. The queued writes need an order on the GPU (step 1 adds it), and the
+ranges under results not landed (about 7% of the vertex and storage bindings) keep their lookup until the results
+land into the mirror.
 
 ## Out of scope
 
