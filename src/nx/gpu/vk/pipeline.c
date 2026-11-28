@@ -860,7 +860,8 @@ void vk_pipeline_init(void) {
        it, each frame wrote its stages' tables of textures again (785k of 805k texture tables a 600 presents in one
        game's world were the same as an earlier frame's) */
     g_spirv_translate.tex_table = 0;
-    if (g_shader_sm86) {
+    /* and Maxwell programs' where the setting asks (the translator keeps descriptors for a program it can't give it) */
+    if (g_shader_sm86 || g_settings.maxwell_texture_table) {
         const u32 table_set = g_spirv_translate.split_sets ? 10 : g_vk_stage_sets;
         char why[160] = "";
         const char* no = !g_spirv_translate.cb_windows ? "constant buffers are not bound as windows"
@@ -875,7 +876,7 @@ void vk_pipeline_init(void) {
             g_spirv_translate.tex_table = 1;
             g_spirv_translate.table_set = table_set;
         }
-        LOG("vulkan: SM86 textures %s%s\n",
+        LOG("vulkan: %s textures %s%s\n", g_shader_sm86 ? "SM86" : "Maxwell",
             g_spirv_translate.tex_table ? "through the texture table, one word a texture"
                                         : "in descriptor sets of their own: no texture table, as ",
             g_spirv_translate.tex_table ? ""

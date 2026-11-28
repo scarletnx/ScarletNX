@@ -2149,6 +2149,16 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         for (u32 i = 0; i < 18 && i < g_spirv_translate.uniform_cbufs; i++)
             if (cbuf_used[i]) cba_banks |= 1u << i;
     if (cba_banks) needs_i64 = 1;
+    /* a vertex or fragment program's plain textures through the texture table (ShCaps.tex_table), each a word of the
+       draw's words: where each is a float texture of a 2D image's view, and no pre-draw capture reads one outside the
+       instructions that sample (predraw_prologue). Else the program keeps its descriptors, as the renderer gives a
+       program the table for all its plain slots or for none */
+    int table_prog = g_spirv_translate.tex_table && g_spirv_translate.cb_windows &&
+                     (stage == ST_VS || stage == ST_FS) && !predraw && texture_count > 0;
+    for (int i = 0; table_prog && i < texture_count; i++)
+        if (!(textures[i].flags & SNX_TEX_INDEXED) &&
+            ((textures[i].flags & 1) || (si->tex_int_mask >> i & 1) || textures[i].type > 3))
+            table_prog = 0;
     if (needs_i64) spv_emit_capability(&c->emit, SPV_CAPABILITY_INT64);
     if ((needs_instance || needs_draw_params) && g_spirv_translate.draw_parameters && stage == ST_VS)
         spv_emit_draw_parameters_capability(&c->emit);
@@ -2641,6 +2651,18 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         interfaces[count++] = c->tex_map_buffer;
     }
     u32 texture_scalar[SH_MAXTEX], texture_vec4[SH_MAXTEX];
+    u32 table_kind_key[32], table_kind_var[32], table_kind_sampled[32]; /* 4 types, array, shadow and ms: 32 kinds */
+    int table_kinds = 0;
+    if (table_prog) {
+        c->tbl_samplers =
+            spv_emit_sampler_table(&c->emit, c->u32_type, g_spirv_translate.table_set, 1, SNX_TABLE_SAMPLERS);
+        interfaces[count++] = c->tbl_samplers;
+        c->tbl_words = spv_emit_uniform_vec4_array(&c->emit, vec4_u32, c->u32_type, c->u32_type, shader_vk_set(stage),
+                                                   SNX_VKB_TEXWORDS, 4096, &c->tbl_words_ptr);
+        interfaces[count++] = c->tbl_words;
+        c->cba_fs = stage == ST_FS; /* the words' offset is y of SH_PUSH_TEX_WORDS */
+        si->tex_table = 1;
+    }
     for (int i = 0; i < texture_count; i++) {
         u32 scalar = (textures[i].flags & 1)            ? c->u32_type
                      : (si->tex_int_mask & (1ull << i)) ? (si->tex_sint_mask & (1ull << i)) ? i32_type : c->u32_type
@@ -2673,6 +2695,25 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
                 c->sampled_type[i] = c->sampled_type[same];
             }
             c->sampler[i] = c->tex_array[i];
+            continue;
+        }
+        if (table_prog) { /* the image table of its kind, which an instruction that samples it indexes */
+            const u32 type = textures[i].type == 0 ? 1 : textures[i].type,
+                      shadow = textures[i].shadow && shader_dc_color_func(si, i) < 0, ms = !!(textures[i].flags & 2),
+                      key = type | (u32)textures[i].array << 4 | shadow << 5 | ms << 6;
+            int k = 0;
+            while (k < table_kinds && table_kind_key[k] != key) k++;
+            if (k == table_kinds) {
+                table_kind_key[k] = key;
+                table_kind_var[k] = spv_emit_image_table(
+                    &c->emit, c->f32_type, c->u32_type, g_spirv_translate.table_set, 0, type, textures[i].array,
+                    (int)shadow, (int)ms, SNX_TABLE_IMAGES, &table_kind_sampled[k]);
+                interfaces[count++] = table_kind_var[k];
+                table_kinds++;
+            }
+            c->tbl_images[i] = table_kind_var[k];
+            c->sampled_type[i] = table_kind_sampled[k];
+            c->sampler[i] = 0; /* made at each instruction that samples it (shader_direct_table_element) */
             continue;
         }
         c->sampler[i] = spv_emit_sampler_image(&c->emit, scalar, shader_vk_tex_set(stage), SNX_VKB_TEX + (u32)i,
@@ -2790,7 +2831,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     const int own_push = (stage == ST_FS && ((target & 15) || capture_output || needs_point_coord || needs_texel_scale || needs_frag_y ||
                             needs_frag_ndc || predraw)) ||
         position_fix || needs_instance || base_vertex || (point_size && !point_size_used);
-    if (own_push || cb_window || cba_banks) {
+    if (own_push || cb_window || cba_banks || table_prog) {
         u32 members[9], offsets[9], n = 0;
         if (!own_push) {
         } else if (stage == ST_FS && (needs_frag_ndc || capture_output || needs_texel_scale || predraw)) {
@@ -2812,8 +2853,8 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         const u32 first_window = n;
         for (u32 k = 0; cb_window && k < 3; k++)
             members[n] = vec4_u32, offsets[n++] = (stage == ST_FS ? SH_PUSH_CB_WINDOW_FS : SH_PUSH_CB_WINDOW) + 16 * k;
-        const u32 block_member = n;
-        if (cba_banks) members[n] = vec4_u32, offsets[n++] = SH_PUSH_TEX_WORDS;
+        const u32 words_member = n;
+        if (cba_banks || table_prog) members[n] = vec4_u32, offsets[n++] = SH_PUSH_TEX_WORDS;
         u32 structure = spv_emit_type_struct(&c->emit, members, offsets, n);
         spv_emit_decorate(&c->emit, structure, SPV_DECORATION_BLOCK, NULL, 0);
         push = spv_emit_variable(&c->emit, SPV_STORAGE_PUSH_CONSTANT, structure);
@@ -2825,10 +2866,10 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             c->cbw_banks = (1u << (g_spirv_translate.uniform_cbufs < 18 ? g_spirv_translate.uniform_cbufs : 18)) - 1u;
             si->cb_window = 1;
         }
-        if (cba_banks) {
+        if (cba_banks || table_prog) {
             c->cbw_push = push;
             c->cbw_pointer = spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, c->u32_type);
-            c->cba_member = block_member;
+            c->words_member = words_member;
         }
         interfaces[count++] = push;
     }
@@ -3387,6 +3428,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     next.flow_base = si->flow_base;
     next.cb_window = si->cb_window; /* told as the push block was made: the renderer places the windows by it */
     next.cb_sizes = si->cb_sizes;   /* 2: the uniform banks by device address (ShCaps.cb_address) */
+    next.tex_table = si->tex_table; /* 1: the plain slots through the texture table, told as they were declared */
     next.advanced_blend = si->advanced_blend;
     next.advanced_blend_mask = si->advanced_blend_mask;
     next.coverage_to_color = si->coverage_to_color;

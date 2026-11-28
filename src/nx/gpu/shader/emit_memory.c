@@ -63,9 +63,9 @@ static u32 cbuf_window(DirectCtx* c, u32 bank, u32 element) {
     return spv_emit_iadd_u32(&c->emit, c->u32_type, element, offset);
 }
 /* docs/dev/gpu-draw-path.md step 3 (ShCaps.cb_address): word k of the per-draw block (SNX_VKB_DRAW), which starts in
-   its window where z of the push block's member cba_member says (SH_PUSH_BLOCK_AT) */
+   its window where z of the push block's member words_member says (SH_PUSH_BLOCK_AT) */
 static u32 draw_word(DirectCtx* c, u32 k) {
-    const u32 at = spv_emit_push_component_f32(&c->emit, c->cbw_pointer, c->cbw_push, shader_u32(c, c->cba_member),
+    const u32 at = spv_emit_push_component_f32(&c->emit, c->cbw_pointer, c->cbw_push, shader_u32(c, c->words_member),
                                                shader_u32(c, 2), c->u32_type);
     return spv_emit_uniform_component(&c->emit, c->cba_draw_ptr, c->cba_draw, c->zero,
                                       spv_emit_iadd_u32(&c->emit, c->u32_type, at, shader_u32(c, k / 4)),

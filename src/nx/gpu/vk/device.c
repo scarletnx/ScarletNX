@@ -2011,9 +2011,10 @@ static bool choose_device(SnxVkChoice* c, void* user) {
        bindings come from and their memory get device addresses. vk_pipeline_init decides with the other caps */
     g_vk.has_gbuf_address = (g_shader_sm86 || g_settings.constant_banks_by_address) && q12.bufferDeviceAddress &&
                             g_vk.feat.shaderInt64; /* and Maxwell programs' constant banks (cb_address) */
-    g_vk.has_table_features =
-        g_shader_sm86 && q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
-        q12.descriptorBindingUpdateUnusedWhilePending && g_vk.feat.shaderSampledImageArrayDynamicIndexing;
+    g_vk.has_table_features = (g_shader_sm86 || g_settings.maxwell_texture_table) &&
+                              q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
+                              q12.descriptorBindingUpdateUnusedWhilePending &&
+                              g_vk.feat.shaderSampledImageArrayDynamicIndexing;
     VkPhysicalDeviceVulkan12Features f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         .pNext = &f11,
