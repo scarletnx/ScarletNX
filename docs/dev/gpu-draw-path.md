@@ -238,6 +238,16 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      the GPU's result there in any case, so the move of the sync gains nothing, and 7c must give those results to the
      mirror on the GPU (the hazard "GPU results not landed yet"). Prove the cause with a count of those refusals over
      pages a sync left out, before that work.
+
+     The count proved it: each of those refusals was over a page that the last sync left out as owned (cb 344, vertex
+     308, storage 286 a present), and the GPU owned the read range then for only 39 of them. The results had landed.
+     Kept: `sync_first` also copies, before the draws, the pages with no copy in the mirror, and the pages with owned
+     bytes go too. The owned parts keep the staging's bytes: the mirror refuses a range over an owner
+     (`vk_mirror_read`), and a landing now marks its held pages dirty (`vk_mirror_landed`), as a runtime write does.
+     In the world, the refusals "first copied at the submission's end" went from about 728 to 1 a present. The
+     constant banks and vertices that they held are served now. The read-only storage (about 271) is now refused as
+     "under a GPU result", which 7c must serve. The setup went from 1,282 to 1,210 ns a draw, and the frame rate from
+     46.5 to 47.3, one run each, near the noise.
    - **7b. Held mirror blocks.** Hold each block (`MIR_G`) that a binding touches whole, not each page. The CPU then
      checks a short list of blocks that stays in its cache, not the page bits of each range. The sync copies the
      pages the CPU wrote in the held blocks (`vk_written_runs`), more bytes than now: measure them.
