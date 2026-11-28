@@ -150,7 +150,10 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    program has one form of load. The Maxwell translator does the same, and its block holds only the sizes and the
    bases. Gate: `snx-shaderc --validate` on the corpus, the same picture, the constants phase drops, and the GPU's
    busy time stays within 10%.
-4. **Remove the per-draw checks** that the sync makes redundant for those draws.
+4. **Remove the per-draw checks** that the sync makes redundant for those draws. Done for the pending results: the
+   mirror keeps a bit for each page that a result of `g_pend_blk` covers. The watch of the pending pages sets it at
+   each add and each landing, and each sync sets it again from the results that are left. A read of the mirror
+   refuses those pages, with no lookup in the draw. Only the writes in place (UMA) keep their check.
 5. **The merge**: indirect draws with a count (`VK_KHR_draw_indirect_count`) and the block by `gl_DrawID` first,
    as most drivers have them, then device-generated commands where a run of draws needs more than that.
 6. **Fewer draws after the merge.** Count the Vulkan draw calls a present that remain after step 5, and why each run
@@ -276,6 +279,37 @@ the world of the Switch 1 version of one game (`draw_batches=0`, `gpu_mirror_syn
 - **The corpus** of that world (1,076 programs) translates with `--cb-address` and with no option, all of them, and
   `spirv-val` finds no fault.
 - **Another game's** house scene ran its 60 s with `cb_address=1` and the mirror served 834 of its 866 banks a present.
+
+## Measurements of step 4
+
+The per-draw checks of a served range were `vk_buf_pending`, `vk_uma_pending`, `vk_compute_pending` and `pend_hit`
+over `g_pend_any`. A probe timed them in the world of the Switch 2 version of one game (`draw_batches=0`,
+`gpu_mirror_sync=3`, `cb_address=1`), at about 40 fps. One read of the clock costs 15 ns on this host, and the numbers
+below are net of it.
+
+| Part | Calls a present | ns a call |
+| --- | --- | --- |
+| the mirror's read, constant banks | 35,400 | 24 |
+| the mirror's read, vertices and indices | 21,700 | 36 |
+| the pending checks | 55,500 | 11 |
+
+The checks were not redundant. They refused about 1,450 vertex and index ranges a present that a result still
+covered, so the step moves them to the mirror's bits and does not drop them.
+
+After the change, one run of 90 s for each side in the same world:
+
+| | step 3 | step 4 |
+| --- | --- | --- |
+| setup to the binds, ns a draw | 1,382 | 1,292 |
+| constants, a stage set | 136 | 109 |
+| vertex buffers | 357 | 343 |
+| the last 20 s, fps | 42.0 to 44.0 | 42.7 to 44.7 |
+| vertex or index ranges refused under a result, a present | 1,482 | 1,074 |
+
+- `gpu_mirror_sync=2` compares each binding that the mirror serves with its lookup. In this world and in another
+  game's house scene, 0 of the last 4,096 compares differed.
+- Fewer ranges are refused, and the compares stay clean. The cause is not examined yet. The old check read the
+  results' GPU pages, and the bits read the guest pages that the mirror holds.
 
 ## Out of scope
 
