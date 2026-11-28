@@ -1536,6 +1536,10 @@ typedef struct {
     _Atomic u64 held[MIR_PAGES / 64];  /* pages a binding marked */
     _Atomic u64 dirty[MIR_PAGES / 64]; /* held pages to copy at the next sync: new ones, and those written (any thread) */
     u64 synced[MIR_PAGES / 64];        /* held pages whose copy a sync recorded: the check compares only those */
+    /* pages that a GPU result (g_pend_blk) covered at the last sync or gained or lost since: the bytes that the sync
+       copied there may not be the result's, so a draw doesn't read the mirror there (vk_mirror_read). The pending
+       pages' watch sets them (sync_pend_watch), and each sync sets them anew from the results left */
+    _Atomic u64 pend[MIR_PAGES / 64];
     u32 clock;                         /* the write tracking's clock before the last sync */
     /* held pages the tracking found not written since clock, in epoch clean_epoch with that clock: a check that the
        lookups' caches also trust for its epoch (vk_ww_epoch) */
@@ -1596,6 +1600,23 @@ static _Atomic u64 g_sync_wrote;            /* the runtime's writes over held pa
 u64 vk_mirror_address(void) { return g_sync.mirror_addr; }
 u64 vk_mirror_sync_wrote(void) { return atomic_load_explicit(&g_sync_wrote, memory_order_relaxed); }
 
+/* pending_pages.c's watch: guest pages first to last gained or lost a result in g_pend_blk (vk_lock and pend_lock
+   held). Their pages in the leaves made so far are pending until a sync finds no result over them. A page with no
+   leaf yet gets its bits at the sync that first copies it, as its reads are fresh until then */
+static void sync_pend_watch(u64 first, u64 last) {
+    SyncG* _Atomic* leaf = atomic_load_explicit(&g_sync_pub, memory_order_acquire);
+    const u64 end = g_mir.granules * MIR_PAGES;
+    if (!leaf || first >= end) return;
+    if (last >= end) last = end - 1;
+    for (u64 g = first / MIR_PAGES; g <= last / MIR_PAGES; g++) {
+        SyncG* s = atomic_load_explicit(&leaf[g], memory_order_acquire);
+        if (!s) continue;
+        const u64 base = g * MIR_PAGES, lo = first > base ? first - base : 0;
+        const u64 hi = last - base >= MIR_PAGES ? MIR_PAGES : last - base + 1;
+        for (u64 w = lo / 64; w < (hi + 63) / 64; w++)
+            atomic_fetch_or_explicit(&s->pend[w], span_bits(w, lo, hi), memory_order_relaxed);
+    }
+}
 static int sync_on(void) {
     if (g_sync.on >= 0) return g_sync.on;
     g_sync.on = 0;
@@ -1636,6 +1657,7 @@ static int sync_on(void) {
     atomic_store_explicit(&g_sync_pub, g_sync.leaf, memory_order_release);
     /* the runtime's writes: through uma.c's watch where guest memory has its page model, which calls this one */
     if (!vk_uma()) gpu_set_write_watch(vk_mirror_runtime_wrote);
+    pend_set_any_watch(sync_pend_watch);
     return 1;
 }
 static SyncG* sync_leaf(u64 g) {
@@ -1667,6 +1689,7 @@ static void sync_granule_gone(u64 g) {
     for (u32 w = 0; w < MIR_PAGES / 64; w++) {
         atomic_store_explicit(&s->held[w], 0, memory_order_relaxed);
         atomic_store_explicit(&s->dirty[w], 0, memory_order_relaxed);
+        atomic_store_explicit(&s->pend[w], 0, memory_order_relaxed);
         s->synced[w] = 0;
     }
 }
@@ -1817,7 +1840,7 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
     }
     r->used = g_vk_present;
     SyncG* s = sync_leaf(g);
-    int fresh = 0, dirty = 0, unclean = 0;
+    int fresh = 0, pend = 0, dirty = 0, unclean = 0;
     for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
         const u64 want = span_bits(w, lo, hi);
         const u64 held = atomic_load_explicit(&s->held[w], memory_order_relaxed), new_ = want & ~held;
@@ -1829,12 +1852,17 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
         }
         if (!serve) continue;
         fresh |= (want & ~s->synced[w]) != 0;
+        pend |= (want & atomic_load_explicit(&s->pend[w], memory_order_relaxed)) != 0;
         dirty |= (want & atomic_load_explicit(&s->dirty[w], memory_order_relaxed)) != 0;
         unclean |= (want & ~s->clean[w]) != 0;
     }
     if (!serve) return 1;
     if (fresh) {
         sv->fresh++; /* its first copy is at this submission's end */
+        return 0;
+    }
+    if (pend) {
+        sv->pending++; /* under a GPU result, or one that landed since the sync */
         return 0;
     }
     if (dirty) {
@@ -1956,6 +1984,7 @@ void vk_mirror_submit_sync(void) {
     const u64 t0 = plat_ns();
     const u32 now = vk_ww_now(); /* before the copies read a byte */
     g_sync.st.syncs++;
+    const int blk = !pend_empty(&g_pend_blk);
     for (u32 i = 0; i < g_sync.nlist;) {
         const u64 g = g_sync.list[i];
         SyncG* s = atomic_load_explicit(&g_sync.leaf[g], memory_order_relaxed);
@@ -1988,6 +2017,10 @@ void vk_mirror_submit_sync(void) {
             if (!d) continue;
             sync_bits(g, s, w, d);
         }
+        /* the pages still under a result: the bytes copied there now are not the result's */
+        for (u32 w = 0; w < MIR_PAGES / 64; w++)
+            atomic_store_explicit(&s->pend[w], blk ? pend_guest_group(&g_pend_blk, g * (MIR_PAGES / 64) + w) : 0,
+                                  memory_order_relaxed);
         i++;
     }
     sync_stage();
