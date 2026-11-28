@@ -57,6 +57,13 @@ typedef struct {
     /* the push block's member at SH_PUSH_TEX_WORDS: x and y the vertex and fragment stages' texture words in their
        window (tex_table), z where the per-draw block starts in its window (SH_PUSH_BLOCK_AT, with cb_address) */
     u32 words_member;
+    /* with draw_index (docs/dev/gpu-draw-path.md step 5), a program that reads only z and the words of its push:
+       the vertex program's DrawIndex and its output of the block's place, the fragment program's input of it. A run
+       of draws then shares one push, and each draw's block is the run's first plus its DrawIndex blocks
+       (shader_block_at). 0 for a program that reads its push */
+    u32 dx_id, dx_out, dx_in;
+    /* the push block's members' byte offsets, by member (shader_push_read) */
+    u32 push_off[9];
     /* with cb_address (docs/dev/gpu-draw-path.md step 3): the banks read by device address (the uniform ones of a
        vertex or fragment program), the per-draw block (SNX_VKB_DRAW) and its pointer type to a u32, the u64 type, and
        1 for a fragment program (its words SH_DRAW_CB_SIZES_FS and SH_DRAW_CB_BASE_FS). 0 for none */
@@ -148,6 +155,9 @@ static inline u32 shader_spec(DirectCtx* c, u32 id, u32 value) {
     if (!c->spec[id]) c->spec[id] = spv_emit_spec_constant_u32(&c->emit, c->u32_type, id, value);
     return c->spec[id];
 }
+u32 shader_block_at(DirectCtx* c);
+u32 shader_draw_word(DirectCtx* c, u32 k);
+u32 shader_push_read(DirectCtx* c, u32 push, u32 member, u32 component, u32 type);
 
 /* Fragment fetches from a scaled render target (resolution=): texel p is from pixel p * scale on (shader_scaled_fetch),
    and TXQ answers the size over the scale. The texture's bit is in the push constants' uvec4, x for slots 0-31, y for

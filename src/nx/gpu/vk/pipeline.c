@@ -865,13 +865,13 @@ void vk_pipeline_init(void) {
                                               ? "constant banks read by device address from the draw's block"
                                               : "off, as it needs constant buffer windows, bufferDeviceAddress and "
                                                 "shaderInt64, and for Maxwell programs a plain push of 240 bytes");
-    /* runs of draws as one indirect draw (render.c's draw runs): each SM86 vertex program's block by DrawIndex */
-    g_spirv_translate.draw_index = g_settings.merge_draws && g_shader_sm86 && g_spirv_translate.cb_address &&
+    /* runs of draws as one indirect draw (render.c's draw runs): each vertex program's block by DrawIndex */
+    g_spirv_translate.draw_index = g_settings.merge_draws && g_spirv_translate.cb_address &&
                                    g_vk.has_shader_draw_parameters && g_vk.feat.multiDrawIndirect;
     if (g_settings.merge_draws)
         LOG("vulkan: draw_merge=1: %s\n", g_spirv_translate.draw_index
                                               ? "draws in a row become one indirect draw, each block found by DrawIndex"
-                                              : "off, as it needs SM86 programs, cb_address=1, shaderDrawParameters "
+                                              : "off, as it needs cb_address=1, shaderDrawParameters "
                                                 "and multiDrawIndirect");
     /* SM86 programs' plain textures through the texture table (table.c), a set after the stages' sets: where the
        constant buffers are in windows (the words take one), and the device pushes the words' offsets and binds one

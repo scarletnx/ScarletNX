@@ -56,17 +56,41 @@ u32 shader_atomic_wrap_loop(DirectCtx* c, u32 old_var, u32 pointer, u32 value, i
 static u32 cbuf_window(DirectCtx* c, u32 bank, u32 element) {
     if (!c->cbw_push || bank >= 18 || !(c->cbw_banks >> bank & 1)) return element;
     const u32 word = bank / 2;
-    u32 packed = spv_emit_push_component_f32(&c->emit, c->cbw_pointer, c->cbw_push, shader_u32(c, c->cbw_member + word / 4),
-                                             shader_u32(c, word & 3), c->u32_type);
+    u32 packed = shader_push_read(c, c->cbw_push, c->cbw_member + word / 4, word & 3, c->u32_type);
     if (bank & 1) packed = spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, packed, shader_u32(c, 16));
     const u32 offset = spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, packed, shader_u32(c, 0xFFFF));
     return spv_emit_iadd_u32(&c->emit, c->u32_type, element, offset);
 }
-/* docs/dev/gpu-draw-path.md step 3 (ShCaps.cb_address): word k of the per-draw block (SNX_VKB_DRAW), which starts in
-   its window where z of the push block's member words_member says (SH_PUSH_BLOCK_AT) */
-static u32 draw_word(DirectCtx* c, u32 k) {
+/* where the per-draw block (SNX_VKB_DRAW) starts in its window, in 16-byte units: z of the push block's member
+   words_member (SH_PUSH_BLOCK_AT). With draw_index, a vertex program adds DrawIndex blocks to it, and a fragment
+   program takes the vertex program's place where SH_SPEC_DRAW_VARYING says the vertex program gives it */
+u32 shader_block_at(DirectCtx* c) {
     const u32 at = spv_emit_push_component_f32(&c->emit, c->cbw_pointer, c->cbw_push, shader_u32(c, c->words_member),
                                                shader_u32(c, 2), c->u32_type);
+    if (c->dx_id)
+        return spv_emit_iadd_u32(&c->emit, c->u32_type, at,
+                                 spv_emit_binary(&c->emit, SPV_OP_I_MUL, c->u32_type,
+                                                 spv_emit_load(&c->emit, c->u32_type, c->dx_id),
+                                                 shader_u32(c, SH_DRAW_STRIDE)));
+    if (!c->dx_in) return at;
+    const u32 on = spv_emit_binary(&c->emit, SPV_OP_I_NOT_EQUAL, c->bool_type, shader_spec(c, SH_SPEC_DRAW_VARYING, 0),
+                                   c->zero);
+    return spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, on, spv_emit_load(&c->emit, c->u32_type, c->dx_in),
+                            at);
+}
+/* word component of the push block's member member, as a type (a float or a u32): from the push, or with draw_index
+   from the block's copy of the draw's push words (render.c copies pc[] there), as a run's draws share one push */
+u32 shader_push_read(DirectCtx* c, u32 push, u32 member, u32 component, u32 type) {
+    if (!c->dx_id && !c->dx_in)
+        return spv_emit_push_component_f32(&c->emit, spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, type),
+                                           push, shader_u32(c, member), shader_u32(c, component), type);
+    const u32 word = shader_draw_word(c, c->push_off[member] / 4 + component);
+    return type == c->u32_type ? word : spv_emit_unary(&c->emit, SPV_OP_BITCAST, type, word);
+}
+/* docs/dev/gpu-draw-path.md step 3 (ShCaps.cb_address): word k of the per-draw block (SNX_VKB_DRAW) at
+   shader_block_at */
+u32 shader_draw_word(DirectCtx* c, u32 k) {
+    const u32 at = shader_block_at(c);
     return spv_emit_uniform_component(&c->emit, c->cba_draw_ptr, c->cba_draw, c->zero,
                                       spv_emit_iadd_u32(&c->emit, c->u32_type, at, shader_u32(c, k / 4)),
                                       shader_u32(c, k & 3), c->u32_type);
@@ -76,7 +100,7 @@ static u32 draw_word(DirectCtx* c, u32 k) {
    reads 0 past a bank's size. Its load reads the base's word, which the renderer keeps at a valid word */
 static u32 cbuf_address_load(DirectCtx* c, u32 bank, u32 element, u32 component) {
     const int fs = (int)c->cba_fs;
-    u32 packed = draw_word(c, (fs ? SH_DRAW_CB_SIZES_FS : SH_DRAW_CB_SIZES) + bank / 2);
+    u32 packed = shader_draw_word(c, (fs ? SH_DRAW_CB_SIZES_FS : SH_DRAW_CB_SIZES) + bank / 2);
     if (bank & 1)
         packed = spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, packed, shader_u32(c, 16));
     const u32 size = spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, packed, shader_u32(c, 0xFFFF));
@@ -85,8 +109,8 @@ static u32 cbuf_address_load(DirectCtx* c, u32 bank, u32 element, u32 component)
         spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, c->u32_type, element, shader_u32(c, 2)), component);
     const u32 inside = spv_emit_binary(&c->emit, SPV_OP_U_LESS_THAN, c->bool_type, word, size);
     const u32 k = (fs ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2 * bank, t64 = c->cba_u64;
-    const u32 low = spv_emit_int_convert(&c->emit, t64, draw_word(c, k), 0);
-    const u32 high = spv_emit_int_convert(&c->emit, t64, draw_word(c, k + 1), 0);
+    const u32 low = spv_emit_int_convert(&c->emit, t64, shader_draw_word(c, k), 0);
+    const u32 high = spv_emit_int_convert(&c->emit, t64, shader_draw_word(c, k + 1), 0);
     const u32 base = spv_emit_binary(
         &c->emit, SPV_OP_BITWISE_OR, t64, low,
         spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, t64, high, spv_emit_constant64(&c->emit, t64, 32)));
@@ -145,9 +169,7 @@ static u32 cbuf_entry(DirectCtx* c, u64 w) {
     if (c->dp_push && idx == 0 && (off == SH_CB0_BASE_VERTEX || off == SH_CB0_BASE_INSTANCE)) {
         /* an indirect draw's base vertex or instance: its record's, which the GPU has, where the push says so */
         int vertex = off == SH_CB0_BASE_VERTEX;
-        u32 flags = spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type,
-                                   spv_emit_push_component_f32(&c->emit, c->dp_push_pointer, c->dp_push, c->zero,
-                                                               shader_u32(c, 2), c->f32_type));
+        u32 flags = spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type, shader_push_read(c, c->dp_push, 0, 2, c->f32_type));
         u32 bit = shader_u32(c, vertex ? SH_PUSH_GPU_BASE_VERTEX : SH_PUSH_GPU_BASE_INSTANCE);
         u32 on = spv_emit_binary(&c->emit, SPV_OP_I_NOT_EQUAL, c->bool_type,
                                  spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, flags, bit), c->zero);

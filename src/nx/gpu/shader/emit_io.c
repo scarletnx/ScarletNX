@@ -28,7 +28,8 @@ void shader_alpha_test(DirectCtx* c, u32 push, u32 push_pointer, u32 alpha) {
     /* the function is the pipeline's (SH_SPEC_ALPHA: always, with the test off), so the driver keeps the one
        comparison of the draw, or none; the reference stays a push constant, as any value of a draw's */
     u32 function = shader_spec(c, SH_SPEC_ALPHA, SH_SPEC_ALPHA_ALWAYS);
-    u32 reference = spv_emit_push_component_f32(&c->emit, push_pointer, push, c->zero, shader_u32(c, 2), c->f32_type);
+    (void)push_pointer;
+    u32 reference = shader_push_read(c, push, 0, 2, c->f32_type);
     u32 pass = spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, function, shader_u32(c, SH_SPEC_ALPHA_ALWAYS));
     for (u32 mode = 1; mode <= 6; mode++) {
         u32 selected = spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, function, shader_u32(c, mode));
@@ -52,10 +53,8 @@ void shader_alpha_test(DirectCtx* c, u32 push, u32 push_pointer, u32 alpha) {
 }
 
 u32 shader_frag_y_origin(DirectCtx* c, u32 push, u32 y) {
-    u32 one = shader_u32(c, 1);
-    u32 pointer = spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, c->u32_type);
     u32 lower_left = shader_spec(c, SH_SPEC_LOWER_LEFT, 0);
-    u32 height = spv_emit_push_component_f32(&c->emit, pointer, push, one, shader_u32(c, 3), c->u32_type);
+    u32 height = shader_push_read(c, push, 1, 3, c->u32_type);
     u32 up = spv_emit_binary(&c->emit, SPV_OP_F_ADD, c->f32_type,
                              spv_emit_unary(&c->emit, SPV_OP_CONVERT_U_TO_F, c->f32_type, height),
                              spv_emit_unary(&c->emit, SPV_OP_F_NEGATE, c->f32_type, y));
@@ -71,7 +70,7 @@ u32 shader_frag_y_origin(DirectCtx* c, u32 push, u32 y) {
    and height in bits 0-15 and 16-31 of the push constant's w, as Eden's position_pass.cpp does with its render area.
    Then z goes from -w..w to 0..w where the push constant's y says the depth mode is -1 to 1 */
 void shader_vertex_position_fix(DirectCtx* c, u32 position, u32 push, u32 push_pointer, u32 vec4_type) {
-    u32 member = shader_u32(c, 0);
+    (void)push_pointer;
     if (c->swizzle & SNX_SH_SWIZZLE) {
         u32 value = spv_emit_load(&c->emit, vec4_type, position), swizzled = value;
         for (u32 k = 0; k < 4; k++) {
@@ -83,9 +82,7 @@ void shader_vertex_position_fix(DirectCtx* c, u32 position, u32 push, u32 push_p
         spv_emit_store(&c->emit, position, swizzled);
     }
     if (c->window_xy) {
-        u32 size = spv_emit_unary(
-            &c->emit, SPV_OP_BITCAST, c->u32_type,
-            spv_emit_push_component_f32(&c->emit, push_pointer, push, member, shader_u32(c, 3), c->f32_type));
+        u32 size = spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type, shader_push_read(c, push, 0, 3, c->f32_type));
         u32 extent[2] = {spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, size, shader_u32(c, 0xFFFF)),
                          spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, size, shader_u32(c, 16))};
         u32 two = spv_emit_constant_f32(&c->emit, c->f32_type, 2.0f);
@@ -101,8 +98,7 @@ void shader_vertex_position_fix(DirectCtx* c, u32 position, u32 push, u32 push_p
         }
         spv_emit_store(&c->emit, position, value);
     }
-    u32 component = shader_u32(c, 1);
-    u32 enabled = spv_emit_push_component_f32(&c->emit, push_pointer, push, member, component, c->f32_type);
+    u32 enabled = shader_push_read(c, push, 0, 1, c->f32_type);
     u32 zero = spv_emit_constant_f32(&c->emit, c->f32_type, 0.0f);
     u32 test = spv_emit_fcompare(&c->emit, c->bool_type, 5, enabled, zero);
     u32 adjust = spv_emit_id(&c->emit), merge = spv_emit_id(&c->emit);
@@ -129,14 +125,12 @@ void shader_vertex_position_fix(DirectCtx* c, u32 position, u32 push, u32 push_p
    position reads as over w, with the precision of the rasterizer's position rather than of the host's interpolation
    of a clipped primitive's inputs (shader.h, SH_VARYING_) */
 void shader_frag_ndc(DirectCtx* c, u32 fragcoord, u32 vec4_type, u32 push, u32 push_pointer, u32 ndc[2]) {
-    u32 member = spv_emit_constant_u32(&c->emit, c->u32_type, 2);
+    (void)push_pointer;
     u32 two = spv_emit_constant_f32(&c->emit, c->f32_type, 2.0f);
     u32 minus_one = spv_emit_constant_f32(&c->emit, c->f32_type, -1.0f);
     for (u32 k = 0; k < 2; k++) {
-        u32 origin = spv_emit_push_component_f32(&c->emit, push_pointer, push, member,
-                                                 spv_emit_constant_u32(&c->emit, c->u32_type, k), c->f32_type);
-        u32 extent = spv_emit_push_component_f32(&c->emit, push_pointer, push, member,
-                                                 spv_emit_constant_u32(&c->emit, c->u32_type, k + 2), c->f32_type);
+        u32 origin = shader_push_read(c, push, 2, k, c->f32_type);
+        u32 extent = shader_push_read(c, push, 2, k + 2, c->f32_type);
         u32 from = spv_emit_binary(&c->emit, SPV_OP_F_ADD, c->f32_type,
                                    shader_input_component(c, vec4_type, fragcoord, c->f32_type, k),
                                    spv_emit_unary(&c->emit, SPV_OP_F_NEGATE, c->f32_type, origin));
