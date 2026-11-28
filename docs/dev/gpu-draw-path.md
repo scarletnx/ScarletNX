@@ -159,8 +159,10 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    a flat varying (generic 24, `SH_DRAW_INDEX_LOCATION`). A program whose SPH uses that generic keeps the push. A draw
    that records nothing after the draw before it, of the same kind and instances, whose block is the next one, joins
    the run of that draw. The run is one `vkCmdDraw*Indirect` from staging, and a run of one draw is a plain draw. The
-   run waits in `render.c`, and the next command of any thread records it first (`rec_run_end`). Maxwell comes next:
-   its push holds all the block's words, so its programs must read them from the block first.
+   run waits in `render.c`, and the next command of any thread records it first (`rec_run_end`). A Maxwell program
+   reads each word of its push from the block's copy of the draw's words (`shader_push_read`), and only the block's
+   place (`SH_PUSH_BLOCK_AT`) from the push. So a Maxwell draw that can join pushes only that uvec4. A pre-draw
+   capture still reads its push, and its draws join no run.
 6. **Fewer draws after the merge.** Count the Vulkan draw calls a present that remain after step 5, and why each run
    ends: a change of pipeline, of a set, of a render pass, or a barrier. If many remain, find the cause that ends the
    most runs, and cut it. Examples are draws that differ only in a dynamic state that the block can hold, sets that
@@ -339,6 +341,29 @@ load.
 - The validation layer shows no new VUID with the merge, and the picture is the same.
 - The probe before the step expected 840 to 1,050 calls a present. About twice that many remain. Step 6 must find
   what ends the runs.
+
+## Measurements of step 5 (Maxwell)
+
+One pair of runs of 150 s in the world of the Switch 1 version of one game (`draw_batches=0`, `gpu_mirror_sync=3`,
+`cb_address=1`, `gpu_split=0` from the copy's `.ini`) on the RTX 4090. The times are ns a draw.
+
+| | merge off | merge on |
+| --- | --- | --- |
+| draws a present | about 6,060 | about 6,520 |
+| Vulkan draw calls a present | about 6,060 | about 3,070 (2.1 draws a call) |
+| binds and record | 604 | 467 |
+| the push constants | 81 | 42 |
+| the draw command | 238 | 146 |
+| setup to the binds | 1,455 | 1,345 |
+| fps in the world | 29.1 to 29.9 | 30.1 to 33.5 |
+
+- `snx-shaderc --validate` translates the 310 programs of the world's corpus in each form (with and without
+  `--draw-index` and `--cb-address`). 136 of 136 vertex programs and 152 of 156 fragment programs find their block by
+  DrawIndex. The other 4 use generic 24, or read their inputs per vertex.
+- The first build missed one read of the push, the instance's base in `sm53_io_spirv.h`. A joined draw then took the
+  run's first draw's base, and the loading screen's text was not drawn. A scan of the SPIR-V for push reads other
+  than the block's place found it.
+- `vk_validation=1` shows no new VUID.
 
 ## Out of scope
 
