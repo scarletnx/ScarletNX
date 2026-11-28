@@ -1399,16 +1399,18 @@ setting Vulkan pipeline cache
     help object is compiled again, as in a first run, to measure that
 setting GPU mirror sync
     key gpu_mirror_sync
-    int 0 2
+    int 0 3
     default 0
     startup
-    words Off|Sync|Check
+    words Off|Sync|Check|Bind
     help 1 = the pages that the draws' constant banks, vertices, indices and read-only storage read are also kept in the
     help GPU mirror of guest memory: at each submit the CPU stages the held pages that were written since the last
     help one, and the GPU copies them into the mirror in one indirect copy (docs/dev/gpu-draw-path.md, step 1). The
-    help draws still read their own copies, so nothing on the screen changes. 2 = also an eighth of the bindings are
-    help compared on the GPU with the mirror at their place in the stream, and the log counts the words that differ
-    help every 600 presents. Needs sparse buffers and VK_KHR_copy_memory_indirect. Slow with 2: for checking the mirror
+    help draws still read their own copies, so nothing on the screen changes. 2 = also the vertices, indices and
+    help read-only storage that the mirror holds as new as a lookup does are found, and an eighth of them are compared
+    help on the GPU with the bytes their lookup bound, at their place in the stream. The log counts the words that
+    help differ every 600 presents. Slow: for checking the mirror. 3 = the draws bind the mirror for those ranges in
+    help place of a lookup (step 2). Needs sparse buffers and VK_KHR_copy_memory_indirect
 setting GPU mirror past limit
     key vk_mirror_past_limit
     int 0 1
