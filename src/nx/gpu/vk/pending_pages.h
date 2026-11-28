@@ -74,7 +74,8 @@ int pend_hit_pages(const PendPages* t, u64 first, u64 last);
 /* the guest pages 64 * g to 64 * g + 63 that a result covers, a bit each (bit 0 the first page) */
 u64 pend_guest_group(const PendPages* t, u64 g);
 /* fn(first, last) after the guest pages first to last (addresses >> 12) gained or lost a result in g_pend_blk, with
-   vk_lock and pend_lock held: uma.c's page tables keep which pages of a region some other place holds newer bytes of */
+   vk_lock and pend_lock held: uma.c's page tables keep which pages of a region some other place holds newer bytes of,
+   and the mirror's sync which pages it must not serve (mirror.c). Two watches at most */
 void pend_set_any_watch(void (*fn)(u64 first, u64 last));
 
 #endif

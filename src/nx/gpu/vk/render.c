@@ -3822,8 +3822,10 @@ static int vin_kept(u64 gva, u64 len) {
 static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu) {
     if (!g_settings.gpu_mirror_sync || g_draw_depth != 1 || !gva) return 0;
     if (!vk_mirror_read(gva, len, align, kind, 1, cpu)) return 0;
-    if ((atomic_load_explicit(&g_gfx_any, memory_order_relaxed) && vk_buf_pending(gva, len)) ||
-        vk_uma_pending(gva, len) || vk_compute_pending(gva, len) || pend_hit(&g_pend_any, gva, len)) {
+    /* vk_mirror_read refuses the pages of the results that g_pend_blk counts (graphics, compute, storage images,
+       releases, the mirror's own writes) by bits that the pending pages' watch and each sync set, with no lookup
+       here. Only writes in place, which g_pend_blk doesn't count, are looked for here */
+    if (vk_uma_pending(gva, len)) {
         vk_mirror_read_pending(kind);
         return 0;
     }
