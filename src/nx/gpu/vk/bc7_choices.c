@@ -24,14 +24,25 @@ typedef struct {
     u64 key[2];
     u16* words; /* a word a block, 0 where no encode has chosen yet */
     u64 n;      /* the level's blocks; 0: a free slot */
+    u32 last;   /* the run that last used it (g_bc7_choices.run) */
+    u8 file;    /* it came from the file */
 } Bc7ChoiceLevel;
 static struct {
     Bc7ChoiceLevel* map;
     u32 cap, used;    /* slots, a power of two; 0: none yet */
     u64 bytes;        /* the words held */
     u64 given, known; /* blocks given a choice to take, and of them how many had one, since the start */
+    u32 run;          /* this run's number: the file's last run's and one */
+    u64 reused, made; /* levels of the file this run used, and levels it made */
     char path[1400];  /* the game's file, which vk_bc7_choices_load read and vk_bc7_choices_save writes */
 } g_bc7_choices;
+
+/* a level this run uses: counted once a run */
+static void choice_used(Bc7ChoiceLevel* e) {
+    if (e->last == g_bc7_choices.run) return;
+    if (e->file) g_bc7_choices.reused++;
+    e->last = g_bc7_choices.run;
+}
 
 static Bc7ChoiceLevel* choice_slot(Bc7ChoiceLevel* map, u32 cap, const u64 key[2]) {
     for (u32 i = (u32)key[0] & (cap - 1);; i = (i + 1) & (cap - 1)) {
@@ -42,10 +53,13 @@ static Bc7ChoiceLevel* choice_slot(Bc7ChoiceLevel* map, u32 cap, const u64 key[2
 u16* vk_bc7_choices_find(const u64 key[2], u64 n) {
     if (!g_bc7_choices.cap) return NULL;
     Bc7ChoiceLevel* e = choice_slot(g_bc7_choices.map, g_bc7_choices.cap, key);
-    return e->n == n ? e->words : NULL;
+    if (e->n != n) return NULL;
+    choice_used(e);
+    return e->words;
 }
-u16* vk_bc7_choices_take(const u64 key[2], u64 n) {
-    if (!n) return NULL;
+/* the level of key and n blocks, made (zero words) where there is none: last as the run that used it, from the
+   file or this run */
+static Bc7ChoiceLevel* choice_take(const u64 key[2], u64 n, u32 last, int file) {
     if ((u64)(g_bc7_choices.used + 1) * 2 > g_bc7_choices.cap) {
         const u32 cap = g_bc7_choices.cap ? g_bc7_choices.cap * 2 : 1024;
         Bc7ChoiceLevel* grown = calloc(cap, sizeof *grown);
@@ -57,7 +71,7 @@ u16* vk_bc7_choices_take(const u64 key[2], u64 n) {
         g_bc7_choices.cap = cap;
     }
     Bc7ChoiceLevel* e = choice_slot(g_bc7_choices.map, g_bc7_choices.cap, key);
-    if (e->n == n) return e->words;
+    if (e->n == n) return e;
     if (e->n) { /* the same key with another count: another level's shape, never the same bytes; made again */
         g_bc7_choices.bytes -= e->n * 2;
         free(e->words);
@@ -66,10 +80,17 @@ u16* vk_bc7_choices_take(const u64 key[2], u64 n) {
     }
     u16* words = calloc((size_t)n, 2);
     if (!words) return NULL;
-    *e = (Bc7ChoiceLevel){{key[0], key[1]}, words, n};
+    *e = (Bc7ChoiceLevel){{key[0], key[1]}, words, n, last, (u8)file};
     g_bc7_choices.used++;
     g_bc7_choices.bytes += n * 2;
-    return words;
+    if (!file) g_bc7_choices.made++;
+    return e;
+}
+u16* vk_bc7_choices_take(const u64 key[2], u64 n) {
+    Bc7ChoiceLevel* e = n ? choice_take(key, n, g_bc7_choices.run, 0) : NULL;
+    if (!e) return NULL;
+    choice_used(e);
+    return e->words;
 }
 void vk_bc7_choices_put(const u64 key[2], u64 n, u64 first, const void* got, u64 count) {
     u16* words = vk_bc7_choices_take(key, n);
@@ -92,21 +113,35 @@ void vk_bc7_choices_stats(u64* levels, u64* bytes, u64* given, u64* known) {
 }
 
 /* the file: BC7_CHOICES_MAGIC, the encoder's version, how many levels, the bytes of the levels' records and of their
-   zstd frame, then that frame; each level's record its key, its blocks and a word a block. Packed at the exit and
-   unpacked whole as the game starts, as the shader cache is: the disk holds a twelfth of it, the memory all of it */
-#define BC7_CHOICES_MAGIC "snx-bc7choice 2"
+   zstd frame, the run that wrote it, then that frame; each level's record its key, its blocks, the run that last
+   used it and a word a block. Packed at the exit and unpacked whole as the game starts, as the shader cache is: the
+   disk holds a twelfth of it, the memory all of it. A level no run used in BC7_CHOICES_RUNS goes, and past the memory
+   it may take (vk_bc7_choices_cap) the levels used longest ago go first: a game's choices grow with each run that
+   meets levels the last ones didn't (a racing game's 19006, 20939, 21793 levels in three) */
+#define BC7_CHOICES_MAGIC "snx-bc7choice 3"
 #define BC7_CHOICES_ZSTD  9 /* 11.5 MB in 1.1 s on one CPU for a racing game's 160 MB; 15 takes 10 s for 10.8 */
+#define BC7_CHOICES_RUNS  8
 typedef struct {
     char magic[16];
     u64 encoder; /* VK_BC7_ENCODER_VERSION */
     u64 levels;
     u64 raw, packed; /* the records' bytes, and their zstd frame's */
+    u64 run;
 } Bc7ChoicesHead;
 typedef struct {
     u64 key[2];
     u64 n;
+    u32 last, pad;
 } Bc7ChoicesRecord;
-static_assert(sizeof(Bc7ChoicesHead) == 48 && sizeof(Bc7ChoicesRecord) == 24, "the file's records are packed");
+static_assert(sizeof(Bc7ChoicesHead) == 56 && sizeof(Bc7ChoicesRecord) == 32, "the file's records are packed");
+
+/* the bytes the kept levels may take, in the memory as in the file: an eighth of the BC7 cache's bound (the blocks are
+   sixteen bytes, a choice two), BC7_CHOICES_FLOOR at least */
+#define BC7_CHOICES_FLOOR (32ull << 20)
+u64 vk_bc7_choices_cap(void) {
+    const u64 eighth = vk_bc7_cache_max() / 8;
+    return eighth > BC7_CHOICES_FLOOR ? eighth : BC7_CHOICES_FLOOR;
+}
 
 /* the levels' records of raw bytes at p into the kept ones: how many levels were read */
 static u64 choices_read(const char* path, const u8* p, u64 raw, u64 levels) {
@@ -127,7 +162,8 @@ static u64 choices_read(const char* path, const u8* p, u64 raw, u64 levels) {
                 (unsigned long long)(raw - at));
             break;
         }
-        u16* words = vk_bc7_choices_take(r.key, r.n);
+        Bc7ChoiceLevel* e = choice_take(r.key, r.n, r.last, 1);
+        u16* words = e ? e->words : NULL;
         if (!words) {
             LOG("vulkan: no memory for the BC7 choices of %llu more levels of %s: the levels before them are read\n",
                 (unsigned long long)(levels - i), path);
@@ -182,12 +218,13 @@ u64 vk_bc7_choices_load(const char* path) {
         return 0;
     }
     plat_file_unmap(&m);
+    g_bc7_choices.run = (u32)h.run + 1;
     const u64 levels = choices_read(path, raw, h.raw, h.levels);
     free(raw);
-    LOG("vulkan: the BC7 encoder's choices of %llu levels (%llu KB, %llu KB packed) came from %s in %.0f ms: those "
-        "levels skip the search\n",
-        (unsigned long long)levels, (unsigned long long)(h.raw >> 10), (unsigned long long)(h.packed >> 10), path,
-        (double)(plat_ns() - t0) / 1e6);
+    LOG("vulkan: the BC7 encoder's choices of %llu levels (%llu KB, %llu KB packed) of %llu runs came from %s in %.0f "
+        "ms: those levels skip the search\n",
+        (unsigned long long)levels, (unsigned long long)(h.raw >> 10), (unsigned long long)(h.packed >> 10),
+        (unsigned long long)h.run + 1, path, (double)(plat_ns() - t0) / 1e6);
     return levels;
 }
 
@@ -199,18 +236,42 @@ void vk_bc7_choices_save(void) {
        thread of its own (main.c save_renderer) while the GPU thread still puts its last landings' choices in, and a
        save that counted them apart from walking them wrote 16045 levels in its head over 15832 records */
     vk_lock();
+    /* by how many runs ago a level was last used: those of BC7_CHOICES_RUNS or more go, then the oldest runs' whole
+       while the rest pass the cap (this run's alone past it: the first ones met, to the cap) */
+    const u32 run = g_bc7_choices.run;
+    u64 by_age[BC7_CHOICES_RUNS] = {0}, old = 0;
+    for (u32 i = 0; i < g_bc7_choices.cap; i++) {
+        const Bc7ChoiceLevel* e = &g_bc7_choices.map[i];
+        if (!e->n) continue;
+        const u32 age = run - e->last;
+        if (age >= BC7_CHOICES_RUNS)
+            old++;
+        else
+            by_age[age] += sizeof(Bc7ChoicesRecord) + e->n * 2;
+    }
+    const u64 cap = vk_bc7_choices_cap();
+    u32 keep = 0;
+    for (u64 sum = 0; keep < BC7_CHOICES_RUNS && (sum += by_age[keep]) <= cap;) keep++;
     const u64 cap_raw = (u64)g_bc7_choices.used * sizeof(Bc7ChoicesRecord) + g_bc7_choices.bytes;
-    u8* rec = g_bc7_choices.used ? malloc((size_t)cap_raw) : NULL;
-    u64 raw = 0, levels = 0;
+    const u64 room = cap_raw < cap ? cap_raw : cap;
+    u8* rec = g_bc7_choices.used ? malloc((size_t)room) : NULL;
+    u64 raw = 0, levels = 0, past = 0;
     for (u32 i = 0; rec && i < g_bc7_choices.cap; i++) {
         const Bc7ChoiceLevel* e = &g_bc7_choices.map[i];
-        if (!e->n || cap_raw - raw < sizeof(Bc7ChoicesRecord) + e->n * 2) continue;
-        const Bc7ChoicesRecord r = {{e->key[0], e->key[1]}, e->n};
+        if (!e->n) continue;
+        const u32 age = run - e->last;
+        if (age >= BC7_CHOICES_RUNS) continue;
+        if ((age > keep || (age == keep && keep)) || room - raw < sizeof(Bc7ChoicesRecord) + e->n * 2) {
+            past++;
+            continue;
+        }
+        const Bc7ChoicesRecord r = {{e->key[0], e->key[1]}, e->n, e->last, 0};
         memcpy(rec + raw, &r, sizeof r);
         memcpy(rec + raw + sizeof r, e->words, (size_t)e->n * 2);
         raw += sizeof r + e->n * 2;
         levels++;
     }
+    const u64 reused = g_bc7_choices.reused, made = g_bc7_choices.made;
     const u32 used = g_bc7_choices.used;
     vk_unlock();
     if (!used) return; /* a run that encoded nothing keeps the last run's file */
@@ -226,7 +287,8 @@ void vk_bc7_choices_save(void) {
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE* f = ok ? fopen(tmp, "wb") : NULL;
     if (ok) {
-        Bc7ChoicesHead h = {.encoder = VK_BC7_ENCODER_VERSION, .levels = levels, .raw = raw, .packed = packed};
+        Bc7ChoicesHead h = {
+            .encoder = VK_BC7_ENCODER_VERSION, .levels = levels, .raw = raw, .packed = packed, .run = run};
         memcpy(h.magic, BC7_CHOICES_MAGIC, sizeof BC7_CHOICES_MAGIC);
         memcpy(out, &h, sizeof h);
         ok = f && fwrite(out, 1, sizeof h + packed, f) == sizeof h + packed;
@@ -242,7 +304,9 @@ void vk_bc7_choices_save(void) {
         return;
     }
     LOG("vulkan: the BC7 encoder's choices of %llu levels (%llu KB, %llu KB packed by zstd level %d) went to %s in "
-        "%.0f ms, for the next run to skip their search\n",
+        "%.0f ms, for the next run to skip their search: this run used %llu of the file's and made %llu; %llu no run "
+        "used in %d went, and %llu past the cap of %llu MB\n",
         (unsigned long long)levels, (unsigned long long)(raw >> 10), (unsigned long long)(packed >> 10),
-        BC7_CHOICES_ZSTD, path, (double)(plat_ns() - t0) / 1e6);
+        BC7_CHOICES_ZSTD, path, (double)(plat_ns() - t0) / 1e6, (unsigned long long)reused, (unsigned long long)made,
+        (unsigned long long)old, BC7_CHOICES_RUNS, (unsigned long long)past, (unsigned long long)(cap >> 20));
 }

@@ -40,6 +40,10 @@ void vk_unlock(void) {
     }
 }
 
+/* the BC7 cache's bound, which the choices' cap is an eighth of (32 MiB at least) */
+static u64 g_cache_max;
+u64 vk_bc7_cache_max(void) { return g_cache_max; }
+
 static unsigned checks;
 #define CHECK(x)                                                                                                       \
     do {                                                                                                               \
@@ -115,7 +119,7 @@ int main(void) {
     FILE* sized = fopen(path, "rb");
     CHECK(sized && fseek(sized, 0, SEEK_END) == 0);
     const long whole = ftell(sized);
-    CHECK(fclose(sized) == 0 && whole > 48 && whole < 100000 * 2 / 10);
+    CHECK(fclose(sized) == 0 && whole > 56 && whole < 100000 * 2 / 10);
     forget_all();
     CHECK(vk_bc7_choices_load(path) == 1 && (w = vk_bc7_choices_find(a, 100000)) && w[99999] == 99999 % 7 + 1);
     /* cut short: its head says more packed bytes than follow it, so nothing is read */
@@ -124,16 +128,57 @@ int main(void) {
     forget_all();
     g_said[0] = 0;
     CHECK(vk_bc7_choices_load(path) == 0 && !g_bc7_choices.used);
-    snprintf(want, sizeof want, "but %ld follow its head", whole - 3 - 48);
+    snprintf(want, sizeof want, "but %ld follow its head", whole - 3 - 56);
     CHECK(strstr(g_said, want));
     /* the frame's first bytes overwritten: zstd refuses it, and the line says so with both sizes */
     vk_bc7_choices_take(b, 7);
     vk_bc7_choices_save();
     f = fopen(path, "r+b");
-    CHECK(f && fseek(f, 48, SEEK_SET) == 0 && fwrite("garbage!", 8, 1, f) == 1 && fclose(f) == 0);
+    CHECK(f && fseek(f, 56, SEEK_SET) == 0 && fwrite("garbage!", 8, 1, f) == 1 && fclose(f) == 0);
     forget_all();
     g_said[0] = 0;
     CHECK(vk_bc7_choices_load(path) == 0 && !g_bc7_choices.used && strstr(g_said, "could not be unpacked to the"));
+    /* runs: each save the next run's number; a level no run used in 8 goes, and the line says how many */
+    forget_all();
+    g_bc7_choices.run = 0;
+    const u64 stale[2] = {5, 5}, fresh[2] = {6, 6};
+    vk_bc7_choices_take(stale, 10);
+    vk_bc7_choices_save(); /* run 0: the stale level used */
+    for (u32 r = 1; r <= 8; r++) {
+        forget_all();
+        g_bc7_choices.reused = g_bc7_choices.made = 0;
+        g_said[0] = 0;
+        CHECK(vk_bc7_choices_load(path) >= 1 && g_bc7_choices.run == r);
+        vk_bc7_choices_take(fresh, 10); /* used every run: it stays */
+        vk_bc7_choices_save();
+        if (r < 8) CHECK(strstr(g_said, "0 no run used in 8 went"));
+    }
+    CHECK(strstr(g_said, "1 no run used in 8 went"));
+    forget_all();
+    CHECK(vk_bc7_choices_load(path) == 1 && vk_bc7_choices_find(fresh, 10) && !vk_bc7_choices_find(stale, 10));
+    /* the cap: past it the levels of older runs go whole, and this run's keep the first ones met */
+    forget_all();
+    g_bc7_choices.run = 20;
+    g_cache_max = 0; /* the cap at its floor, 32 MiB */
+    CHECK(vk_bc7_choices_cap() == 32ull << 20);
+    u64 key[2] = {100, 0};
+    for (u32 i = 0; i < 10; i++, key[1]++) vk_bc7_choices_take(key, 1u << 20); /* 10 levels of 2 MiB, run 20 */
+    vk_bc7_choices_save();
+    forget_all();
+    CHECK(vk_bc7_choices_load(path) == 10 && g_bc7_choices.run == 21);
+    key[1] = 50;
+    for (u32 i = 0; i < 10; i++, key[1]++) vk_bc7_choices_take(key, 1u << 20); /* 10 more in run 21: 40 MiB */
+    g_said[0] = 0;
+    vk_bc7_choices_save();
+    CHECK(strstr(g_said, "10 past the cap of 32 MB"));
+    forget_all();
+    CHECK(vk_bc7_choices_load(path) == 10);
+    key[1] = 50;
+    CHECK(vk_bc7_choices_find(key, 1u << 20)); /* run 21's stayed */
+    key[1] = 0;
+    CHECK(!vk_bc7_choices_find(key, 1u << 20)); /* run 20's went */
+    g_cache_max = 8ull * (64ull << 20);         /* an eighth of the BC7 cache's bound when that is more */
+    CHECK(vk_bc7_choices_cap() == 64ull << 20);
     remove(path);
     rmdir(dir);
     printf("PASS bc7_choices: %u checks\n", checks);
