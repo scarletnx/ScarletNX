@@ -376,6 +376,8 @@ static u32 push_component(Ctx* c, u32 k);
 static u32 cbuf_window(Ctx* c, u32 bank, u32 element);
 static u32 cbuf_inside(Ctx* c, u32 bank, u32 element, u32 component);
 static u32 builtin_u32(Ctx* c, u32* var, u32 builtin);
+static int cbuf_by_address(const Ctx* c, u32 bank);
+static u32 cbuf_address_load(Ctx* c, u32 bank, u32 off, u32 index);
 static u32 cbuf_load(Ctx* c, u32 bank, u32 off, u32 index) {
     /* The draw's base instance, which the console's driver writes into bank 0 for a vertex program to add to its
        instance ID (counted from 0, attr_load): BaseInstance less what the draw's first instance adds to the base
@@ -392,6 +394,7 @@ static u32 cbuf_load(Ctx* c, u32 bank, u32 off, u32 index) {
     u32 root = bank >= SH_ROOT_BANK && bank < SH_ROOT_BANK + SH_ROOT_TABLES;
     u32 elements = root ? SH_ROOT_BYTES / 16 : 4096;
     if (root) off += (bank - SH_ROOT_BANK) * SH_ROOT_TABLE;
+    if (!root && cbuf_by_address(c, bank)) return cbuf_address_load(c, bank, off, index);
     u32 var = root ? root_var(c, index ? SH_ROOT_BYTES : off + 4) : cbuf_var(c, bank, index ? 0x10000 : off + 4);
     if (!var) return c->zero;
     u32 element, component;
@@ -731,15 +734,52 @@ static u32 cbuf_window(Ctx* c, u32 bank, u32 element) {
    a bool id, or 0 where the bank takes no size: the window reads on into the ring's next bytes, and the console reads 0
    past a bank's size */
 static u32 cbuf_inside(Ctx* c, u32 bank, u32 element, u32 component) {
-    if (!g_spirv_translate.cb_sizes || !cb_windowed(c) || bank >= 18 || bank >= g_spirv_translate.uniform_cbufs)
+    if ((!g_spirv_translate.cb_sizes && !cbuf_by_address(c, bank)) || !cb_windowed(c) || bank >= 18 ||
+        bank >= g_spirv_translate.uniform_cbufs)
         return 0;
-    c->si->cb_sizes = 1;
+    if (!c->si->cb_sizes) c->si->cb_sizes = 1;
     u32 packed = to_u(c, draw_component(c, (c->stage == ST_VS ? SH_DRAW_CB_SIZES : SH_DRAW_CB_SIZES_FS) + bank / 2));
     if (bank & 1) packed = spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, packed, cu(c, 16));
     const u32 size = spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32, packed, cu(c, 0xFFFF));
     const u32 word = spv_emit_iadd_u32(
         &c->e, c->t_u32, spv_emit_binary(&c->e, SPV_OP_SHIFT_LEFT_LOGICAL, c->t_u32, element, cu(c, 2)), component);
     return spv_emit_binary(&c->e, SPV_OP_U_LESS_THAN, c->t_bool, word, size);
+}
+/* whether a bank is read by device address (ShCaps.cb_address): a vertex or fragment program's bank that would take
+   a window. Its size bounds the reads, from the block, with cb_sizes or without it */
+static int cbuf_by_address(const Ctx* c, u32 bank) {
+    return g_spirv_translate.cb_address && cb_windowed(c) && bank < 18 && bank < g_spirv_translate.uniform_cbufs;
+}
+/* the word at byte offset off of a bank read by device address, plus index when it isn't 0: a load from the bank's base
+   in the per-draw block (SH_DRAW_CB_BASE), at the word the uniform read would take (in the bank's 64 KiB). A word at
+   the bank's size or past it reads 0, from the base, which the renderer keeps at a valid word of the bank's bytes */
+static u32 cbuf_address_load(Ctx* c, u32 bank, u32 off, u32 index) {
+    c->si->cbuf_mask |= 1u << bank;
+    const u32 end = index ? 0x10000 : off + 4;
+    if (end > c->si->cbuf_max[bank]) c->si->cbuf_max[bank] = end > 0x10000 ? 0x10000 : end;
+    c->si->cb_sizes = 2;
+    u32 element, component;
+    if (index) {
+        const u32 at = spv_emit_iadd_u32(&c->e, c->t_u32, index, cu(c, off));
+        element =
+            spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32,
+                            spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, at, cu(c, 4)), cu(c, 4095));
+        component =
+            spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32,
+                            spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, at, cu(c, 2)), cu(c, 3));
+    } else {
+        element = cu(c, (off >> 4) & 4095);
+        component = cu(c, (off >> 2) & 3);
+    }
+    const u32 inside = cbuf_inside(c, bank, element, component);
+    const u32 word = spv_emit_iadd_u32(
+        &c->e, c->t_u32, spv_emit_binary(&c->e, SPV_OP_SHIFT_LEFT_LOGICAL, c->t_u32, element, cu(c, 2)), component);
+    const u32 k = (c->stage == ST_VS ? SH_DRAW_CB_BASE : SH_DRAW_CB_BASE_FS) + 2 * bank, t64 = u64_type(c);
+    const u32 base = pair64(c, to_u(c, draw_component(c, k)), to_u(c, draw_component(c, k + 1)));
+    const u32 safe = spv_emit_ternary(&c->e, SPV_OP_SELECT, c->t_u32, inside, word, c->zero);
+    const u32 at = op2(c, SPV_OP_I_ADD, t64, base, op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, t64, to64(c, safe), c64(c, 2)));
+    const u32 value = spv_emit_load_aligned(&c->e, c->t_u32, spv_emit_address_pointer(&c->e, c->t_u32, at), 4, 0);
+    return spv_emit_ternary(&c->e, SPV_OP_SELECT, c->t_u32, inside, value, c->zero);
 }
 /* The depth fix of spirv_translate.c's vertex_depth_fix: with the push constant's y not 0, z becomes (z + w) / 2,
    from the console's clip space depth of -w to w to Vulkan's of 0 to w */

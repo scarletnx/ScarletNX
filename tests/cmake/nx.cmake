@@ -46,13 +46,13 @@ if(BUILD_TESTING)
     set_tests_properties(shaderc_sm86 PROPERTIES FIXTURES_REQUIRED shaderc_sm86 TIMEOUT 60
         PASS_REGULAR_EXPRESSION "2 shaders: 2 translated, 0 unsupported, 0 failed")
     # the same through the texture table, and through the pool map in a storage buffer and by device address
-    # (ShCaps.pool_map), each module checked by the spirv-val that snx-shaderc runs from PATH, where there is one
+    # (ShCaps.pool_map), and with constant banks by address (ShCaps.cb_address), each module checked by the spirv-val that snx-shaderc runs from PATH, where there is one
     find_program(SNX_SHADERC_SPIRV_VAL spirv-val)
     if(SNX_SHADERC_SPIRV_VAL)
-        foreach(form "tex-table" "pool-map" "gbuf-address")
+        foreach(form "tex-table" "pool-map" "gbuf-address" "cb-address")
             set(snx_form_args --${form})
-            if(form STREQUAL "gbuf-address")
-                set(snx_form_args --pool-map --gbuf-address)
+            if(form STREQUAL "gbuf-address" OR form STREQUAL "cb-address")
+                set(snx_form_args --pool-map --${form})
             endif()
             add_test(NAME shaderc_sm86_${form} COMMAND $<TARGET_FILE:snx-shaderc> "${snx_shaderc_corpus}" --sm86
                                                        --validate ${snx_form_args})

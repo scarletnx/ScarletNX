@@ -1593,6 +1593,7 @@ static struct {
 } g_sync = {.on = -1};
 static _Atomic(SyncG* _Atomic*) g_sync_pub; /* g_sync.leaf once made, for the write watch on any thread */
 static _Atomic u64 g_sync_wrote;            /* the runtime's writes over held pages, any thread */
+u64 vk_mirror_address(void) { return g_sync.mirror_addr; }
 u64 vk_mirror_sync_wrote(void) { return atomic_load_explicit(&g_sync_wrote, memory_order_relaxed); }
 
 static int sync_on(void) {
@@ -1857,7 +1858,7 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
     }
     return 1;
 }
-int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu) {
+int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu) {
     if (!sync_on() || !len || len > (64u << 20) || vk_rec_listing()) return 0;
     g_sync.st.tracks++;
     if (gmmu_run(gva, len, cpu) != len || *cpu + len > AS_SIZE) {
@@ -1865,7 +1866,7 @@ int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu) {
         return 0;
     }
     SyncServe* sv = &g_sync.st.serve[kind];
-    int serve = kind && g_settings.gpu_mirror_sync >= 2;
+    int serve = ask && g_settings.gpu_mirror_sync >= 2;
     if (serve) {
         sv->asked++;
         if (align > 1 && *cpu % align) {
@@ -1897,7 +1898,7 @@ void vk_mirror_read_pending(int kind) {
 }
 void vk_mirror_track(u64 gva, u64 len) {
     u64 cpu;
-    vk_mirror_read(gva, len, 1, 0, &cpu);
+    vk_mirror_read(gva, len, 1, 0, 0, &cpu);
 }
 /* the check (2): a binding that the mirror serves, compared on the GPU with the bytes that its lookup bound (b at o),
    at the binding's place in the stream, once a submission: an eighth of them, the same ones each time */
