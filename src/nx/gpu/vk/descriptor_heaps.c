@@ -783,7 +783,7 @@ int vk_descriptor_heaps_init(const VkPhysicalDeviceDescriptorHeapPropertiesEXT* 
     }
     /* the texture table of SM86 programs past the lasting slots: one run of image slots, which lasts the run */
     /* the table needs the windows (vk_pipeline_init, later): none where the setting turns them off */
-    int table = g_shader_sm86 && g_vk.has_table_features &&
+    int table = (g_shader_sm86 || g_settings.maxwell_texture_table) && g_vk.has_table_features &&
                 g_settings.constant_buffer_windows != SNX_VK_CB_WINDOWS_OFF;
     VkDeviceSize table_image = 0;
     const VkDeviceSize image_stride = snx_align_up(g_heaps.sizes[HEAP_IMAGE], g_heaps.alignment[HEAP_IMAGE]),
