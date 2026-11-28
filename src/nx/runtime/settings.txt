@@ -147,13 +147,6 @@ setting Save state backup
     default 1
     words Off|On
     help 1 = the game is saved to the auto slot before each save state is loaded over it, so a load can be undone
-setting State carries the random state
-    key state_random
-    int 0 1
-    default 0
-    words Off|On
-    help 1 = the state file carries the game's random generator state, so a load continues the same sequence the saving run
-    help would have drawn. A test instrument, and a few bytes: off by default so a state stays the size it was
 setting Save layout
     key save_layout
     text 8
@@ -1342,6 +1335,13 @@ setting User uid
     help them; empty is its [user1] ("Player" without one). A uid no user has stops the game
 
 table g_debug_ini
+setting State carries the random state
+    key state_random
+    int 0 1
+    default 0
+    words Off|On
+    help 1 = the state file carries the game's random generator state, so a load continues the same sequence the saving run
+    help would have drawn. A test instrument, and a few bytes: off by default so a state stays the size it was
 setting FSR input conventions
     key fsr_input_conventions
     int 0 255
