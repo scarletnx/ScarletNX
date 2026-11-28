@@ -226,6 +226,18 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      submission binds first are copied before its draws read them, and the mirror refuses them no more. The bytes are
      the CPU's at the submit, after each draw's setup: the hazard "CPU writes inside one submit" above, measured
      before the change. Gate: the refusals "first copied at the submission's end" go to 0, with the same picture.
+
+     Tried and not kept: a page held for the first time copied into staging as its binding held it, and into the
+     mirror in the upload command buffer, before the draws (a hazard of the plan above: a queued write between two
+     draws of one submission would reach the draws before it, so the copy takes the bytes of the binding's setup). It
+     copied 55 of 56 pages held anew before the draws, with no loss of the device, and the frame rate stayed at about
+     47.6. But in the world 0 pages were held anew in 600 presents, and the mirror still refused about 954 bindings a
+     present as "first copied at the submission's end" (342 constant banks, 303 vertices or indices, 309 read-only
+     storage). So those are not new pages. The likely cause: pages that each sync leaves out because the GPU owns bytes
+     of them (`sync_drop` clears their synced bit, about 10 pages a present), read again and again. A draw must read
+     the GPU's result there in any case, so the move of the sync gains nothing, and 7c must give those results to the
+     mirror on the GPU (the hazard "GPU results not landed yet"). Prove the cause with a count of those refusals over
+     pages a sync left out, before that work.
    - **7b. Held mirror blocks.** Hold each block (`MIR_G`) that a binding touches whole, not each page. The CPU then
      checks a short list of blocks that stays in its cache, not the page bits of each range. The sync copies the
      pages the CPU wrote in the held blocks (`vk_written_runs`), more bytes than now: measure them.
