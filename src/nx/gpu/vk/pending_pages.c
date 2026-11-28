@@ -57,7 +57,7 @@ static struct {
     PendPages* table[12]; /* uma.c's cross-check (draw_state_check=1) counts in one more */
     u32 n;
     _Atomic int check;
-    void (*any_watch)(u64 first, u64 last); /* pend_set_any_watch's */
+    void (*any_watch[2])(u64 first, u64 last); /* pend_set_any_watch's: uma.c's and the mirror's sync */
 } g_pending_pages = {{0}, 0, -1, NULL};
 
 /* page p's count, 0 when no leaf holds it */
@@ -215,7 +215,8 @@ static int add_pages(void* table, u64 first, u64 last, int delta) {
             t->listed = 1;
         }
     }
-    if (any && delta && g_pending_pages.any_watch) g_pending_pages.any_watch(first, last);
+    for (u32 i = 0; any && delta && i < 2 && g_pending_pages.any_watch[i]; i++)
+        g_pending_pages.any_watch[i](first, last);
     a.any = delta && counts_any(table);
     /* guest pages past the table: no GPU page shows them here, so every range's generation moves */
     if (a.any && last >= TABLE_PAGES) addr_gens_bump_all(ADDR_GENS_GPU);
@@ -381,7 +382,14 @@ u64 pend_guest_group(const PendPages* t, u64 g) {
     const PendLeaf* l = PEND_LEAF(t->leaf[g / (LEAF_PAGES / 64)]);
     return l && PEND_LOAD(l->pages) ? PEND_LOAD(l->group[g % (LEAF_PAGES / 64)]) : 0;
 }
-void pend_set_any_watch(void (*fn)(u64 first, u64 last)) { g_pending_pages.any_watch = fn; }
+void pend_set_any_watch(void (*fn)(u64 first, u64 last)) {
+    for (u32 i = 0; i < 2; i++)
+        if (!g_pending_pages.any_watch[i] || g_pending_pages.any_watch[i] == fn) {
+            g_pending_pages.any_watch[i] = fn;
+            return;
+        }
+    fatal("vulkan: more watches of pending result pages than pend_set_any_watch has room for");
+}
 int pend_hit_pages(const PendPages* t, u64 first, u64 last) {
     if (!PEND_LOAD(t->total)) return 0;
     if (atomic_load_explicit(&t->overflow, memory_order_relaxed)) return 1;
