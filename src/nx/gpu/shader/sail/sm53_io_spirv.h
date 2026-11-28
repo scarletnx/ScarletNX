@@ -86,8 +86,7 @@
     const Tr* t = g->t;
     DirectCtx* c = g->c;
     u32 instance = spv_emit_load(&c->emit, c->u32_type, t->instance_index);
-    u32 base_bits = spv_emit_push_component_f32(&c->emit, t->push_pointer, t->push, c->zero, c->zero, c->f32_type);
-    u32 base = spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type, base_bits);
+    u32 base = spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type, shader_push_read(c, t->push, 0, 0, c->f32_type));
     /* with draw parameters the push holds what the draw's first instance adds to the base instance (render.c),
        which BaseInstance gives */
     if (t->base_instance)

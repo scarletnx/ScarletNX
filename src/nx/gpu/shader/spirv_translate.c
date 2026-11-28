@@ -2819,19 +2819,30 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     if (g_spirv_translate.cb_windows && (stage == ST_VS || stage == ST_FS))
         for (u32 i = 0; i < 18 && i < g_spirv_translate.uniform_cbufs; i++)
             if (cbuf_used[i] && !(cba_banks >> i & 1)) cb_window = 1;
-    if (cba_banks) {
+    /* draw_index (docs/dev/gpu-draw-path.md step 5): a vertex or fragment program finds its block by DrawIndex
+       (shader_block_at), and reads each word of its push but the block's place from the block's copy of them
+       (shader_push_read), so a run of draws shares one push. Not one that uses the generic that carries the place, a
+       vertex program that captures (its copies take free generics), nor a pre-draw capture (predraw_prologue reads
+       the push itself) */
+    const u32 dl = SH_DRAW_INDEX_LOCATION;
+    int xfb_any = 0;
+    for (u32 b = 0; b < 4; b++) xfb_any |= si->xfb.count[b] != 0;
+    const int dx = g_spirv_translate.draw_index && g_spirv_translate.cb_address && !predraw &&
+                   ((stage == ST_VS && !outputs_used[dl] && !xfb_any) ||
+                    (stage == ST_FS && !inputs_used[dl] && !pv_mask));
+    if (cba_banks || dx) {
         c->cba_banks = cba_banks;
         c->cba_u64 = u64_type;
         c->cba_fs = stage == ST_FS;
         c->cba_draw = spv_emit_readonly_vec4_array(&c->emit, vec4_u32, c->u32_type, c->u32_type, shader_vk_set(stage),
                                                    SNX_VKB_DRAW, SNX_DRAW_WINDOW / 16, &c->cba_draw_ptr);
         interfaces[count++] = c->cba_draw;
-        si->cb_sizes = 2;
+        if (cba_banks) si->cb_sizes = 2;
     }
     const int own_push = (stage == ST_FS && ((target & 15) || capture_output || needs_point_coord || needs_texel_scale || needs_frag_y ||
                             needs_frag_ndc || predraw)) ||
         position_fix || needs_instance || base_vertex || (point_size && !point_size_used);
-    if (own_push || cb_window || cba_banks || table_prog) {
+    if (own_push || cb_window || cba_banks || table_prog || dx) {
         u32 members[9], offsets[9], n = 0;
         if (!own_push) {
         } else if (stage == ST_FS && (needs_frag_ndc || capture_output || needs_texel_scale || predraw)) {
@@ -2854,7 +2865,8 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         for (u32 k = 0; cb_window && k < 3; k++)
             members[n] = vec4_u32, offsets[n++] = (stage == ST_FS ? SH_PUSH_CB_WINDOW_FS : SH_PUSH_CB_WINDOW) + 16 * k;
         const u32 words_member = n;
-        if (cba_banks || table_prog) members[n] = vec4_u32, offsets[n++] = SH_PUSH_TEX_WORDS;
+        if (cba_banks || table_prog || dx) members[n] = vec4_u32, offsets[n++] = SH_PUSH_TEX_WORDS;
+        for (u32 k = 0; k < n; k++) c->push_off[k] = offsets[k];
         u32 structure = spv_emit_type_struct(&c->emit, members, offsets, n);
         spv_emit_decorate(&c->emit, structure, SPV_DECORATION_BLOCK, NULL, 0);
         push = spv_emit_variable(&c->emit, SPV_STORAGE_PUSH_CONSTANT, structure);
@@ -2866,12 +2878,24 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             c->cbw_banks = (1u << (g_spirv_translate.uniform_cbufs < 18 ? g_spirv_translate.uniform_cbufs : 18)) - 1u;
             si->cb_window = 1;
         }
-        if (cba_banks || table_prog) {
+        if (cba_banks || table_prog || dx) {
             c->cbw_push = push;
             c->cbw_pointer = spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, c->u32_type);
             c->words_member = words_member;
         }
         interfaces[count++] = push;
+    }
+    if (dx) {
+        if (stage == ST_VS) {
+            spv_emit_draw_parameters_capability(&c->emit);
+            c->dx_id = spv_emit_builtin_input_u32(&c->emit, c->u32_type, SPV_BUILT_IN_DRAW_INDEX);
+            c->dx_out = spv_emit_output_vec4(&c->emit, c->u32_type, dl);
+            interfaces[count++] = c->dx_id;
+            interfaces[count++] = c->dx_out;
+        } else {
+            c->dx_in = spv_emit_input_vec4(&c->emit, c->u32_type, dl, 1); /* flat */
+            interfaces[count++] = c->dx_in;
+        }
     }
     if (base_vertex) {
         c->dp_push = push;
@@ -3021,10 +3045,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         u32 one = spv_emit_constant_f32(&c->emit, c->f32_type, 1);
         u32 value[4] = {one, one, one, one};
         spv_emit_store(&c->emit, capture_output, spv_emit_constant_vec4(&c->emit, vec4, value));
-        u32 pointer =
-            SPV(&c->emit, SPV_OP_ACCESS_CHAIN, spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, c->u32_type),
-                push, shader_u32(c, 4), c->zero);
-        c->primitive_base = spv_emit_load(&c->emit, c->u32_type, pointer);
+        c->primitive_base = shader_push_read(c, push, 4, 0, c->u32_type);
     }
     if (capture_tiles) {
         u32 layer = layer_input ? spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type,
@@ -3083,13 +3104,11 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             case_literals[case_count] = UINT32_MAX - 1;
             case_labels[case_count++] = wait_label;
         }
+        if (c->dx_out) spv_emit_store(&c->emit, c->dx_out, shader_block_at(c)); /* for the fragment program */
         if (stage == ST_VS || stage == ST_TES || stage == ST_GS) {
             u32 one_f = spv_emit_constant_f32(&c->emit, c->f32_type, 1.0f);
             if (point_size) {
-                default_point_size = point_size_used
-                                         ? one_f
-                                         : spv_emit_push_component_f32(&c->emit, push_pointer, push, shader_u32(c, 1),
-                                                                       c->zero, c->f32_type);
+                default_point_size = point_size_used ? one_f : shader_push_read(c, push, 1, 0, c->f32_type);
                 spv_emit_store(&c->emit, point_size, default_point_size);
             }
             u32 components[4] = {zero_f, zero_f, zero_f, one_f};
@@ -3119,12 +3138,11 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         spv_emit_selection_merge(&c->emit, dispatch_merge);
         spv_emit_switch_u32(&c->emit, selector, dispatch_default, case_literals, case_labels, case_count);
     }
+    if (c->dx_out && (!has_flow || structure)) spv_emit_store(&c->emit, c->dx_out, shader_block_at(c));
     if ((stage == ST_VS || stage == ST_TES || stage == ST_GS) && (!has_flow || structure)) {
         u32 one_f = spv_emit_constant_f32(&c->emit, c->f32_type, 1.0f);
         if (point_size) {
-            default_point_size = point_size_used ? one_f
-                                                 : spv_emit_push_component_f32(&c->emit, push_pointer, push,
-                                                                               shader_u32(c, 1), c->zero, c->f32_type);
+            default_point_size = point_size_used ? one_f : shader_push_read(c, push, 1, 0, c->f32_type);
             spv_emit_store(&c->emit, point_size, default_point_size);
         }
         u32 components[4] = {zero_f, zero_f, zero_f, one_f};
@@ -3402,6 +3420,8 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     u32 spec = 0;
     for (u32 id = 0; id < SH_SPEC_COUNT; id++)
         if (c->spec[id]) spec |= 1u << id;
+    /* the mark of a vertex program that writes the block's place, and of a fragment program that can take it */
+    if (c->dx_out || c->dx_in) spec |= 1u << SH_SPEC_DRAW_VARYING;
     spv_emit_destroy(&c->emit);
     char lone_why[sizeof si->first_unsupported] = "";
     int lone_wrong = c->notes && !shader_lone_lane_gives(flow, crs_static || !has_stack ? pop_targets : NULL, &notes,
