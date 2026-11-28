@@ -2046,9 +2046,10 @@ static bool choose_device(SnxVkChoice* c, void* user) {
     g_vk.cb_bda = (g_settings.constant_buffers_by_device_address || g_settings.draw_slots) && !g_shader_sm86 &&
                   q12.bufferDeviceAddress &&
                   g_vk.feat.shaderInt64;
-    g_vk.has_table_features =
-        g_shader_sm86 && q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
-        q12.descriptorBindingUpdateUnusedWhilePending && g_vk.feat.shaderSampledImageArrayDynamicIndexing;
+    g_vk.has_table_features = (g_shader_sm86 || g_settings.maxwell_texture_table) &&
+                              q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
+                              q12.descriptorBindingUpdateUnusedWhilePending &&
+                              g_vk.feat.shaderSampledImageArrayDynamicIndexing;
     VkPhysicalDeviceVulkan12Features f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         .pNext = &f11,
