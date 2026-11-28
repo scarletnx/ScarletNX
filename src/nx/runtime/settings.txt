@@ -2048,6 +2048,15 @@ setting Constant banks by address
     help serves takes the mirror's address of its guest bytes (gpu_mirror_sync=3), and no copy. Every other bank takes
     help the address of its copy, as it does now. Needs constant buffer windows, bufferDeviceAddress and
     help shaderInt64. A Maxwell program also needs a push of 240 bytes, and no descriptor heaps
+setting Maxwell texture table
+    key maxwell_texture_table
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = a Maxwell vertex or fragment program reads its plain textures through the texture table, as SM86 programs
+    help do: one word a texture in the draw's words, in place of a descriptor in its stage's set. A program with an
+    help integer texture or a pre-draw capture keeps its descriptors
 setting Constant buffer windows
     key vk_cb_windows
     int 0 2
