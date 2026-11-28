@@ -251,6 +251,14 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    - **7b. Held mirror blocks.** Hold each block (`MIR_G`) that a binding touches whole, not each page. The CPU then
      checks a short list of blocks that stays in its cache, not the page bits of each range. The sync copies the
      pages the CPU wrote in the held blocks (`vk_written_runs`), more bytes than now: measure them.
+
+     Measured and not built: a probe timed the parts of each lookup with the TSC (about 6 million lookups in the
+     world). The GPU MMU's run took 10.8 ns, the page bits of the granules 10.8 ns (1.00 granule a lookup), and the
+     owner check 6.9 ns. The owner check is a load or two on its fast path, so about 6.9 ns of each part is the probe's
+     own pair of reads of the TSC. The page bits then cost about 4 ns a lookup, and at most 11. With about 9 lookups a
+     draw, 7b saves about 40 ns a draw, and at most 100, and it copies more bytes at each sync. The lookups themselves
+     are not the cost of the setup: the constants part of a stage set is about 120 to 180 ns for 2 to 3 lookups. The
+     time is in the work around each lookup (the binding's record, its descriptor), which 7c removes with the lookup.
    - **7c. Banks and streams by guest address.** Give the GPU a copy of the GPU MMU's runs (guest GPU address to
      the mirror's offset), updated at each change of a mapping (`vk_buf_map_gen`). The draw block holds the bank's
      and the stream's guest address, and the program reads the offset in the copy first: one load more. Ranges under
