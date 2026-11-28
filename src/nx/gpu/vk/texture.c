@@ -1369,7 +1369,9 @@ static int later_rgba8_again(Surf* t) {
 /* makes t's BC7 image on from where the encoder got, up to left BC7 blocks, from the ASTC blocks t keeps
    (vk_bc7_encode_kept): the RGBA8 image is not read. A strip is whole rows of ASTC blocks, so the frame's first one
    (begun 0: nothing was made in this frame yet) goes whatever its size, and one that the blocks left don't hold waits
-   for the next frame. The blocks it took */
+   for the next frame. Whole levels one after another that the blocks left hold are one encode
+   (vk_bc7_encode_kept_levels): a texture's small levels, a few blocks each, took one each, with its barriers and
+   fills, which cost the GPU about as much as one of thousands of blocks. The blocks it took */
 static u32 later_encode(VkCommandBuffer cb, Surf* t, u32 left, int begun) {
     const int is3d = t->type == VK_IMAGE_VIEW_TYPE_3D;
     const u64 cap = vk_bc7_strip_blocks();
@@ -1393,6 +1395,35 @@ static u32 later_encode(VkCommandBuffer cb, Surf* t, u32 left, int begun) {
             used += (u32)((slice_blocks * slices + 15) / 16);
             t->bc7.level++;
             atomic_fetch_add_explicit(&g_tex_cache_hits, 1, memory_order_relaxed);
+            continue;
+        }
+        if (!t->bc7.slice && !t->bc7.row && slice_blocks * slices <= room && slice_blocks * slices <= cap) {
+            /* this level whole, and the whole levels after it that the blocks left and the scratch hold, up to one of
+               another build or one the BC7 cache has (copied from it next): one encode */
+            const u32 build = vk_bc7_build(lw, lh, is3d ? slices : 1);
+            u64 blocks = slice_blocks * slices;
+            u32 count = 1;
+            for (u32 k = l + 1; k < t->levels && k < VK_TEX_MAX_LEVELS; k++, count++) {
+                const u32 kw = t->w >> k ? t->w >> k : 1, kh = t->h >> k ? t->h >> k : 1;
+                const u32 kz = is3d ? (t->depth3d >> k ? t->depth3d >> k : 1) : t->layers;
+                const u64 more = (u64)((kw + 3) / 4) * ((kh + 3) / 4) * kz;
+                if (blocks + more > room || blocks + more > cap || vk_bc7_build(kw, kh, is3d ? kz : 1) != build ||
+                    ((t->bc7.keyed >> k & 1) && vk_bc7_cache_find(t->bc7.key[k]) == more * 16))
+                    break;
+                blocks += more;
+            }
+            SNX_ZONE_TV(z_enc, "texture BC7 encode", blocks * 16, "%ux%u levels %u to %u", lw, lh, l, l + count - 1);
+            if (!vk_bc7_encode_kept_levels(cb, t, t->bc7.img, l, count)) break;
+            used += (u32)blocks;
+            for (u32 k = l; k < l + count; k++) {
+                /* each level's blocks read back for the cache, where it has room for them now */
+                const u32 kw = t->w >> k ? t->w >> k : 1, kh = t->h >> k ? t->h >> k : 1;
+                const u32 kz = is3d ? (t->depth3d >> k ? t->depth3d >> k : 1) : t->layers;
+                if (k < VK_TEX_MAX_LEVELS && (t->bc7.keyed >> k & 1))
+                    vk_bc7_capture_level(cb, t->bc7.img, t->bc7.key[k], k, kw, kh, kz, is3d);
+                atomic_fetch_add_explicit(&g_tex_cache_misses, 1, memory_order_relaxed);
+            }
+            t->bc7.level += count;
             continue;
         }
         u32 nz = 1, n;

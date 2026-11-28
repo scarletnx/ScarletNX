@@ -2363,12 +2363,15 @@ int vk_astc_upload_layers(VkCommandBuffer cb, Surf* t, u32 w, u32 h, u32 level, 
    dst, a BC7 image of t's shape in TRANSFER_DST_OPTIMAL: the blocks an upload straight to BC7 makes. y is a multiple
    of vk_bc7_kept_unit(t), the block rows after which a 4x4 block starts on a block row again (1, 2 or 4), and n too
    unless the strip ends the level; more than one slice are whole ones; the strip's BC7 blocks are vk_bc7_strip_blocks
-   at most. 0 when no descriptor set is left */
+   at most. 0 when no descriptor set is left. vk_bc7_encode_kept_levels: levels whole levels from `level` on, every
+   slice and row of each, the same way in one encode and one copy where each level took its own: levels of one
+   encoder build (vk_bc7_build), vk_bc7_strip_blocks at most in all */
 int vk_astc_keep(Surf* t);
 void vk_astc_unkeep(Surf* t);
 u64 vk_astc_kept_bytes(void);
 u32 vk_bc7_kept_unit(const Surf* t);
 int vk_bc7_encode_kept(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 z, u32 nz, u32 y, u32 n);
+int vk_bc7_encode_kept_levels(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 levels);
 /* The same blocks kept, while it is not known yet, for the GPU's read of what they hold (texture.c's kind_frame,
    gpu/texture/astc_kind.h). vk_astc_kind_read: astc_kind.comp over every level of every layer of what t keeps, after
    the copies into it, its words (four a level of each layer, layer after layer: the first block of each kind bit in
@@ -2520,6 +2523,7 @@ int vk_bc7_cache_level(VkCommandBuffer cb, Surf* t, const u64 key[2], u32 level,
 int vk_bc7_capture_level(VkCommandBuffer cb, VkImage img, const u64 key[2], u32 level, u32 w, u32 h, u32 slices,
                          int is3d);
 u64 vk_astc_dispatches(void); /* the BC7 encoder's dispatches so far */
+u64 vk_astc_barriers(void);   /* the barriers astc.c recorded so far */
 /* A very large level (astc_quick_mtexels or more megatexels, every layer of a 2D array and slice of a 3D level
    counted) held as BC7 at load takes the encoder's quick build in the frame that uploads it, and its fast build is made
    in the background (astc.c). vk_astc_quick: whether a level of w x h texels and depth slices or layers is one, with
