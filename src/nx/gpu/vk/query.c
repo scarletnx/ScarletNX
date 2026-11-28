@@ -189,9 +189,11 @@ void vk_query_draw(VkCommandBuffer cb, u32 owner) {
         vk_rec_defer(query_draw_deferred, &owner, sizeof owner);
         return;
     }
-    vk_share_lock();
+    /* no share lock: while a run is split, only the renderer thread gets here (the worker defers it, above), and it
+       holds vk_lock, so no front end resets or enables a counter. The worker reads a counter's used, owner, started
+       and disabled (vk_query_enabled), which nothing here writes. The take was about 3,300 a present in one game's
+       world, a fifth of them waiting */
     query_draw_locked(cb, owner);
-    vk_share_unlock();
 }
 static void query_draw_locked(VkCommandBuffer cb, u32 owner) {
     QCounter* c = counter(owner, 0);
