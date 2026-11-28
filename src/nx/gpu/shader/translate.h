@@ -51,11 +51,16 @@ typedef struct {
     /* with cb_windows: the push block, its pointer type to a u32 and the member of its first offsets' uvec4, and the
        banks the offsets are added to (the uniform ones). 0 when the program reads no window */
     u32 cbw_push, cbw_pointer, cbw_member, cbw_banks;
+    /* the push block's member at SH_PUSH_TEX_WORDS: x and y the vertex and fragment stages' texture words in their
+       window (tex_table), z where the per-draw block starts in its window (SH_PUSH_BLOCK_AT, with cb_address) */
+    u32 words_member;
     /* with cb_address (docs/dev/gpu-draw-path.md step 3): the banks read by device address (the uniform ones of a
-       vertex or fragment program), the per-draw block (SNX_VKB_DRAW) and its pointer type to a u32, the push block's
-       member whose z is where the block starts in its window (SH_PUSH_BLOCK_AT), the u64 type, and 1 for a fragment
-       program (its words SH_DRAW_CB_SIZES_FS and SH_DRAW_CB_BASE_FS). 0 for none */
-    u32 cba_banks, cba_draw, cba_draw_ptr, cba_member, cba_u64, cba_fs;
+       vertex or fragment program), the per-draw block (SNX_VKB_DRAW) and its pointer type to a u32, the u64 type, and
+       1 for a fragment program (its words SH_DRAW_CB_SIZES_FS and SH_DRAW_CB_BASE_FS). 0 for none */
+    u32 cba_banks, cba_draw, cba_draw_ptr, cba_u64, cba_fs;
+    /* with tex_table: by plain slot, the image table of its kind (0 for a slot with a descriptor of its own), the
+       samplers' table, and the draw's words (SNX_VKB_TEXWORDS) and their pointer type to a u32 */
+    u32 tbl_images[SH_MAXTEX], tbl_samplers, tbl_words, tbl_words_ptr;
     /* the last stage before rasterization takes its position's x and y from pixels (SNX_SH_WINDOW_XY), and gives
        it a viewport swizzle (the key's SNX_SH_SWIZZLE and its fields, else 0), in shader_vertex_position_fix */
     int window_xy;
@@ -334,6 +339,8 @@ void shader_texture_write(DirectCtx* c, u32 r, u32 sampled, u32 scalar_type, u32
 int shader_dc_color_func(const ShaderInfo* si, int slot);
 u32 shader_dc_compare(DirectCtx* c, int func, u32 reference, u32 texel);
 u32 shader_indexed_is_depth(DirectCtx* c, int slot);
+void shader_direct_table_element(DirectCtx* c, int slot);
+void shader_direct_element(DirectCtx* c, const ShTex* textures, int slot);
 u32 shader_dc_compare_indexed(DirectCtx* c, int slot, u32 reference, u32 texel);
 int shader_minmax_of(const ShaderInfo* si, int slot);
 u32 shader_minmax_direct(DirectCtx* c, u32 vec4_type, u32 sampled_type, u32 sampler, u32 coords, int array, u32 offset,
