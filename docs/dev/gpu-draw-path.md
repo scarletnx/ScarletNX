@@ -265,6 +265,15 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      a result or owned by the GPU stay on the lookup, which the CPU finds by their page bits (`g_pend_blk`, the
      owned region bits) with no lookup of the range. Gate: the constants and vertex buffers parts drop by most of
      their 240 and 120 ns a draw, and the GPU's busy time a present stays within noise.
+
+     A probe of the banks read by address (24 million in 600 presents, 5.5 a draw) found less to cut than this
+     estimate. Less the probe's own 7.1 ns a pair of reads of the clock: the mirror's answer took about 13 ns a bank,
+     `cb_range` under 1, and `cb_get` 48 ns for each bank that the mirror did not serve. Of the banks, 86.4% were
+     served, 11.2% were inline (the game's constant buffer writes), and 2.4% were refused in guest memory. So the banks
+     cost about 70 ns a draw in the mirror and 38 in `cb_get`, about 110 of the 220 ns a draw of the constants parts.
+     The other half is the loop and the set's own work. A table of the GPU MMU's runs on the GPU removes only the run's
+     part of the 13 ns, as the CPU must still find the pages that the mirror can't serve. Expected: 20 to 30 ns a draw.
+     The inline banks go to the GPU with step 8's copies of the constant buffer writes: about 30 ns a draw more.
    - **7d. Read-only storage the same way**, through the address record (`gbuf_address`): about 100 of its 200 ns a
      draw.
    - **7e. The SM86 texture table**, as the Maxwell plain textures have (`2c189f52b`): the program reads the
