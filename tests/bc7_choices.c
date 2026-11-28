@@ -61,6 +61,7 @@ static void forget_all(void) {
     g_bc7_choices.map = NULL;
     g_bc7_choices.cap = g_bc7_choices.used = 0;
     g_bc7_choices.bytes = 0;
+    g_bc7_choices.dropped_old = g_bc7_choices.dropped_cap = 0;
 }
 
 int main(void) {
@@ -149,14 +150,15 @@ int main(void) {
         g_bc7_choices.reused = g_bc7_choices.made = 0;
         g_said[0] = 0;
         CHECK(vk_bc7_choices_load(path) >= 1 && g_bc7_choices.run == r);
-        vk_bc7_choices_take(fresh, 10); /* used every run: it stays */
+        if (r == 8) CHECK(!vk_bc7_choices_find(stale, 10)); /* expired on load in RAM before save */
+        vk_bc7_choices_take(fresh, 10);                     /* used every run: it stays */
         vk_bc7_choices_save();
         if (r < 8) CHECK(strstr(g_said, "0 no run used in 8 went"));
     }
     CHECK(strstr(g_said, "1 no run used in 8 went"));
     forget_all();
     CHECK(vk_bc7_choices_load(path) == 1 && vk_bc7_choices_find(fresh, 10) && !vk_bc7_choices_find(stale, 10));
-    /* the cap: past it the levels of older runs go whole, and this run's keep the first ones met */
+    /* the cap: past it the levels of older runs go whole in RAM and in the file, and this run's keep the first met */
     forget_all();
     g_bc7_choices.run = 20;
     g_cache_max = 0; /* the cap at its floor, 32 MiB */
@@ -167,7 +169,11 @@ int main(void) {
     forget_all();
     CHECK(vk_bc7_choices_load(path) == 10 && g_bc7_choices.run == 21);
     key[1] = 50;
-    for (u32 i = 0; i < 10; i++, key[1]++) vk_bc7_choices_take(key, 1u << 20); /* 10 more in run 21: 40 MiB */
+    for (u32 i = 0; i < 10; i++, key[1]++) CHECK(vk_bc7_choices_take(key, 1u << 20) != NULL); /* 10 more in run 21 */
+    /* run 20's levels already went in memory so RAM never grew past the 32 MiB cap */
+    CHECK(g_bc7_choices.used == 10 && choices_mem_bytes() <= vk_bc7_choices_cap());
+    key[1] = 0;
+    CHECK(!vk_bc7_choices_find(key, 1u << 20));
     g_said[0] = 0;
     vk_bc7_choices_save();
     CHECK(strstr(g_said, "10 past the cap of 32 MB"));
@@ -177,7 +183,34 @@ int main(void) {
     CHECK(vk_bc7_choices_find(key, 1u << 20)); /* run 21's stayed */
     key[1] = 0;
     CHECK(!vk_bc7_choices_find(key, 1u << 20)); /* run 20's went */
-    g_cache_max = 8ull * (64ull << 20);         /* an eighth of the BC7 cache's bound when that is more */
+    /* one run alone past the cap: the first levels fit in RAM, the rest are refused instead of growing past it */
+    forget_all();
+    g_bc7_choices.run = 22;
+    key[0] = 200;
+    u32 kept_one = 0;
+    for (u32 i = 0; i < 20; i++) {
+        key[1] = i;
+        if (vk_bc7_choices_take(key, 1u << 20)) kept_one++;
+    }
+    CHECK(kept_one == 15 && g_bc7_choices.used == 15 && choices_mem_bytes() <= vk_bc7_choices_cap());
+    g_said[0] = 0;
+    vk_bc7_choices_save();
+    CHECK(strstr(g_said, "5 past the cap of 32 MB"));
+    /* replacing an older run's key with a larger count counts the new size against this run's kept levels */
+    forget_all();
+    g_bc7_choices.run = 23;
+    const u64 k_old[2] = {300, 1}, k_rep[2] = {300, 2}, k_new[2] = {300, 3};
+    CHECK(vk_bc7_choices_take(k_old, 1u << 20) && vk_bc7_choices_take(k_rep, 5u << 20)); /* 2 MiB + 10 MiB, run 23 */
+    vk_bc7_choices_save();
+    forget_all();
+    CHECK(vk_bc7_choices_load(path) == 2 && g_bc7_choices.run == 24);
+    CHECK(vk_bc7_choices_take(k_new, 9u << 20) != NULL); /* +18 MiB in run 24: 30 MiB total fits */
+    CHECK(!vk_bc7_choices_take(k_rep, 8u << 20));        /* 18 + 16 = 34 MiB > 32 MiB: refused, old k_rep stays */
+    CHECK(vk_bc7_choices_find(k_rep, 5u << 20) && choices_mem_bytes() <= vk_bc7_choices_cap());
+    CHECK(vk_bc7_choices_take(k_rep, 6u << 20) != NULL); /* 18 + 12 = 30 MiB: evicts run 23's k_old, replaces k_rep */
+    CHECK(!vk_bc7_choices_find(k_old, 1u << 20) && vk_bc7_choices_find(k_new, 9u << 20) &&
+          vk_bc7_choices_find(k_rep, 6u << 20) && choices_mem_bytes() <= vk_bc7_choices_cap());
+    g_cache_max = 8ull * (64ull << 20); /* an eighth of the BC7 cache's bound when that is more */
     CHECK(vk_bc7_choices_cap() == 64ull << 20);
     remove(path);
     rmdir(dir);
