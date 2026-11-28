@@ -3631,9 +3631,11 @@ typedef struct {
     int chk_have;
 } CbEntry;
 /* the entries: by stage and slot, by address, and the root tables' (root_get) */
+/* 8,192 by address for each thread: with 1,024, one game's world missed 7,300 lookups a present for another address */
+enum { CB_ADDR_BITS = 13 };
 static struct {
     CbEntry slot[DS_GFX_STAGES][18];
-    CbEntry by_addr[1024];
+    CbEntry by_addr[1u << CB_ADDR_BITS];
     CbEntry root;
 } g_cb[RC_SLOTS];
 /* the results added that a kept entry was checked against: results of every kind (the mirror's writes, storage
@@ -3744,15 +3746,16 @@ static void vin_count(u32 k) { /* only this thread writes its row */
 static CbEntry* vin_entry(u64 gva) {
     return &g_vin[t_rc][(u32)((gva >> 4) * 0x9E3779B97F4A7C15ull >> (64 - VIN_BITS))];
 }
-/* e kept for len bytes at gva. Two of cb_kept's tests end every entry at once, and a split's draws took the share
-   lock for each lookup that an entry of them missed, about 5,000 a present in one game's world:
+/* e kept for len bytes at gva, an entry of the vertex memo (vin_get) or of the constant buffers (cb_get_). Two of
+   cb_kept's tests end every entry at once. In one game's world a split's draws took the share lock for about 5,000
+   vertex lookups a present that missed for them, and 4,600 constant buffers a present were copied again:
    - a new epoch of write tracking: an entry whose pages the CPU wrote none of since its lookup (e->wseen, the write
      clock before it) lives on into the new one. The write tracking answers that with no lock where it has nothing to
      take in (vk_written_since_nolock), and a write that it has not taken in yet is stamped after that clock when it is.
    - a result added anywhere (cb_adds): while no result covers the entry's pages now (pend_hit, with no lock), it binds
      what it bound, as the texture memo's tex_memo_unpended does. A result that landed since is a GPU-side write, which
      gpu_mem_dirty_since sees. The count is read before pend_hit, so a result added after it moves the count again */
-static int vin_hit(CbEntry* e, u64 gva, u32 len, u32 epoch) {
+static int memo_hit(CbEntry* e, u64 gva, u32 len, u32 epoch) {
     if (cb_kept(e, gva, len, 1, epoch)) return 1;
     if (!gva || e->a != gva || e->sz < len) return 0;
     const u64 adds = cb_adds();
@@ -3770,7 +3773,7 @@ static int vin_hit(CbEntry* e, u64 gva, u32 len, u32 epoch) {
 }
 /* whether a lookup of len bytes at gva would be kept (vin_get) */
 static int vin_kept(u64 gva, u64 len) {
-    return gva && len <= 0xFFFFFFFFull && vin_hit(vin_entry(gva), gva, (u32)len, vk_ww_epoch());
+    return gva && len <= 0xFFFFFFFFull && memo_hit(vin_entry(gva), gva, (u32)len, vk_ww_epoch());
 }
 static int vin_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     /* only in split runs: elsewhere the buffer cache's lookup is as on main */
@@ -3779,7 +3782,7 @@ static int vin_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     const u32 epoch = vk_ww_epoch();
     CbEntry* e = vin_entry(gva);
     vin_count(1);
-    if (vin_hit(e, gva, (u32)len, epoch) && !(e->off % align)) {
+    if (memo_hit(e, gva, (u32)len, epoch) && !(e->off % align)) {
         *buf = e->buf;
         *off = e->off;
         vin_count(0);
@@ -3871,13 +3874,13 @@ static int cb_get_(const DsState* ds, int stage, int i, u32 sz, int windowed, Vk
     }
     u64 a = ds->bind.cb_addr[stage][i];
     u32 epoch = vk_ww_epoch(); /* before the buffer is checked */
-    u32 ws = check ? vk_ww_now() : 0;
+    const u32 ws = vk_ww_now(); /* before the bytes are read: an entry lives on past an epoch from it (memo_hit) */
     CbEntry* e = &g_cb[t_rc].slot[stage][i];
-    CbEntry* x = &g_cb[t_rc].by_addr[(u32)((a >> 8) * 0x9E3779B97F4A7C15ull >> 54)];
+    CbEntry* x = &g_cb[t_rc].by_addr[(u32)((a >> 8) * 0x9E3779B97F4A7C15ull >> (64 - CB_ADDR_BITS))];
     /* The pending checks were the most of cb_get's time in one game: an entry is taken first while no result was
        added since it was made */
-    if ((cb_kept(e, a, sz, 1, epoch) && !(e->off % align) && !cb_epoch_refuses(e->buf, e->off)) ||
-        (cb_kept(x, a, sz, 1, epoch) && !(x->off % align) && !cb_epoch_refuses(x->buf, x->off) && (*e = *x, 1))) {
+    if ((memo_hit(e, a, sz, epoch) && !(e->off % align) && !cb_epoch_refuses(e->buf, e->off)) ||
+        (memo_hit(x, a, sz, epoch) && !(x->off % align) && !cb_epoch_refuses(x->buf, x->off) && (*e = *x, 1))) {
         *buf = e->buf;
         *off = e->off;
         g_stats.n.cb[VK_CB_KEPT]++;
@@ -3960,7 +3963,7 @@ static int cb_get_(const DsState* ds, int stage, int i, u32 sz, int windowed, Vk
         return 1;
     }
     *e = (CbEntry){.a = a, .adds = adds, .gw = gw, .sz = sz, .epoch = epoch, .rgen = rg.rgen, .rgen_ok = rg.rgen_ok,
-                   .buf = *buf, .off = *off};
+                   .buf = *buf, .off = *off, .wseen = ws};
     cb_life(e, a ? life : CB_SUBMIT);
     if (a) {
         cb_check_note(e, a, NULL, 0, ws);
