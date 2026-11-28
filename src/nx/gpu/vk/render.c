@@ -5220,10 +5220,17 @@ static u32 cb_range(const DsState* ds, int stage, const VkSh* s, int i) {
     if (s->si.cbuf_max[i] && sz > s->si.cbuf_max[i]) sz = s->si.cbuf_max[i]; /* only the bytes the shader reads */
     return vk_cb_range(sz);
 }
+/* whether a draw's prefetches of the buffer cache (vk_buf_prefetch) are read: not where the GPU mirror serves its
+   constant banks, vertices and indices (mirror_read), and they warmed entries for no lookup. Without them the setup of
+   a draw took about 1,250 ns in place of 1,335 in that world */
+static int buf_prefetch_used(void) { return g_settings.gpu_mirror_sync != 3; }
 /* A third of a draw's constant buffers miss cb_get's entries, and each of those looks its range up in the buffer
    cache: two cache misses in a row, the index's slot and then the entry it names, which were most of buf_get's time
    in one game. A draw fetches every slot early (step 0) and the entries they name once the slots are in (step 1), as
-   it does for its vertex streams (vk_buf_prefetch) */
+   it does for its vertex streams (vk_buf_prefetch).
+   Not where the GPU mirror serves the draw's ranges (gpu_mirror_sync=3, buf_prefetch_used): there a bank by address
+   takes the mirror's bytes, and the others cb_get's entries, so the buffer cache served 4,200 of 3.4 million banks
+   in 600 presents of one game's world */
 /* step 6 of docs/dev/draw-path-rewrite.md: where the slots of level draw_slots read guest memory in place, the old
    lookups they replace do not run beside them. The buffer cache's prefetches are for those lookups */
 static int slots_in_place(int level) {
@@ -5231,6 +5238,7 @@ static int slots_in_place(int level) {
 }
 static void cb_prefetch(const DsState* ds, int stage, const VkSh* s, int step) {
     if (s->si.cb_bda && slots_in_place(1)) return; /* cb_table_slots reads in place, with no buffer cache lookup */
+    if (!buf_prefetch_used()) return;
     for (u32 m = s->si.cbuf_mask & 0x3FFFF; m; m &= m - 1) {
         int i = snx_ctz32(m);
         u64 a = ds->bind.cb_addr[stage][i];
@@ -9163,7 +9171,8 @@ static void draw_indices_prefetch(const DsIndex* ix, int indexed, u32 first, u32
         __builtin_prefetch(&g_top_memo[t_rc][top_memo_set(a)][0]);
         __builtin_prefetch(&g_top_memo[t_rc][top_memo_set(a)][3]);
     }
-    if (!slots_in_place(2)) vk_buf_prefetch(a, (u64)count * isz, step); /* index_slot_get reads in place */
+    if (buf_prefetch_used() && !slots_in_place(2)) /* index_slot_get reads in place */
+        vk_buf_prefetch(a, (u64)count * isz, step);
 }
 /* The last vertex a draw reads, for its streams' ranges, or ~0 when that isn't known: indices outside contiguous guest
    memory, or under results the GPU hasn't landed. A stream's limit is often the end of a ring the game streams
@@ -11538,7 +11547,7 @@ resolved:
         vq[nvq].base = base;
         nvq++;
     }
-    if (!slots_in_place(2)) { /* vin_slot_get reads in place */
+    if (buf_prefetch_used() && !slots_in_place(2)) { /* vin_slot_get reads in place */
         for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 0);
         for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 1);
     }
