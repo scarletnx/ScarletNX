@@ -274,6 +274,9 @@ void vk_surf_census(VkSurfCensus* c) {
     vk_surf_each(VK_LRU_RT, census_one, c);
 }
 int vk_surf_census_log(const char* when) {
+    /* g_rows is owned by vk_lock (and split runs share it under vk_share_lock): skip rather than race or deadlock when
+       another thread logs a lost device */
+    if (!vk_lock_held() || vk_share_on()) return 0;
     VkSurfCensus census;
     vk_surf_census(&census);
     char kinds[1024];

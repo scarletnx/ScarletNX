@@ -169,7 +169,9 @@ VkResult vk_image_view_create(VkDevice device, const VkImageViewCreateInfo* info
                               const VkAllocationCallbacks* allocation, VkImageView* view) {
     stub_hit("vk_image_view_create");
 }
+static int g_vk_lock_held = 1;
 void vk_lock(void) { stub_hit("vk_lock"); }
+int vk_lock_held(void) { return g_vk_lock_held; }
 int vk_mem_heap(void) { stub_hit("vk_mem_heap"); }
 void vk_mem_track(DevMem a, u32 owner) { stub_hit("vk_mem_track"); }
 u64 vk_memory_blocks(void) { stub_hit("vk_memory_blocks"); }
@@ -1179,11 +1181,35 @@ static int census_when_short(void) {
     return once == 1 && same == 1 && later == 2 && unforced == 2;
 }
 
+/* vk_surf_census_log walks g_rows, which vk_lock owns: it logs nothing when called without vk_lock or mid-split */
+static int census_requires_lock(void) {
+    Surf* s = target(0x41100000, 1 << 20, 1);
+    (void)s;
+    const unsigned before = g_census_lines;
+    g_vk_lock_held = 0;
+    const int unlocked = vk_surf_census_log("the GPU was lost");
+    const unsigned after_unlocked = g_census_lines - before;
+    g_vk_lock_held = 1;
+    atomic_store_explicit(&g_vk_share_on, 1, memory_order_relaxed);
+    const int split = vk_surf_census_log("the GPU was lost");
+    const unsigned after_split = g_census_lines - before;
+    atomic_store_explicit(&g_vk_share_on, 0, memory_order_relaxed);
+    const int locked = vk_surf_census_log("the GPU was lost");
+    const unsigned after_locked = g_census_lines - before;
+    while (g_rows.lists[VK_LRU_RT].head) surf_evict(g_rows.surf[g_rows.lists[VK_LRU_RT].head]);
+    g_deferred = 0;
+    if (unlocked || after_unlocked || split || after_split || !locked || after_locked != 1)
+        fprintf(stderr, "census_requires_lock: ret %d/%d/%d lines %u/%u/%u, want 0/0/1 and 0/0/1\n", unlocked, split,
+                locked, after_unlocked, after_split, after_locked);
+    return !unlocked && !after_unlocked && !split && !after_split && locked && after_locked == 1;
+}
+
 int main(void) {
     g_budget = 1ull << 30;
     g_vk_present = 1000;
     CHECK(census());
     CHECK(census_when_short());
+    CHECK(census_requires_lock());
     /* for headroom where the driver pages: kept a second and eight presents (68 presents here) */
     CHECK(!trim_takes(1, 0, 5) && !trim_takes(1, 0, 20) && !trim_takes(1, 0, 67) && trim_takes(1, 0, 69));
     CHECK(trim_takes(1, 1, 5) && !trim_takes(1, 1, 1)); /* for an allocation: taken after two presents */
@@ -1255,5 +1281,6 @@ int vk_rec_list_names_cb(VkCommandBuffer cb) {
     (void)cb;
     return 0;
 }
+_Atomic int g_vk_share_on;
 void vk_share_lock(void) {}
 void vk_share_unlock(void) {}

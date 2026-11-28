@@ -375,7 +375,8 @@ void vk_wait_semaphore(VkSemaphore sem, u64 value) {
                game */
             if (r == VK_ERROR_DEVICE_LOST) {
                 vk_ck_report();
-                vk_surf_census_log("the GPU was lost"); /* what the memory held, for the report */
+                if (vk_lock_held() && !vk_share_on())
+                    vk_surf_census_log("the GPU was lost"); /* what the memory held, for the report */
                 fatal("vulkan: the GPU device was lost (driver reset or crash)");
             }
             return;
@@ -384,7 +385,7 @@ void vk_wait_semaphore(VkSemaphore sem, u64 value) {
         VkResult rn = vkGetSemaphoreCounterValue(g_vk.dev, sem, &now);
         if (rn == VK_ERROR_DEVICE_LOST) { /* the wait's own way: taken as done, the caller lands what never ran */
             VK_OK(rn);
-            vk_surf_census_log("the GPU was lost");
+            if (vk_lock_held() && !vk_share_on()) vk_surf_census_log("the GPU was lost");
             vk_lost_stop("vulkan: the GPU device was lost (driver reset or crash)");
         }
         if (!VK_OK(rn)) return;

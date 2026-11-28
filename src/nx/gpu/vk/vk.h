@@ -1902,7 +1902,7 @@ int vk_surf_census_kind(const Surf* s);
 const char* vk_surf_census_name(int kind);
 void vk_surf_census(VkSurfCensus* c);
 /* the census as one log line, saying when (every 600 presents, an allocation found no memory, the GPU was lost); 0
-   when the caches hold none */
+   when the caches hold none, or when this thread does not hold vk_lock exclusively (or a split run is active) */
 int vk_surf_census_log(const char* when);
 /* statistics: the caches' render targets by what they hold: [0] nothing, as later ones drew all over them
    (rt_superseded), [1] what memory holds or nothing at all, [2] pixels memory lacks; how many of each are parked; and
