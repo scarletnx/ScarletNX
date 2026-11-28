@@ -401,6 +401,7 @@ static int g_pass_open;
 u64 g_vk_dispatches;
 static u64 g_drawn; /* the draws this test counts */
 u64 vk_drawn(void) { return g_drawn; }
+u64 vk_work_id(void) { return (g_vk_dispatches + g_drawn) << 2; } /* render.c's: a number for each draw */
 int vk_render_begun(void) { return g_pass_open; }
 void vk_render_end_at(const char* file, int line) {
     (void)file;
