@@ -23,6 +23,7 @@
 #include "nx/gpu/video/host1x.h"
 #include "nx/hle/hle.h"
 #include "nx/hle/hle_walk.h"
+#include "nx/hle/rng.h"
 #include "nx/hle/services/audren_dsp.h"
 #include "nx/hle/services/services.h"
 #include "nx/memory/mem.h"
@@ -1242,8 +1243,9 @@ void state_profiler(void) {
 int state_save(const char* path, char* why, size_t whysize) {
     SnxStateHeader h;
     StateWriter* w;
-    Buf hle = {0}, heap = {0}, gpu = {0}, surf = {0}, video = {0}, temp = {0}, nvn = {0};
+    Buf hle = {0}, heap = {0}, gpu = {0}, surf = {0}, video = {0}, temp = {0}, nvn = {0}, rng = {0};
     StateIo gio = buf_io(&gpu), sio = buf_io(&surf), vio = buf_io(&video), tio = buf_io(&temp), nio = buf_io(&nvn);
+    StateIo rio = buf_io(&rng);
     Names names = {0};
     char folder[sizeof g_exedir + 16];
     u64 t0 = plat_ns(), t_land = 0, t_gather = 0, t_memory = 0;
@@ -1281,6 +1283,8 @@ int state_save(const char* path, char* why, size_t whysize) {
     header_make(&h);
     h.thumb_w = SNX_UI_IMAGE_W;
     h.thumb_h = SNX_UI_IMAGE_H;
+    /* the random generator's state, which a load continues from: a test instrument, off by default */
+    if (g_settings.state_carries_the_random_state) io_put64(&rio, snx_rng_state());
     {
         SNX_ZONE(z_gather, "state gather");
         SNX_ZONE_VALUE(z_gather, 0); /* 0 gathered, 1 refused */
@@ -1302,7 +1306,9 @@ int state_save(const char* path, char* why, size_t whysize) {
     if (section_write(w, "HLE", state_schema(), &hle) || names_write(w, &names) ||
         section_write(w, "HEAP", 1, &heap) || section_write(w, "GPU", 1, &gpu) ||
         section_write(w, "VIDEO", 1, &video) || (has_nvn && section_write(w, "NVN", nvn_schema(), &nvn)) ||
-        (surf.n && section_write(w, "SURF", 1, &surf)) || section_write(w, "TEMP", 1, &temp) ||
+        (surf.n && section_write(w, "SURF", 1, &surf)) ||
+        (g_settings.state_carries_the_random_state && section_write(w, "RVAR", 1, &rng)) ||
+        section_write(w, "TEMP", 1, &temp) ||
         (t_memory = plat_ns(), save_memory(w, why, whysize))) {
         sw_abort(w); /* waits for the workers: outside any zone */
         SNX_ZONE_T(z_nowrite, "state write refused", "%s", why[0] ? why : "a section failed");
@@ -1322,6 +1328,7 @@ resume:
     free(surf.p);
     free(video.p);
     free(temp.p);
+    free(rng.p);
     free(nvn.p);
     SNX_PLOT("rt state save ms", (double)(plat_ns() - t0) / 1e6);
     if (r)
@@ -1338,7 +1345,7 @@ resume:
 int state_load(const char* path, char* why, size_t whysize) {
     SnxStateHeader h;
     StateReader* r;
-    Buf hle = {0}, heap = {0}, gpu = {0}, fs_paths = {0}, surf = {0}, video = {0}, temp = {0}, nvn = {0};
+    Buf hle = {0}, heap = {0}, gpu = {0}, fs_paths = {0}, surf = {0}, video = {0}, temp = {0}, nvn = {0}, rng = {0};
     StateIo gio = buf_io(&gpu), sio = buf_io(&surf), vio = buf_io(&video), tio = buf_io(&temp), nio = buf_io(&nvn), fio;
     Names names = {0};
     ShmPlan plan;
@@ -1375,6 +1382,15 @@ int state_load(const char* path, char* why, size_t whysize) {
         free(surf.p);
         memset(&surf, 0, sizeof surf);
     }
+    /* the random generator's state, when the state carries it and this build wants it: read here, applied with the rest
+       of the install, because a load refused after this point must leave the running sequence alone */
+    u64 rng_pos = 0;
+    int has_rng_pos = 0;
+    if (g_settings.state_carries_the_random_state && !section_read(r, "RVAR", NULL, &rng) && rng.n >= 8) {
+        rng_pos = snx_ld_le64(rng.p);
+        has_rng_pos = 1;
+    }
+    free(rng.p);
     /* the game's temporary storage, which a state from before states held it doesn't have */
     has_temp = !sr_begin(r, "TEMP", NULL);
     if (has_temp && section_read(r, "TEMP", NULL, &temp)) {
@@ -1452,6 +1468,7 @@ int state_load(const char* path, char* why, size_t whysize) {
     gpu_state_install(gs);
     if (ns) nvn_state_install(ns); /* its queues' renderer side and work went with the reset and the GPU's queue */
     clock_set(h.guest_ns);
+    if (has_rng_pos) snx_rng_state_set(rng_pos); /* the sequence continues where the saving run stopped */
     for (i = 0; i < KTHREAD_MAX; i++) {
         KThread* t = &g_hle.thread.threads[i];
         if (t->o.type == KO_THREAD && t->state == 1) kthread_resume(t);

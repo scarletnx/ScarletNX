@@ -209,6 +209,12 @@ function(snx_test_target target dialect)
     endif()
     snx_test_sanitize(${target})
 endfunction()
+
+# The random generator a save state can carry (nx/hle/rng.c): a state put back must draw the same continuation
+add_executable(snx-test-nx-rng nx_rng.c ${PROJECT_SOURCE_DIR}/src/nx/hle/rng.c)
+snx_test_target(snx-test-nx-rng c23)
+add_test(NAME nx_rng COMMAND snx-test-nx-rng)
+
 # the tests' reference values, recorded where the build had LLVM (scarletnx/test-references, pinned in cpmfile.json): an
 # input of the tests, which the configure stops without. A local copy comes in by -DCPM_test-references_SOURCE=<folder>
 AddJsonPackage(NAME test-references DOWNLOAD_ONLY FORCE_BUNDLED_PACKAGE ON)
@@ -2332,7 +2338,7 @@ endif()
 # with the kernel objects stubbed
 if(TARGET OpenSSL::Crypto AND NOT SNX_TOOLS_ONLY)
     add_executable(snx-test-misc-service misc_service.c "${PROJECT_SOURCE_DIR}/src/nx/hle/services/hid_touch.c"
-        "${PROJECT_SOURCE_DIR}/src/nx/hle/services/hid_motion.c")
+        "${PROJECT_SOURCE_DIR}/src/nx/hle/services/hid_motion.c" "${PROJECT_SOURCE_DIR}/src/nx/hle/rng.c")
     snx_test_target(snx-test-misc-service gnu23)
         snx_service_swipc(snx-test-misc-service hle/services/hid.swipc hle/services/misc.swipc hle/services/acc.swipc)
     target_link_libraries(snx-test-misc-service PRIVATE OpenSSL::Crypto snx_splash scarletnx-common)
