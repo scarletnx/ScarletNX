@@ -309,7 +309,11 @@ u32 vk_present_before(u64 ago_ns, u32 presents) { return g_vk_present - presents
 static u64 g_releasing;
 u64 vk_deferred_bytes(void) { return g_releasing; }
 void vk_defer_bytes(u64 bytes) { g_deferred += bytes; }
-void logf_(int lvl, const char* fmt, ...) {}
+static unsigned g_census_lines; /* the census lines logged (vk_surf_census_log) */
+void logf_(int lvl, const char* fmt, ...) {
+    (void)lvl;
+    if (strstr(fmt, "by what their images hold (")) g_census_lines++;
+}
 
 /* a render target of size bytes at gva, last used now, written at wseq */
 static Surf* target(u64 gva, u64 size, u32 wseq) {
@@ -1147,10 +1151,39 @@ static int census(void) {
     return ok;
 }
 
+/* The census when an allocation finds no memory (vk_mem_trim's force), whatever vram_by_format says: once, not again
+   within 600 presents, again after them; a trim for headroom alone logs none */
+static int census_when_short(void) {
+    g_census_short.said = 0;
+    g_vk_present += 1000;
+    Surf* s = target(0x41000000, 1 << 20, 1);
+    const unsigned before = g_census_lines;
+    g_use = g_budget - trim_head(g_budget) * 3 / 4;
+    vk_mem_trim(1 << 20, 1);
+    const unsigned once = g_census_lines - before;
+    s->last_used = g_vk_present;
+    vk_mem_trim(1 << 20, 1); /* the same present */
+    const unsigned same = g_census_lines - before;
+    g_vk_present += 600;
+    s->last_used = g_vk_present;
+    vk_mem_trim(1 << 20, 1);
+    const unsigned later = g_census_lines - before;
+    g_vk_present += 600;
+    s->last_used = g_vk_present;
+    vk_mem_trim(0, 0);
+    const unsigned unforced = g_census_lines - before;
+    while (g_rows.lists[VK_LRU_RT].head) surf_evict(g_rows.surf[g_rows.lists[VK_LRU_RT].head]);
+    g_deferred = 0;
+    if (once != 1 || same != 1 || later != 2 || unforced != 2)
+        fprintf(stderr, "census_when_short: lines %u, %u, %u, %u, not 1, 1, 2, 2\n", once, same, later, unforced);
+    return once == 1 && same == 1 && later == 2 && unforced == 2;
+}
+
 int main(void) {
     g_budget = 1ull << 30;
     g_vk_present = 1000;
     CHECK(census());
+    CHECK(census_when_short());
     /* for headroom where the driver pages: kept a second and eight presents (68 presents here) */
     CHECK(!trim_takes(1, 0, 5) && !trim_takes(1, 0, 20) && !trim_takes(1, 0, 67) && trim_takes(1, 0, 69));
     CHECK(trim_takes(1, 1, 5) && !trim_takes(1, 1, 1)); /* for an allocation: taken after two presents */

@@ -273,6 +273,26 @@ void vk_surf_census(VkSurfCensus* c) {
     vk_surf_each(VK_LRU_TEX, census_one, c);
     vk_surf_each(VK_LRU_RT, census_one, c);
 }
+int vk_surf_census_log(const char* when) {
+    VkSurfCensus census;
+    vk_surf_census(&census);
+    char kinds[1024];
+    u32 at = 0;
+    for (int k = 0; k < VK_CENSUS_KINDS && at < sizeof kinds; k++)
+        if (census.n[k])
+            at += (u32)snprintf(kinds + at, sizeof kinds - at, "%s%s %u, %llu MB (%llu MB in system memory)",
+                                at ? "; " : "", vk_surf_census_name(k), census.n[k],
+                                (unsigned long long)(census.bytes[k] >> 20), (unsigned long long)(census.sys[k] >> 20));
+    if (at) LOG("vulkan: the caches' textures and render targets by what their images hold (%s): %s\n", when, kinds);
+    return at != 0;
+}
+/* the census once when an allocation finds no memory, at most every VK_CENSUS_SHORT_PRESENTS presents, whatever
+   vram_by_format says: what filled the memory is in the log where it ran out, and normal frames pay nothing */
+#define VK_CENSUS_SHORT_PRESENTS 600u
+static struct {
+    u32 at;
+    int said;
+} g_census_short;
 void vk_surf_each(int kind, void (*fn)(void* ctx, const Surf* s), void* ctx) {
     for (int list = kind; list <= kind + LRU_AGED; list += LRU_AGED)
         for (u32 r = g_rows.lists[list].head; r; r = g_rows.lru[r].next) fn(ctx, g_rows.surf[r]);
@@ -4731,6 +4751,10 @@ void vk_mem_trim(u64 extra, int force) {
                  "; left %llu MB of entries over twice what their step wanted and %llu MB of textures the game came "
                  "back for",
                  (unsigned long long)(g_left_big >> 20), (unsigned long long)(g_left_back >> 20));
+    if (force && (!g_census_short.said || g_vk_present - g_census_short.at >= VK_CENSUS_SHORT_PRESENTS)) {
+        g_census_short.said = vk_surf_census_log("an allocation found no memory");
+        g_census_short.at = g_vk_present;
+    }
     if (freed || short_of)
         LOG_LIMIT(20,
                   "vulkan: %llu of %llu MB budgeted in use%s: freed %llu MB of textures, %llu of buffers, %llu of "

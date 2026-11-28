@@ -1862,6 +1862,15 @@ setting Guest buffers copied
     help whose reads cross the bus: there read-only storage is copied too. Read in place on a discrete GPU through
     help dma-bufs, and elsewhere. 1 = read in place. 2 = copied, and read-only storage too on a discrete GPU. What the
     help GPU writes, and a range a write in place is pending over, stay in place either way
+setting VRAM by format
+    key vram_by_format
+    int 0 1
+    default 0
+    words Off|On
+    help 1 = every 600 presents the log says what the textures and render targets take by what their images hold
+    help (ASTC decoded or encoded, BC, other conversions, uncompressed, render targets), in the GPU's memory and in
+    help system memory. 0 = that line only when an allocation finds no memory (at most every 600 presents) and when the
+    help GPU is lost
 setting Buffer copy stats
     key vk_buffer_stats
     int 0 1
