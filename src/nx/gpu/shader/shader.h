@@ -325,7 +325,8 @@ typedef struct {
     u32 cb_window;
     /* the program reads its constant buffers through its stage's table of addresses (ShCaps.cb_bda) */
     u32 cb_bda;
-    /* and it reads 0 past each windowed bank's guest size, from its per-draw block (ShCaps.cb_sizes) */
+    /* and it reads 0 past each windowed bank's guest size, from its per-draw block (ShCaps.cb_sizes): 1, or 2 where it
+       reads those banks by device address from their bases in the block, not through windows (ShCaps.cb_address) */
     u32 cb_sizes;
     /* the program reads its plain texture slots through the texture table (ShCaps.tex_table): slot i's word,
        view slot | sampler slot << SNX_TABLE_SAMPLER_SHIFT, is word i of its words (SNX_VKB_TEXWORDS) */
@@ -570,6 +571,12 @@ enum { SH_MAP_CLASS_2D, SH_MAP_CLASS_2D_ARRAY, SH_MAP_CLASS_3D, SH_MAP_CLASS_CUB
 #define SH_DRAW_CB_SIZES        (SH_DRAW_MAP + 8u)
 #define SH_DRAW_CB_SIZES_FS     (SH_DRAW_CB_SIZES + 9u)
 #define SH_DRAW_BYTES_SIZES     ((SH_DRAW_CB_SIZES + 18u) * 4u)
+/* With cb_address: the per-draw block's words SH_DRAW_CB_BASE on (after the sizes), 36 words for the vertex stage and
+   36 for the fragment stage: bank b's device address in words 2 * b (low) and 2 * b + 1 (high). Only the banks that the
+   stage's program reads have theirs */
+#define SH_DRAW_CB_BASE          (SH_DRAW_CB_SIZES + 18u)
+#define SH_DRAW_CB_BASE_FS       (SH_DRAW_CB_BASE + 36u)
+#define SH_DRAW_BYTES_BASES      ((SH_DRAW_CB_BASE + 72u) * 4u)
 #define SNX_TABLE_MAP           2u
 #define SH_MAP_WINDOW           (16u << 20) /* the bytes of the storage buffer the program declares */
 #define SNX_TABLE_IMAGES        65536u
@@ -624,6 +631,10 @@ typedef struct {
        window too, where its window holds the ring's next bytes past it. Descriptor buffers and heaps take it: they have
        no dynamic uniform buffers for those banks, and each new offset was a new table */
     unsigned cb_sizes : 1;
+    /* with cb_windows, an SM86 vertex or fragment program reads each bank below uniform_cbufs by device address: the
+       bank's base is in the per-draw block (SH_DRAW_CB_BASE), its size there (SH_DRAW_CB_SIZES) bounds the reads, and no uniform buffer is
+       bound for it (docs/dev/gpu-draw-path.md, step 3) */
+    unsigned cb_address : 1;
     /* with cb_windows, an SM86 vertex or fragment program's plain textures come from the texture table at set
        table_set, by the words the renderer gives each draw (SH_PUSH_TEX_WORDS), not from its stage's set */
     unsigned tex_table : 1;
