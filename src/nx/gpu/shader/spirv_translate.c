@@ -288,9 +288,8 @@ static void predraw_prologue(DirectCtx* c, u64 slots, u32 i32, u32 vec4, u32 fra
     u32 x = spv_emit_unary(e, SPV_OP_CONVERT_F_TO_S, i32, spv_emit_vec4_extract(e, c->f32_type, position, 0));
     u32 y = spv_emit_unary(e, SPV_OP_CONVERT_F_TO_S, i32, spv_emit_vec4_extract(e, c->f32_type, position, 1));
     u32 xy = SPV(e, SPV_OP_COMPOSITE_CONSTRUCT, spv_emit_type_vec2(e, i32), x, y);
-    u32 pointer = SPV(e, SPV_OP_ACCESS_CHAIN, spv_emit_type_pointer(e, SPV_STORAGE_PUSH_CONSTANT, c->u32_type), push,
-                      shader_u32(c, 3), shader_u32(c, 2));
-    u32 draw = spv_emit_load(e, c->u32_type, pointer);
+    /* the stamp from the push, or a draw_index program's from its block: each draw of a run has its own */
+    u32 draw = shader_push_read(c, push, 3, 2, c->u32_type);
     spv_emit_void_op(e, SPV_OP_BEGIN_INVOCATION_INTERLOCK_EXT, NULL, 0);
     u32 old = spv_emit_vec4_extract(e, c->u32_type, spv_emit_image_read(e, uvec4, stamp_type, stamp, xy), 0);
     u32 fresh = spv_emit_binary(e, SPV_OP_I_NOT_EQUAL, c->bool_type, old, draw);
@@ -2848,13 +2847,13 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             if (cbuf_used[i] && !(cba_banks >> i & 1)) cb_window = 1;
     /* draw_index (docs/dev/gpu-draw-path.md step 5): a vertex or fragment program finds its block by DrawIndex
        (shader_block_at), and reads each word of its push but the block's place from the block's copy of them
-       (shader_push_read), so a run of draws shares one push. Not one that uses the generic that carries the place, a
-       vertex program that captures (its copies take free generics), nor a pre-draw capture (predraw_prologue reads
-       the push itself) */
+       (shader_push_read), so a run of draws shares one push. Not one that uses the generic that carries the place,
+       nor a vertex program that captures (its copies take free generics). A pre-draw capture can be one: its
+       prologue reads the draw's stamp through shader_push_read */
     const u32 dl = SH_DRAW_INDEX_LOCATION;
     int xfb_any = 0;
     for (u32 b = 0; b < 4; b++) xfb_any |= si->xfb.count[b] != 0;
-    const int dx = g_spirv_translate.draw_index && g_spirv_translate.cb_address && !predraw &&
+    const int dx = g_spirv_translate.draw_index && g_spirv_translate.cb_address &&
                    ((stage == ST_VS && !outputs_used[dl] && !xfb_any) ||
                     (stage == ST_FS && !inputs_used[dl] && !pv_mask));
     if (cba_banks || dx) {
