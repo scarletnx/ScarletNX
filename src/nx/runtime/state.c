@@ -341,6 +341,7 @@ typedef struct {
     u8* host[KSHMEM_MAX]; /* the host view each saved shared memory's pages are at now */
     u64 off[KSHMEM_MAX];
     u8 made[KSHMEM_MAX]; /* made for the load: the running process had none */
+    u64 addr[KSHMEM_MAX]; /* copying: the guest address its pages were written at, the host view then */
 } ShmPlan;
 static void shm_plan_undo(ShmPlan* plan, const u64* size) {
     u32 i;
@@ -377,6 +378,11 @@ static int load_memory(StateReader* r, ShmPlan* plan, char* why, size_t whysize)
         if (!slot || slot > KSHMEM_MAX) goto bad;
         s = &g_hle.svcmem.shmems[slot - 1];
         shm_size[slot - 1] = span_size[i];
+        if (!mem_pool_active()) {
+            /* copying: a shared memory's pages are written at its guest address like any other span */
+            new_off[i] = plan->addr[slot - 1] = span_off[i];
+            continue;
+        }
         if (s->o.type == KO_SHMEM && s->pool && ((s->size + PAGE - 1) & ~(u64)(PAGE - 1)) == span_size[i]) {
             SNX_ZONE_T(z_shm, "state shmem", "reused slot %u", slot - 1);
             plan->host[slot - 1] = s->host;
@@ -399,7 +405,7 @@ static int load_memory(StateReader* r, ShmPlan* plan, char* why, size_t whysize)
     for (i = 0; i < nspan; i++) {
         u64 at;
         int host = span_rec[2 * i] != 0;
-        if (!host && (new_off[i] = mem_restore_alloc(span_size[i])) == ~0ull) goto fatal;
+        if (!host && (new_off[i] = mem_restore_alloc(span_size[i], span_off[i])) == ~0ull) goto fatal;
         for (at = 0; at < span_size[i]; at += GROUP * PAGE) {
             u32 n = (u32)((span_size[i] - at < GROUP * PAGE ? span_size[i] - at : GROUP * PAGE) / PAGE), k;
             u64 bits;
@@ -1156,8 +1162,12 @@ static void install_hle(Hle* ld, const ShmPlan* plan) {
     }
     for (i = 0; i < KSHMEM_MAX; i++)
         if (ld->svcmem.shmems[i].o.type == KO_SHMEM) {
-            ld->svcmem.shmems[i].host = plan->host[i];
-            ld->svcmem.shmems[i].pool = plan->off[i] + 1;
+            KShmem* s = &ld->svcmem.shmems[i];
+            /* Without the alias pool the state's pages live at the shared memory's own guest address, so that
+               address is its host view: a reader of it (HID's controllers among them) dereferences it, and a
+               NULL view there is the crash this avoids. With the pool the plan names the view instead */
+            s->host = plan->host[i] ? plan->host[i] : (plan->addr[i] ? GP(plan->addr[i]) : NULL);
+            s->pool = mem_pool_active() ? plan->off[i] + 1 : 0;
         }
     /* the running game's sockets go with it: the state's eventfds are made already, and it holds no other */
     for (i = 0; i < BSD_MAX * BSD_MAX_FD; i++) {
@@ -1345,13 +1355,6 @@ int state_load(const char* path, char* why, size_t whysize) {
        its frames' checksums checked, the state's g_hle made whole and checked, its GPU and video state read, the files
        it had open found and opened, and its guest memory read through once */
     if (state_check(&h, why, whysize)) goto refuse;
-    /* load_memory puts the state's pages in the alias pool, and its blocks map them from there */
-    if (!mem_pool_active()) {
-        snprintf(why, whysize,
-                 "guest memory has no alias pool here (alias_pool=0, or a host without one), and states load only "
-                 "into one yet");
-        goto refuse;
-    }
     if (section_read(r, "HLE", &schema, &hle) || hle.n != sizeof(Hle) || schema != state_schema()) {
         snprintf(why, whysize, "it holds the game's state in another layout, or is damaged");
         goto refuse;
