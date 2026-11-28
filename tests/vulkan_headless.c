@@ -9323,6 +9323,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_owned_whole_identity());
     CHECK(!check_storage_suffix());
     CHECK(!check_storage_logged());
+    CHECK(!check_storage_logged_composed());
     CHECK(!check_need_unlocked());
     CHECK(!check_mirror());
     CHECK(!check_mirror_batch());

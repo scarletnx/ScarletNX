@@ -385,6 +385,9 @@ typedef struct GfxOut {
     /* earlier pending results were copied into buf on the GPU when it was made (gfx_overlay, atlas_fill): org holds
        guest memory without them until each lands (out_rebase) */
     int composed;
+    /* of a composed logged result, which has no org: guest memory without the earlier results, as it took it or as
+       its last merge read it. gfx_rebase_logged tells the CPU's writes since by it */
+    u8* snap;
     u32 wseen; /* the write tracking clock before its input was read (vk_ww_now): copyable_span skips comparing pages since */
     /* a merge with its landing kept (gfx_rebase) put guest bytes of then into buf and kept org: org no longer tells
        the bytes buf holds, so a write since wseen makes it land */
@@ -1804,16 +1807,17 @@ static int baseline_on_gpu(const GfxOut* o) {
    its writers' logs mark copied over it from its buffer on the GPU (vk_wlog_merge), into its buffer again. That is
    what its landing gives guest memory, which writes only those words, from its copy back: the merge changes the
    other words of its buffer only, so its landing stays as recorded and needs no take */
+static int rebase_composed_logged(GfxOut* o);
 static int gfx_rebase_logged(GfxOut* o) {
-    /* a composed one holds earlier pending results' bytes in the words no log marks, which guest memory does not hold
-       until they land: the merge would put guest memory there */
-    if (o->composed) return 0;
     if (o->cpu == ~0ull || o->keep || o->no_input || (o->off & 3) || (o->size & 3) || !o->nlogs ||
         !gmem_host(o->addr, o->size) || vk_uma_pending(o->addr, o->size) || vk_release_pending(o->addr, o->size) ||
         range_owned(o->addr, o->size)) /* GPU-owned bytes: guest memory does not hold them yet */
         return 0;
     for (u32 k = 0; k < o->nlogs; k++)
         if ((o->logs[k].at | o->logs[k].len) & 3) return 0;
+    /* a composed one holds earlier pending results' bytes in the words no log marks, which guest memory does not hold
+       until they land: guest memory goes there only where the CPU wrote since (rebase_composed_logged) */
+    if (o->composed) return o->snap ? rebase_composed_logged(o) : 0;
     VkBuffer in;
     u64 in_off;
     u8* p = vk_stage(o->size, 4, &in, &in_off);
@@ -1835,6 +1839,56 @@ static int gfx_rebase_logged(GfxOut* o) {
     copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                  out_stages() | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
                  VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    g_buffer.wstat.copied += o->size;
+    if (copy_stats_on()) {
+        g_merges++;
+        g_merge_bytes += o->size;
+    }
+    return 1;
+}
+/* gfx_rebase_logged for a composed one. Its buffer holds the earlier pending results' bytes in the words that no log
+   of its own marks, and their landings put those bytes in guest memory before its own lands. So the words go as each
+   byte would after those landings: result_merge.comp gives a byte of the buffer that differs from snap (an earlier
+   result's), where guest memory still holds snap's byte, and guest memory's byte for each other byte, as a landing of
+   the earlier result leaves the CPU's write. Then the words that its writers' logs mark come from its buffer, as its
+   own landing writes them. snap then holds guest memory as the merge read it. 0 with nothing in its buffer changed:
+   no descriptor set left, the device's limits or no staging. Each of these was a finish of all the work recorded:
+   in one game's world, 40 to 440 a 600 presents, about 2 ms of the renderer thread each */
+static int rebase_composed_logged(GfxOut* o) {
+    u64 a = g_vk.props.limits.minStorageBufferOffsetAlignment;
+    if (a < 4) a = 4;
+    const u64 words = ((u64)o->size + 3) / 4, gap = (words * 4 + a - 1) & ~(a - 1);
+    /* in: snap from word 0, then guest memory from gap, which the merge writes over (out at in + gap) */
+    if (!vk_result_merge_fits(o->off, 0, gap, gap, o->size)) return 0;
+    VkBuffer in;
+    u64 in_off;
+    u8* p = vk_stage(gap + words * 4, a, &in, &in_off);
+    if (!p) return 0;
+    vk_render_end();
+    copy_barrier(merge_src_stages(), out_access(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    if (!vk_result_merge(o->buf, o->off, in, in_off, gap, in, in_off + gap, o->size)) return 0;
+    copy_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    for (u32 k = 0; k < o->nlogs; k++) {
+        const struct OutLog* w = &o->logs[k];
+        if (!vk_wlog_merge(w->log, w->part, 0, w->len, o->buf, o->off + w->at, in, in_off + gap + w->at))
+            return 0; /* out of descriptors: nothing in its buffer changed yet */
+    }
+    copy_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferCopy copy = {in_off + gap, o->off, o->size};
+    rec_CmdCopyBuffer(vk_cmd(), in, o->buf, 1, &copy);
+    copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 out_stages() | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    /* the GPU reads in at the submission: snap as it was, then guest memory from host memory once (staging can be
+       memory that the CPU writes only, never reads back), and snap after it */
+    memcpy(p, o->snap, o->size);
+    o->wseen = vk_ww_now(); /* before guest memory is read: a write in between only makes the next check compare */
+    read_untracked(o->addr, o->snap, o->size);
+    memcpy(p + gap, o->snap, o->size);
     g_buffer.wstat.copied += o->size;
     if (copy_stats_on()) {
         g_merges++;
@@ -3501,10 +3555,15 @@ static int copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off, int ordered)
     if (!pending && !back && keep_new(gva, len, bind_align, ordered, buf, off)) return 1;
     int owned = !pending && range_owned(gva, len);
     if (owned) (void)written_since_gva(gva, len, 0); /* establish the CPU-write baseline before the GPU copy */
-    o = gfx_out_new((u32)(((gva & 0xFFF) + len + 0xFFF) >> 12), logged ? 0 : len);
+    o = gfx_out_new((u32)(((gva & 0xFFF) + len + 0xFFF) >> 12), logged && pending != 2 ? 0 : len);
     if (!o) return 0;
     o->back = back;
-    if (logged)
+    if (logged && pending == 2) { /* guest memory's bytes into snap, and its gaps from snap (below) */
+        o->snap = o->org;
+        o->org = NULL;
+        read_untracked(gva, o->snap, len);
+        g_buffer.wstat.copied += len;
+    } else if (logged)
         o->org = NULL;
     else if (pending == 2) { /* guest memory's bytes, with the earlier results copied over them below (out_rebase) */
         read_untracked(gva, o->org, len);
@@ -3535,9 +3594,9 @@ static int copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off, int ordered)
             return 0;
         }
     } else if (pending == 2) {
-        if (logged) { /* the gaps from guest memory, as a read's composition takes them */
-            GapRead g = {gva};
-            (void)gfx_overlay(gva, len, *buf, *off, o->ptr, gap_read, &g);
+        if (logged) { /* the gaps from guest memory as snap holds it */
+            GapCopy g = {o->snap};
+            (void)gfx_overlay(gva, len, *buf, *off, o->ptr, gap_copy, &g);
         } else {
             GapCopy g = {o->org};
             (void)gfx_overlay(gva, len, *buf, *off, o->ptr, gap_copy, &g); /* in place: nothing to stage */
