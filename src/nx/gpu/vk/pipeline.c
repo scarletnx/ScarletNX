@@ -842,6 +842,14 @@ void vk_pipeline_init(void) {
                                  (g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support);
     if (g_spirv_translate.cb_sizes)
         LOG("vulkan: SM86 constant banks shorter than their reads in windows, with their sizes in the draw's block\n");
+    /* and read by device address from bases in the block (docs/dev/gpu-draw-path.md, step 3) */
+    g_spirv_translate.cb_address =
+        g_settings.constant_banks_by_address && g_shader_sm86 && g_spirv_translate.cb_windows && g_vk.has_gbuf_address;
+    if (g_settings.constant_banks_by_address)
+        LOG("vulkan: cb_address=1: %s\n", g_spirv_translate.cb_address
+                                              ? "SM86 constant banks read by device address from the draw's block"
+                                              : "off, as it needs SM86 programs, constant buffer windows, "
+                                                "bufferDeviceAddress and shaderInt64");
     /* SM86 programs' plain textures through the texture table (table.c), a set after the stages' sets: where the
        constant buffers are in windows (the words take one), and the device pushes the words' offsets and binds one
        more set. With descriptor buffers the table has a buffer of its own, which lasts from frame to frame: without
@@ -3738,7 +3746,8 @@ static void pf_key(char* out, size_t n, size_t* guest) {
                   (u32)g_vk.has_fragment_interlock,
                   arrays,
                   (u32)g_spirv_translate.split_sets,
-                  (u32)g_spirv_translate.cb_windows | (u32)g_spirv_translate.cb_sizes << 1,
+                  (u32)g_spirv_translate.cb_windows | (u32)g_spirv_translate.cb_sizes << 1 |
+                      (u32)g_spirv_translate.cb_address << 2,
                   (u32)g_spirv_translate.tex_table | (u32)g_spirv_translate.pool_map << 1,
                   (u32)g_spirv_translate.gbuf_address,
                   (u32)g_spirv_translate.vertex_fetch,
