@@ -1035,12 +1035,15 @@ uvec4 Encode() {
     uint want = jobs;
     if (choice_on) {
         const uint m = choice & 7u, p = (choice >> 3u) & 63u, r = (choice >> 9u) & 3u, s = (choice >> 11u) & 1u;
-        if (m == 6u)
-            want = 0u;
-        else if (m == 4u || m == 5u)
-            want = shapes + r * 3u + (m == 5u ? 0u : 1u + s);
-        else if (opaque ? m == 1u || m == 3u || m == 2u : m == 7u)
-            want = m == 3u ? 3u : m == 2u ? 5u : 1u;
+        /* The job of mode m, as constants read by shifting by m instead of a chain of selects (proved equal by ucas
+           over the whole choice word, opaque, shapes and jobs: 8 compares and 7 selects become 1 and 1):
+           - a bit a mode, the modes a block can take: 0x7E (1 to 6) where it is opaque, 0xF0 (4 to 7) where it is
+             not, 0xF0 less 0x72 where opaque's mask (0 - 1) is all ones; any other mode leaves want at jobs;
+           - four bits a mode, the job of the modes with one: 1 for mode 1, 5 for 2, 3 for 3, 1 for 7, 0 for 6;
+             for modes 4 and 5 the first of their jobs past shapes (1 and 0) = 0x10013510;
+           - modes 4 and 5 (0x30) add shapes + 3 a rotation, and mode 4 (0x10) its index selection bit */
+        const uint takes = ((0xF0u - ((0u - uint(opaque)) & 0x72u)) >> m) & 1u, dual = 0u - ((0x30u >> m) & 1u);
+        if (takes != 0u) want = ((0x10013510u >> (m << 2u)) & 15u) + (dual & (shapes + r * 3u + (s & (0x10u >> m))));
         first = p;
         third = p;
         choice_on = want < jobs;
