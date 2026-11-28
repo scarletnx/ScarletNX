@@ -514,6 +514,9 @@ static inline void shader_query_hint_unpack(const u32 words[SH_QUERY_WORDS], u8 
    uvec4 at this byte, and the push block's size */
 #define SH_PUSH_TEX_WORDS       224
 #define SH_PUSH_BYTES_TABLE     240
+/* With cb_address, a Maxwell program's push: where its per-draw block starts in its window (SNX_VKB_DRAW, in 16-byte
+   units), z of the same uvec4. An SM86 program pushes that place alone, at byte 0 */
+#define SH_PUSH_BLOCK_AT        (SH_PUSH_TEX_WORDS + 8)
 /* The per-draw block of SNX_VKB_DRAW: the push constants' words of a draw (pc[SH_PUSH_BYTES_TABLE / 4]). The window
    that the binding gives is at most SNX_DRAW_WINDOW bytes (a ring chunk, vk_stage_chunk), which a program declares
    whole, so that each block the push word 0 names is inside the declared array */
