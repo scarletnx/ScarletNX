@@ -2037,6 +2037,17 @@ setting Constant buffers by device address
     help 1 = with descriptor sets and constant buffer windows, a Maxwell graphics program reads its constant buffers
     help by their device addresses, from a table of each stage's banks that a draw writes, and a draw binds no
     help descriptor for them. It needs bufferDeviceAddress and 64-bit integers. 0 = descriptors or windows
+setting Constant banks by address
+    key cb_address
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = an SM86 vertex or fragment program reads its constant banks by device address, from a base in its
+    help per-draw block, in place of uniform buffers (docs/dev/gpu-draw-path.md, step 3). A bank that the GPU mirror
+    help serves takes the mirror's address of its guest bytes (gpu_mirror_sync=3), and no copy. Every other bank takes
+    help the address of its copy, as it does now. Needs constant buffer windows, bufferDeviceAddress and
+    help shaderInt64
 setting Constant buffer windows
     key vk_cb_windows
     int 0 2

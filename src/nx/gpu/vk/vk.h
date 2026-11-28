@@ -3064,12 +3064,13 @@ void vk_mirror_trim(void);
    thread (uma.c's write watch); the copies of the held pages written since the last sync, recorded before a submit;
    the counts since the last report */
 void vk_mirror_track(u64 gva, u64 len);
-/* docs/dev/gpu-draw-path.md step 2: a draw's read-only range of kind 0 (a constant bank), 1 (vertices or indices) or
-   2 (storage) held in the mirror, and whether the mirror serves it (kinds 1 and 2) at its guest CPU address *cpu, a
-   multiple of align; a range it served that a GPU result over it takes back (counted); the count of the runtime's
+/* docs/dev/gpu-draw-path.md steps 2 and 3: a draw's read-only range of kind 0 (a constant bank), 1 (vertices or
+   indices) or 2 (storage) held in the mirror, and where ask, whether the mirror serves it at its guest CPU address
+   *cpu, a multiple of align; the mirror's device address (with the sync on); a range it served that a GPU result over it takes back (counted); the count of the runtime's
    writes over held pages, a stamp for the memos of bindings; with gpu_mirror_sync=2, a range it serves compared on
    the GPU with the bytes its lookup bound (b at o), at its place in the stream */
-int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu);
+int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
+u64 vk_mirror_address(void);
 void vk_mirror_read_pending(int kind);
 u64 vk_mirror_sync_wrote(void);
 void vk_mirror_compare(u64 cpu, u64 len, VkBuffer b, u64 o, int kind);
