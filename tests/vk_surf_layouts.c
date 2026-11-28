@@ -181,6 +181,7 @@ VkResult vk_image_view_create(VkDevice device, const VkImageViewCreateInfo* info
     STUB();
 }
 void vk_lock(void) { STUB(); }
+int vk_lock_held(void) { return 1; }
 int vk_mem_heap(void) { STUB(); }
 void vk_mem_use(u64* usage, u64* budget) { STUB(); }
 u64 vk_mem_heap_use(void) { STUB(); }
@@ -377,6 +378,7 @@ void vk_rec_defer(VkDeferFn fn, const void* arg, u64 size) {
     (void)size;
     (void)fn;
 }
+_Atomic int g_vk_share_on;
 void vk_share_lock(void) {}
 void vk_share_unlock(void) {}
 u32 vk_render_slot(void) { return 0; }
