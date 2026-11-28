@@ -354,6 +354,10 @@ enum {
     SH_SPEC_LOWER_LEFT,
     /* 1 when a point sprite's T runs against PointCoord's (the sprite's origin and the window's, vk/render.c) */
     SH_SPEC_SPRITE_FLIP,
+    /* 1 when the fragment program's block comes from the vertex program at SH_DRAW_INDEX_LOCATION (draw_index). A
+       vertex program declares no constant, and its bit of ShaderInfo.spec says that it writes the block's place there:
+       only a pipeline with such a vertex program gives the fragment program 1 */
+    SH_SPEC_DRAW_VARYING,
     SH_SPEC_COUNT
 };
 #define SH_SPEC_ALPHA_ALWAYS 7u
@@ -580,6 +584,11 @@ enum { SH_MAP_CLASS_2D, SH_MAP_CLASS_2D_ARRAY, SH_MAP_CLASS_3D, SH_MAP_CLASS_CUB
 #define SH_DRAW_CB_BASE          (SH_DRAW_CB_SIZES + 18u)
 #define SH_DRAW_CB_BASE_FS       (SH_DRAW_CB_BASE + 36u)
 #define SH_DRAW_BYTES_BASES      ((SH_DRAW_CB_BASE + 72u) * 4u)
+/* with draw_index: a block's place after the last's in a run, in 16-byte units, and the generic that carries the
+   block's place from the vertex program to the fragment program */
+#define SH_DRAW_STRIDE         ((SH_DRAW_BYTES_BASES + 15u) / 16u)
+/* 24, not 31: the built-in outputs count in maxVertexOutputComponents too, and 31 with the position was past 128 */
+#define SH_DRAW_INDEX_LOCATION 24u
 #define SNX_TABLE_MAP           2u
 #define SH_MAP_WINDOW           (16u << 20) /* the bytes of the storage buffer the program declares */
 #define SNX_TABLE_IMAGES        65536u
@@ -638,6 +647,12 @@ typedef struct {
        bank's base is in the per-draw block (SH_DRAW_CB_BASE), its size there (SH_DRAW_CB_SIZES) bounds the reads, and no uniform buffer is
        bound for it (docs/dev/gpu-draw-path.md, step 3) */
     unsigned cb_address : 1;
+    /* with cb_address, an SM86 vertex program finds its per-draw block at push.x plus DrawIndex blocks
+       (SH_DRAW_STRIDE), so that one indirect draw can draw a run of draws whose blocks follow each other
+       (docs/dev/gpu-draw-path.md, step 5). It writes where the block starts to generic SH_DRAW_INDEX_LOCATION, flat, and
+       a fragment program reads its block there where SH_SPEC_DRAW_VARYING is 1: a pipeline with no stage between the
+       two. Elsewhere the fragment program reads push.x */
+    unsigned draw_index : 1;
     /* with cb_windows, an SM86 vertex or fragment program's plain textures come from the texture table at set
        table_set, by the words the renderer gives each draw (SH_PUSH_TEX_WORDS), not from its stage's set */
     unsigned tex_table : 1;

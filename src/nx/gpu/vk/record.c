@@ -283,6 +283,7 @@ static void* list_push(RecFn fn, u64 size) {
 }
 /* room for a packet of size bytes of arguments, filled in and then made known by rec_commit */
 static void* rec_push(RecFn fn, u64 size) {
+    rec_run_end(); /* a run of draws pending (render.c) goes before any other command */
     if (t_list) {
         if (fn != barrier_run) barrier_flush();
         return list_push(fn, size);
@@ -624,6 +625,7 @@ static void vk_rec_begin_ring(VkCommandBuffer cb) {
     *(VkCommandBuffer*)rec_push(begin_run, sizeof cb) = cb;
 }
 void vk_rec_begin(VkCommandBuffer cb) {
+    rec_run_end();
     VkRecList* const paused = list_pause();
     vk_rec_begin_ring(cb);
     list_resume(paused);
@@ -720,12 +722,14 @@ static void vk_rec_submit_ring(VkCommandBuffer up, VkCommandBuffer cb, const VkS
 }
 void vk_rec_submit(VkCommandBuffer up, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
                    const VkSemaphoreSubmitInfo* s, u32 ns) {
+    rec_run_end();
     VkRecList* const paused = list_pause();
     vk_rec_submit_ring(up, cb, w, nw, s, ns);
     list_resume(paused);
 }
 
 void vk_rec_call(void (*fn)(const void* arg), const void* arg, u64 size) {
+    rec_run_end();
     if (!rec_enabled()) {
         fn(arg);
         return;
@@ -817,7 +821,7 @@ VkResult vk_rec_present_result(void) {
         const Name##Args* x = p;                                                                                       \
         vk##Name XARGS;                                                                                                \
     }                                                                                                                  \
-    void rec_##Name PARAMS {                                                                                           \
+    void rec_##Name PARAMS {                                                                                                   rec_run_end();                                                                                                 \
         if (!rec_on(cb)) {                                                                                             \
             vk##Name ARGS;                                                                                             \
             return;                                                                                                    \
@@ -854,6 +858,7 @@ VkResult vk_rec_present_result(void) {
    async_pipelines one still being made isn't waited for: its draws are dropped the same way (2) until a later frame
    binds it made, and only into targets the game regenerates every frame (rec_async_pass): elsewhere the bind
    waits. A new shader's compile, 60 to 400 ms on one driver, stalled the frame it first appeared in */
+int g_draw_run; /* render.c's draw run, under vk_lock */
 static int g_rec_unbound;
 static u64 g_rec_dropped, g_rec_skipped;
 static int g_rec_async; /* render.c's rec_async_pass: async_pipelines may skip the next draws */
@@ -894,6 +899,7 @@ static void color_blend_run(const void* p) {
     color_blend_set(x->cb, x->n, x->cba);
 }
 void rec_CmdSetColorBlendState(VkCommandBuffer cb, u32 n, const VkPipelineColorBlendAttachmentState* cba) {
+    rec_run_end();
     if (!rec_on(cb)) {
         color_blend_set(cb, n, cba);
         return;
@@ -905,6 +911,7 @@ void rec_CmdSetColorBlendState(VkCommandBuffer cb, u32 n, const VkPipelineColorB
     rec_commit();
 }
 void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline p) {
+    rec_run_end();
     if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) {
         vk_descriptor_heaps_pipeline_state(0);
         vk_pipeline_bound(p);
@@ -1153,10 +1160,12 @@ static void rec_draw_mesh(const DrawMeshArgs* a) {
     rec_commit();
 }
 void rec_CmdDrawMeshTasks(VkCommandBuffer cb, u32 groups) {
+    rec_run_end();
     DrawMeshArgs a = {cb, VK_NULL_HANDLE, 0, groups, {g_rec_tag[0], g_rec_tag[1]}};
     rec_draw_mesh(&a);
 }
 void rec_CmdDrawMeshTasksIndirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off) {
+    rec_run_end();
     DrawMeshArgs a = {cb, buf, off, 0, {g_rec_tag[0], g_rec_tag[1]}};
     rec_draw_mesh(&a);
 }
@@ -1184,6 +1193,7 @@ static void draw_indirect_run(const void* p) {
 }
 void rec_CmdDrawIndirect(VkCommandBuffer cb, int indexed, VkBuffer buf, VkDeviceSize off, VkBuffer count_buf,
                          VkDeviceSize count_off, u32 max, u32 stride) {
+    rec_run_end();
     DrawIndirectArgs a = {cb, buf, count_buf, off, count_off, (indexed ? 1u : 0u) | (count_buf ? 2u : 0u), max,
                           stride, {g_rec_tag[0], g_rec_tag[1]}};
     if (!rec_on(cb)) {
@@ -1205,6 +1215,7 @@ static void index_buffer_run(const void* p) {
     vkCmdBindIndexBuffer(x->cb, x->buffer, x->at, x->type);
 }
 void rec_CmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer buffer, VkDeviceSize at, VkIndexType type) {
+    rec_run_end();
     if (!rec_on(cb)) {
         vkCmdBindIndexBuffer(cb, buffer, at, type);
         return;
@@ -1259,11 +1270,13 @@ static void rec_CmdDispatchIndirect_raw(VkCommandBuffer cb, VkBuffer a1, VkDevic
     rec_commit();
 }
 void rec_CmdDispatch(VkCommandBuffer cb, u32 x, u32 y, u32 z) {
+    rec_run_end();
     int timed = vk_gpuprof_dispatch_begin(cb);
     rec_CmdDispatch_raw(cb, x, y, z, 0, 0);
     if (timed) vk_gpuprof_dispatch_end(cb);
 }
 void rec_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off) {
+    rec_run_end();
     int timed = vk_gpuprof_dispatch_begin(cb);
     rec_CmdDispatchIndirect_raw(cb, buf, off, 0, 0);
     if (timed) vk_gpuprof_dispatch_end(cb);
@@ -1271,12 +1284,14 @@ void rec_CmdDispatchIndirect(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off)
 /* the game's compute dispatches (compute.c) carry the program's key and code address, so a fault names its shader, and
    vk_gpu_profile sums their time by program */
 void rec_CmdDispatchKey(VkCommandBuffer cb, u32 x, u32 y, u32 z, u64 key, u64 addr) {
+    rec_run_end();
     vk_gpuprof_tag(key);
     int timed = vk_gpuprof_dispatch_begin(cb);
     rec_CmdDispatch_raw(cb, x, y, z, key, addr);
     if (timed) vk_gpuprof_dispatch_end(cb);
 }
 void rec_CmdDispatchIndirectKey(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, u64 key, u64 addr) {
+    rec_run_end();
     vk_gpuprof_tag(key);
     int timed = vk_gpuprof_dispatch_begin(cb);
     rec_CmdDispatchIndirect_raw(cb, buf, off, key, addr);
@@ -1337,6 +1352,7 @@ static void cond_run(const void* p) {
 }
 void rec_CmdBeginConditionalRenderingEXT(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off,
                                          VkConditionalRenderingFlagsEXT flags) {
+    rec_run_end();
     if (!rec_on(cb)) {
         cond_call(cb, buf, off, flags);
         return;
@@ -1366,6 +1382,7 @@ static void copy_indirect_call(const CopyIndirectArgs* x) {
 }
 static void copy_indirect_run(const void* p) { copy_indirect_call(p); }
 void rec_CmdCopyMemoryIndirectKHR(VkCommandBuffer cb, const VkCopyMemoryIndirectInfoKHR* info) {
+    rec_run_end();
     CopyIndirectArgs a = {cb, info->srcCopyFlags, info->dstCopyFlags, info->copyCount, info->copyAddressRange};
     /* timed for vk_gpu_profile as the copies it takes the place of are (rec_CmdCopyBuffer), its bytes in the GPU's
        list. Each ring's copy counts, as they do (rec_xfer) */
@@ -1403,6 +1420,7 @@ static void clamp_range_run(const void* p) {
     vkCmdSetDepthClampRangeEXT(x->cb, x->mode, &x->range);
 }
 void rec_CmdSetDepthClampRangeEXT(VkCommandBuffer cb, VkDepthClampModeEXT mode, const VkDepthClampRangeEXT* range) {
+    rec_run_end();
     if (!rec_on(cb)) {
         vkCmdSetDepthClampRangeEXT(cb, mode, range);
         return;
@@ -1412,6 +1430,7 @@ void rec_CmdSetDepthClampRangeEXT(VkCommandBuffer cb, VkDepthClampModeEXT mode, 
     rec_commit();
 }
 void rec_CmdSetBlendConstants(VkCommandBuffer cb, const float c[4]) {
+    rec_run_end();
     if (!rec_on(cb)) {
         vkCmdSetBlendConstants(cb, c);
         return;
@@ -1505,6 +1524,7 @@ static void heap_bind_run(const void* p) {
 }
 void rec_CmdBindDescriptorHeapsEXT(VkCommandBuffer cb, const VkBindHeapInfoEXT* resource,
                                   const VkBindHeapInfoEXT* sampler) {
+    rec_run_end();
     vk_descriptors_invalidate();
     HeapBindArgs args = {cb, *resource, *sampler};
     if (!rec_on(cb)) {
@@ -1536,6 +1556,7 @@ static _Atomic u64 g_set_binds;
 u64 vk_rec_set_binds(void) { return atomic_load_explicit(&g_set_binds, memory_order_relaxed); }
 void rec_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, u32 first, u32 n,
                                const VkDescriptorSet* sets, u32 ndyn, const u32* dyn) {
+    rec_run_end();
     vk_descriptor_heaps_invalidate();
     atomic_fetch_add_explicit(&g_set_binds, 1, memory_order_relaxed);
     if (!rec_on(cb)) {
@@ -1576,6 +1597,7 @@ static void descriptor_buffer_run(const void* p) {
 }
 /* the frame's arena at buffer index 0, and the texture table's own buffer at index 1 where it has one (table, or 0) */
 void rec_CmdBindDescriptorBuffersEXT(VkCommandBuffer cb, VkDeviceAddress address, VkDeviceAddress table) {
+    rec_run_end();
     vk_descriptor_heaps_invalidate();
     DescriptorBufferArgs args = {cb, address, table};
     if (!rec_on(cb)) {
@@ -1601,12 +1623,14 @@ static void descriptor_offsets_run(const void* p) {
 }
 void rec_CmdSetDescriptorBufferOffsetsEXT(VkCommandBuffer cb, VkPipelineLayout layout, u32 first, u32 count,
                                          const VkDeviceSize* offsets) {
+    rec_run_end();
     rec_CmdSetDescriptorBufferOffsetsBP(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, first, count, offsets, 0);
 }
 /* the offsets of a set bound at another bind point: a compute pipeline's (vk_descriptors_bind_compute). buffer: the
    index of the bound descriptor buffer that the sets are in (rec_CmdBindDescriptorBuffersEXT) */
 void rec_CmdSetDescriptorBufferOffsetsBP(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, u32 first,
                                          u32 count, const VkDeviceSize* offsets, u32 buffer) {
+    rec_run_end();
     vk_descriptor_heaps_invalidate();
     DescriptorOffsetsArgs args = {
         .cb = cb, .layout = layout, .first = first, .count = count, .buffer = buffer, .bp = bp};
@@ -1641,6 +1665,7 @@ static void vb_run(const void* p) {
 }
 void rec_CmdBindVertexBuffers2(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* bufs, const VkDeviceSize* offs,
                                const VkDeviceSize* sizes, const VkDeviceSize* strides) {
+    rec_run_end();
     if (!rec_on(cb)) {
         vkCmdBindVertexBuffers2(cb, first, n, bufs, offs, sizes, strides);
         return;
@@ -1664,6 +1689,7 @@ void rec_CmdBindVertexBuffers2(VkCommandBuffer cb, u32 first, u32 n, const VkBuf
     rec_commit();
 }
 void rec_CmdBindVertexBuffers(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* bufs, const VkDeviceSize* offs) {
+    rec_run_end();
     rec_CmdBindVertexBuffers2(cb, first, n, bufs, offs, NULL, NULL);
 }
 
@@ -1680,6 +1706,7 @@ static void vertex_input_run(const void* p) {
 }
 void rec_CmdSetVertexInputEXT(VkCommandBuffer cb, u32 nb, const VkVertexInputBindingDescription2EXT* b, u32 na,
                               const VkVertexInputAttributeDescription2EXT* a) {
+    rec_run_end();
     if (!rec_on(cb)) {
         vkCmdSetVertexInputEXT(cb, nb, b, na, a);
         return;
@@ -1740,14 +1767,17 @@ static void xfb_rec(VkCommandBuffer cb, int what, u32 first, u32 n, const VkBuff
 }
 void rec_CmdBindTransformFeedbackBuffersEXT(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* bufs,
                                             const VkDeviceSize* offs, const VkDeviceSize* sizes) {
+    rec_run_end();
     xfb_rec(cb, 0, first, n, bufs, offs, sizes);
 }
 void rec_CmdBeginTransformFeedbackEXT(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* counters,
                                       const VkDeviceSize* offs) {
+    rec_run_end();
     xfb_rec(cb, 1, first, n, counters, offs, NULL);
 }
 void rec_CmdEndTransformFeedbackEXT(VkCommandBuffer cb, u32 first, u32 n, const VkBuffer* counters,
                                     const VkDeviceSize* offs) {
+    rec_run_end();
     xfb_rec(cb, 2, first, n, counters, offs, NULL);
 }
 
@@ -1778,24 +1808,28 @@ static void rec_array(RecFn fn, VkCommandBuffer cb, u32 first, u32 n, const void
     rec_commit();
 }
 void rec_CmdSetViewportWithCount(VkCommandBuffer cb, u32 n, const VkViewport* v) {
+    rec_run_end();
     if (!rec_on(cb))
         vkCmdSetViewportWithCount(cb, n, v);
     else
         rec_array(viewport_run, cb, ~0u, n, v, n * sizeof *v);
 }
 void rec_CmdSetViewport(VkCommandBuffer cb, u32 first, u32 n, const VkViewport* v) {
+    rec_run_end();
     if (!rec_on(cb))
         vkCmdSetViewport(cb, first, n, v);
     else
         rec_array(viewport_run, cb, first, n, v, n * sizeof *v);
 }
 void rec_CmdSetScissorWithCount(VkCommandBuffer cb, u32 n, const VkRect2D* r) {
+    rec_run_end();
     if (!rec_on(cb))
         vkCmdSetScissorWithCount(cb, n, r);
     else
         rec_array(scissor_run, cb, ~0u, n, r, n * sizeof *r);
 }
 void rec_CmdSetScissor(VkCommandBuffer cb, u32 first, u32 n, const VkRect2D* r) {
+    rec_run_end();
     if (!rec_on(cb))
         vkCmdSetScissor(cb, first, n, r);
     else
@@ -1884,6 +1918,7 @@ static void rec_CmdCopyBuffer_raw(VkCommandBuffer cb, VkBuffer src, VkBuffer dst
     rec_commit();
 }
 void rec_CmdCopyBuffer(VkCommandBuffer cb, VkBuffer src, VkBuffer dst, u32 n, const VkBufferCopy* r) {
+    rec_run_end();
     /* timed for vk_gpu_profile by where it was recorded */
     int timed = vk_gpuprof_profiled(cb) &&
                 vk_gpuprof_op_begin(cb, VK_OP_COPY,
@@ -1903,6 +1938,7 @@ static void rec_CmdCopyImage_raw(VkCommandBuffer cb, VkImage src, VkImageLayout 
 }
 void rec_CmdCopyImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
                       const VkImageCopy* r) {
+    rec_run_end();
     /* timed for vk_gpu_profile by where it was recorded */
     int timed = vk_gpuprof_profiled(cb) &&
                 vk_gpuprof_op_begin(cb, VK_OP_IMAGE,
@@ -1921,6 +1957,7 @@ static void xfer_end(VkCommandBuffer cb, int timed) {
 }
 void rec_CmdBlitImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
                       const VkImageBlit* r, VkFilter filter) {
+    rec_run_end();
     int timed = xfer_begin(cb, VK_OP_BLIT, __builtin_return_address(0), 0);
     if (!rec_on(cb))
         vkCmdBlitImage(cb, src, sl, dst, dl, n, r, filter);
@@ -1932,6 +1969,7 @@ void rec_CmdBlitImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage
 }
 void rec_CmdResolveImage(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, u32 n,
                          const VkImageResolve* r) {
+    rec_run_end();
     int timed = xfer_begin(cb, VK_OP_RESOLVE, __builtin_return_address(0), 0);
     if (!rec_on(cb))
         vkCmdResolveImage(cb, src, sl, dst, dl, n, r);
@@ -1952,6 +1990,7 @@ static void rec_CmdCopyBufferToImage_raw(VkCommandBuffer cb, VkBuffer src, VkIma
 }
 void rec_CmdCopyBufferToImage(VkCommandBuffer cb, VkBuffer src, VkImage dst, VkImageLayout dl, u32 n,
                               const VkBufferImageCopy* r) {
+    rec_run_end();
     /* timed for vk_gpu_profile by where it was recorded */
     int timed = vk_gpuprof_profiled(cb) &&
                 vk_gpuprof_op_begin(cb, VK_OP_TO_IMAGE,
@@ -1970,6 +2009,7 @@ static void rec_CmdCopyImageToBuffer_raw(VkCommandBuffer cb, VkImage src, VkImag
 }
 void rec_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout sl, VkBuffer dst, u32 n,
                               const VkBufferImageCopy* r) {
+    rec_run_end();
     /* timed for vk_gpu_profile by where it was recorded */
     int timed = vk_gpuprof_profiled(cb) &&
                 vk_gpuprof_op_begin(cb, VK_OP_TO_BUFFER,
@@ -1979,6 +2019,7 @@ void rec_CmdCopyImageToBuffer(VkCommandBuffer cb, VkImage src, VkImageLayout sl,
 }
 void rec_CmdClearColorImage(VkCommandBuffer cb, VkImage img, VkImageLayout l, const VkClearColorValue* c, u32 n,
                             const VkImageSubresourceRange* r) {
+    rec_run_end();
     int timed = xfer_begin(cb, VK_OP_CLEAR, __builtin_return_address(0), 0);
     if (!rec_on(cb))
         vkCmdClearColorImage(cb, img, l, c, n, r);
@@ -1990,6 +2031,7 @@ void rec_CmdClearColorImage(VkCommandBuffer cb, VkImage img, VkImageLayout l, co
 }
 void rec_CmdClearDepthStencilImage(VkCommandBuffer cb, VkImage img, VkImageLayout l, const VkClearDepthStencilValue* c,
                                    u32 n, const VkImageSubresourceRange* r) {
+    rec_run_end();
     int timed = xfer_begin(cb, VK_OP_CLEAR, __builtin_return_address(0), 0);
     if (!rec_on(cb))
         vkCmdClearDepthStencilImage(cb, img, l, c, n, r);
@@ -2010,6 +2052,7 @@ static void fill_run(const void* p) {
     vkCmdFillBuffer(x->cb, x->buf, x->off, x->size, x->data);
 }
 void rec_CmdFillBuffer(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkDeviceSize size, u32 data) {
+    rec_run_end();
     /* its bytes where they are known: VK_WHOLE_SIZE counts none */
     int timed = xfer_begin(cb, VK_OP_FILL, __builtin_return_address(0), size == VK_WHOLE_SIZE ? 0 : size);
     if (!rec_on(cb))
@@ -2033,6 +2076,7 @@ static void clear_att_run(const void* p) {
                           (const void*)(a + REC_AL(x->na * sizeof(VkClearAttachment))));
 }
 void rec_CmdClearAttachments(VkCommandBuffer cb, u32 na, const VkClearAttachment* a, u32 nr, const VkClearRect* r) {
+    rec_run_end();
     if (!rec_on(cb)) {
         vkCmdClearAttachments(cb, na, a, nr, r);
         return;
@@ -2137,6 +2181,7 @@ static VkPipelineStageFlags2 barrier_stages(const VkDependencyInfo* d, int secon
     return st;
 }
 void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo* d) {
+    rec_run_end();
     if (rec_on(cb)) g_rec_barriers++;
     if (!rec_on(cb) || barrier_chained(d)) {
         if (rec_on(cb)) {
@@ -2204,6 +2249,7 @@ static void rendering_run(const void* p) {
     vkCmdBeginRendering(x->cb, &ri);
 }
 void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
+    rec_run_end();
     vk_ck(cb, VK_CK_PASS, ri->renderArea.extent.width, ri->renderArea.extent.height, ri->colorAttachmentCount, 0);
     /* a shading rate attachment alone goes in the packet */
     const VkRenderingFragmentShadingRateAttachmentInfoKHR* rate = ri->pNext;
