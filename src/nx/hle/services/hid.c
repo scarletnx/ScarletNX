@@ -271,6 +271,9 @@ void hid_mode_changed(void) { hid_update(); }
    the odd stamp keeps the state's bytes from showing before it, and the full one keeps the header's update after the
    whole entry */
 static void hid_lifo_push(u8* lifo, u32 n, const void* state, u32 state_size) {
+    /* A load can come before the game maps its HID shared memory, and until it does there is no lifo to write: the
+       update is dropped rather than written through a NULL view (the crash this avoids, at the header's offsets) */
+    if (!lifo) return;
     u64 tail, count, stamp;
     u8* entry;
     tail = snx_ld_le64(lifo + HO_HidCommonLifoHeader_tail);
@@ -453,6 +456,12 @@ u64 hid_update(void) {
     dt = g_hle.hid.last_ns ? now - g_hle.hid.last_ns : 0;
     g_hle.hid.last_ns = now;
     shm = shm_ptr(g_hle.hid.shm);
+    /* A load can come before the game maps its HID shared memory, and until it does there is nothing to write:
+       the update is dropped, not written through a NULL view (the fault this avoids) */
+    if (!shm) {
+        pm_unlock(&g_host.hid.lock);
+        return 0;
+    }
     for (e = 0; e < HID_ENTRIES; e++) {
         u32 style = hid_classic_style(g_hle.hid.style[e]);
         u8* n = hid_npad(e);
