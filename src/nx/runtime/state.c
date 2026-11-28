@@ -665,7 +665,10 @@ static int savable(char* why, size_t whysize) {
                 return -1;
             }
     if (native_video_busy()) {
-        snprintf(why, whysize, "the game is playing a movie, whose decoder states don't hold");
+        /* which part of the video the state cannot hold, and for which codec: a picture not yet written, or the packets
+           kept for a decoder that took over */
+        native_video_busy_why(why, whysize);
+        if (!why[0]) snprintf(why, whysize, "the game is playing a movie, whose decoder states don't hold");
         return -1;
     }
     return 0;
@@ -1258,6 +1261,8 @@ int state_save(const char* path, char* why, size_t whysize) {
         WARN("state: %s wasn't saved: %s\n", path, why);
         return -1;
     }
+    /* a movie in flight holds a picture and packets that the file cannot take: drop them, and the game takes the next one */
+    native_video_drop_pending();
     if (savable(why, whysize) || (has_nvn && nvn_state_save(&nio, why, whysize))) {
         SNX_ZONE_T(z_nosave, "state save refused", "%s", why[0] ? why : "can't be saved");
         goto resume;
@@ -1430,6 +1435,7 @@ int state_load(const char* path, char* why, size_t whysize) {
     drop_host();
     if (load_memory(r, &plan, why, whysize)) fatal("The save state's guest memory couldn't be loaded: %s", why);
     install_hle((Hle*)hle.p, &plan);
+    native_video_state_loaded(); /* after install_hle: it reads the codecs the state restored, not the ones it replaces */
     kernel_waiters_rebuild(); /* from the threads' waits: the state holds those, not the mask */
     for (i = 0; i < KSHMEM_MAX; i++) /* the running game's shared memories the state has no use for */
         if (cur_host[i] && cur_host[i] != plan.host[i]) mem_pool_host_free(cur_host[i], cur_off[i], cur_size[i]);
