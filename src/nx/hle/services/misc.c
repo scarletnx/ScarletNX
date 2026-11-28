@@ -18,6 +18,7 @@
    content the data folder holds */
 #include "nx/hle/services/services_int.h"
 #include "nx/hle/hle.h"
+#include "nx/hle/rng.h"
 #include "nx/hle/filesystem/fs.h"
 #include "common/utilities/mii_db.h"
 #include "common/utilities/users.h"
@@ -569,14 +570,22 @@ static int nn_fatalsrv_IService_ThrowFatalWithCpuContext(SvcObj* self, u32 resul
 }
 
 /* ============================================================ csrng, spl */
+/* The game's random service draws from rng.c's generator, one for the process. It is seeded once, from the host's entropy,
+   and its state is what a save state can carry (`state_random`) so a load continues the same sequence */
+static void rng_ready(void) {
+    u64 seed = 0;
+    if (snx_rng_seeded()) return;
+    if (RAND_bytes((unsigned char*)&seed, (int)sizeof seed) != 1) fatal("The host's random number generator failed");
+    snx_rng_seed(seed);
+}
 static void random_bytes(IpcBuf data) {
     u8* p = GP(data.addr);
-    u64 left = data.size;
-    while (left) {
-        int n = left > 0x10000 ? 0x10000 : (int)left;
-        if (RAND_bytes(p, n) != 1) fatal("The host's random number generator failed");
-        p += n;
-        left -= (u64)n;
+    u64 i = 0;
+    rng_ready();
+    while (i < data.size) {
+        u64 v = snx_rng_next();
+        u32 k;
+        for (k = 0; k < 8 && i < data.size; k++, i++) p[i] = (u8)(v >> (8 * k));
     }
 }
 static int nn_spl_detail_IRandomInterface_GenerateRandomBytes(SvcObj* self, IpcBuf data) {
