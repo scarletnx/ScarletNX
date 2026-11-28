@@ -44,7 +44,7 @@ static void shell_quote(char* out, size_t size, const char* path) {
 int main(int argc, char** argv) {
     const char *dir = NULL, *out = NULL;
     int validate = 0, verbose = 0, flush = SH_FTZ_MODE, dispatch_reconverge = 0, opt = 0;
-    int tex_table = 0, pool_map = 0, gbuf_address = 0, cb_address = 0, cb_bda = 0;
+    int tex_table = 0, pool_map = 0, gbuf_address = 0, cb_address = 0, table_asked = 0, cb_bda = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--out") && i + 1 < argc)
             out = argv[++i];
@@ -64,8 +64,8 @@ int main(int argc, char** argv) {
             g_shader_sm86 = 1;
         else if (!strcmp(argv[i], "--no-doubles")) /* a device without shaderFloat64, which Apple's are */
             g_spirv_translate.float64 = 0;
-        else if (!strcmp(argv[i], "--tex-table")) /* SM86 textures through the texture table, as the desktop has them */
-            tex_table = 1;
+        else if (!strcmp(argv[i], "--tex-table")) /* textures through the texture table, as the desktop has them */
+            tex_table = table_asked = 1;
         else if (!strcmp(argv[i], "--pool-map")) /* and their plain slots through the pool map (ShCaps.pool_map) */
             tex_table = pool_map = 1;
         else if (!strcmp(argv[i], "--gbuf-address")) /* with the table, global memory (and the map) by device address */
@@ -102,11 +102,13 @@ int main(int argc, char** argv) {
         g_spirv_translate.gbuf_address = (unsigned)gbuf_address;
         g_spirv_translate.cb_address = (unsigned)cb_address;
     }
-    /* a Maxwell program has no texture table: its banks by address need only the windows (vk/pipeline.c) */
-    if (cb_address && !g_shader_sm86) {
-        g_spirv_translate.tex_table = g_spirv_translate.pool_map = g_spirv_translate.gbuf_address = 0;
+    /* a Maxwell program has no pool map and no global memory by address: its texture table only where --tex-table
+       asks (maxwell_texture_table), and its banks by address need only the windows (vk/pipeline.c) */
+    if (!g_shader_sm86 && (tex_table || cb_address)) {
+        g_spirv_translate.pool_map = g_spirv_translate.gbuf_address = 0;
+        g_spirv_translate.tex_table = (unsigned)table_asked;
         g_spirv_translate.cb_windows = 1;
-        g_spirv_translate.cb_address = 1;
+        g_spirv_translate.cb_address = (unsigned)cb_address;
     }
     if (cb_bda) {
         g_spirv_translate.cb_windows = 1;
