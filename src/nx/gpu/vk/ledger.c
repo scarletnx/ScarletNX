@@ -182,6 +182,20 @@ static u64 driver_report(DriverCalls* c, DriverCalls* reported, DriverCalls* out
     return atomic_load_explicit(&out->n, memory_order_relaxed);
 }
 
+/* The memory the GPU holds, by owner, as one line: which owner grows is which path leaks, and a leak is where a
+   per-frame path lost its free. Only the owners that hold something are named */
+void vk_ledger_text(char* out, size_t size) {
+    size_t n = 0;
+    u32 i;
+    out[0] = 0;
+    for (i = 0; i < VK_OWN_N && n < size; i++) {
+        u64 device = get(&g_ledger.device[i]), host = get(&g_ledger.host[i]), heap = get(&g_ledger.heap[i]);
+        u64 bytes = device + host + heap;
+        if (!bytes || !k_owner[i]) continue;
+        n += (size_t)snprintf(out + n, size - n, "%s%s %llu", n ? ", " : "", k_owner[i], (unsigned long long)(bytes >> 20));
+    }
+}
+
 u64 vk_ledger_owners(void) {
     char line[320];
     size_t at = 0;

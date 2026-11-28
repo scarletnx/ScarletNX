@@ -52,6 +52,7 @@ void VKAPI_CALL vk_ledger_free(VkDevice dev, VkDeviceMemory mem, const VkAllocat
 void vk_ledger_priority(VkDevice dev, VkDeviceMemory mem, float priority);
 /* one owner's bytes now, for a caller that budgets it: device, host, heap */
 void vk_ledger_owner(u32 owner, u64* device, u64* host, u64* heap);
+void vk_ledger_text(char* out, size_t size);
 /* each owner that holds something, a few a line of the log (any thread): the bytes of devmem.c's under an owner. The
    out-of-memory report says them too, as a run may end before the first report */
 u64 vk_ledger_owners(void);

@@ -98,6 +98,8 @@ static alignas(64) typeof(g_vk_fb_draws) w_g_vk_fb_draws;
 static alignas(64) typeof(g_vk_fb_barriers) w_g_vk_fb_barriers;
 static alignas(64) typeof(g_vk_fb_restarts) w_g_vk_fb_restarts;
 static alignas(64) typeof(g_vk_rt_copies) w_g_vk_rt_copies;
+u64 g_vk_pass_now; /* the pass being recorded, and its area, for a loss report */
+u32 g_vk_pass_w, g_vk_pass_h;
 u64 g_vk_passes, g_vk_clear_cmds, g_vk_clear_loads, g_vk_dontcare_loads;
 static alignas(64) typeof(g_vk_clear_cmds) w_g_vk_clear_cmds;
 static alignas(64) typeof(g_vk_clear_loads) w_g_vk_clear_loads;
@@ -125,6 +127,9 @@ static void rp_record(void) {
     rec_CmdBeginRendering(cb, &ri);
     g_rp[t_rc].begun = 1;
     g_vk_passes++;
+    g_vk_pass_now = g_vk_passes;
+    g_vk_pass_w = g_rp[t_rc].ext.width;
+    g_vk_pass_h = g_rp[t_rc].ext.height;
     const VkRenderingAttachmentInfo* att[10] = {ri.pDepthAttachment, ri.pStencilAttachment};
     for (u32 i = 0; i < g_rp[t_rc].n; i++) att[2 + i] = g_rp[t_rc].rt[i] ? &g_rp[t_rc].ca[i] : NULL;
     for (u32 i = 0; i < 2 + g_rp[t_rc].n; i++) {

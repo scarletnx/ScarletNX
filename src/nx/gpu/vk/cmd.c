@@ -20,6 +20,12 @@
 #include "nx/gpu/vk/descriptors.h"
 #include "nx/gpu/vk/texture_arrays.h"
 #include "nx/gpu/vk/uma_budget.h"
+#if defined(_WIN32)
+#include <windows.h>
+#elif !defined(__ANDROID__) && !defined(__FreeBSD__)
+#include <dlfcn.h>
+#include <execinfo.h>
+#endif
 #include "nx/runtime/platform/plat.h"
 #include "common/utilities/common.h"
 #include "nx/runtime/platform/backend.h"
@@ -372,6 +378,8 @@ void vk_wait_semaphore(VkSemaphore sem, u64 value) {
                game */
             if (r == VK_ERROR_DEVICE_LOST) {
                 vk_ck_report();
+                vk_sub_report();
+                vk_draw_report();
                 fatal("vulkan: the GPU device was lost (driver reset or crash)");
             }
             return;
@@ -1143,10 +1151,13 @@ static int ring_take(Frame* f, u32 ring, u64 size, u64 align, VkBuffer* buf, u64
     return ring_fast(f, ring, size, align, buf, off, mem, ptr);
 }
 
+static u64 g_staged_since_submit; /* the bytes handed out for staging since the last submission */
+
 static u8* stage_alloc(u64 size, u64 align, VkBuffer* buf, u64* off, DevMem* mem, int output)
 {
 	Frame* f;
 
+	__atomic_add_fetch(&g_staged_since_submit, size, __ATOMIC_RELAXED);
 	vk_cmd(); /* completion of the slot's previous use precedes any reuse */
 	f = &g_fr[g_cur];
 	const u32 ring = output ? XRING_OUTPUT : XRING_STAGE;
@@ -1367,15 +1378,107 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
     SNX_ZONE_END(z_submit);
 }
 
+/* What the last submissions were asked to do, for a device lost: a driver reports a submission's time on the GPU but not
+   what was in it, and the runtime's own tallies are the only record of that. A ring of VK_SUB_RING (32), updated at each
+   submit with four counters and no log line; vk_sub_report dumps it, and the host stack, only when the device is lost */
+#define VK_SUB_RING 32u
+typedef struct {
+    u64 n, draws, dispatches, passes;
+} SubTally;
+static SubTally g_sub_ring[VK_SUB_RING];
+static u64 g_sub_seen_draws, g_sub_seen_dispatches, g_sub_seen_passes, g_sub_count;
+/* the heaviest submission of the session: compute submissions interleave with a frame's draws, so the frame
+   that a loss follows can leave the ring before the loss happens */
+static SubTally g_sub_heaviest;
+static u64 g_sub_heaviest_work;
+static void sub_tally(void) {
+    SubTally* t = &g_sub_ring[g_sub_count % VK_SUB_RING];
+    t->n = ++g_sub_count;
+    t->draws = vk_drawn() - g_sub_seen_draws;
+    t->dispatches = g_vk_dispatches - g_sub_seen_dispatches;
+    t->passes = g_vk_passes - g_sub_seen_passes;
+    g_sub_seen_draws = vk_drawn();
+    g_sub_seen_dispatches = g_vk_dispatches;
+    g_sub_seen_passes = g_vk_passes;
+    LOGV("vulkan: submission %llu: %llu draws, %llu dispatches, %llu passes\n", (unsigned long long)t->n,
+         (unsigned long long)t->draws, (unsigned long long)t->dispatches, (unsigned long long)t->passes);
+    if (t->draws + t->dispatches >= g_sub_heaviest_work) {
+        g_sub_heaviest_work = t->draws + t->dispatches;
+        g_sub_heaviest = *t;
+    }
+}
+/* The host stack of the thread that met the loss: the guest's own backtrace cannot name the runtime's call. Function
+   names only, never a path, so a log a player shares cannot carry their account name. One line, so a reader can grep
+   "gpu-lost: stack=" */
+static void host_stack(void) {
+    char line[600];
+    size_t at = 0;
+    line[0] = 0;
+#if defined(_WIN32)
+    void* bt[24];
+    USHORT n = CaptureStackBackTrace(0, 24, bt, NULL);
+    for (USHORT i = 0; i < n && at + 24 < sizeof line; i++)
+        at += (size_t)snprintf(line + at, sizeof line - at, i ? "<-%p" : "%p", bt[i]);
+#elif defined(__ANDROID__) || defined(__FreeBSD__)
+    snprintf(line, sizeof line, "not-readable-here");
+#else
+    void* bt[24];
+    int n = backtrace(bt, 24);
+    for (int i = 0; i < n && at + 48 < sizeof line; i++) {
+        Dl_info di = {0};
+        const char* name = dladdr(bt[i], &di) && di.dli_sname ? di.dli_sname : "?";
+        at += (size_t)snprintf(line + at, sizeof line - at, i ? "<-%s" : "%s", name);
+    }
+#endif
+    LOG("gpu-lost: stack=%s\n", line);
+}
+/* Called where a loss is seen (vk_wait_semaphore, a compute submission): the submissions that led to it, then the
+   thread's stack. Every line carries the same prefix and key=value fields, so a reader that is not a person can grep the
+   block and read it without parsing prose. Nothing prints unless the device is actually lost */
+void vk_sub_report(void) {
+    if (!g_sub_count) return;
+    LOG("gpu-lost: heaviest n=%llu draws=%llu dispatches=%llu passes=%llu\n",
+        (unsigned long long)g_sub_heaviest.n, (unsigned long long)g_sub_heaviest.draws,
+        (unsigned long long)g_sub_heaviest.dispatches, (unsigned long long)g_sub_heaviest.passes);
+    u64 first = g_sub_count > VK_SUB_RING ? g_sub_count - VK_SUB_RING + 1 : 1;
+    u64 worst = 0, worst_n = 0, worst_draws = 0, worst_dispatches = 0, worst_passes = 0;
+    LOG("gpu-lost: last=%llu submissions=oldest-first\n", (unsigned long long)(g_sub_count - first + 1));
+    for (u64 n = first; n <= g_sub_count; n++) {
+        const SubTally* t = &g_sub_ring[(n - 1) % VK_SUB_RING];
+        u64 work = t->draws + t->dispatches;
+        LOG("gpu-lost: sub n=%llu draws=%llu dispatches=%llu passes=%llu\n", (unsigned long long)t->n,
+            (unsigned long long)t->draws, (unsigned long long)t->dispatches, (unsigned long long)t->passes);
+        if (work >= worst) {
+            worst = work;
+            worst_n = t->n, worst_draws = t->draws, worst_dispatches = t->dispatches, worst_passes = t->passes;
+        }
+    }
+    LOG("gpu-lost: busiest n=%llu draws=%llu dispatches=%llu passes=%llu\n", (unsigned long long)worst_n,
+        (unsigned long long)worst_draws, (unsigned long long)worst_dispatches, (unsigned long long)worst_passes);
+    host_stack();
+}
+
 static void submit_why(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore signal, int why) {
     VkSemaphoreSubmitInfo w = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = wait,
                                .stageMask = wait_stage};
     VkSemaphoreSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO, .semaphore = signal,
                                .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT};
     submit(wait ? &w : NULL, signal ? &s : NULL, 1, why);
+    sub_tally(); /* what this submission was asked to do, for a loss report */
 }
 /* a submission that signals a binary semaphore is the present's (renderer.c) */
 void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore signal) {
+    /* A submission the GPU overran Metal's budget is reported as a timeout and the device is declared lost. The bytes a
+       frame stages are the one quantity that can make a submission legitimately enormous (a scene's textures arriving at
+       once), so name the large ones before they are submitted */
+    {
+        u64 staged = __atomic_exchange_n(&g_staged_since_submit, 0, __ATOMIC_RELAXED);
+        if (staged >= (64ull << 20)) {
+            static unsigned long told;
+            if (told++ < 32)
+                LOG("vulkan: a submission carries %llu MiB of staged bytes\n", (unsigned long long)(staged >> 20));
+        }
+    }
     submit_why(wait, wait_stage, signal, signal ? VK_SUB_PRESENT : VK_SUB_OTHER);
 }
 /* The upload command buffer runs first in its submission, so its copies need no rendering pass of the frame's command
@@ -1514,6 +1617,13 @@ static void finish(const char* file, int line, int let_go) {
     u64 ns = plat_ns() - t0;
     g_vk_finishes++;
     g_vk_finish_ns += ns;
+    /* A wait of tens of milliseconds is a stall, and the site that asked for it is the mechanism: name it as it happens,
+       not only in the exit's sum */
+    if (!let_go && ns >= 50000000u) {
+        static unsigned long told;
+        if (told++ < 32)
+            LOG("vulkan: a finish waited %.1f ms at %s:%d\n", (double)ns / 1e6, file, line);
+    }
     for (u32 i = 0; i < FINISH_SITES; i++) {
         if (!g_finish_sites[i].file) {
             g_finish_sites[i].file = file;

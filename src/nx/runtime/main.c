@@ -21,6 +21,7 @@
 #include "nx/gpu/gvk/gvk.h"
 #include "nx/gpu/nvn/nvn_state.h"
 #include "nx/gpu/renderer.h"
+#include "nx/gpu/vk/ledger.h"
 #include "nx/hle/filesystem/fs.h"
 #include "nx/hle/hle.h"
 #include "nx/hle/kernel/kernel.h"
@@ -841,6 +842,14 @@ void resources_text(char* out, size_t size) {
         snprintf(out + n, size - n, ", GPU memory blocks %llu MiB", (unsigned long long)(g_renderer->memory_blocks() >> 20));
     n = strlen(out);
     if (n < size) snprintf(out + n, size - n, ", guest %llu MiB", (unsigned long long)(used_memory() >> 20));
+    /* The GPU memory by owner: which owner grows is which path leaks, and a leak is a missing free on a path that runs
+       every frame, not a size to clamp */
+    n = strlen(out);
+    if (n < size) {
+        snprintf(out + n, size - n, ", GPU memory by owner:");
+        n = strlen(out);
+        if (n < size) vk_ledger_text(out + n, size - n);
+    }
 }
 /* the guest's pages in files (guest_files), before the game allocates: the disk must hold the game's memory and 2 GiB
    more, as the system writes the changed pages out */

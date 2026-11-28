@@ -519,8 +519,13 @@ static int image_create_r(const VkImageCreateInfo* ii, VkImage* img, DevMem* mem
     if (req.memoryRequirements.size > g_vk.alloc_cap) {
         if (g_vk.sparse) return image_in_pieces(ii, img, owner, res);
         /* without sparse binding the one allocation is the only way: the driver may still take it */
-        LOG_LIMIT(4, "vulkan: a %llu MiB image in one allocation, past the %llu MiB cap\n",
-                  (unsigned long long)(req.memoryRequirements.size >> 20), (unsigned long long)(g_vk.alloc_cap >> 20));
+        /* the size alone cannot be acted on: name the image, so the caller that asked for it can be found */
+        LOG_LIMIT(4,
+                  "vulkan: a %ux%ux%u image, format %d, %u levels, %u layers, %d samples, usage %#x, in one %llu MiB "
+                  "allocation, past the %llu MiB cap\n",
+                  ii->extent.width, ii->extent.height, ii->extent.depth, (int)ii->format, ii->mipLevels,
+                  ii->arrayLayers, (int)ii->samples, (unsigned)ii->usage, (unsigned long long)(req.memoryRequirements.size >> 20),
+                  (unsigned long long)(g_vk.alloc_cap >> 20));
     }
     /* an owner of the low class takes the blocks of that class (devmem.h) */
     const DevMemWant aci = {.at = DM_DEVICE,

@@ -864,6 +864,8 @@ enum {
 void vk_ck_init(void);
 void vk_ck_(VkCommandBuffer cb, u32 kind, u32 a, u32 b, u32 c, u32 d);
 void vk_ck_report(void); /* logs them, once: before the fatal error of a lost or stopped device */
+void vk_sub_report(void); /* the last submissions' counts and the host stack: at a lost device, before its fatal */
+void vk_draw_report(void); /* the last draws and the heaviest of them: at a lost device, before its fatal */
 #define vk_ck(cb, kind, a, b, c, d)                                                                                    \
     do {                                                                                                               \
         if (g_vk.has_checkpoints) vk_ck_((cb), (kind), (a), (b), (c), (d));                                            \
@@ -3833,6 +3835,8 @@ extern u64 g_vk_predraw_refused; /* and those that stayed in place, which the lo
 void vk_predraw_report(void);   /* logs the counts of each reason (render.c) */
 /* rendering passes begun; clears recorded as vkCmdClearAttachments; attachments a pass began by clearing (its load
    op) and by loading as DONT_CARE */
+extern u64 g_vk_pass_now; /* the pass being recorded, and its area, for a loss report */
+extern u32 g_vk_pass_w, g_vk_pass_h;
 extern u64 g_vk_passes, g_vk_clear_cmds, g_vk_clear_loads, g_vk_dontcare_loads;
 
 /* gpuprof.c, vk_gpu_profile=1 or log=3: GPU time per rendering pass, summed per target and logged every 10 s, with

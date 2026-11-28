@@ -1078,6 +1078,41 @@ void vk_checkpoint_dump(const char* why) {
         free(c);
     }
 }
+/* The last draws the runtime issued, for a device lost: a submission's draw count says which frame hung, not which draw.
+   The ring records what vk_checkpoint already names, in a form a driver without VK_NV_device_diagnostic_checkpoints can
+   report (KosmicKrisp has none). Fourteen counters a draw and no log line; vk_draw_report prints it at a loss */
+#define VK_DRAW_RING 16u
+typedef struct {
+    u64 n, pass, tag0, tag1;
+    u32 count, instances, indexed;
+} DrawRec;
+static DrawRec g_draw_ring[VK_DRAW_RING];
+static u64 g_draw_count;
+static void draw_tally(int indexed, u64 tag0, u64 tag1, u32 count, u32 instances) {
+    DrawRec* d = &g_draw_ring[g_draw_count % VK_DRAW_RING];
+    d->n = ++g_draw_count;
+    d->pass = g_vk_passes;
+    d->tag0 = tag0, d->tag1 = tag1;
+    d->count = count, d->instances = instances, d->indexed = (u32)indexed;
+}
+/* At a loss: the last draws, and the heaviest of them. key=value fields under one prefix, so a reader can grep it */
+void vk_draw_report(void) {
+    if (!g_draw_count) return;
+    u64 first = g_draw_count > VK_DRAW_RING ? g_draw_count - VK_DRAW_RING + 1 : 1;
+    u64 worst = 0, worst_n = 0, worst_count = 0, worst_pass = 0;
+    LOG("gpu-lost: current-pass n=%llu target=%ux%u\n", (unsigned long long)g_vk_pass_now, g_vk_pass_w, g_vk_pass_h);
+    LOG("gpu-lost: draws=%llu oldest-first\n", (unsigned long long)(g_draw_count - first + 1));
+    for (u64 n = first; n <= g_draw_count; n++) {
+        const DrawRec* d = &g_draw_ring[(n - 1) % VK_DRAW_RING];
+        u64 work = (u64)d->count * (d->instances ? d->instances : 1);
+        LOG("gpu-lost: draw n=%llu pass=%llu kind=%s count=%u inst=%u tag=%llx,%llx\n", (unsigned long long)d->n,
+            (unsigned long long)d->pass, d->indexed ? "indexed" : "direct", d->count, d->instances,
+            (unsigned long long)d->tag0, (unsigned long long)d->tag1);
+        if (work >= worst) worst = work, worst_n = d->n, worst_count = d->count, worst_pass = d->pass;
+    }
+    LOG("gpu-lost: busiest-draw n=%llu pass=%llu count=%llu\n", (unsigned long long)worst_n,
+        (unsigned long long)worst_pass, (unsigned long long)worst_count);
+}
 static void draw_run(const void* p) {
     const DrawArgs* x = p;
     vk_checkpoint(x->cb, "draw", x->tag[0], x->tag[1], x->a1, x->a2, x->src);
@@ -1085,6 +1120,7 @@ static void draw_run(const void* p) {
     vk_checkpoint(x->cb, "the end of draw", x->tag[0], x->tag[1], x->a1, x->a2, x->src);
 }
 void rec_CmdDraw(VkCommandBuffer cb, u32 vertices, u32 instances, u32 first_vertex, u32 first_instance) {
+    draw_tally(0, g_rec_tag[0], g_rec_tag[1], vertices, instances);
     if (!rec_on(cb)) {
         vk_checkpoint(cb, "draw", g_rec_tag[0], g_rec_tag[1], vertices, instances, first_vertex);
         vkCmdDraw(cb, vertices, instances, first_vertex, first_instance);
@@ -1112,6 +1148,7 @@ static void draw_indexed_run(const void* p) {
 }
 void rec_CmdDrawIndexed(VkCommandBuffer cb, u32 indices, u32 instances, u32 first_index, i32 vertex_offset,
                         u32 first_instance) {
+    draw_tally(1, g_rec_tag[0], g_rec_tag[1], indices, instances);
     if (!rec_on(cb)) {
         vk_checkpoint(cb, "draw_indexed", g_rec_tag[0], g_rec_tag[1], indices, instances, first_index);
         vkCmdDrawIndexed(cb, indices, instances, first_index, vertex_offset, first_instance);
