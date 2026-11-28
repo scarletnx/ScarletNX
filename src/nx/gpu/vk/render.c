@@ -4810,6 +4810,7 @@ static int vin_kept(u64 gva, u64 len) {
     return gva && len <= 0xFFFFFFFFull && memo_hit(vin_entry(gva), gva, (u32)len, vk_ww_epoch());
 }
 static int vin_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
+    if (g_settings.gpu_mirror_sync && g_draw_depth == 1) vk_mirror_track(gva, len, 1); /* docs/dev/gpu-draw-path.md */
     if (!gva || len > 0xFFFFFFFFull || g_settings.draw_state_check)
         return vk_buf_get_input(gva, len, align, buf, off);
     const u32 epoch = vk_ww_epoch();
@@ -4906,6 +4907,7 @@ static int cb_get_(const DsState* ds, int stage, int i, u32 sz, int windowed, Vk
         return 1;
     }
     u64 a = ds->bind.cb_addr[stage][i];
+    if (g_settings.gpu_mirror_sync && g_draw_depth == 1 && a) vk_mirror_track(a, sz, 0);
     u32 epoch = vk_ww_epoch(); /* before the buffer is checked */
     const u32 ws = vk_ww_now(); /* before the bytes are read: an entry lives on past an epoch from it (memo_hit) */
     CbEntry* e = &g_cb[t_rc].slot[stage][i];
@@ -6975,6 +6977,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
             o = sr->o;
             vk_pages_read(addr, size); /* the page cache's order of this read before a later write */
         }
+        if (g_settings.gpu_mirror_sync && g_draw_depth == 1 && addr && !gb->writable) vk_mirror_track(addr, size, 2);
         int ok = hit           ? 1
                  : gb->aliased ? (b = gb->buf, o = gb->off, 1)
                  : addr && gb->writable && addressed && !draw_writes_by_descriptor(draw)
