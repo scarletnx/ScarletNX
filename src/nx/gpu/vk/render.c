@@ -3731,17 +3731,46 @@ static int cb_kept(CbEntry* e, u64 a, u32 sz, int adds, u32 epoch) {
    epoch of write tracking since, binds what it bound, with no take of the share lock (draw_batches=2). The lookup
    (vk_buf_get_input) was the share lock's most taken call. g_vin_n: each thread's hits and lookups, on a line of its
    own */
-static CbEntry g_vin[RC_SLOTS][1024];
+/* 8,192 entries for each thread (4 MiB in all): with 1,024, the streams of one game's world pushed each other out,
+   8,200 of its 21,800 lookups a present */
+enum { VIN_BITS = 13 };
+static CbEntry g_vin[RC_SLOTS][1u << VIN_BITS];
 static alignas(64) _Atomic u64 g_vin_n[RC_SLOTS][8];
 static u64 g_vin_read[2]; /* the sums the last statistics read */
 static void vin_count(u32 k) { /* only this thread writes its row */
     _Atomic u64* c = &g_vin_n[t_rc][k];
     atomic_store_explicit(c, atomic_load_explicit(c, memory_order_relaxed) + 1, memory_order_relaxed);
 }
-static CbEntry* vin_entry(u64 gva) { return &g_vin[t_rc][(u32)((gva >> 4) * 0x9E3779B97F4A7C15ull >> 54)]; }
+static CbEntry* vin_entry(u64 gva) {
+    return &g_vin[t_rc][(u32)((gva >> 4) * 0x9E3779B97F4A7C15ull >> (64 - VIN_BITS))];
+}
+/* e kept for len bytes at gva. Two of cb_kept's tests end every entry at once, and a split's draws took the share
+   lock for each lookup that an entry of them missed, about 5,000 a present in one game's world:
+   - a new epoch of write tracking: an entry whose pages the CPU wrote none of since its lookup (e->wseen, the write
+     clock before it) lives on into the new one. The write tracking answers that with no lock where it has nothing to
+     take in (vk_written_since_nolock), and a write that it has not taken in yet is stamped after that clock when it is.
+   - a result added anywhere (cb_adds): while no result covers the entry's pages now (pend_hit, with no lock), it binds
+     what it bound, as the texture memo's tex_memo_unpended does. A result that landed since is a GPU-side write, which
+     gpu_mem_dirty_since sees. The count is read before pend_hit, so a result added after it moves the count again */
+static int vin_hit(CbEntry* e, u64 gva, u32 len, u32 epoch) {
+    if (cb_kept(e, gva, len, 1, epoch)) return 1;
+    if (!gva || e->a != gva || e->sz < len) return 0;
+    const u64 adds = cb_adds();
+    if (e->epoch != epoch) {
+        u64 cpu = 0;
+        /* 0 alone holds: written, can't tell (-1) and something to take in (-2) all look up again */
+        if (gmmu_run(gva, e->sz, &cpu) != e->sz || vk_written_since_nolock(GP(cpu), e->sz, e->wseen)) return 0;
+        e->epoch = epoch;
+    }
+    if (e->adds != adds) {
+        if (pend_hit(&g_pend_any, gva, e->sz)) return 0;
+        e->adds = adds;
+    }
+    return cb_kept(e, gva, len, 1, epoch);
+}
 /* whether a lookup of len bytes at gva would be kept (vin_get) */
 static int vin_kept(u64 gva, u64 len) {
-    return gva && len <= 0xFFFFFFFFull && cb_kept(vin_entry(gva), gva, (u32)len, 1, vk_ww_epoch());
+    return gva && len <= 0xFFFFFFFFull && vin_hit(vin_entry(gva), gva, (u32)len, vk_ww_epoch());
 }
 static int vin_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     /* only in split runs: elsewhere the buffer cache's lookup is as on main */
@@ -3750,7 +3779,7 @@ static int vin_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     const u32 epoch = vk_ww_epoch();
     CbEntry* e = vin_entry(gva);
     vin_count(1);
-    if (cb_kept(e, gva, (u32)len, 1, epoch) && !(e->off % align)) {
+    if (vin_hit(e, gva, (u32)len, epoch) && !(e->off % align)) {
         *buf = e->buf;
         *off = e->off;
         vin_count(0);
@@ -3758,9 +3787,11 @@ static int vin_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     }
     vk_share_lock();
     const u64 adds = cb_adds(), gw = gpu_mem_generation();
+    const u32 ws = vk_ww_now();
     const int got = vk_buf_get_input(gva, len, align, buf, off);
     if (got) {
-        *e = (CbEntry){.a = gva, .adds = adds, .gw = gw, .sz = (u32)len, .epoch = epoch, .buf = *buf, .off = *off};
+        *e = (CbEntry){.a = gva, .adds = adds, .gw = gw, .sz = (u32)len, .epoch = epoch, .buf = *buf, .off = *off,
+                       .wseen = ws};
         cb_rgen_take(e);
         cb_life(e, CB_OWN);
     }
