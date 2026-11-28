@@ -53,6 +53,8 @@ extern volatile int g_quit; /* set to leave the main loop, which saves and exits
 /* the program ends as a quit does, for the one ExecuteProgram asked for (am.c), which its hand-over names, to start */
 void snx_program_end(void);
 extern _Atomic int g_frames; /* the frames shown so far, atomic: the presenting thread counts them */
+void snx_frame_sample(void);                 /* one present, into its one-second window */
+void snx_frame_windows(int* secs, int* at20, int* best); /* the windows that had a frame, those at 20 fps or more, the best */
 /* an Ounce game, as its NPDM tells (loader/ounce.h): the one flag of the platform. main.c's npdm_layout sets it once
    at start, before anything runs, with what follows from it (its comment lists them) */
 extern int g_ounce;
