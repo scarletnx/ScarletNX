@@ -9855,7 +9855,8 @@ resolved:
     /* an Ounce program's per-draw block: its place, which the sets bind (draw_block_take). Not a texture draw: its
        programs are the renderer's own (draw_texture_shader.c), which read the push constants */
     g_draw_block[t_rc].data = NULL;
-    if (g_shader_sm86 && !texture && !draw_block_take()) {
+    /* and a Maxwell draw's with cb_address: its banks' sizes and bases (SH_DRAW_CB_SIZES, SH_DRAW_CB_BASE) */
+    if ((g_shader_sm86 || g_spirv_translate.cb_address) && !texture && !draw_block_take()) {
         draw_images_discard(&images);
         if (late_depth) vk_depth_shadow_cancel();
         CNT(g_vk_skipped)++;
@@ -10753,8 +10754,13 @@ resolved:
                     snx_st_le32(block + w, (u32)g_cb_base[t_rc][st][k]);
                     snx_st_le32(block + w + 4, (u32)(g_cb_base[t_rc][st][k] >> 32));
                 }
-        const u32 at[4] = {block_at, 0, 0, 0};
-        rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof at, at);
+        if (g_shader_sm86) {
+            const u32 at[4] = {block_at, 0, 0, 0};
+            rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof at, at);
+        } else { /* a Maxwell draw: its own push, with the block's place at byte SH_PUSH_BLOCK_AT */
+            memcpy(&pc[SH_PUSH_BLOCK_AT / 4], &block_at, sizeof block_at);
+            rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, vk_push_bytes(), pc);
+        }
     } else if (vk_heaps()) {
         /* around the stage sets' address slots, which the block leaves free (vk_descriptor_heap_push_at) */
         const u32 n = vk_push_bytes();

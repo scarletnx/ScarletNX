@@ -1984,11 +1984,11 @@ setting Constant banks by address
     default 0
     startup
     words Off|On
-    help 1 = an SM86 vertex or fragment program reads its constant banks by device address, from a base in its
-    help per-draw block, in place of uniform buffers (docs/dev/gpu-draw-path.md, step 3). A bank that the GPU mirror
+    help 1 = a vertex or fragment program (SM86 or Maxwell) reads its constant banks by device address, from a base in
+    help its per-draw block, in place of uniform buffers (docs/dev/gpu-draw-path.md, step 3). A bank that the GPU mirror
     help serves takes the mirror's address of its guest bytes (gpu_mirror_sync=3), and no copy. Every other bank takes
     help the address of its copy, as it does now. Needs constant buffer windows, bufferDeviceAddress and
-    help shaderInt64
+    help shaderInt64. A Maxwell program also needs a push of 240 bytes, and no descriptor heaps
 setting Constant buffer windows
     key vk_cb_windows
     int 0 2
