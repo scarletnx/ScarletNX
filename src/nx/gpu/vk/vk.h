@@ -3060,6 +3060,14 @@ u64 vk_mirror_idle(u32 presents);
 /* once every few presents: the granules no binding took for long give their memory back when the device's memory is
    short. And how many did so far */
 void vk_mirror_trim(void);
+/* gpu_mirror_sync (docs/dev/gpu-draw-path.md, step 1): a draw's binding of guest range [gva, gva + len) held in the
+   mirror, and with 2 compared there on the GPU (vk_lock held); the runtime's write of guest memory [cpu, cpu + n), any
+   thread (uma.c's write watch); the copies of the held pages written since the last sync, recorded before a submit;
+   the counts since the last report. kind: 0 a constant bank, 1 vertices or indices, 2 read-only storage */
+void vk_mirror_track(u64 gva, u64 len, int kind);
+void vk_mirror_runtime_wrote(u64 cpu, u64 n);
+void vk_mirror_submit_sync(void);
+void vk_mirror_sync_log(void);
 u64 vk_mirror_released(void);
 /* the bytes of a result at res a writer logged (n sorted runs that don't meet, from addr), into guest memory: as
    vk_write_changed lands what it finds changed. The runs whose guest pages the CPU wrote since the write tracking

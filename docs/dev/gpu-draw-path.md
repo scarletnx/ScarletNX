@@ -56,12 +56,13 @@ phase from 370 to 351 ns. The earlier rewrite plan (dirty marks for each state g
 
 ## The design
 
-1. **The mirror syncs once for each submit, not for each binding.** Before a submit (`submit` in `cmd.c`), the
-   runtime takes the pages that the CPU wrote since the last submit in the granules the mirror holds, and copies the
-   bytes that changed, as `diff_run` does now. GPU results that land, and ranges that other owners hold, go in as
-   they do now (`up_owned`). A draw recorded in that submit then reads the mirror at the guest CPU address, with no
-   lookup of its own. The renderer runs behind the game, so the bytes at the submit are as new as the bytes that a
-   draw's lookup reads today.
+1. **The mirror syncs once for each submit, on the GPU.** Before a submit (`submit` in `cmd.c`), the CPU names the
+   pages that the mirror holds and that changed since the last sync: the pages that the write tracking found written,
+   and the pages that the runtime wrote (the write watch). It copies those pages whole into staging, with no compare,
+   and one `vkCmdCopyMemoryIndirectKHR` copies them into the mirror. No host shadow is necessary, because no program
+   of these draws writes the mirror. A draw recorded in the next submit then reads the mirror at the guest CPU
+   address, with no lookup of its own. Imports of guest memory are not the source. The write tracking does not watch
+   an import's pages, and a draw that finds an import binds it in place over PCIe (measured below).
 2. **Constant banks by address.** The translator reads a bank that the game binds by address as a load from a 64-bit
    base and an offset, as `gbuf_pointer` does for global buffers, with the bank's guest size as the bound
    (`SH_DRAW_CB_SIZES` exists). The base is the mirror's device address plus the bank's CPU address. Banks that the
@@ -107,9 +108,10 @@ skip in its notes keep that work for draws that repeat.
 - **The shaders' cost.** A load by address goes through the GPU's L1, not its constant cache. A scratch test on the
   RTX 4090 found it as fast for small banks and faster for large ones (below). Other GPUs can differ, so step 3
   measures the GPU's busy time again.
-- **Memory.** The mirror binds only granules that bindings touch. A sync at each submit copies only the changed bytes,
-  but needs a host shadow of each granule it holds, as now.
-- **Devices.** The path needs sparse buffers, `bufferDeviceAddress` and `shaderInt64`. UMA keeps its reads in place.
+- **Memory.** The mirror binds only granules that bindings touch. The sync copies whole written pages, more bytes
+  than a diff, and the mirror needs no host shadow for these granules.
+- **Devices.** The path needs sparse buffers, `bufferDeviceAddress`, `shaderInt64` and
+  `VK_KHR_copy_memory_indirect`. UMA keeps its reads in place.
   The current path stays for other devices and for the programs that are not SM86.
 
 ## The gain
@@ -124,10 +126,12 @@ resolve mark come on top. Each number here is an estimate from the phase timers,
 Each step keeps `draw_state_check=1` as clean as the base, keeps the picture of the scene, and shows its gain in the
 phase line of `draw_timing=1` and in the renderer thread's ms a present.
 
-1. **The sync at each submit**, with the current lookups still on. Each queued write of the front end (`gq_run`'s
-   `GQ_WRITE` and `GQ_WRITE_CB`) also goes into the mirror in its place in the stream. A check mode compares the
-   mirror's bytes with guest memory at each draw's binding and counts the differences. Gate: no difference in the
-   world scene.
+1. **The sync at each submit, on the GPU** (`gpu_mirror_sync=1`), with the current lookups still on. A draw's
+   binding marks its pages as held, and the first copy of a page comes from staging too. The queued writes of the
+   front end (`gq_run`'s `GQ_WRITE` and `GQ_WRITE_CB`) reach the write watch, so their pages go with the next sync. A
+   check mode (`gpu_mirror_sync=2`) compares the mirror with the bytes staged at the binding's setup, for an eighth
+   of the bindings, in a compute pass at the binding's place in the stream, and counts the words that differ. Gate: no difference in the world scene. Step 2
+   must put a queued write into the mirror before a draw of the same submit that reads its pages.
 2. **Bindings from the mirror** for the vertex, index and storage ranges of SM86 draws, through the fetch path and
    the record. Gate: the vertex buffer and storage phases drop.
 3. **Constant banks by address** in the translator and the draw block, for the banks that no upload in the submit
@@ -165,6 +169,23 @@ present.
 These results change two parts of the design. The queued writes need an order on the GPU (step 1 adds it), and the
 ranges under results not landed (about 7% of the vertex and storage bindings) keep their lookup until the results
 land into the mirror.
+
+## Measurements of step 1
+
+Measured on 2026-11-28 in world runs (`draw_batches=0`) on the RTX 4090. Each count is a present.
+
+- **A sync from imports.** A run that made imports for the sync ran at about 5 fps, and copied 87 MB a present. The
+  draws then found the imports and read them in place over PCIe, and the write tracking does not watch an import's
+  pages, so each sync copied every held page.
+- **The cost of the sync from staging** (`gpu_mirror_sync=1`): 36 to 39 fps, against about 41 for the base. The
+  draws make about 61,000 bindings a present. The sync runs 21 times in 0.83 ms of the renderer thread, and stages
+  3.3 MB in 389 copies (742 pages that the CPU wrote). The mirror holds 137 MB in 262 granules.
+- **The check** (`gpu_mirror_sync=2`, about 30 fps): about 1,160 compares a present, and 0.2 to 0.5 of them differ.
+  The check records each compare, and reads the write tracking again after its submit is done. Each binding that
+  differed, 4 on the title screen and 1 in the world, was over a page that the CPU wrote before the binding's setup,
+  but that the tracking took in only at a later epoch. No difference was over a page that the sync left out. Step 2
+  must treat these writes as the CPU writes inside one submit: their draws keep the lookup, or a sync runs before
+  them.
 
 ## Out of scope
 
