@@ -161,6 +161,71 @@ static int check_storage_logged(void) {
     return 0;
 }
 
+/* A logged result composed over an earlier pending one, which the CPU then writes into before a draw reads it: merged
+   on the GPU (buffer.c's rebase_composed_logged), with no landing and no wait for the GPU. The gate holds the earlier
+   result's submission, so a landing would wait for it. The draw reads, and guest memory then holds, the CPU's byte over
+   the earlier result's, the logged writer's byte over the CPU's, and the CPU's byte where nothing else wrote */
+static int buffer_read(VkBuffer src, u64 from, u32 len, u8* out); /* vulkan_mirror.inc */
+static int check_storage_logged_composed(void) {
+    const u64 cpu = HEAP_BASE + 0x7a0000, gva = 0xa600000, a = gva + 0x100, alen = 0x1000;
+    const u64 sa = g_vk.props.limits.minStorageBufferOffsetAlignment;
+    static u8 before[0x3000], seen[0x1000];
+    if (vk_uma()) return 0; /* written in place there (uma.c): nothing is composed */
+    gmmu_map(gva, cpu, 0x3000);
+    vk_lock();
+    vk_finish();
+    results_copied(cpu, 0x3000);
+    u32 validation = g_vk_validation_messages;
+    for (u32 i = 0; i < 0x3000; i++) GP(cpu)[i] = (u8)(i * 13 + 9);
+    memcpy(before, GP(cpu), sizeof before);
+    VkBuffer out_a, out_b, out_l, rd;
+    u64 at_a, at_b, at_l, rd_at;
+    VkSemaphore gate;
+    /* two earlier results side by side: a logged writer over one alone takes it in place, over both it composes */
+    CHECK(vk_buf_copy_writable(a, alen / 2, &out_a, &at_a, 1));
+    vk_buf_writable_commit();
+    CHECK(!owned_test_fill(out_a, at_a + 0x20, 0x10, 0x66));
+    CHECK(vk_buf_copy_writable(a + alen / 2, alen / 2, &out_b, &at_b, 1));
+    vk_buf_writable_commit();
+    CHECK(!owned_test_fill(out_b, at_b + 0x10, 0x10, 0x44));
+    CHECK(!suffix_gate(&gate));
+    CHECK(!logged_write(a, alen, 0x40, 0x10, 0x10, 0x55, &out_l, &at_l));
+    CHECK(!(out_l == out_a && at_l == at_a)); /* composed over the earlier ones, in a result of its own */
+    GP(cpu)[0x100 + 0x24] = 0x99;  /* over the earlier result's byte */
+    GP(cpu)[0x100 + 0x44] = 0x88;  /* over the logged writer's byte */
+    GP(cpu)[0x100 + 0x500] = 0x77; /* where nothing else wrote */
+    vk_ww_new_epoch();
+    CHECK(vk_buf_get_input(a, alen, sa, &rd, &rd_at));
+    CHECK(rd == out_l && rd_at == at_l); /* bound where it is, after the merge */
+    CHECK(vk_buf_pending(a, alen));      /* nothing landed */
+    VkSemaphoreSignalInfo signal = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO, .semaphore = gate, .value = 1};
+    CHECK(VK_OK(vkSignalSemaphore(g_vk.dev, &signal)));
+    CHECK(!buffer_read(rd, rd_at, (u32)alen, seen));
+    vkDestroySemaphore(g_vk.dev, gate, NULL);
+    for (u32 i = 0; i < 0x3000; i++) {
+        u8 want = before[i];
+        if (i >= 0x120 && i < 0x130) want = 0x66;
+        if (i >= 0x140 && i < 0x150) want = 0x55;
+        if (i >= 0x910 && i < 0x920) want = 0x44;
+        if (i == 0x124) want = 0x99;
+        if (i == 0x600) want = 0x77;
+        if (GP(cpu)[i] != want) {
+            fprintf(stderr, "vulkan_headless: composed logged result: guest byte %#x is %#x, not %#x\n", i, GP(cpu)[i],
+                    want);
+            return 1;
+        }
+        if (i >= 0x100 && i < 0x1100 && seen[i - 0x100] != want) {
+            fprintf(stderr, "vulkan_headless: composed logged result: the draw read %#x at %#x, not %#x\n",
+                    seen[i - 0x100], i, want);
+            return 1;
+        }
+    }
+    CHECK(g_vk_validation_messages == validation);
+    vk_unlock();
+    puts("A logged result composed over a pending one is merged on the GPU with the CPU's writes, with no landing");
+    return 0;
+}
+
 /* Whether results are pending over guest memory is asked without vk_lock first: a dispatch on the GPU thread asks it of
    each of its buffers, and waited for the lock another thread held, to find none there (45 us a buffer in one game) */
 static _Atomic int g_lock_holder; /* 1 holding vk_lock, 2 asked to let go, 3 let go */
