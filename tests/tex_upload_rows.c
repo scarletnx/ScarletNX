@@ -381,6 +381,14 @@ int vk_bc7_encode_kept(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 
     (void)cb, (void)t, (void)dst, (void)level, (void)z, (void)nz, (void)y, (void)n;
     abort();
 }
+int vk_bc7_encode_kept_levels(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 levels) {
+    (void)cb, (void)t, (void)dst, (void)level, (void)levels;
+    abort();
+}
+u64 vk_bc7_cache_find(const u64 key[2]) {
+    (void)key;
+    abort();
+}
 /* surface.c's, for a storage image over a target, which no case here samples: an unoptimized build keeps the call, and
    the test links at every level with this, which aborts if a case ever reaches it */
 int vk_rt_same_layout(const Surf* s, u32 w, u32 h, int bl, u32 bh, u32 pitch) {

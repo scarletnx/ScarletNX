@@ -159,8 +159,8 @@ typedef struct {
     /* the textures whose blocks astc_textures's BC7 read as they were made, by outcome (VK_ASTC_KIND_*), and the CPU's time for it;
        those read again as they loaded again, and of them those that took another format (vk_astc_kind_seen) */
     u64 kind_made[VK_ASTC_KIND_N], kind_made_ns, kind_again, kind_again_ns, kind_changed;
-    /* the encoder's dispatches (vk_astc_dispatches) */
-    u64 bc7_dispatches;
+    /* the encoder's dispatches (vk_astc_dispatches), and the barriers this file recorded (vk_astc_barriers) */
+    u64 bc7_dispatches, barriers;
     /* encodes' blocks copied into the readback ring, each until its submission is done (vk_astc_frame_done), and
        their bytes: at most VK_BC7_CAPTURE_BYTES, which bounds the ring's growth. As many as that holds: 64 at a time
        dropped two of three encodes in one game's menus, whose textures come in bursts of hundreds of levels */
@@ -199,6 +199,12 @@ typedef struct {
     u64 uploads;
 } Astc;
 static Astc g_astc;
+/* every barrier this file records, counted (vk_astc_barriers) */
+static void astc_barrier(VkCommandBuffer cb, const VkDependencyInfo* d) {
+    g_astc.barriers++;
+    rec_CmdPipelineBarrier2(cb, d);
+}
+u64 vk_astc_barriers(void) { return g_astc.barriers; }
 
 /* The ASTC stream (vk.h): command buffers of the compute queue's family, a ring of STREAM_CBS, each reused once the
    value its last submission signals is reached; the batch recording now (cb), and the last value submitted; the texels
@@ -297,10 +303,42 @@ static void astc_init(void) {
 
 /* astc_bc7.comp's push constants: the strip as astc.comp has it, then the footprint, which is no constant of its
    pipeline, with what the decoder divides by it worked out (the reciprocals of its sides, the weight grid's infill
-   steps), and the strip's first block in the input */
+   steps), the strip's first block in the input, its slices, and its levels (1, or whole levels each half the one
+   before) and whether their slices halve too (a volume's). astc_bcn.comp reads the first twelve */
 typedef struct {
-    u32 w, h, blocks_x, blocks_y, srgb, bw, bh, recip_w, recip_h, infill_ds, infill_dt, in_base;
+    u32 w, h, blocks_x, blocks_y, srgb, bw, bh, recip_w, recip_h, infill_ds, infill_dt, in_base, depth, levels, deep;
 } AstcBc7Params;
+static AstcBc7Params bc7_params(u32 w, u32 h, u32 nx, u32 n, u32 nz, u32 levels, int deep, u32 bw, u32 bh, u32 srgb,
+                                u32 in_base) {
+    return (AstcBc7Params){w,
+                           h,
+                           nx,
+                           n,
+                           srgb,
+                           bw,
+                           bh,
+                           (262144u + bw - 1) / bw,
+                           (262144u + bh - 1) / bh,
+                           (1024u + bw / 2) / (bw - 1),
+                           (1024u + bh / 2) / (bh - 1),
+                           in_base,
+                           nz,
+                           levels,
+                           (u32)(deep != 0)};
+}
+/* the 4x4 blocks of each level of a strip as astc_bc7.glsl walks them into count (levels of them): the first w x h
+   texels and nz slices, each after it half as wide and high, and as deep where deep. Their sum */
+static u64 bc7_level_counts(u32 w, u32 h, u32 nz, u32 levels, int deep, u64* count) {
+    u64 sum = 0;
+    for (u32 k = 0; k < levels; k++) {
+        count[k] = (u64)((w + 3) / 4) * ((h + 3) / 4) * nz;
+        sum += count[k];
+        w = w > 1 ? w >> 1 : 1;
+        h = h > 1 ? h >> 1 : 1;
+        if (deep) nz = nz > 1 ? nz >> 1 : 1;
+    }
+    return sum;
+}
 
 #define BC7_WORK_HEAD 16u /* the work list's four words before the blocks' numbers */
 static void bc7_init(void) {
@@ -560,7 +598,7 @@ static void dump_strip(VkCommandBuffer cb, u32 file, VkBuffer buf, u64 off, u64 
                                 .size = size};
     VkDependencyInfo dep = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &b};
-    rec_CmdPipelineBarrier2(cb, &dep);
+    astc_barrier(cb, &dep);
     d.sub = vk_submit_number();
     g_dump.d[g_dump.n++] = d;
 }
@@ -785,7 +823,7 @@ static void bc7_capture_done(VkCommandBuffer cb, int slot, VkBuffer buf, const u
                                 .size = size};
     VkDependencyInfo d = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &b};
-    rec_CmdPipelineBarrier2(cb, &d);
+    astc_barrier(cb, &d);
     c->key[0] = key[0];
     c->key[1] = key[1];
     c->size = size;
@@ -818,7 +856,7 @@ int vk_bc7_capture_level(VkCommandBuffer cb, VkImage img, const u64 key[2], u32 
                                .subresourceRange = range};
     VkDependencyInfo d = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b};
-    rec_CmdPipelineBarrier2(cb, &d);
+    astc_barrier(cb, &d);
     VkBufferImageCopy copy = {.bufferOffset = g_astc.captures[slot].off,
                               .bufferRowLength = (w + 3) / 4 * 4,
                               .bufferImageHeight = (h + 3) / 4 * 4,
@@ -831,7 +869,7 @@ int vk_bc7_capture_level(VkCommandBuffer cb, VkImage img, const u64 key[2], u32 
     b.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
     b.oldLayout = VK_LAYOUT(TRANSFER_SRC_OPTIMAL);
     b.newLayout = VK_LAYOUT(TRANSFER_DST_OPTIMAL);
-    rec_CmdPipelineBarrier2(cb, &d);
+    astc_barrier(cb, &d);
     bc7_capture_done(cb, slot, buf, key, size);
     return 1;
 }
@@ -986,7 +1024,7 @@ static void scratch_barrier(VkCommandBuffer cb, VkBuffer buf, int from, int from
         .size = VK_WHOLE_SIZE};
     VkDependencyInfo d = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &b};
-    rec_CmdPipelineBarrier2(cb, &d);
+    astc_barrier(cb, &d);
 }
 
 static VkDescriptorSet two_buffers(VkBuffer in, u64 in_off, u64 in_size, VkBuffer out, u64 out_size) {
@@ -1039,7 +1077,7 @@ static void work_barrier(VkCommandBuffer cb, int to) {
                                 .size = VK_WHOLE_SIZE};
     VkDependencyInfo d = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &b};
-    rec_CmdPipelineBarrier2(cb, &d);
+    astc_barrier(cb, &d);
 }
 
 /* orders a use of the encoder's choices after the one before: 0 the copy or fill into it after the encode and the copy
@@ -1068,53 +1106,73 @@ static void choice_barrier(VkCommandBuffer cb, int to) {
                                 .size = VK_WHOLE_SIZE};
     VkDependencyInfo d = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &b};
-    rec_CmdPipelineBarrier2(cb, &d);
+    astc_barrier(cb, &d);
 }
-/* the choices a strip of count blocks is encoded with: its level's kept ones from at's first block (0 where none is
-   known), or all 0, the whole search, where none are kept (at NULL, or no key, or no room to stage them); it gives
-   how many blocks had one */
-static u64 choices_in(VkCommandBuffer cb, const ChoiceAt* at, u64 count) {
-    const u16* kept = at && at->key ? vk_bc7_choices_find(at->key, at->n) : NULL;
+/* the choices a strip is encoded with, count[k] blocks of its level k (levels of them) one level after another: each
+   level's kept ones from at[k]'s first block (0 where none is known), or 0, the whole search, for a level none are
+   kept for (at NULL, or no key); all 0 where no level has them or there is no room to stage them. It gives how many
+   blocks had one */
+static u64 choices_in(VkCommandBuffer cb, const ChoiceAt* at, u32 levels, const u64* count, u64 blocks) {
+    const u16* kept[VK_TEX_MAX_LEVELS];
+    int any = 0;
+    for (u32 k = 0; k < levels; k++) {
+        kept[k] = at && at[k].key ? vk_bc7_choices_find(at[k].key, at[k].n) : NULL;
+        if (kept[k] && (at[k].first > at[k].n || count[k] > at[k].n - at[k].first)) kept[k] = NULL;
+        any |= kept[k] != NULL;
+    }
     VkBuffer up = VK_NULL_HANDLE;
     u64 off = 0;
-    u8* p = kept && at->first <= at->n && count <= at->n - at->first ? vk_stage_upload(count * 4, 4, &up, &off) : NULL;
+    u8* p = any ? vk_stage_upload(blocks * 4, 4, &up, &off) : NULL;
     choice_barrier(cb, 0);
     u64 known = 0;
     if (p) {
-        for (u64 i = 0; i < count; i++) {
-            const u32 w = kept[at->first + i];
-            memcpy(p + i * 4, &w, 4);
-            known += w != 0;
+        for (u32 k = 0; k < levels; k++) {
+            u64 level_known = 0;
+            if (!kept[k]) memset(p, 0, (size_t)count[k] * 4);
+            for (u64 i = 0; kept[k] && i < count[k]; i++) {
+                const u32 w = kept[k][at[k].first + i];
+                memcpy(p + i * 4, &w, 4);
+                level_known += w != 0;
+            }
+            if (kept[k]) vk_bc7_choices_given(count[k], level_known);
+            known += level_known;
+            p += count[k] * 4;
         }
-        vk_bc7_choices_given(count, known);
-        const VkBufferCopy r = {off, 0, count * 4};
+        const VkBufferCopy r = {off, 0, blocks * 4};
         rec_CmdCopyBuffer(cb, up, bc7_choice_buf(), 1, &r);
     } else
-        rec_CmdFillBuffer(cb, bc7_choice_buf(), 0, count * 4, 0);
+        rec_CmdFillBuffer(cb, bc7_choice_buf(), 0, blocks * 4, 0);
     choice_barrier(cb, 1);
     return known;
 }
-/* the choices the encode of a strip of count blocks made, into the readback ring for its level's (vk_astc_frame_done
-   puts them there once the submission is done). None where they are not kept, or the ring has no room for them: the
-   next encode of those blocks searches again */
-static void choices_out(VkCommandBuffer cb, const ChoiceAt* at, u64 count) {
-    if (!at || !at->key) return;
+/* a free slot of choice_reads, grown where none is: -1 when there is no memory for more */
+static int choice_slot(void) {
     u32 slot = 0;
     while (slot < g_astc.nchoice_reads && g_astc.choice_reads[slot].sub) slot++;
     if (slot == g_astc.nchoice_reads) {
         const u32 n = g_astc.nchoice_reads ? g_astc.nchoice_reads * 2 : 64;
         ChoiceRead* grown = realloc(g_astc.choice_reads, (size_t)n * sizeof *grown);
-        if (!grown) return;
+        if (!grown) return -1;
         for (u32 i = g_astc.nchoice_reads; i < n; i++) grown[i] = (ChoiceRead){0};
         g_astc.choice_reads = grown;
         g_astc.nchoice_reads = n;
     }
-    ChoiceRead* r = &g_astc.choice_reads[slot];
+    return (int)slot;
+}
+/* the choices the encode of a strip made (blocks of them, count[k] of its level k), into the readback ring, one range,
+   for each kept level's (vk_astc_frame_done puts them there once the submission is done). None where no level's are
+   kept, or the ring has no room for them: the next encode of those blocks searches again */
+static void choices_out(VkCommandBuffer cb, const ChoiceAt* at, u32 levels, const u64* count, u64 blocks) {
+    int any = 0;
+    for (u32 k = 0; at && k < levels; k++) any |= at[k].key != NULL;
+    if (!any) return;
     VkBuffer back;
-    r->back = vk_stage_back(count * 4, &back, &r->off, &r->mem);
-    if (!r->back) return;
+    u64 off;
+    DevMem mem;
+    u8* p = vk_stage_back(blocks * 4, &back, &off, &mem);
+    if (!p) return;
     choice_barrier(cb, 2);
-    const VkBufferCopy c = {0, r->off, count * 4};
+    const VkBufferCopy c = {0, off, blocks * 4};
     rec_CmdCopyBuffer(cb, bc7_choice_buf(), back, 1, &c);
     VkBufferMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
                                 .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -1124,23 +1182,27 @@ static void choices_out(VkCommandBuffer cb, const ChoiceAt* at, u64 count) {
                                 .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                 .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
                                 .buffer = back,
-                                .offset = r->off,
-                                .size = count * 4};
+                                .offset = off,
+                                .size = blocks * 4};
     VkDependencyInfo d = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &b};
-    rec_CmdPipelineBarrier2(cb, &d);
-    r->key[0] = at->key[0];
-    r->key[1] = at->key[1];
-    r->n = at->n;
-    r->first = at->first;
-    r->count = count;
-    r->sub = vk_submit_number();
+    astc_barrier(cb, &d);
+    for (u32 k = 0; k < levels; p += count[k] * 4, off += count[k] * 4, k++) {
+        const int slot = at[k].key ? choice_slot() : -1;
+        if (slot < 0) continue;
+        g_astc.choice_reads[slot] =
+            (ChoiceRead){{at[k].key[0], at[k].key[1]}, at[k].n, at[k].first, count[k], p, mem, off, vk_submit_number()};
+    }
 }
 
 /* A strip's ASTC blocks straight into BC7 blocks by astc_bc7.comp in the encoder's build `build`, an invocation a
    BC7 block: nx x n ASTC blocks a slice of nz slices, w x height texels a slice (16384 a side at most: the shader's
    division by the footprint), footprint bw x bh, from block in_base of set's input (bc7_buffers) into the encoder's
-   scratch buffer from its start, which a copy reads after. The strip starts on a row of 4x4 blocks.
+   scratch buffer from its start, which a copy reads after. The strip starts on a row of 4x4 blocks. With levels > 1
+   it is that many whole levels of a texture, the first as above, each after it half as wide and high (and deep, a
+   volume's, where deep) with its ASTC blocks after the one before's in the input and its BC7 blocks after the one
+   before's in the scratch buffer: one encode in place of one a level, each with its fills, copies and barriers. at:
+   NULL, or each level's choices (choices_in).
 
    The full and the fast build take two dispatches (astc_bc7.glsl): the first over the strip's blocks, which writes
    the ones mode 6 holds and lists the others in the work list, and the second, as many workgroups as the first left
@@ -1148,24 +1210,14 @@ static void choices_out(VkCommandBuffer cb, const ChoiceAt* at, u64 count) {
    so one hard block in a group held up the mode 6 ones beside it: on a GeForce GT 1030 a 2040x2040 level of one
    game's 8x8 blocks, 18% of them hard, took 392 ms in one pass */
 static void bc7_transcode(VkCommandBuffer cb, VkDescriptorSet set, u32 build, u32 w, u32 height, u32 nx, u32 n, u32 nz,
-                          u32 bw, u32 bh, u32 srgb, u32 in_base, int tag, const ChoiceAt* at) {
+                          u32 levels, int deep, u32 bw, u32 bh, u32 srgb, u32 in_base, int tag, const ChoiceAt* at) {
     const u32 cx = (w + 3) / 4, cy = (height + 3) / 4;
-    /* one strip's encode, named by the ASTC footprint and its slices, valued in bytes of BC7 (16 a 4x4 block): the
-       CPU's cost of recording it */
-    SNX_ZONE_TV(z_bc7, "vk mem astc bc7", (u64)cx * cy * nz * 16, "%ux%u, %u slices", bw, bh, nz);
-    const AstcBc7Params p = {w,
-                             height,
-                             nx,
-                             n,
-                             srgb,
-                             bw,
-                             bh,
-                             (262144u + bw - 1) / bw,
-                             (262144u + bh - 1) / bh,
-                             (1024u + bw / 2) / (bw - 1),
-                             (1024u + bh / 2) / (bh - 1),
-                             in_base};
-    const u64 blocks = (u64)cx * cy * nz;
+    u64 count[VK_TEX_MAX_LEVELS];
+    const u64 blocks = bc7_level_counts(w, height, nz, levels, deep, count);
+    /* one strip's encode, named by the ASTC footprint, its slices and levels, valued in bytes of BC7 (16 a 4x4 block):
+       the CPU's cost of recording it */
+    SNX_ZONE_TV(z_bc7, "vk mem astc bc7", blocks * 16, "%ux%u, %u slices, %u levels", bw, bh, nz, levels);
+    const AstcBc7Params p = bc7_params(w, height, nx, n, nz, levels, deep, bw, bh, srgb, in_base);
     const int two = bc7_passes(build) == 2, pair = bc7_time_begin(cb, build, blocks * 16, at != NULL);
     if (two) { /* no block listed, and 0 x 1 x 1 workgroups for the second pass, which the first raises */
         work_barrier(cb, 0);
@@ -1175,14 +1227,14 @@ static void bc7_transcode(VkCommandBuffer cb, VkDescriptorSet set, u32 build, u3
         rec_CmdFillBuffer(cb, bc7_work_buf(), 12, BC7_WORK_HEAD - 12, 0);
         work_barrier(cb, 1);
     }
-    const u64 known = choices_in(cb, at, blocks);
+    const u64 known = choices_in(cb, at, levels, count, blocks);
     scratch_barrier(cb, bc7_scratch_buf(), USE_COPY, 0, USE_WRITE);
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, bc7_pipe(build, 0));
     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_astc.bc7_layout, 0, 1, &set, 0, NULL);
     rec_CmdPushConstants(cb, g_astc.bc7_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof p, &p);
     vk_ck(cb, VK_CK_BC7, cx, cy, nz, bw << 8 | bh);
     vk_gpuprof_tag(tag);
-    rec_CmdDispatch(cb, (cx + 63) / 64, cy, nz);
+    rec_CmdDispatch(cb, (u32)((blocks + 63) / 64), 1, 1); /* an invocation a block of the strip (astc_bc7.glsl) */
     if (two) {
         work_barrier(cb, 2);
         scratch_barrier(cb, bc7_scratch_buf(), USE_WRITE, 0, USE_WRITE); /* each pass writes its own blocks */
@@ -1191,7 +1243,7 @@ static void bc7_transcode(VkCommandBuffer cb, VkDescriptorSet set, u32 build, u3
         rec_CmdDispatchIndirect(cb, bc7_work_buf(), 0);
     }
     bc7_time_end(cb, pair, blocks * 16, blocks, known);
-    choices_out(cb, at, blocks);
+    choices_out(cb, at, levels, count, blocks);
     g_astc.bc7_dispatches++;
     scratch_barrier(cb, bc7_scratch_buf(), USE_WRITE, 0, USE_COPY);
 }
@@ -1207,18 +1259,7 @@ static void bcn_transcode(VkCommandBuffer cb, VkDescriptorSet set, u32 kind, u32
        block, 16 a BC5 block */
     SNX_ZONE_TV(z_bcn, "vk mem astc bcn", (u64)cx * cy * nz * (kind == 5 ? 16u : 8u), "%ux%u, %u slices", bw, bh,
                 nz);
-    const AstcBc7Params p = {w,
-                             height,
-                             nx,
-                             n,
-                             srgb,
-                             bw,
-                             bh,
-                             (262144u + bw - 1) / bw,
-                             (262144u + bh - 1) / bh,
-                             (1024u + bw / 2) / (bw - 1),
-                             (1024u + bh / 2) / (bh - 1),
-                             in_base};
+    const AstcBc7Params p = bc7_params(w, height, nx, n, nz, 1, 0, bw, bh, srgb, in_base);
     scratch_barrier(cb, bc7_scratch_buf(), USE_COPY, 0, USE_WRITE);
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, bcn_pipe(kind));
     rec_CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_astc.bc7_layout, 0, 1, &set, 0, NULL);
@@ -1527,7 +1568,7 @@ static void bg_job_add(Bc7Job* j, VkCommandBuffer cb) {
                                     .size = VK_WHOLE_SIZE};
         VkDependencyInfo d = {
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &b};
-        rec_CmdPipelineBarrier2(cb, &d);
+        astc_barrier(cb, &d);
     }
     j->ready_sub = vk_submit_number();
     if (g_bg.njobs == g_bg.cap) {
@@ -1587,8 +1628,9 @@ static void bg_gpu_piece(void) {
                            .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                            .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
     VkDependencyInfo md = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
-    rec_CmdPipelineBarrier2(cb, &md);
-    bc7_transcode(cb, set, 1, j->w, height, j->nx, n, q.nz, j->bw, j->bh, j->srgb, 0, VK_PROF_BC7_BACKGROUND, NULL);
+    astc_barrier(cb, &md);
+    bc7_transcode(cb, set, 1, j->w, height, j->nx, n, q.nz, 1, 0, j->bw, j->bh, j->srgb, 0, VK_PROF_BC7_BACKGROUND,
+                  NULL);
     const VkBufferCopy to = {0, g_astc.captures[slot].off, q.bytes};
     rec_CmdCopyBuffer(cb, g_astc.bc7_scratch, back, 1, &to);
     bg_to_image(cb, j, &q, g_astc.bc7_scratch, 0);
@@ -2097,7 +2139,7 @@ static int astc_upload_(VkCommandBuffer cb, Surf* t, u32 x, u32 y0, u32 w, u32 h
             u32 row_texels = 0, image_rows = 0;
             if (bc7) {
                 /* the blocks straight into BC7 blocks (astc_bc7.comp), in rows of cx blocks */
-                bc7_transcode(cb, set, bc7_build, w, height, nx, n, nz, bw, bh, (u32)srgb, 0, VK_PROF_BC7, NULL);
+                bc7_transcode(cb, set, bc7_build, w, height, nx, n, nz, 1, 0, bw, bh, (u32)srgb, 0, VK_PROF_BC7, NULL);
                 if (capture >= 0) { /* strips start on whole rows of BC7 blocks, so each is one range of the level's */
                     const VkBufferCopy r = {
                         0, g_astc.captures[capture].off + ((u64)z * ((h + 3) / 4) + y * bh / 4) * cx * 16,
@@ -2246,7 +2288,7 @@ static void keep_barrier(VkCommandBuffer cb, const Surf* t, int write) {
         .size = VK_WHOLE_SIZE};
     VkDependencyInfo d = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &b};
-    rec_CmdPipelineBarrier2(cb, &d);
+    astc_barrier(cb, &d);
 }
 /* a strip an upload decodes, nx x n blocks a slice of nz slices at off in buf, into its place in what t keeps: from
    block (bx, by) of slice z of level `level`. A strip as wide as the level is one range a slice (one in all when its
@@ -2305,7 +2347,9 @@ u64 vk_astc_kept_bytes(void) { return g_astc.kept_bytes; }
 
 u32 vk_bc7_kept_unit(const Surf* t) { return t->f.bh % 4 == 0 ? 1 : t->f.bh % 2 == 0 ? 2 : 4; }
 
-int vk_bc7_encode_kept(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 z, u32 nz, u32 y, u32 n) {
+/* vk_bc7_encode_kept's strip of level `level`, or with levels > 1 that many whole levels of t from `level` on (z 0, nz
+   all their slices, y 0, n all their rows), in one encode (bc7_transcode) and one copy into dst */
+static int encode_kept(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 levels, u32 z, u32 nz, u32 y, u32 n) {
     astc_init();
     bc7_init();
     const VkPhysicalDeviceLimits* lim = &g_vk.props.limits;
@@ -2315,16 +2359,29 @@ int vk_bc7_encode_kept(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 
     keep_level(t, level, &nx, &ny, &slices);
     const u32 unit = vk_bc7_kept_unit(t);
     const u32 height = n && y < ny ? (lh - y * bh < n * bh ? lh - y * bh : n * bh) : 0;
-    const u32 cx = (lw + 3) / 4, cy = (height + 3) / 4;
-    const u64 blocks = (u64)cx * cy * nz * 16, in_size = (u64)nx * n * nz * 16;
+    const u32 build = vk_bc7_build(lw, lh, is3d ? slices : 1);
+    /* the levels after the first whole, each of the first's build (which goes by a level's size) */
+    int whole = levels && levels <= VK_TEX_MAX_LEVELS && level + levels <= t->levels &&
+                (levels == 1 || (!z && nz == slices && !y && n == ny));
+    for (u32 k = 1; whole && k < levels; k++) {
+        const u32 l = level + k, kw = t->w >> l ? t->w >> l : 1, kh = t->h >> l ? t->h >> l : 1;
+        u32 knx, kny, kslices;
+        keep_level(t, l, &knx, &kny, &kslices);
+        whole = vk_bc7_build(kw, kh, is3d ? kslices : 1) == build;
+    }
+    u64 count[VK_TEX_MAX_LEVELS];
+    const u64 blocks = whole && height ? bc7_level_counts(lw, height, nz, levels, is3d, count) * 16 : 0;
+    const u64 in_size =
+        levels > 1 && whole ? keep_offset(t, level + levels) - keep_offset(t, level) : (u64)nx * n * nz * 16;
     const u64 align = lim->minStorageBufferOffsetAlignment < 16 ? 16 : lim->minStorageBufferOffsetAlignment;
-    if (!t->bc7.kept || !height || y % unit || y + n > ny || (n % unit && y + n != ny) || z + nz > slices ||
+    if (!t->bc7.kept || !whole || !height || y % unit || y + n > ny || (n % unit && y + n != ny) || z + nz > slices ||
         (nz > 1 && (y || n != ny)) || blocks > g_astc.cap || lw > 16384 || lh > 16384 ||
-        cy > lim->maxComputeWorkGroupCount[1] || nz > lim->maxComputeWorkGroupCount[2] || align % 16) {
+        (blocks / 16 + 63) / 64 > lim->maxComputeWorkGroupCount[0] || align % 16) {
         LOG_LIMIT(1,
-                  "vulkan: block rows %u to %u of %u slices of a %ux%u ASTC level are no strip of the BC7 encoder's "
-                  "(rows from a multiple of %u, %llu BC7 blocks at most): it is not made BC7\n",
-                  y, y + n, nz, lw, lh, unit, (unsigned long long)(g_astc.cap / 16));
+                  "vulkan: block rows %u to %u of %u slices of a %ux%u ASTC level, %u levels from it, are no strip of "
+                  "the BC7 encoder's (rows from a multiple of %u, whole levels of one build after the first, %llu BC7 "
+                  "blocks at most): it is not made BC7\n",
+                  y, y + n, nz, lw, lh, levels, unit, (unsigned long long)(g_astc.cap / 16));
         return 0;
     }
     /* the strip's blocks are one range of what t keeps; a storage buffer's offset is a multiple of the device's
@@ -2335,22 +2392,39 @@ int vk_bc7_encode_kept(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 
     if (!set) return 0;
     const int srgb = t->f.vk == VK_FORMAT_R8G8B8A8_SRGB || t->f.vk == VK_FORMAT_BC7_SRGB_BLOCK;
     keep_barrier(cb, t, 0);
-    /* the level's kept choices where its key is known (texture.c keys each whole level it keeps for the encoder): the
-       strip's first block among the level's, rows of 4x4 blocks a slice, slices after slices */
-    const u32 lcx = (lw + 3) / 4, lcy = (lh + 3) / 4;
-    const ChoiceAt choice_at = {(t->bc7.keyed >> level) & 1 ? t->bc7.key[level] : NULL, (u64)lcx * lcy * slices,
-                                ((u64)z * lcy + (u64)y * bh / 4) * lcx};
-    bc7_transcode(cb, set, vk_bc7_build(lw, lh, is3d ? slices : 1), lw, height, nx, n, nz, bw, bh, (u32)srgb,
-                  (u32)((at - start) / 16), VK_PROF_BC7, &choice_at);
-    VkBufferImageCopy out = {.bufferRowLength = cx * 4,
-                             .bufferImageHeight = cy * 4,
-                             .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, is3d ? 0 : z, is3d ? 1 : nz},
-                             .imageOffset = {0, (i32)(y * bh), is3d ? (i32)z : 0},
-                             .imageExtent = {lw, height, is3d ? nz : 1}};
+    /* each level's kept choices where its key is known (texture.c keys each whole level it keeps for the encoder): the
+       strip's first block among the level's, rows of 4x4 blocks a slice, slices after slices; and the place of each
+       level's blocks in the image */
+    ChoiceAt choice_at[VK_TEX_MAX_LEVELS];
+    VkBufferImageCopy out[VK_TEX_MAX_LEVELS];
+    for (u32 k = 0, l = level; k < levels; k++, l++) {
+        const u32 kw = t->w >> l ? t->w >> l : 1, kh = t->h >> l ? t->h >> l : 1;
+        u32 knx, kny, kslices;
+        keep_level(t, l, &knx, &kny, &kslices);
+        const u32 lcx = (kw + 3) / 4, lcy = (kh + 3) / 4, rows = k ? kh : height, kz = k ? kslices : nz;
+        choice_at[k] = (ChoiceAt){(t->bc7.keyed >> l) & 1 ? t->bc7.key[l] : NULL, (u64)lcx * lcy * kslices,
+                                  k ? 0 : ((u64)z * lcy + (u64)y * bh / 4) * lcx};
+        out[k] = (VkBufferImageCopy){.bufferOffset = k ? out[k - 1].bufferOffset + count[k - 1] * 16 : 0,
+                                     .bufferRowLength = lcx * 4,
+                                     .bufferImageHeight = (rows + 3) / 4 * 4,
+                                     .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, is3d ? 0 : z, is3d ? 1 : kz},
+                                     .imageOffset = {0, k ? 0 : (i32)(y * bh), is3d ? (i32)z : 0},
+                                     .imageExtent = {kw, rows, is3d ? kz : 1}};
+    }
+    bc7_transcode(cb, set, build, lw, height, nx, n, nz, levels, is3d, bw, bh, (u32)srgb, (u32)((at - start) / 16),
+                  VK_PROF_BC7, choice_at);
     vk_ck(cb, VK_CK_COPY, lw, height, nz, level);
-    rec_CmdCopyBufferToImage(cb, g_astc.bc7_scratch, dst, VK_LAYOUT(TRANSFER_DST_OPTIMAL), 1, &out);
+    rec_CmdCopyBufferToImage(cb, g_astc.bc7_scratch, dst, VK_LAYOUT(TRANSFER_DST_OPTIMAL), levels, out);
     vk_ck(cb, VK_CK_STRIP_DONE, lw, height, nz, level);
     return 1;
+}
+int vk_bc7_encode_kept(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 z, u32 nz, u32 y, u32 n) {
+    return encode_kept(cb, t, dst, level, 1, z, nz, y, n);
+}
+int vk_bc7_encode_kept_levels(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 levels) {
+    u32 nx, ny, slices;
+    keep_level(t, level, &nx, &ny, &slices);
+    return encode_kept(cb, t, dst, level, levels, 0, slices, 0, ny);
 }
 
 /* ---- What a texture's blocks hold, read on the GPU (texture.c's kind_frame)
@@ -2442,7 +2516,7 @@ u32 vk_astc_kind_read(VkCommandBuffer cb, const Surf* t) {
                                 .size = words * 4};
     VkDependencyInfo d = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .bufferMemoryBarrierCount = 1, .pBufferMemoryBarriers = &b};
-    rec_CmdPipelineBarrier2(cb, &d);
+    astc_barrier(cb, &d);
     keep_barrier(cb, t, 0);
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_astc.kind_pipe);
     for (u32 l = 0; l < t->levels; l++) {
@@ -2477,7 +2551,7 @@ u32 vk_astc_kind_read(VkCommandBuffer cb, const Surf* t) {
     b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
     b.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
     b.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
-    rec_CmdPipelineBarrier2(cb, &d);
+    astc_barrier(cb, &d);
     const VkBufferCopy r = {dev_off, k->off, words * 4};
     rec_CmdCopyBuffer(cb, dev, back, 1, &r);
     b = (VkBufferMemoryBarrier2){.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2,
@@ -2490,7 +2564,7 @@ u32 vk_astc_kind_read(VkCommandBuffer cb, const Surf* t) {
                                  .buffer = back,
                                  .offset = k->off,
                                  .size = words * 4};
-    rec_CmdPipelineBarrier2(cb, &d);
+    astc_barrier(cb, &d);
     k->sub = vk_submit_number();
     return (u32)slot + 1;
 }

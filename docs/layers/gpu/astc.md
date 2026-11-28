@@ -249,12 +249,12 @@ has one and waits for it: one game's 8x8 level with 18% of its blocks past mode 
 a level of the same game that mode 6 holds throughout 18 ms, 21 times, where the operations counted are 5 times.
 
 So the full and the fast build are two dispatches (`SNX_BC7_PASS`, `astc_bc7.glsl`). The first runs over the strip's
-blocks, gives each mode 6 alone, and writes those the search would have stopped at there (`Encode`'s `enc_more`). It
-lists the others in a work list, a third buffer: their numbers, counted by an atomic add, with the second pass's
-workgroups kept beside the count as an indirect dispatch reads them. The second is that indirect dispatch: each
-invocation takes a listed block, decodes its ASTC blocks again and gives it the whole search, so every group is at the
-same work. The blocks are the bytes one pass writes. Mode 6 alone and the quick build have no search past mode 6, and
-stay one dispatch.
+blocks, an invocation a block by its number in the strip (64 a workgroup, whatever the width of a row), gives each
+mode 6 alone, and writes those the search would have stopped at there (`Encode`'s `enc_more`). It lists the others in
+a work list, a third buffer: their numbers, counted by an atomic add, with the second pass's workgroups kept beside
+the count as an indirect dispatch reads them. The second is that indirect dispatch: each invocation takes a listed
+block, decodes its ASTC blocks again and gives it the whole search, so every group is at the same work. The blocks are
+the bytes one pass writes. Mode 6 alone and the quick build have no search past mode 6, and stay one dispatch.
 
 On the GT 1030, a 2040x2040 level as BC7 (`snx-test-astc-vulkan --bench FILE`, the fast build), on levels one game
 loads (`astc_dump=DIR` keeps them as `.astc` files) repeated over it:
@@ -493,8 +493,17 @@ memory for it stays RGBA8. A frame encodes `VK_BC7_LATER_BLOCKS` (32768) blocks 
 RX 6700 XT, a tenth of a frame at 30 fps. Its strips are whole slices of a level (an array's layers, a 3D level's
 depth slices, as many as the blocks left take), or whole rows of ASTC blocks of one when a slice is more than that,
 from a row that a row of 4x4 blocks starts on too; a frame's first strip goes whatever its size, and one that the
-blocks left don't hold waits for the next frame. Textures go in the order they were loaded, one at a time. The step does nothing when
-`vk_cmd` would wait for the GPU first, so it never holds the frame after the present.
+blocks left don't hold waits for the next frame. Whole levels one after another that the blocks left hold are one
+strip (`vk_bc7_encode_kept_levels`), up to a level of another build or one the BC7 cache has: `astc_bc7.glsl` walks
+from the first level to the one a block lies in, each half the one before (and as deep, a volume's), their ASTC
+blocks one after another as the texture keeps them and their BC7 blocks one after another in the scratch buffer,
+which one copy with a region a level writes into the image. A texture's small levels took an encode each, its fills,
+copies and ten barriers, which cost the GPU about as much as one of thousands of blocks: in a race of one game 54% of
+the strips were 256 blocks or fewer, 28% of the encoder's GPU time for 0.4% of its blocks. As one strip, that race's
+160 s took 6767 strips and 5.5 s of the RX 6700 XT where it took 20028 and 9.8 s, and 6498 and 3.1 s where it took
+20494 and 6.1 s with the choices the first run kept (every strip timed). Textures go in the order
+they were loaded, one at a time. The step does nothing when `vk_cmd` would wait for the GPU first, so it never holds
+the frame after the present.
 
 Once the BC7 image is whole it takes the RGBA8 one's place in the texture, moved to the layout the RGBA8 one was
 sampled in, and the RGBA8 image and its views go once the frames that sample them are done (`vk_defer_image`), three
@@ -861,13 +870,14 @@ package, and `-DSNX_GLSLANG=path` picks any. spirv-opt and spirv-val are the SPI
   `build/src/nx/snx-test-astc-vulkan --bench [file.astc]` times a 4096x4096 level and a 2040x2040 one as RGBA8 and
   as BC7, in milliseconds, texels and BC7 blocks a second, of random 8x8 blocks or a file's (astcenc's `.astc`)
   repeated over the level: the encoder's time depends on what it encodes, and random blocks are no game's.
-- `astc_bc7_glsl` (ctest, no GPU) runs `astc_bc7.comp`'s body on the CPU and holds its blocks, byte for byte, to
-  the encoder's (`bc7_cpu.cpp`) over the texels the CPU's ASTC decoder makes of the same blocks, which is what the two
+- `astc_bc7_glsl` (ctest, no GPU) runs `astc_bc7.comp`'s body on the CPU and holds its blocks, byte for byte, to the
+  encoder's (`bc7_cpu.cpp`) over the texels the CPU's ASTC decoder makes of the same blocks, which is what the two
   dispatches wrote: all 14 footprints in both decode modes, each of the encoder's builds, random blocks through all
   2048 block modes, sizes on no block of either kind, strips of several slices, the two passes of the full and the
-  fast build (the same blocks, some of them the second pass's), and the division by the footprint for every footprint
-  and coordinate. `snx-test-astc-bc7-glsl --measure file.astc...` gives the PSNR and the modes of
-  each build on a game's own blocks (`astc_dump=DIR` keeps the levels a game loads as such files).
+  fast build (the same blocks, some of them the second pass's), a texture's whole levels in one strip (each level's
+  blocks those of the level on its own: square, sides on no block, layers, a volume, each build), and the division by
+  the footprint for every footprint and coordinate. `snx-test-astc-bc7-glsl --measure file.astc...` gives the PSNR and
+  the modes of each build on a game's own blocks (`astc_dump=DIR` keeps the levels a game loads as such files).
 - `bc7_glsl` (ctest, no GPU) runs `bc7_encode.glsl` on the CPU (`tests/glsl/bc7_cpu.cpp`, which gives it pictures
   through `tests/glsl/bc7_main.inc`, as no shader encodes texels any more) and decodes its blocks
   with the CPU reference, `tests/support/bcn.c`: the encoder's 16 weights are the format's, its least squares fit
@@ -942,8 +952,10 @@ package, and `-DSNX_GLSLANG=path` picks any. spirv-opt and spirv-val are the SPI
   with what isn't bound reading as zeros (lavapipe), they say so and are skipped.
 - `vulkan_headless` (`tests/vulkan_astc_later.inc`) holds the BC7 images made between frames to the CPU encoder's
   blocks over the RGBA8 texels the texture showed first, byte for byte: a 1024x768 texture in three frames of 32768,
-  32768 and 3 blocks, the RGBA8 image freed after them; a 2D array of sides on no block in one frame and one dispatch
-  a level, written whole after and made BC7 again from the new texels; a texture written between its two frames,
+  32768 and 3 blocks, the RGBA8 image freed after them; a 2D array of sides on no block in one frame and one encode
+  for its 7 levels, written whole after and made BC7 again from the new texels; the 9 levels of a 256x256 texture in
+  one encode with the barriers (`vk_astc_barriers`) of one strip of a level, where an encode a level took 9 times
+  them; a texture written between its two frames,
   started over; an array of 40 layers and a 3D texture of 40 slices, cut between two frames; pieces of a BC7 one,
   straight to BC7 for a block and whole as RGBA8 for 55296 blocks; a texture written 3 frames after its write before
   queued, 2 after held Exact out of the queue, and queued again once read 30 frames unwritten, not 29; pieces of a BC7

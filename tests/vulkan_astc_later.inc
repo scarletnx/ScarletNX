@@ -317,8 +317,9 @@ static int al_frames(void) {
     return failed;
 }
 
-/* (b) A 2D array of 3 layers of 100x60 ASTC 6x5 in 7 levels, sides on no block: a frame, a dispatch a level for its
-   three layers. Then written whole frames later: RGBA8 again at once, the new texels, and BC7 again from them */
+/* (b) A 2D array of 3 layers of 100x60 ASTC 6x5 in 7 levels, sides on no block: a frame, one encode for its 7 levels
+   of three layers (later_encode's whole levels). Then written whole frames later: RGBA8 again at once, the new texels,
+   and BC7 again from them */
 static int al_layers_again(void) {
     static const AlCase c = {"ASTC 6x5 100x60, 3 layers", NVN_FORMAT_RGBA_ASTC_6x5, 100, 60, 3, 0};
     AlTex x;
@@ -329,9 +330,9 @@ static int al_layers_again(void) {
     const u64 dispatches = vk_astc_dispatches();
     const u32 frames = al_until_done(t, &over);
     const u64 by = vk_astc_dispatches() - dispatches;
-    if (frames != 1 || over || by != x.tex.d.levels) {
-        fprintf(stderr, "ASTC as BC7 between frames, %s: %u frames, %llu encoder dispatches, not 1 and %u\n", c.name,
-                frames, (unsigned long long)by, x.tex.d.levels);
+    if (frames != 1 || over || by != 1) {
+        fprintf(stderr, "ASTC as BC7 between frames, %s: %u frames, %llu encodes, not 1 and 1 for its %u levels\n",
+                c.name, frames, (unsigned long long)by, x.tex.d.levels);
         return 1;
     }
     int failed = al_differ(&x, "whole", t, rgba);
@@ -346,9 +347,9 @@ static int al_layers_again(void) {
     CHECK(al_until_done(t, &over) == 1 && !over && t->f.vk == VK_FORMAT_BC7_UNORM_BLOCK);
     failed |= al_differ(&x, "written whole after, whole again", t, rgba);
     if (!failed)
-        printf("ASTC as BC7 between frames, %s: one frame, an encoder dispatch a level; written whole after, RGBA8 at "
+        printf("ASTC as BC7 between frames, %s: one frame, one encode for its %u levels; written whole after, RGBA8 at "
                "once and BC7 again of the new blocks\n",
-               c.name);
+               c.name, x.tex.d.levels);
     free(rgba);
     al_free(&x);
     return failed;
@@ -792,6 +793,51 @@ static int al_choices(void) {
     return failed;
 }
 
+/* (k) A texture's whole levels in one encode (texture.c later_encode, astc.c vk_bc7_encode_kept_levels): the 9 levels
+   of a 256x256 ASTC 4x4 texture, 5463 BC7 blocks, in one frame, by one encode with the barriers of one strip (those of
+   the first frame of a 1024x1024 ASTC 8x8 texture, a strip of 128 block rows of its level 0), where an encode a level
+   took 9 encodes and 9 times the barriers; its blocks the CPU encoder's of each level on its own. No BC7 cache is open
+   (al_choices closed its own), so no level is keyed and each encode's barriers are the same */
+static int al_levels(void) {
+    static const AlCase strip = {"ASTC 8x8 1024x1024, a strip", NVN_FORMAT_RGBA_ASTC_8x8, 1024, 1024, 1, 0},
+                        c = {"ASTC 4x4 256x256, 9 levels", NVN_FORMAT_RGBA_ASTC_4x4, 256, 256, 1, 0};
+    AlTex x, y;
+    u8* rgba = NULL;
+    int over;
+    CHECK(!vk_bc7_cache_max());
+    later_drain();
+    Surf* s = al_make(&y, &strip, 10);
+    CHECK(s && !s->bc7.keyed && !al_shown(&y, s, "made", &rgba));
+    free(rgba);
+    u64 encodes = vk_astc_dispatches(), barriers = vk_astc_barriers();
+    CHECK(al_step() == VK_BC7_LATER_BLOCKS && s->bc7.queued);
+    const u64 strip_encodes = vk_astc_dispatches() - encodes, strip_barriers = vk_astc_barriers() - barriers;
+    CHECK(al_until_done(s, &over) && !over && s->f.vk == VK_FORMAT_BC7_UNORM_BLOCK);
+    al_free(&y);
+    Surf* t = al_make(&x, &c, 11);
+    CHECK(t && !t->bc7.keyed && x.tex.d.levels == 9 && !al_shown(&x, t, "made", &rgba));
+    encodes = vk_astc_dispatches();
+    barriers = vk_astc_barriers();
+    const u64 blocks = al_step(), by = vk_astc_dispatches() - encodes, bars = vk_astc_barriers() - barriers;
+    int failed = blocks != 5463 || t->bc7.queued || t->f.vk != VK_FORMAT_BC7_UNORM_BLOCK || strip_encodes != 1 ||
+                 !strip_barriers || by != 1 || bars != strip_barriers;
+    if (failed)
+        fprintf(stderr,
+                "ASTC as BC7 between frames, %s: a frame of %llu blocks, %s, by %llu encodes and %llu barriers, not "
+                "5463 blocks, whole, by 1 encode and the %llu barriers of %s's first frame (%llu encodes)\n",
+                c.name, (unsigned long long)blocks, t->bc7.queued ? "queued still" : "whole", (unsigned long long)by,
+                (unsigned long long)bars, (unsigned long long)strip_barriers, strip.name,
+                (unsigned long long)strip_encodes);
+    failed |= al_differ(&x, "whole", t, rgba);
+    if (!failed)
+        printf("ASTC as BC7 between frames, %s: its 9 levels, 5463 blocks, in one encode of %llu barriers, those of "
+               "one strip of a level, the CPU encoder's blocks of each level\n",
+               c.name, (unsigned long long)bars);
+    free(rgba);
+    al_free(&x);
+    return failed;
+}
+
 static int check_astc_later(void) {
     const int had = g_settings.astc_textures;
     u32 tic[8];
@@ -826,6 +872,7 @@ static int check_astc_later(void) {
     failed |= al_timed();
     failed |= al_cached();
     failed |= al_choices();
+    failed |= al_levels();
     g_settings.astc_textures = had;
     return failed;
 }

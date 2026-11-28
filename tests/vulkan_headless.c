@@ -5361,8 +5361,8 @@ static int check_resident_astc_stacks(void) {
 /* An ASTC array is uploaded a level at a time over all its layers (vk_astc_upload_layers): a layer and level at a time,
    each layer's encoder dispatch waited for the one before, and one game's arrays of 118 layers of 128x128 in 8 levels
    took 667 ms of an RX 6700 XT as BC7 (docs/layers/gpu/astc.md). Held as BC7 (astc_textures 0), the encoder makes its BC7 image
-   between frames a level at a time too, all the layers in one dispatch; and each layer's image is the one its memory
-   makes as a 2D texture on its own, as BC7 and as RGBA8 (astc_textures 1) */
+   between frames in one encode, its whole levels with all their layers (texture.c later_encode); and each layer's image
+   is the one its memory makes as a 2D texture on its own, as BC7 and as RGBA8 (astc_textures 1) */
 static int astc_array_levels(int mode) {
     static const RsFmt as_rgba8 = {"ASTC 4x4 as RGBA8", NVN_FORMAT_RGBA_ASTC_4x4, 256, 1, 4, 1};
     const RsFmt* as = mode == 1 ? &as_rgba8 : &RS_ASTC4;
@@ -5394,11 +5394,9 @@ static int astc_array_levels(int mode) {
     const u32 frames = later_drain();
     const u64 dispatches = vk_astc_dispatches() - before;
     CHECK(t && t->layers == layers && t->levels == arr.levels);
-    if (dispatches != (mode == 1 ? 0 : arr.levels) || frames != (mode == 1 ? 0u : 1u)) {
-        fprintf(stderr,
-                "ASTC array of %u layers in %u levels, %s: %llu encoder dispatches in %u frames, not %u in %u\n",
-                layers, arr.levels, as->name, (unsigned long long)dispatches, frames, mode == 1 ? 0 : arr.levels,
-                mode == 1 ? 0u : 1u);
+    if (dispatches != (mode == 1 ? 0u : 1u) || frames != (mode == 1 ? 0u : 1u)) {
+        fprintf(stderr, "ASTC array of %u layers in %u levels, %s: %llu encodes in %u frames, not %u in %u\n", layers,
+                arr.levels, as->name, (unsigned long long)dispatches, frames, mode == 1 ? 0u : 1u, mode == 1 ? 0u : 1u);
         return 1;
     }
     u8* image = rs_image(t, &arr);
