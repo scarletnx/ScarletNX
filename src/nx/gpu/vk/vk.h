@@ -861,9 +861,11 @@ u8* vk_stage_upload(u64 size, u64 align, VkBuffer* buf, u64* off);
 /* as vk_stage_upload without the share lock held: out of this thread's part of the ring, which takes the lock only for
    a new part (draw_batches=2). page picks the part: 0 the thread's shared one, 1 to VK_UPLOAD_PAGES - 1 one of their
    own, which the copies of one constant bank take (render.c's cb_get_) */
-#define VK_UPLOAD_PAGES (1 + DS_GFX_STAGES * DS_CBUFS + 2)
+#define VK_UPLOAD_PAGES (1 + DS_GFX_STAGES * DS_CBUFS + 3)
 /* the parts of the texture words of the vertex and fragment stages (render.c's table_words) */
 #define VK_UPLOAD_WORDS (1 + DS_GFX_STAGES * DS_CBUFS)
+/* the part of the indirect records of runs of draws (render.c's draw runs) */
+#define VK_UPLOAD_RUNS (VK_UPLOAD_WORDS + 2)
 u8* vk_stage_upload_own(u64 size, u64 align, u32 page, VkBuffer* buf, u64* off);
 /* whether off in buf is in this thread's part page of this frame (vk_stage_upload_own): 1 and the part's start in
    *start. A window that starts there holds every copy of the part, as a part is a window's 64 KiB */
@@ -1182,6 +1184,15 @@ VkDescriptorSet vk_rec_lasting_make(VkDescriptorSetLayout layout, u32 n, const V
 void vk_rec_lasting_stats(u64 out[5]);
 void vk_rec_frame_reset(u32 slot); /* the slot's new sets are done with: its pools are reset in order */
 u32 vk_rec_frame_sets(u32 slot);   /* new sets made in the slot since its reset */
+/* A run of draws that render.c holds back to record as one indirect draw (draw_merge, docs/dev/gpu-draw-path.md step
+   5): set while one is pending. It is one for the ring, not one for each thread, as each thread that records holds
+   vk_lock: the next command of any thread (a pass's end on another, a submit) records the run first (rec_run_end), so
+   the run's draws keep their place. A thread's own run went into a command buffer that another had ended */
+extern int g_draw_run;
+void vk_draw_run_end(void);
+static inline void rec_run_end(void) {
+    if (g_draw_run) vk_draw_run_end();
+}
 void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe);
 void rec_async_pass(VkCommandBuffer cb, int may_skip); /* async_pipelines may skip the next draws (render.c) */
 void rec_CmdBindIndexBuffer(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize off, VkIndexType type);
@@ -3610,6 +3621,7 @@ void rec_CmdSetColorBlendState(VkCommandBuffer cb, u32 n, const VkPipelineColorB
 #define PIPE_SPEC_ALPHA       7u
 #define PIPE_SPEC_LOWER_LEFT  8u
 #define PIPE_SPEC_SPRITE_FLIP 16u
+#define PIPE_SPEC_DRAW_VARYING 32u /* the vertex program right before the fragment program gives its block (draw_index) */
 /* the overestimation of conservative rasterization of a PipeKey.conservative, within the device's most (pipeline.c) */
 float vk_conservative_extra(u32 conservative);
 #define PIPE_MESH_WHOLE(stage) (2u << ((stage) == ST_TS)) /* PipeKey.mesh's bit of a whole stage's workgroup */

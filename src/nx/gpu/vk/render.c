@@ -2015,6 +2015,94 @@ static int hold_no(int why) {
     t_hold_why = why;
     return 0;
 }
+/* Runs of draws (draw_merge, docs/dev/gpu-draw-path.md step 5). An SM86 draw's push is only where its block starts
+   (push.x), and its vertex program adds DrawIndex blocks to it (ShCaps.draw_index). So a draw that records nothing after
+   the draw before it, of the same kind and count of instances, whose block is the next after the last one, joins that
+   draw's run: one indirect draw then draws them all, with push.x the first block. The run waits here, and any other
+   command recorded on the thread records it first (rec_run_end), so its draws keep their place. A run of one draw is
+   recorded as the plain draw it is */
+#define RUN_MAX 256u
+typedef struct {
+    VkCommandBuffer cb;
+    u32 begun; /* vk_cb_begun's count when it started */
+    u32 n, indexed, instances, base_instance, first_at;
+    VkDrawIndexedIndirectCommand rec[RUN_MAX]; /* a draw that is not indexed takes its first four words */
+} DrawRun;
+static DrawRun g_run; /* under vk_lock, as g_draw_run */
+static u64 g_run_draws, g_run_calls; /* for the statistics: draws that went in runs, and the calls they took */
+static alignas(64) typeof(g_run_draws) w_g_run_draws;
+static alignas(64) typeof(g_run_calls) w_g_run_calls;
+void vk_draw_run_end(void) {
+    g_draw_run = 0; /* first: the commands below record nothing of the run again */
+    DrawRun* r = &g_run;
+    const u32 n = r->n;
+    r->n = 0;
+    if (!n) return;
+    CNT(g_run_draws) += n;
+    CNT(g_run_calls)++;
+    const VkDrawIndexedIndirectCommand* x = r->rec;
+    if (n == 1) {
+        if (r->indexed)
+            rec_CmdDrawIndexed(r->cb, x->indexCount, x->instanceCount, x->firstIndex, x->vertexOffset, x->firstInstance);
+        else
+            rec_CmdDraw(r->cb, x->indexCount, x->instanceCount, x->firstIndex, (u32)x->vertexOffset);
+        return;
+    }
+    const u32 stride = r->indexed ? sizeof(VkDrawIndexedIndirectCommand) : sizeof(VkDrawIndirectCommand);
+    VkBuffer buf;
+    u64 off;
+    u8* p = vk_stage_upload_own((u64)n * stride, 16, VK_UPLOAD_RUNS, &buf, &off);
+    if (!p) { /* no room: each draw by itself */
+        for (u32 i = 0; i < n; i++) {
+            const u32 at[4] = {r->first_at + i * SH_DRAW_STRIDE, 0, 0, 0};
+            rec_CmdPushConstants(r->cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof at, at);
+            if (r->indexed)
+                rec_CmdDrawIndexed(r->cb, x[i].indexCount, x[i].instanceCount, x[i].firstIndex, x[i].vertexOffset,
+                                   x[i].firstInstance);
+            else
+                rec_CmdDraw(r->cb, x[i].indexCount, x[i].instanceCount, x[i].firstIndex, (u32)x[i].vertexOffset);
+        }
+        return;
+    }
+    for (u32 i = 0; i < n; i++)
+        if (r->indexed)
+            memcpy(p + (u64)i * stride, &x[i], stride);
+        else {
+            const VkDrawIndirectCommand d = {x[i].indexCount, x[i].instanceCount, x[i].firstIndex, (u32)x[i].vertexOffset};
+            memcpy(p + (u64)i * stride, &d, stride);
+        }
+    rec_CmdDrawIndirect(r->cb, r->indexed, buf, off, VK_NULL_HANDLE, 0, n, stride);
+}
+/* an SM86 draw whose block starts at at, which may join the run before it (draw_merge): count, instances, first (the
+   first index, or vertex), voffset (the vertex offset of an indexed draw) and base_instance as its draw command has
+   them. can: whether a run may hold it (a pipeline with no stage between the vertex and fragment programs) */
+static void run_draw(VkCommandBuffer cb, int indexed, u32 count, u32 instances, u32 first, i32 voffset,
+                     u32 base_instance, u32 at, int can) {
+    DrawRun* r = &g_run;
+    can = can && !t_rc; /* a batch's worker records into its own list: its draws join no run */
+    const VkDrawIndexedIndirectCommand x = {count, instances, first, indexed ? voffset : (i32)base_instance,
+                                            indexed ? base_instance : 0};
+    if (g_draw_run && can && r->cb == cb && r->begun == vk_cb_begun() && r->indexed == (u32)indexed &&
+        r->instances == instances && r->base_instance == base_instance && r->n < RUN_MAX &&
+        at == r->first_at + r->n * SH_DRAW_STRIDE) {
+        r->rec[r->n++] = x;
+        return;
+    }
+    rec_run_end();
+    const u32 push[4] = {at, 0, 0, 0};
+    rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof push, push);
+    if (!can) {
+        if (indexed)
+            rec_CmdDrawIndexed(cb, count, instances, first, voffset, base_instance);
+        else
+            rec_CmdDraw(cb, count, instances, first, base_instance);
+        return;
+    }
+    *r = (DrawRun){.cb = cb, .begun = vk_cb_begun(), .n = 1, .indexed = (u32)indexed, .instances = instances,
+                   .base_instance = base_instance, .first_at = at};
+    r->rec[0] = x;
+    g_draw_run = 1;
+}
 static u64 g_dset_offset_only; /* desc_set_cached's count for the GPU plan's M3b, below */
 static alignas(64) typeof(g_dset_offset_only) w_g_dset_offset_only;
 /* The index buffer a command buffer has bound (the GPU plan's B3): a draw of the same buffer and index type at a
@@ -2155,6 +2243,12 @@ void vk_render_stats_log(void) {
     LOG("vulkan: index buffer binds in the last %llu presents: %llu, and %llu draws kept the last binding\n",
         (unsigned long long)presents, (unsigned long long)g_ib_binds, (unsigned long long)g_ib_kept);
     g_ib_binds = g_ib_kept = 0;
+    if (g_spirv_translate.draw_index) {
+        LOG("vulkan: draw runs in the last %llu presents: %llu draws in %llu calls (%.1f draws a call)\n",
+            (unsigned long long)presents, (unsigned long long)g_run_draws, (unsigned long long)g_run_calls,
+            g_run_calls ? (double)g_run_draws / (double)g_run_calls : 0.0);
+        g_run_draws = g_run_calls = 0;
+    }
     static u64 dset_new_was;
     LOG("vulkan: new descriptor sets in the last %llu presents: %llu, %llu of them the same as a set of the frame but "
         "for their buffers' offsets (with draw_timing=1)\n",
@@ -10187,6 +10281,8 @@ static void cnt_fold(void) {
     FOLD(g_vk_predraw_refused)
     FOLD(g_ib_binds)
     FOLD(g_ib_kept)
+    FOLD(g_run_draws)
+    FOLD(g_run_calls)
     FOLD(g_dset_new_kind)
     FOLD(g_dset_earlier)
     FOLD(g_hold_fail)
@@ -11138,8 +11234,11 @@ retry:
     if (kept && (memcmp(&sample_locations, &ke->k.sample_locations, sizeof sample_locations) ||
                  to_color != ke->k.coverage_to_color)) kept = 0;
     if (kept && memcmp(&native_blend, &ke->k.advanced, sizeof native_blend)) kept = 0;
+    /* a game's vertex program right before the fragment program, which writes the block's place (draw_index) */
+    const int run_plain = !mesh && !tcs && !tes && !gs && vs && (vs->si.spec >> SH_SPEC_DRAW_VARYING & 1);
     u32 fs_spec = fs ? vk_pipe_fs_spec(fs->si.spec, ds->dyn.alpha_test, ds->dyn.alpha_func,
-                                       (ds->dyn.window_origin & DS_ORIGIN_LOWER_LEFT) != 0, ds->dyn.sprite_origin)
+                                       (ds->dyn.window_origin & DS_ORIGIN_LOWER_LEFT) != 0, ds->dyn.sprite_origin,
+                                       run_plain)
                      : 0;
     if (kept && fs_spec != ke->k.fs_spec) kept = 0;
     if (!kept) AHEAD_FAIL("a pipeline key that the kept one doesn't hold");
@@ -12446,6 +12545,10 @@ resolved:
            viewport and the own scaled words: a texture draw has neither */
         memcpy(&pc[20], rectangle, sizeof rectangle);
     }
+    /* draw_merge: an SM86 draw's push waits for its draw command, which may join the run before it (run_draw) */
+    const int run_hold = block && g_shader_sm86 && g_spirv_translate.draw_index && !mesh && !dc->indirect;
+    /* and a fragment program that takes the block's place from it (SH_SPEC_DRAW_VARYING), or none */
+    const int run_can = run_hold && run_plain && !o->pred && (!fs || (fs->si.spec >> SH_SPEC_DRAW_VARYING & 1));
     if (block) {
         /* an Ounce draw: every graphics stage reads its pc[] words in the per-draw block, and the push is where the
            block starts in its window (the vec4 that the programs declare at byte 0) */
@@ -12479,7 +12582,9 @@ resolved:
                     snx_st_le32(block + w, (u32)g_cb_base[t_rc][st][k]);
                     snx_st_le32(block + w + 4, (u32)(g_cb_base[t_rc][st][k] >> 32));
                 }
-        if (g_shader_sm86) {
+        if (g_shader_sm86 && run_hold) {
+            /* the draw command pushes it, or joins the run before it (run_draw) */
+        } else if (g_shader_sm86) {
             const u32 at[4] = {block_at, 0, 0, 0};
             rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof at, at);
         } else { /* a Maxwell draw: its own push, with the block's place at byte SH_PUSH_BLOCK_AT */
@@ -12551,8 +12656,13 @@ resolved:
         draw_indirect(cb, indexed, abuf, aoff, cntbuf, cntoff, dc->draw_count, astride);
     } else if (indexed) {
         const u32 first_index = index_bind(cb, ibuf, ioff, itype, 1);
-        rec_CmdDrawIndexed(cb, icount, instances, first_index, voffset, base_instance);
-    } else
+        if (run_hold)
+            run_draw(cb, 1, icount, instances, first_index, voffset, base_instance, block_at, run_can);
+        else
+            rec_CmdDrawIndexed(cb, icount, instances, first_index, voffset, base_instance);
+    } else if (run_hold)
+        run_draw(cb, 0, count, instances, first, 0, base_instance, block_at, run_can);
+    else
         rec_CmdDraw(cb, count, instances, first, base_instance);
     pred_end(cb, o->pred);
     if (g_draw_depth == 1) g_ph.bm[3] = ph_now();
