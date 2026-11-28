@@ -100,6 +100,12 @@ int main(int argc, char** argv) {
         g_spirv_translate.gbuf_address = (unsigned)gbuf_address;
         g_spirv_translate.cb_address = (unsigned)cb_address;
     }
+    /* a Maxwell program has no texture table: its banks by address need only the windows (vk/pipeline.c) */
+    if (cb_address && !g_shader_sm86) {
+        g_spirv_translate.tex_table = g_spirv_translate.pool_map = g_spirv_translate.gbuf_address = 0;
+        g_spirv_translate.cb_windows = 1;
+        g_spirv_translate.cb_address = 1;
+    }
     DIR* directory = opendir(dir);
     if (!directory) {
         fprintf(stderr, "cannot open %s\n", dir);

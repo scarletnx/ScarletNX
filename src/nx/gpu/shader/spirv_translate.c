@@ -2142,6 +2142,13 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     if (needs_f16) spv_emit_float16_capability(&c->emit);
     if (needs_f64) spv_emit_float64_capability(&c->emit);
     if (needs_clock) spv_emit_shader_clock_extension(&c->emit);
+    /* the banks read by device address from bases in the per-draw block (ShCaps.cb_address): each uniform bank of a
+       vertex or fragment program, with no window and no uniform buffer */
+    u32 cba_banks = 0;
+    if (g_spirv_translate.cb_address && (stage == ST_VS || stage == ST_FS))
+        for (u32 i = 0; i < 18 && i < g_spirv_translate.uniform_cbufs; i++)
+            if (cbuf_used[i]) cba_banks |= 1u << i;
+    if (cba_banks) needs_i64 = 1;
     if (needs_i64) spv_emit_capability(&c->emit, SPV_CAPABILITY_INT64);
     if ((needs_instance || needs_draw_params) && g_spirv_translate.draw_parameters && stage == ST_VS)
         spv_emit_draw_parameters_capability(&c->emit);
@@ -2616,7 +2623,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         interfaces[count++] = c->scale_buffer;
     }
     for (u32 i = 0; i < 18; i++) {
-        if (!cbuf_used[i]) continue;
+        if (!cbuf_used[i] || (cba_banks >> i & 1)) continue;
         c->cbuf[i] = (i < g_spirv_translate.uniform_cbufs ? spv_emit_uniform_vec4_array : spv_emit_readonly_vec4_array)(
             &c->emit, vec4_u32, c->u32_type, c->u32_type, shader_vk_set(stage), i, 4096, &c->cbuf_pointer[i]);
         interfaces[count++] = c->cbuf[i];
@@ -2770,12 +2777,21 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     int cb_window = 0;
     if (g_spirv_translate.cb_windows && (stage == ST_VS || stage == ST_FS))
         for (u32 i = 0; i < 18 && i < g_spirv_translate.uniform_cbufs; i++)
-            if (cbuf_used[i]) cb_window = 1;
+            if (cbuf_used[i] && !(cba_banks >> i & 1)) cb_window = 1;
+    if (cba_banks) {
+        c->cba_banks = cba_banks;
+        c->cba_u64 = u64_type;
+        c->cba_fs = stage == ST_FS;
+        c->cba_draw = spv_emit_readonly_vec4_array(&c->emit, vec4_u32, c->u32_type, c->u32_type, shader_vk_set(stage),
+                                                   SNX_VKB_DRAW, SNX_DRAW_WINDOW / 16, &c->cba_draw_ptr);
+        interfaces[count++] = c->cba_draw;
+        si->cb_sizes = 2;
+    }
     const int own_push = (stage == ST_FS && ((target & 15) || capture_output || needs_point_coord || needs_texel_scale || needs_frag_y ||
                             needs_frag_ndc || predraw)) ||
         position_fix || needs_instance || base_vertex || (point_size && !point_size_used);
-    if (own_push || cb_window) {
-        u32 members[8], offsets[8], n = 0;
+    if (own_push || cb_window || cba_banks) {
+        u32 members[9], offsets[9], n = 0;
         if (!own_push) {
         } else if (stage == ST_FS && (needs_frag_ndc || capture_output || needs_texel_scale || predraw)) {
             /* the fragment stage's uvec4: its scaled textures (shader_scaled_fetch) and the window's origin
@@ -2796,6 +2812,8 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         const u32 first_window = n;
         for (u32 k = 0; cb_window && k < 3; k++)
             members[n] = vec4_u32, offsets[n++] = (stage == ST_FS ? SH_PUSH_CB_WINDOW_FS : SH_PUSH_CB_WINDOW) + 16 * k;
+        const u32 block_member = n;
+        if (cba_banks) members[n] = vec4_u32, offsets[n++] = SH_PUSH_TEX_WORDS;
         u32 structure = spv_emit_type_struct(&c->emit, members, offsets, n);
         spv_emit_decorate(&c->emit, structure, SPV_DECORATION_BLOCK, NULL, 0);
         push = spv_emit_variable(&c->emit, SPV_STORAGE_PUSH_CONSTANT, structure);
@@ -2806,6 +2824,11 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             c->cbw_member = first_window;
             c->cbw_banks = (1u << (g_spirv_translate.uniform_cbufs < 18 ? g_spirv_translate.uniform_cbufs : 18)) - 1u;
             si->cb_window = 1;
+        }
+        if (cba_banks) {
+            c->cbw_push = push;
+            c->cbw_pointer = spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, c->u32_type);
+            c->cba_member = block_member;
         }
         interfaces[count++] = push;
     }
@@ -3363,6 +3386,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     if (has_flow && !structure) memcpy(next.flow_why, flow_why, sizeof next.flow_why);
     next.flow_base = si->flow_base;
     next.cb_window = si->cb_window; /* told as the push block was made: the renderer places the windows by it */
+    next.cb_sizes = si->cb_sizes;   /* 2: the uniform banks by device address (ShCaps.cb_address) */
     next.advanced_blend = si->advanced_blend;
     next.advanced_blend_mask = si->advanced_blend_mask;
     next.coverage_to_color = si->coverage_to_color;

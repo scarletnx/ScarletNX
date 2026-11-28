@@ -147,11 +147,18 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    program reads each bank below `uniform_cbufs` from a 64-bit base in the per-draw block (`SH_DRAW_CB_BASE`), and
    the bank's size there bounds the reads. A bank that the mirror serves takes the mirror's address of its bytes.
    Every other bank (inline, written in the submit, under a GPU result) takes the address of today's copy, so the
-   program has one form of load. The Maxwell translator gets the same in a second part. Gate: `snx-shaderc
-   --validate` on the corpus, the same picture, the constants phase drops, and the GPU's busy time stays within 10%.
+   program has one form of load. The Maxwell translator does the same, and its block holds only the sizes and the
+   bases. Gate: `snx-shaderc --validate` on the corpus, the same picture, the constants phase drops, and the GPU's
+   busy time stays within 10%.
 4. **Remove the per-draw checks** that the sync makes redundant for those draws.
 5. **The merge**: indirect draws with a count (`VK_KHR_draw_indirect_count`) and the block by `gl_DrawID` first,
    as most drivers have them, then device-generated commands where a run of draws needs more than that.
+6. **Fewer draws after the merge.** Count the Vulkan draw calls a present that remain after step 5, and why each run
+   ends: a change of pipeline, of a set, of a render pass, or a barrier. If many remain, find the cause that ends the
+   most runs, and cut it. Examples are draws that differ only in a dynamic state that the block can hold, sets that
+   differ only in textures that the texture table can hold, and render passes that split for a clear or a copy that
+   the GPU can do in the pass. Gate: the count of draw calls a present and the renderer thread's ms a present drop,
+   with the same picture.
 
 ## Measurements before step 1
 
@@ -245,6 +252,30 @@ Measured on 2026-11-28 in world runs (`draw_batches=0`, `gpu_mirror_sync=3`) on 
   `spirv-val` finds no fault. The other 11 are unsupported in both forms.
 - **Binds and record** went up about 60 ns, in the push constants and the draw command. A draw writes only the bases of
   the banks that its programs read, which took the push part from 82 to 66 ns.
+
+## Measurements of step 3 (Maxwell)
+
+A Maxwell vertex or fragment program reads its uniform banks by address the same way. Its draw takes a per-draw block
+for the sizes and the bases, and the push gives where the block starts (`SH_PUSH_BLOCK_AT`). Measured on 2026-11-28 in
+the world of the Switch 1 version of one game (`draw_batches=0`, `gpu_mirror_sync=3`, `gpu_split=0` from the copy's
+`.ini`), about 5,900 draws a present, on the RTX 4090. The times are ns a draw. One run with `cb_address=0`, two with 1.
+
+| Phase | `cb_address=0` | `cb_address=1` |
+| --- | --- | --- |
+| resolve | 897 | 845 to 868 |
+| setup to the binds | 1,647 | 1,446 to 1,491 |
+| constants, a stage set | 276 | 197 to 207 |
+| images and the set, a stage set | 89 | 71 to 72 |
+| binds and record | 371 | 591 to 596 |
+
+- **Frame rate:** about 27.5 fps on both sides. The sum of the phases is 2,915 ns a draw against 2,905. The rise in
+  binds and record (about 220 ns) takes all of the gain in the setup. It is larger than on SM86 (about 60 ns), and its
+  cause is not found yet. Profile it before step 4.
+- **Served banks:** the mirror serves about 44,600 of 51,100 bank bindings a present. Of the others, 5,190 are on
+  pages that the runtime wrote since the sync, and 876 are on pages that the CPU wrote since it.
+- **The corpus** of that world (1,076 programs) translates with `--cb-address` and with no option, all of them, and
+  `spirv-val` finds no fault.
+- **Another game's** house scene ran its 60 s with `cb_address=1` and the mirror served 834 of its 866 banks a present.
 
 ## Out of scope
 

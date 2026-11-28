@@ -51,6 +51,11 @@ typedef struct {
     /* with cb_windows: the push block, its pointer type to a u32 and the member of its first offsets' uvec4, and the
        banks the offsets are added to (the uniform ones). 0 when the program reads no window */
     u32 cbw_push, cbw_pointer, cbw_member, cbw_banks;
+    /* with cb_address (docs/dev/gpu-draw-path.md step 3): the banks read by device address (the uniform ones of a
+       vertex or fragment program), the per-draw block (SNX_VKB_DRAW) and its pointer type to a u32, the push block's
+       member whose z is where the block starts in its window (SH_PUSH_BLOCK_AT), the u64 type, and 1 for a fragment
+       program (its words SH_DRAW_CB_SIZES_FS and SH_DRAW_CB_BASE_FS). 0 for none */
+    u32 cba_banks, cba_draw, cba_draw_ptr, cba_member, cba_u64, cba_fs;
     /* the last stage before rasterization takes its position's x and y from pixels (SNX_SH_WINDOW_XY), and gives
        it a viewport swizzle (the key's SNX_SH_SWIZZLE and its fields, else 0), in shader_vertex_position_fix */
     int window_xy;
