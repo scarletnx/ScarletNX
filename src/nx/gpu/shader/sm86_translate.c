@@ -130,6 +130,9 @@ typedef struct {
     /* a graphics stage's per-draw block (SNX_VKB_DRAW, draw_component) and the push constant word 0 that says where it
        starts (draw_at) */
     u32 draw, draw_ptr, draw_at, draw_at_ptr;
+    /* with draw_index: the vertex program's DrawIndex and its output of the block's place, the fragment program's
+       input of it, and its SH_SPEC_DRAW_VARYING */
+    u32 draw_id, draw_out, draw_in, draw_spec;
     u32 tex[SH_MAXTEX], tex_sampled[SH_MAXTEX];
     u32 tex_scalar[SH_MAXTEX]; /* a plain slot's sampled type (tex_scalar), 0 for float */
     /* an indexed slot's arrays on SNX_VKB_TEXARRAY and SNX_VKB_TEXDEPTH, by kind (its tex[] is the element of the
@@ -689,12 +692,36 @@ static int cb_windowed(const Ctx* c) {
 }
 /* where the draw's per-draw block (SNX_VKB_DRAW) starts in its window, in 16-byte units: the push constant word 0 that
    the renderer gives a graphics program */
+static u32 u_select(Ctx* c, u32 cond, u32 a, u32 b);
+/* draw_index: a vertex or fragment program whose SPH names no generic SH_DRAW_INDEX_LOCATION of its own. One that
+   does reads push.x as before, and its draws join no run (vk/render.c's run_draw) */
+static int draw_index_on(const Ctx* c) {
+    if (!g_spirv_translate.draw_index || !g_spirv_translate.cb_address) return 0;
+    const u32 l = SH_DRAW_INDEX_LOCATION;
+    if (c->stage == ST_VS) return !(sm86_omap_generics(c->sph) >> l & 1);
+    return c->stage == ST_FS && !(c->sph[6 + l / 4] >> (l % 4 * 8) & 0xff);
+}
 static u32 draw_at(Ctx* c) {
     if (!c->draw_at) {
         c->draw_at = spv_emit_push_vec4(&c->e, c->t_v4u, c->t_u32, 0, 0, &c->draw_at_ptr);
         add_interface(c, c->draw_at);
     }
-    return spv_emit_push_component_f32(&c->e, c->draw_at_ptr, c->draw_at, c->zero, c->zero, c->t_u32);
+    const u32 at = spv_emit_push_component_f32(&c->e, c->draw_at_ptr, c->draw_at, c->zero, c->zero, c->t_u32);
+    if (!draw_index_on(c)) return at;
+    if (c->stage == ST_VS) { /* the run's first block, and DrawIndex blocks after it */
+        spv_emit_draw_parameters_capability(&c->e);
+        const u32 id = builtin_u32(c, &c->draw_id, SPV_BUILT_IN_DRAW_INDEX);
+        return spv_emit_iadd_u32(&c->e, c->t_u32, at,
+                                 spv_emit_binary(&c->e, SPV_OP_I_MUL, c->t_u32, id, cu(c, SH_DRAW_STRIDE)));
+    }
+    if (!c->draw_in) {
+        c->draw_in = spv_emit_input_vec4(&c->e, c->t_u32, SH_DRAW_INDEX_LOCATION, 1); /* flat */
+        add_interface(c, c->draw_in);
+        c->draw_spec = spv_emit_spec_constant_u32(&c->e, c->t_u32, SH_SPEC_DRAW_VARYING, 0);
+        c->si->spec |= 1u << SH_SPEC_DRAW_VARYING;
+    }
+    return u_select(c, spv_emit_binary(&c->e, SPV_OP_I_NOT_EQUAL, c->t_bool, c->draw_spec, c->zero),
+                    spv_emit_load(&c->e, c->t_u32, c->draw_in), at);
 }
 /* word k of a graphics stage's per-draw block (SNX_VKB_DRAW) at draw_at: its float bits, as the renderer's pc[] holds
    them (callers that read a u32 word bitcast it with to_u). The program declares the whole window (SNX_DRAW_WINDOW) */
@@ -4944,6 +4971,14 @@ static u32 fmul_over_w(Ctx* c, u32 i) {
    signed in rt_sint_mask) takes the registers' bits in an output of its own numeric type: Vulkan leaves a float
    output's values undefined in an integer attachment */
 static void epilogue(Ctx* c) {
+    if (c->stage == ST_VS && draw_index_on(c)) { /* the block's place, for the fragment program (draw_at) */
+        if (!c->draw_out) {
+            c->draw_out = spv_emit_output_vec4(&c->e, c->t_u32, SH_DRAW_INDEX_LOCATION);
+            add_interface(c, c->draw_out);
+            c->si->spec |= 1u << SH_SPEC_DRAW_VARYING; /* a vertex program's mark: it writes the block's place */
+        }
+        spv_emit_store(&c->e, c->draw_out, draw_at(c));
+    }
     if (c->stage == ST_VS && c->position && !(c->si->clip_enable & SNX_SH_NOT_LAST)) vertex_depth_fix(c);
     if (c->stage == ST_GS && c->passthrough) gs_passthrough(c);
     if (c->stage != ST_FS) return;
@@ -7409,6 +7444,10 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
             epilogue(c);
             coop_end(c);
         }
+        /* the generic that carries the block's place (draw_index): a program that uses it itself can't have it */
+        if (!c->failed && draw_index_on(c) &&
+            ((c->si->out_mask | (c->stage == ST_FS ? c->si->in_mask : 0)) >> SH_DRAW_INDEX_LOCATION & 1))
+            fail(c, "generic %u, which draw_index takes", SH_DRAW_INDEX_LOCATION);
         spv_emit_function_end(e);
         free(pair_first);
         free(pair_value_of);
