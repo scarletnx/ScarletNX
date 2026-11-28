@@ -198,6 +198,16 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    same vertex and index ranges too. Only 10.8% had it at the same place in the frame, and 1.6% in the same order.
    0.7% also had the same constant banks. So a memo of each draw's results by its state can work, and a record of
    them in draw order cannot. The constant banks need a lookup each draw.
+
+   A second probe timed the mirror's lookups of the constant banks, vertices and indices: about 8.9 a draw, 30 ns
+   each, 94% served. Reading the stamps of the storage memo takes 8.5 ns, so the stamps were not the cost of the
+   memo above. A lookup costs about one cache miss, and so does the memo's own entry. Only 10.7% of the lookups fell
+   in the pages of the last range served of their kind, and 44.6% within 64 KiB of them, so a memo of the last span
+   does not cover the constant banks either. A memo of each draw by its state would save the vertex lookups of the
+   55% of draws that repeat their ranges, about 4 of 30 ns each, less the miss of its own record: about 40 to 150 ns
+   a draw with the textures part, under 1 ms a present. Reading the storage memo's stamps once for each stage, not
+   once for each slot, left the storage part of a stage set at 100 to 107 ns: there the stamps are read about once a
+   set already.
 8. **Maxwell as good as SM86.** After step 7, bring the Maxwell draws to the draws a call and the binds and record
    ns a draw of the SM86 draws. After the cuts of step 6, one Switch 2 world drew 7.6 draws a call, and one Switch 1
    world drew 2.5. In the Switch 1 world the runs end at the push of other words (`rec_push`, 388 a present), at set
