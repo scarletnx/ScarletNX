@@ -3775,8 +3775,33 @@ static int memo_hit(CbEntry* e, u64 gva, u32 len, u32 epoch) {
 static int vin_kept(u64 gva, u64 len) {
     return gva && len <= 0xFFFFFFFFull && memo_hit(vin_entry(gva), gva, (u32)len, vk_ww_epoch());
 }
+/* docs/dev/gpu-draw-path.md: a draw's read-only range of kind 1 (vertices or indices) or 2 (storage) held in the GPU
+   mirror (gpu_mirror_sync), and whether the mirror serves it at its guest CPU address *cpu, a multiple of align: no GPU
+   result over it waits to land, and the mirror has its bytes (vk_mirror_serve) */
+static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu) {
+    if (!g_settings.gpu_mirror_sync || g_draw_depth != 1 || !gva) return 0;
+    if (!vk_mirror_read(gva, len, align, kind, cpu)) return 0;
+    if ((atomic_load_explicit(&g_gfx_any, memory_order_relaxed) && vk_buf_pending(gva, len)) ||
+        vk_uma_pending(gva, len) || vk_compute_pending(gva, len) || pend_hit(&g_pend_any, gva, len)) {
+        vk_mirror_read_pending(kind);
+        return 0;
+    }
+    return 1;
+}
+static int vin_lookup(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
 static int vin_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
-    if (g_settings.gpu_mirror_sync && g_draw_depth == 1) vk_mirror_track(gva, len, 1); /* docs/dev/gpu-draw-path.md */
+    u64 cpu = 0;
+    const int served = mirror_read(gva, len, align, 1, &cpu);
+    if (served && g_settings.gpu_mirror_sync == 3) {
+        *buf = vk_mirror_buffer();
+        *off = cpu;
+        return 1;
+    }
+    const int got = vin_lookup(gva, len, align, buf, off);
+    if (served && got) vk_mirror_compare(cpu, len, *buf, *off, 1);
+    return got;
+}
+static int vin_lookup(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     /* only in split runs: elsewhere the buffer cache's lookup is as on main */
     if (g_settings.draw_batches != 2 || !gva || len > 0xFFFFFFFFull || g_settings.draw_state_check)
         return vk_buf_get_input(gva, len, align, buf, off);
@@ -3874,7 +3899,7 @@ static int cb_get_(const DsState* ds, int stage, int i, u32 sz, int windowed, Vk
         return 1;
     }
     u64 a = ds->bind.cb_addr[stage][i];
-    if (g_settings.gpu_mirror_sync && g_draw_depth == 1 && a) vk_mirror_track(a, sz, 0);
+    if (g_settings.gpu_mirror_sync && g_draw_depth == 1 && a) vk_mirror_track(a, sz);
     u32 epoch = vk_ww_epoch(); /* before the buffer is checked */
     const u32 ws = vk_ww_now(); /* before the bytes are read: an entry lives on past an epoch from it (memo_hit) */
     CbEntry* e = &g_cb[t_rc].slot[stage][i];
@@ -5055,7 +5080,7 @@ static int table_words(DescWrites* d, VkDescriptorSet set, int vs_fs, const u32*
    place notes each read, which a hit would skip. A write in place through the page cache (vk_pages_written) moves
    nothing else */
 typedef struct {
-    u64 addr, align, sub, gw, adds, cs_adds, gfx_adds, img_adds, mirror_gen, pages_written;
+    u64 addr, align, sub, gw, adds, cs_adds, gfx_adds, img_adds, mirror_gen, pages_written, sync_wrote;
     u32 size, epoch, surf_epoch;
     VkBuffer b;
     u64 o;
@@ -5065,7 +5090,7 @@ static int storage_recent_same(const StorageRecent* a, const StorageRecent* b) {
     return a->addr == b->addr && a->size == b->size && a->align == b->align && a->sub == b->sub && a->gw == b->gw &&
            a->adds == b->adds && a->cs_adds == b->cs_adds && a->gfx_adds == b->gfx_adds && a->img_adds == b->img_adds &&
            a->mirror_gen == b->mirror_gen && a->pages_written == b->pages_written && a->epoch == b->epoch &&
-           a->surf_epoch == b->surf_epoch;
+           a->sync_wrote == b->sync_wrote && a->surf_epoch == b->surf_epoch;
 }
 /* with split sets (ShCaps.split_sets): the texture set stage_set_ made last for each stage's buffer set number (0 to 4) */
 static VkDescriptorSet g_stage_tex_set[RC_SLOTS][5];
@@ -5334,6 +5359,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                                   .img_adds = vk_gfx_image_adds(),
                                   .mirror_gen = vk_mirror_write_gen(),
                                   .pages_written = vk_pages_written(),
+                                  .sync_wrote = vk_mirror_sync_wrote(),
                                   .size = size,
                                   .epoch = vk_ww_epoch(),
                                   .surf_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed)};
@@ -5344,9 +5370,14 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
             o = sr->o;
             vk_pages_read(addr, size); /* the page cache's order of this read before a later write */
         }
-        if (g_settings.gpu_mirror_sync && g_draw_depth == 1 && addr && !gb->writable) vk_mirror_track(addr, size, 2);
-        int ok = hit           ? 1
-                 : gb->aliased ? (b = gb->buf, o = gb->off, 1)
+        u64 mcpu = 0;
+        const int served = !hit && !gb->aliased && !gb->writable && !gb->bare && mirror_read(addr, size, sa, 2, &mcpu);
+        if (served && g_settings.gpu_mirror_sync == 3) {
+            b = vk_mirror_buffer();
+            o = mcpu;
+        }
+        int ok = hit || (served && g_settings.gpu_mirror_sync == 3) ? 1
+                 : gb->aliased                                      ? (b = gb->buf, o = gb->off, 1)
                  : addr && gb->writable && addressed && !draw_writes_by_descriptor(draw)
                      ? vk_buf_copy_writable_word(addr, size, &b, &o, ordered)
                  : addr && gb->writable  ? vk_buf_copy_writable(addr, size, &b, &o, ordered)
@@ -5355,12 +5386,15 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                  : vk_null_descriptors() ? (b = VK_NULL_HANDLE, o = 0, 1)
                                          : vk_buf_copy(0, size, &b, &o);
         if (!ok) return VK_NULL_HANDLE;
+        if (served && g_settings.gpu_mirror_sync == 2) vk_mirror_compare(mcpu, size, b, o, 2);
         if (sr && !hit) {
             /* the stamps read before the lookup: a write during it moves them, and the next looks again. A binding
                that orders or notes its reads isn't kept (above) */
             const u32 kind = vk_buf_kind();
             *sr = now;
-            sr->b = kind == 1 || kind == 2 || kind == 32 || kind == 64 ? b : VK_NULL_HANDLE;
+            sr->b = (served && g_settings.gpu_mirror_sync == 3) || kind == 1 || kind == 2 || kind == 32 || kind == 64
+                        ? b
+                        : VK_NULL_HANDLE;
             sr->o = o;
         }
         u64 range = !b ? VK_WHOLE_SIZE : gb->aliased ? gb->range : size;

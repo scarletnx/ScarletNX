@@ -1537,6 +1537,10 @@ typedef struct {
     _Atomic u64 dirty[MIR_PAGES / 64]; /* held pages to copy at the next sync: new ones, and those written (any thread) */
     u64 synced[MIR_PAGES / 64];        /* held pages whose copy a sync recorded: the check compares only those */
     u32 clock;                         /* the write tracking's clock before the last sync */
+    /* held pages the tracking found not written since clock, in epoch clean_epoch with that clock: a check that the
+       lookups' caches also trust for its epoch (vk_ww_epoch) */
+    u64 clean[MIR_PAGES / 64];
+    u32 clean_epoch, clean_clock;
     int listed;
 } SyncG;
 #define SYNC_SLOTS 4096u
@@ -1555,9 +1559,14 @@ typedef struct {
     u32 gen, clock, epoch, sub;
     int kind;
 } SyncRec;
+/* the bindings asked of the mirror (vk_mirror_serve), of one kind: those it served, and why the others were not */
+typedef struct {
+    u64 asked, served, pending, align, fresh, dirty, written, owned;
+} SyncServe;
 typedef struct {
     u64 tracks, no_run, held_new, syncs, sync_ns, cmds, copies, bytes, cpu_pages, owned, unmapped;
-    u64 checks, check_new, check_same, check_owned, check_dirty, check_written, check_skip;
+    u64 checks, check_same, check_skip, check_unaligned;
+    SyncServe serve[3];
 } SyncStats;
 static struct {
     int on; /* -1 until decided */
@@ -1583,6 +1592,8 @@ static struct {
     SyncStats st;
 } g_sync = {.on = -1};
 static _Atomic(SyncG* _Atomic*) g_sync_pub; /* g_sync.leaf once made, for the write watch on any thread */
+static _Atomic u64 g_sync_wrote;            /* the runtime's writes over held pages, any thread */
+u64 vk_mirror_sync_wrote(void) { return atomic_load_explicit(&g_sync_wrote, memory_order_relaxed); }
 
 static int sync_on(void) {
     if (g_sync.on >= 0) return g_sync.on;
@@ -1598,7 +1609,7 @@ static int sync_on(void) {
     g_sync.leaf = calloc(g_mir.granules, sizeof *g_sync.leaf);
     if (!g_sync.leaf) fatal("Out of memory for the GPU mirror's sync table");
     g_sync.mirror_addr = vk_buffer_address(g_mir.buf);
-    if (g_settings.gpu_mirror_sync >= 2) {
+    if (g_settings.gpu_mirror_sync == 2) {
         const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                        .size = sizeof(SyncCounts),
                                        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -1616,7 +1627,10 @@ static int sync_on(void) {
     }
     LOG("vulkan: gpu_mirror_sync=%d: the pages the draws read are kept in the mirror, copied on the GPU at each "
         "submit%s\n",
-        g_settings.gpu_mirror_sync, g_settings.gpu_mirror_sync >= 2 ? ", each binding compared with it" : "");
+        g_settings.gpu_mirror_sync,
+        g_settings.gpu_mirror_sync == 2   ? ", the bindings it serves compared with their lookups"
+        : g_settings.gpu_mirror_sync == 3 ? ", and the draws bind it where it serves them"
+                                          : "");
     g_sync.on = 1;
     atomic_store_explicit(&g_sync_pub, g_sync.leaf, memory_order_release);
     /* the runtime's writes: through uma.c's watch where guest memory has its page model, which calls this one */
@@ -1766,8 +1780,10 @@ void vk_mirror_runtime_wrote(u64 cpu, u64 n) {
         }
         for (; pg <= pe && pg < gend; pg++) {
             const u64 p = pg % MIR_PAGES, bit = 1ull << (p % 64);
-            if (atomic_load_explicit(&s->held[p / 64], memory_order_relaxed) & bit)
+            if (atomic_load_explicit(&s->held[p / 64], memory_order_relaxed) & bit) {
                 atomic_fetch_or_explicit(&s->dirty[p / 64], bit, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_sync_wrote, 1, memory_order_relaxed);
+            }
         }
     }
 }
@@ -1786,10 +1802,108 @@ static void sync_run(void* user, u64 at, u64 n) {
             r->pages++;
     }
 }
-/* the check (2): binding [cpu, cpu + len) compared on the GPU with the mirror at its place in the stream, once a
-   submission, where an earlier sync copied each page of it */
-static void sync_check(u64 cpu, u64 len, int kind) {
-    const u64 a = cpu & ~3ull, e = (cpu + len + 3) & ~3ull, sub = vk_submit_number(), key = a ^ (e << 24);
+/* the pages [lo, hi) of granule g at cpu..: held from now on, and whether the mirror holds them as the guest bytes of
+   the last sync with no write since known (serve). Such a page was copied by the sync of an earlier submission (its
+   copies come before this submission's work), not written by the runtime since (dirty), nor by the CPU since the
+   sync's clock as the tracking tells. A CPU write that the tracking takes in only at a later epoch is not known here,
+   as it is not to the lookups' caches. 0 when serve and the mirror can't, with the reason counted */
+static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncServe* sv, u32 epoch) {
+    Gran* r = atomic_load_explicit(&g_mir.gran[g], memory_order_relaxed);
+    if (!r) {
+        r = gran_bind(g);
+        if (!r) return 0;
+        atomic_store_explicit(&g_mir.gran[g], r, memory_order_relaxed);
+    }
+    r->used = g_vk_present;
+    SyncG* s = sync_leaf(g);
+    int fresh = 0, dirty = 0, unclean = 0;
+    for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
+        const u64 want = span_bits(w, lo, hi);
+        const u64 held = atomic_load_explicit(&s->held[w], memory_order_relaxed), new_ = want & ~held;
+        if (new_) {
+            /* dirty before held: the watch marks only held pages, and a write between the two is copied anyway */
+            atomic_fetch_or_explicit(&s->dirty[w], new_, memory_order_relaxed);
+            atomic_fetch_or_explicit(&s->held[w], new_, memory_order_relaxed);
+            g_sync.st.held_new += snx_popcount64(new_);
+        }
+        if (!serve) continue;
+        fresh |= (want & ~s->synced[w]) != 0;
+        dirty |= (want & atomic_load_explicit(&s->dirty[w], memory_order_relaxed)) != 0;
+        unclean |= (want & ~s->clean[w]) != 0;
+    }
+    if (!serve) return 1;
+    if (fresh) {
+        sv->fresh++; /* its first copy is at this submission's end */
+        return 0;
+    }
+    if (dirty) {
+        sv->dirty++;
+        return 0;
+    }
+    if (s->clean_epoch != epoch || s->clean_clock != s->clock) {
+        memset(s->clean, 0, sizeof s->clean);
+        s->clean_epoch = epoch;
+        s->clean_clock = s->clock;
+        unclean = 1;
+    }
+    if (unclean) {
+        const u64 base = g * MIR_G, a = base + lo * 4096 > cpu ? base + lo * 4096 : cpu;
+        const u64 e = base + hi * 4096 < cpu + len ? base + hi * 4096 : cpu + len;
+        if (vk_written_since(GP(a), e - a, s->clock) != 0) {
+            sv->written++;
+            return 0;
+        }
+        for (u64 w = lo / 64; w < (hi + 63) / 64; w++) s->clean[w] |= span_bits(w, lo, hi);
+    }
+    return 1;
+}
+int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu) {
+    if (!sync_on() || !len || len > (64u << 20) || vk_rec_listing()) return 0;
+    g_sync.st.tracks++;
+    if (gmmu_run(gva, len, cpu) != len || *cpu + len > AS_SIZE) {
+        g_sync.st.no_run++;
+        return 0;
+    }
+    SyncServe* sv = &g_sync.st.serve[kind];
+    int serve = kind && g_settings.gpu_mirror_sync >= 2;
+    if (serve) {
+        sv->asked++;
+        if (align > 1 && *cpu % align) {
+            sv->align++;
+            serve = 0;
+        }
+    }
+    const u32 epoch = vk_ww_epoch();
+    for (u64 g = *cpu / MIR_G, g1 = (*cpu + len - 1) / MIR_G; g <= g1; g++) {
+        const u64 base = g * MIR_G;
+        const u64 lo = *cpu > base ? (*cpu - base) >> 12 : 0;
+        const u64 hi = *cpu + len - base >= MIR_G ? MIR_PAGES : (*cpu + len - base + 4095) >> 12;
+        if (!sync_gran(g, lo, hi, *cpu, len, serve, sv, epoch)) serve = 0;
+    }
+    if (!serve) return 0;
+    if (own_any()) {
+        OwnRange o[1];
+        if (own_lookup(*cpu, len, o, 1)) {
+            sv->owned++;
+            return 0;
+        }
+    }
+    sv->served++;
+    return 1;
+}
+void vk_mirror_read_pending(int kind) {
+    g_sync.st.serve[kind].served--;
+    g_sync.st.serve[kind].pending++;
+}
+void vk_mirror_track(u64 gva, u64 len) {
+    u64 cpu;
+    vk_mirror_read(gva, len, 1, 0, &cpu);
+}
+/* the check (2): a binding that the mirror serves, compared on the GPU with the bytes that its lookup bound (b at o),
+   at the binding's place in the stream, once a submission: an eighth of them, the same ones each time */
+void vk_mirror_compare(u64 cpu, u64 len, VkBuffer b, u64 o, int kind) {
+    if (g_sync.on <= 0 || g_settings.gpu_mirror_sync != 2 || !b || len < 4) return;
+    const u64 sub = vk_submit_number(), key = cpu ^ (len << 40);
     if (g_sync.seen_sub != sub) {
         memset(g_sync.seen, 0, sizeof g_sync.seen);
         g_sync.seen_sub = sub;
@@ -1800,49 +1914,25 @@ static void sync_check(u64 cpu, u64 len, int kind) {
         return;
     }
     *seen = key;
-    /* an eighth of the ranges, the same ones each time: a compare ends the rendering pass, and all of them took the
-       world to 9 frames a second, where 600 presents took over a minute */
+    /* a compare ends the rendering pass, and all of them took the world to 9 frames a second */
     if ((key * 0x9E3779B97F4A7C15ull) >> 61) {
         g_sync.st.check_skip++;
         return;
     }
-    for (u64 pg = a >> 12; pg <= (e - 1) >> 12; pg++) {
-        const SyncG* s = atomic_load_explicit(&g_sync.leaf[pg / MIR_PAGES], memory_order_relaxed);
-        const u64 p = pg % MIR_PAGES;
-        if (!s || !(s->synced[p / 64] >> (p % 64) & 1)) {
-            g_sync.st.check_new++; /* its first copy is at this submission's end */
-            return;
-        }
-        /* written since the last sync, and known to be: the runtime's writes in this submission, which step 2 copies
-           before the draws that read them, or the CPU's of an earlier submission whose page had no import */
-        if (atomic_load_explicit(&s->dirty[p / 64], memory_order_relaxed) >> (p % 64) & 1) {
-            g_sync.st.check_dirty++;
-            return;
-        }
+    /* the shader reads words: both addresses on a word, the bytes after the last whole word not compared */
+    const u64 src = vk_buffer_address(b);
+    if ((cpu | o) & 3 || !src) {
+        g_sync.st.check_unaligned++;
+        return;
     }
-    /* written on the CPU since the last sync, as the tracking tells now: the next sync copies it. A difference there
-       is the mirror one sync behind, not a page the sync missed */
+    const u64 a = cpu, e = cpu + (len & ~3ull);
     const SyncG* first = atomic_load_explicit(&g_sync.leaf[a / MIR_G], memory_order_relaxed);
-    if (vk_written_since(GP(a), e - a, first->clock) != 0) {
-        g_sync.st.check_written++;
-        return;
-    }
-    /* the bytes a lookup reads now, staged, as the reference */
-    VkBuffer sb;
-    u64 so;
-    OwnRange o[16];
-    u8* sp = mem_mapped_run(a, e - a) == e - a ? vk_stage(e - a, 16, &sb, &so) : NULL;
-    if (!sp || own_stage(a, e - a, sp, o, 16)) {
-        g_sync.st.check_owned++;
-        return;
-    }
-    const u64 src = vk_buffer_address(sb) + so;
     g_sync.st.checks++;
     g_sync.gen++;
-    g_sync.rec[g_sync.gen % SYNC_SLOTS] = (SyncRec){
-        a, e, g_sync.gen, first->clock, vk_ww_epoch(), (u32)vk_submit_number(), kind};
+    g_sync.rec[g_sync.gen % SYNC_SLOTS] =
+        (SyncRec){a, e, g_sync.gen, first->clock, vk_ww_epoch(), (u32)vk_submit_number(), kind};
     const u32 words = (u32)((e - a) / 4), groups = words / 64 + 1;
-    const SyncCheckParams pc = {.guest = src,
+    const SyncCheckParams pc = {.guest = src + o,
                                 .mirror = g_sync.mirror_addr + a,
                                 .counts = g_sync.counts_addr,
                                 .words = words,
@@ -1852,44 +1942,13 @@ static void sync_check(u64 cpu, u64 len, int kind) {
                                 .cpu_hi = (u32)(a >> 32)};
     vk_render_end();
     VkCommandBuffer cb = vk_cmd();
-    /* the work before it, the sync's copies and the in-place writes among it, before its reads */
+    /* the work before it, the sync's copies and the lookup's uploads among it, before its reads */
     barrier(cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT,
             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_READ_BIT);
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_sync.pipe.pipe);
     rec_CmdPushConstants(cb, g_sync.pipe.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     rec_CmdDispatch(cb, groups < 1024 ? groups : 1024, 1, 1);
     g_sync.checked = 1;
-}
-void vk_mirror_track(u64 gva, u64 len, int kind) {
-    if (!sync_on() || !len || len > (64u << 20) || vk_rec_listing()) return;
-    u64 cpu = 0;
-    g_sync.st.tracks++;
-    if (gmmu_run(gva, len, &cpu) != len || cpu + len > AS_SIZE) {
-        g_sync.st.no_run++;
-        return;
-    }
-    for (u64 g = cpu / MIR_G, g1 = (cpu + len - 1) / MIR_G; g <= g1; g++) {
-        Gran* r = atomic_load_explicit(&g_mir.gran[g], memory_order_relaxed);
-        if (!r) {
-            r = gran_bind(g);
-            if (!r) return;
-            atomic_store_explicit(&g_mir.gran[g], r, memory_order_relaxed);
-        }
-        r->used = g_vk_present;
-        SyncG* s = sync_leaf(g);
-        const u64 base = g * MIR_G;
-        const u64 lo = cpu > base ? (cpu - base) >> 12 : 0;
-        const u64 hi = cpu + len - base >= MIR_G ? MIR_PAGES : (cpu + len - base + 4095) >> 12;
-        for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
-            const u64 fresh = span_bits(w, lo, hi) & ~atomic_load_explicit(&s->held[w], memory_order_relaxed);
-            if (!fresh) continue;
-            /* dirty before held: the watch marks only held pages, and a write between the two is copied anyway */
-            atomic_fetch_or_explicit(&s->dirty[w], fresh, memory_order_relaxed);
-            atomic_fetch_or_explicit(&s->held[w], fresh, memory_order_relaxed);
-            g_sync.st.held_new += snx_popcount64(fresh);
-        }
-    }
-    if (g_settings.gpu_mirror_sync >= 2) sync_check(cpu, len, kind);
 }
 void vk_mirror_submit_sync(void) {
     if (g_sync.on <= 0) return;
@@ -1982,23 +2041,32 @@ void vk_mirror_sync_log(void) {
             (double)t->tracks / P, (double)t->no_run / P, (double)t->held_new / P, (double)t->syncs / P,
             (double)t->sync_ns / 1e6 / P, (double)t->copies / P, (double)t->bytes / 1048576.0 / P,
             (double)t->cpu_pages / P, (double)t->owned / P, (double)t->unmapped / P, g_sync.nlist, (double)held * 4096.0 / 1048576.0);
-        if (g_settings.gpu_mirror_sync >= 2) {
+        static const char* const kinds[3] = {"constant banks", "vertices or indices", "read-only storage"};
+        for (int k = 0; k < 3; k++) {
+            const SyncServe* v = &t->serve[k];
+            if (!v->asked) continue;
+            LOG("vulkan: mirror serve: a present: %.0f of %.0f %s served (not: %.0f under a GPU result, %.0f off "
+                "alignment, %.0f first copied at "
+                "the submission's end, %.0f the runtime wrote since the sync, %.0f the CPU wrote since it, %.0f owned "
+                "by the GPU)\n",
+                (double)v->served / P, (double)v->asked / P, kinds[k], (double)v->pending / P, (double)v->align / P,
+                (double)v->fresh / P, (double)v->dirty / P, (double)v->written / P, (double)v->owned / P);
+        }
+        if (g_settings.gpu_mirror_sync == 2) {
             vk_devmem_invalidate(g_sync.cmem, 0, VK_WHOLE_SIZE);
             const u32 words = g_sync.counts->words, ranges = g_sync.counts->ranges;
             const u64 last = (u64)g_sync.counts->last_lo | (u64)g_sync.counts->last_hi << 32;
-            LOG("vulkan: mirror check: a present: %.0f bindings compared (%.0f not in the eighth, %.0f again in the submission, %.0f first "
-                "copied at its end, %.0f over pages the runtime wrote since the sync, %.0f the CPU wrote since it, "
-                "%.0f owned or unmapped); %.1f of them differed, in %.0f words, the last at %llx\n",
-                (double)t->checks / P, (double)t->check_skip / P, (double)t->check_same / P, (double)t->check_new / P,
-                (double)t->check_dirty / P, (double)t->check_written / P, (double)t->check_owned / P,
-                (double)(ranges - g_sync.ranges0) / P, (double)(words - g_sync.words0) / P,
-                (unsigned long long)last);
+            LOG("vulkan: mirror check: a present: %.0f served bindings compared with their lookups (%.0f not in the "
+                "eighth, %.0f again in the submission, %.0f off a word); %.1f of them differed, in %.0f words, the "
+                "last at %llx\n",
+                (double)t->checks / P, (double)t->check_skip / P, (double)t->check_same / P,
+                (double)t->check_unaligned / P, (double)(ranges - g_sync.ranges0) / P,
+                (double)(words - g_sync.words0) / P, (unsigned long long)last);
             /* the compares of the last slots that differed, those whose submission is done: whether the tracking
                tells now of a write after the sync's clock (a write it took in only at a later epoch), or of none */
             u64 done = 0, dummy;
             vk_submit_progress(&dummy, &done);
             u32 later = 0, never = 0, named = 0;
-            static const char* const kinds[3] = {"constant bank", "vertices or indices", "read-only storage"};
             for (u32 k = 0; k < SYNC_SLOTS; k++) {
                 const SyncRec* r = &g_sync.rec[k];
                 if (!r->gen || g_sync.counts->flag[k] != r->gen || r->sub > done) continue;

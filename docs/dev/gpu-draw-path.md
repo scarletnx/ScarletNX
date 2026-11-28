@@ -129,11 +129,16 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
 1. **The sync at each submit, on the GPU** (`gpu_mirror_sync=1`), with the current lookups still on. A draw's
    binding marks its pages as held, and the first copy of a page comes from staging too. The queued writes of the
    front end (`gq_run`'s `GQ_WRITE` and `GQ_WRITE_CB`) reach the write watch, so their pages go with the next sync. A
-   check mode (`gpu_mirror_sync=2`) compares the mirror with the bytes staged at the binding's setup, for an eighth
-   of the bindings, in a compute pass at the binding's place in the stream, and counts the words that differ. Gate: no difference in the world scene. Step 2
-   must put a queued write into the mirror before a draw of the same submit that reads its pages.
-2. **Bindings from the mirror** for the vertex, index and storage ranges of SM86 draws, through the fetch path and
-   the record. Gate: the vertex buffer and storage phases drop.
+   check mode (`gpu_mirror_sync=2`) compares the mirror with the guest bytes, for an eighth of the bindings, in a
+   compute pass at the binding's place in the stream, and counts the words that differ. Gate: no difference in the
+   world scene. Step 2 must put a queued write into the mirror before a draw of the same submit that reads its pages,
+   or keep the lookup for that draw.
+2. **Bindings from the mirror** for the vertex, index and read-only storage ranges (`gpu_mirror_sync=3`). A draw
+   binds the mirror at the guest CPU address where each page of the range was copied by an earlier submit's sync,
+   the runtime has not written it since, the tracking tells of no CPU write since that sync, and no GPU result over
+   it waits to land. Other ranges keep their lookup, a queued write of the same submit among them (the write watch
+   marks its pages). The check mode compares the mirror with the bytes that the lookup bound. Gate: no difference
+   in the world, and the vertex buffer and storage phases drop.
 3. **Constant banks by address** in the translator and the draw block, for the banks that no upload in the submit
    touches. Gate: `snx-shaderc --validate` on the corpus, the same picture, the constants phase drops, and the GPU's
    busy time stays within 10%.
@@ -186,6 +191,31 @@ Measured on 2026-11-28 in world runs (`draw_batches=0`) on the RTX 4090. Each co
   but that the tracking took in only at a later epoch. No difference was over a page that the sync left out. Step 2
   must treat these writes as the CPU writes inside one submit: their draws keep the lookup, or a sync runs before
   them.
+
+## Measurements of step 2
+
+Measured on 2026-11-28 in world runs (`draw_batches=0`, `draw_timing=1`) on the RTX 4090. The times are ns a draw.
+
+| Phase | Sync only (`=1`) | Bind (`=3`) |
+| --- | --- | --- |
+| setup to the binds | 1,801 | 1,603 |
+| vertex buffers | 475 | 383 |
+| indices and the pass | 224 | 163 |
+| storage in the stage sets | 109 | 100 |
+
+- **Frame rate:** about 42 fps, against 38 to 39 with the sync only and about 41 with no sync.
+- **Served bindings:** the mirror serves about 19,800 of 21,500 vertex and index bindings a present. Of the others,
+  1,400 are under a GPU result, and 300 have their first copy at the end of their submit. Most storage bindings take the
+  memo of their slot first. The memo keeps a mirror binding while the runtime writes no held page
+  (`vk_mirror_sync_wrote`).
+- **The first version** asked the write tracking at each binding, and the decision cost about 550 cycles: 250 for the
+  page checks and the tracking, 115 to mark the pages held, and 170 for the checks of pending results. The setup did not
+  get faster. Now one pass marks and checks each word of pages, a memo for each granule keeps the pages that the
+  tracking found clean in this epoch, and the pending checks come last.
+- **The check** (`=2`): about 470 compares a present in the world, and none differed. On the title screen, 4 compares
+  over one vertex range differed. In each, the CPU wrote the range and the tracking took in the write only at a later
+  epoch. The lookup had the new bytes, and the mirror had them one sync later.
+- `draw_state_check=1` in the world logged no difference.
 
 ## Out of scope
 
