@@ -2649,7 +2649,7 @@ static TexRecent g_tex_recent[RC_SLOTS][1u << TEX_RECENT_BITS];
    its next check is one compare and gives t again. A texture that isn't (memory no granule watch covers, a failed
    upload, Auto's turn to BC7 pending) is checked in full at each lookup, whose answer a cache can't keep */
 static int tex_quiet_now(const Surf* t, u32 ww_epoch) {
-    return t->quiet && t->upload_valid && !t->bc7_reread && t->q_present == g_vk_present && t->q_epoch == ww_epoch;
+    return t->quiet && t->upload_valid && t->q_present == g_vk_present && t->q_epoch == ww_epoch;
 }
 /* A probe for the texture table on the GPU (D6): the distinct handles and pools that the draws' textures resolve in a
    present, and the distinct texture index entries. Each present starts the sets again (tex_probe_present) */
