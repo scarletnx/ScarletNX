@@ -179,10 +179,9 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    A Maxwell pre-draw capture reads its stamp through `shader_push_read`, so its draws join runs too. The
    pipeline binds that end the most runs now all change a program, so dynamic state cannot remove them, and the
    renderer thread spends most of its time before the binds (the measurements below).
-7. **`draw_batches=2`.** The batch workers record into lists of their own, and their draws join no run now. Give each
-   list its own run, and end the run where the list ends. Before the workers, cut the setup of each draw, which
-   costs 2,434 ns a draw on the renderer thread in the Switch 2 world (the measurements of step 6): a worker that
-   sets up half the draws at that cost still leaves the renderer thread most of a present.
+7. **Cut the setup of each draw, then give its lookups to the GPU.** The setup costs 2,434 ns a draw on the renderer
+   thread in the Switch 2 world (the measurements of step 6). A batch worker of step 9 that sets up half the draws
+   at that cost still leaves the renderer thread most of a present, so this step comes first.
 
    Cut so far: where the GPU mirror serves a draw's constant banks, vertices and indices (`gpu_mirror_sync=3`), the
    draw no longer prefetches the buffer cache's entries for them, which no lookup then read (the buffer cache served
@@ -208,6 +207,43 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    a draw with the textures part, under 1 ms a present. Reading the storage memo's stamps once for each stage, not
    once for each slot, left the storage part of a stage set at 100 to 107 ns: there the stamps are read about once a
    set already.
+
+   A memo of each draw's vertex streams as the mirror served them (one record for each set of streams, kept from
+   frame to frame without the submission stamp, as a served range stays served past a sync) kept 61% of the draws'
+   streams (1.94 of 3.18 million in 600 presents). The vertex part still went from about 306 to 356 ns a draw: the
+   12 stamps, the record's own miss and the check of the owned ranges cost more than about 4 lookups of 30 ns. So
+   no memo on the CPU gains here. What remains is to give the lookups to the GPU.
+
+   A lookup of the mirror does three things for a range: it finds the range's guest CPU address (the GPU MMU's run),
+   it marks its pages held (the sync copies only those), and it checks that the mirror has the range's bytes. The
+   check refuses pages that the sync has not copied yet (the sync runs at the end of the submission's command
+   buffer, after the draws: 302 of 377 read-only storage ranges a present were refused for this), pages under a
+   result that has not landed, pages the CPU wrote since the sync, and ranges the GPU owns. The GPU can do the first,
+   and the other two can move to the submission:
+
+   - **7a. The sync before the draws.** Record the sync's copies in the frame's upload command buffer (`f->up` in
+     `submit`, `cmd.c`), which runs before the frame's command buffer, and not after the draws. Then the pages that a
+     submission binds first are copied before its draws read them, and the mirror refuses them no more. The bytes are
+     the CPU's at the submit, after each draw's setup: the hazard "CPU writes inside one submit" above, measured
+     before the change. Gate: the refusals "first copied at the submission's end" go to 0, with the same picture.
+   - **7b. Held mirror blocks.** Hold each block (`MIR_G`) that a binding touches whole, not each page. The CPU then
+     checks a short list of blocks that stays in its cache, not the page bits of each range. The sync copies the
+     pages the CPU wrote in the held blocks (`vk_written_runs`), more bytes than now: measure them.
+   - **7c. Banks and streams by guest address.** Give the GPU a copy of the GPU MMU's runs (guest GPU address to
+     the mirror's offset), updated at each change of a mapping (`vk_buf_map_gen`). The draw block holds the bank's
+     and the stream's guest address, and the program reads the offset in the copy first: one load more. Ranges under
+     a result or owned by the GPU stay on the lookup, which the CPU finds by their page bits (`g_pend_blk`, the
+     owned region bits) with no lookup of the range. Gate: the constants and vertex buffers parts drop by most of
+     their 240 and 120 ns a draw, and the GPU's busy time a present stays within noise.
+   - **7d. Read-only storage the same way**, through the address record (`gbuf_address`): about 100 of its 200 ns a
+     draw.
+   - **7e. The SM86 texture table**, as the Maxwell plain textures have (`2c189f52b`): the program reads the
+     texture's handle and indexes the table on the GPU, and the draw writes no texture descriptors. About 150 of the
+     280 ns a draw of the textures parts.
+
+   Expected in that world: 300 to 600 ns a draw, 2.2 to 4.4 ms of the renderer thread's 19 ms a present, about 53
+   to 60 frames a second from 47.6, if the renderer thread stays the limit. The estimates of steps 1 to 4 came in
+   high (770 ns a draw expected), so each sub-step measures its own share.
 8. **Maxwell as good as SM86.** After step 7, bring the Maxwell draws to the draws a call and the binds and record
    ns a draw of the SM86 draws. After the cuts of step 6, one Switch 2 world drew 7.6 draws a call, and one Switch 1
    world drew 2.5. In the Switch 1 world the runs end at the push of other words (`rec_push`, 388 a present), at set
@@ -223,6 +259,8 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    writes, and then waits for the renderer thread. The list must keep every write that has not run, or a lost write
    must stop only the reads over its own bytes. Then move the 11,409 constant buffer writes a present to the GPU, a
    copy into a version of the bank that the next draws read by address, as the SM86 draws read theirs.
+9. **`draw_batches=2`.** The batch workers record into lists of their own, and their draws join no run now. Give each
+   list its own run, and end the run where the list ends.
 
 ## Measurements before step 1
 
@@ -450,7 +488,7 @@ each run, the first reason that a draw did not join the run before it, and the r
   present, and the draws take 17.7 ms of it, 2,434 ns each: resolve 564, setup to the binds 1,317 (two stage sets
   692, vertex buffers 347, storage 132, the rest 137), binds and record 325. The sampler finds no function that
   leads: the draw itself 17%, the C library's copies 11% (`own_stage`, the push records, `vertex_input_set`,
-  `table_words`), `stage_set_` 9%, and the clock reads of `draw_timing` 4.6%. Step 7 sets up the draws on more than
+  `table_words`), `stage_set_` 9%, and the clock reads of `draw_timing` 4.6%. Step 9 sets up the draws on more than
   one thread.
 - In the Switch 1 world the front end waited 0.39 times a present for a queued write before a read, 22 ms each at
   the median (8.7 ms a present). Each wait is the compute engine's launch (`launch` in `compute.c`), which reads its
