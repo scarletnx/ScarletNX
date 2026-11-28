@@ -7444,6 +7444,8 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
             epilogue(c);
             coop_end(c);
         }
+        /* a fragment program that reads nothing of the block can be in a run as it is: the mark that it can */
+        if (!c->failed && c->stage == ST_FS && draw_index_on(c)) c->si->spec |= 1u << SH_SPEC_DRAW_VARYING;
         /* the generic that carries the block's place (draw_index): a program that uses it itself can't have it */
         if (!c->failed && draw_index_on(c) &&
             ((c->si->out_mask | (c->stage == ST_FS ? c->si->in_mask : 0)) >> SH_DRAW_INDEX_LOCATION & 1))

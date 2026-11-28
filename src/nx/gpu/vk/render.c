@@ -875,13 +875,45 @@ static u32 draw_block_bytes(void) {
            : g_spirv_translate.pool_map ? SH_DRAW_BYTES_MAP
                                         : SH_PUSH_BYTES_TABLE;
 }
+/* The blocks of a recording slot's draws come from a part of the stage ring of their own, of DRAW_BLOCK_PART blocks,
+   so that each draw's block is the next after the block before it. A run (run_draw) holds only draws whose blocks
+   follow each other. Taken one at a time, any stage of other bytes between two draws put a gap between their blocks:
+   about 250 runs a present in one game's world ended there. Only on coherent memory: a part's bytes written after a
+   submit that flushed its chunk would not be flushed again (as vk_stage_upload_own's parts) */
+#define DRAW_BLOCK_PART 256u /* RUN_MAX: a run holds no more */
+static struct {
+    VkBuffer b;
+    u8* p;
+    u64 off, frame, sub; /* the frame (vk_frame_id) and submission (vk_submit_number) it was taken in */
+    u32 used;
+} g_block_part[RC_SLOTS];
+static u8* draw_block_stage(u32 size, VkBuffer* b, u64* o) {
+    if (!vk_devmem_coherent()) return vk_stage(size, 16, b, o);
+    /* a block's place counts in 16-byte units (draw_block_take), and a run's blocks are SH_DRAW_STRIDE of them apart:
+       the bytes of a block are not a multiple of 16 */
+    const u32 bytes = (size + 15u) & ~15u;
+    typeof(g_block_part[0])* const t = &g_block_part[t_rc];
+    if (!t->p || t->frame != vk_frame_id() || t->sub != vk_submit_number() ||
+        t->used + bytes > DRAW_BLOCK_PART * bytes) {
+        t->p = vk_stage((u64)DRAW_BLOCK_PART * bytes, 16, &t->b, &t->off);
+        /* after the take, as stage_small's: a take that submitted (a full ring) starts the part in the new one */
+        t->frame = vk_frame_id(), t->sub = vk_submit_number();
+        t->used = 0;
+        if (!t->p) return NULL;
+    }
+    *b = t->b;
+    *o = t->off + t->used;
+    u8* const data = t->p + t->used;
+    t->used += bytes;
+    return data;
+}
 static int draw_block_take(void) {
     VkBuffer b;
     u64 o;
     g_draw_block[t_rc].data = NULL;
     g_map_draw.state = 0;
     g_map_draw.own[0] = g_map_draw.own[1] = ~0ull;
-    u8* data = vk_stage(draw_block_bytes(), 16, &b, &o);
+    u8* data = draw_block_stage(draw_block_bytes(), &b, &o);
     if (!data) return 0;
     const u64 frame = vk_frame_id() + 1;
     if (g_draw_block[t_rc].b != b || g_draw_block[t_rc].frame != frame || o < g_draw_block[t_rc].base ||
@@ -1955,7 +1987,7 @@ static int hold_no(int why) {
 }
 /* Runs of draws (draw_merge, docs/dev/gpu-draw-path.md step 5). An SM86 draw's push is only where its block starts
    (push.x), and its vertex program adds DrawIndex blocks to it (ShCaps.draw_index). So a draw that records nothing after
-   the draw before it, of the same kind and count of instances, whose block is the next after the last one, joins that
+   the draw before it, of the same kind (indexed or not), whose block is the next after the last one, joins that
    draw's run: one indirect draw then draws them all, with push.x the first block. The run waits here, and any other
    command recorded on the thread records it first (rec_run_end), so its draws keep their place. A run of one draw is
    recorded as the plain draw it is */
@@ -1963,7 +1995,7 @@ static int hold_no(int why) {
 typedef struct {
     VkCommandBuffer cb;
     u32 begun; /* vk_cb_begun's count when it started */
-    u32 n, indexed, instances, base_instance, first_at;
+    u32 n, indexed, first_at;
     /* the push the run shares: its uvec4 at byte push_off, whose word at_word is the first block's place (run_draw) */
     u32 push_off, at_word, push[4];
     VkDrawIndexedIndirectCommand rec[RUN_MAX]; /* a draw that is not indexed takes its first four words */
@@ -2022,12 +2054,13 @@ void vk_draw_run_end(void) {
 static void run_draw(VkCommandBuffer cb, int indexed, u32 count, u32 instances, u32 first, i32 voffset,
                      u32 base_instance, u32 at, int can, u32 push_off, const u32 push[4]) {
     DrawRun* r = &g_run;
-    can = can && !t_rc; /* a batch's worker records into its own list: its draws join no run */
+    /* a batch's worker records into its own list: its draws join no run. A record's own first instance needs
+       drawIndirectFirstInstance, where the device has none a draw of another joins none */
+    can = can && !t_rc && (base_instance == 0 || g_vk.feat.drawIndirectFirstInstance);
     const VkDrawIndexedIndirectCommand x = {count, instances, first, indexed ? voffset : (i32)base_instance,
                                             indexed ? base_instance : 0};
     if (g_draw_run && can && r->cb == cb && r->begun == vk_cb_begun() && r->indexed == (u32)indexed &&
-        r->instances == instances && r->base_instance == base_instance && r->n < RUN_MAX &&
-        at == r->first_at + r->n * SH_DRAW_STRIDE) {
+        r->n < RUN_MAX && at == r->first_at + r->n * SH_DRAW_STRIDE) {
         r->rec[r->n++] = x;
         return;
     }
@@ -2040,9 +2073,8 @@ static void run_draw(VkCommandBuffer cb, int indexed, u32 count, u32 instances, 
             rec_CmdDraw(cb, count, instances, first, base_instance);
         return;
     }
-    *r = (DrawRun){.cb = cb, .begun = vk_cb_begun(), .n = 1, .indexed = (u32)indexed, .instances = instances,
-                   .base_instance = base_instance, .first_at = at, .push_off = push_off,
-                   .at_word = push_off ? (SH_PUSH_BLOCK_AT - SH_PUSH_TEX_WORDS) / 4 : 0,
+    *r = (DrawRun){.cb = cb, .begun = vk_cb_begun(), .n = 1, .indexed = (u32)indexed, .first_at = at,
+                   .push_off = push_off, .at_word = push_off ? (SH_PUSH_BLOCK_AT - SH_PUSH_TEX_WORDS) / 4 : 0,
                    .push = {push[0], push[1], push[2], push[3]}};
     r->rec[0] = x;
     g_draw_run = 1;
