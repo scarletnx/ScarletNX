@@ -150,4 +150,3 @@ int present_pace_until(u32 interval, int slot, u64 deadline_ns) {
 }
 
 void present_pace(u32 interval, int slot) { present_pace_until(interval, slot, UINT64_MAX); }
-
