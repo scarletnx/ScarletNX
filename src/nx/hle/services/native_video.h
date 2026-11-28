@@ -258,6 +258,9 @@ int native_video_gpu_unmap(u32 image, u32 address_space, u64 first, u64 last);  
 int native_video_image_write(const NativeVideoPool* p, u32 id, const struct AVFrame* f);
 /* a codec is open: a save state can't hold FFmpeg's pictures */
 int native_video_busy(void);
+void native_video_state_loaded(void);
+void native_video_busy_why(char* why, size_t whysize);
+void native_video_drop_pending(void);
 
 /* ---- gsv.c's, for native_video.c */
 /* count native image numbers in a row, the first returned: 0 when none are left */

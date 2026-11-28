@@ -158,15 +158,69 @@ int native_video_gpu_unmap(u32 image, u32 address_space, u64 first, u64 last) {
     pm_unlock(&g_host.native_video.lock);
     return rc;
 }
-int native_video_busy(void) {
-    for (u32 i = 0; i < NVIDEO_CODECS; i++)
-        if (NV->codecs[i].obj && NV->codecs[i].state != NVIDEO_NEW) return 1;
-    return 0;
-}
 
 /* ============================================================ the codec */
 static u32 codec_index(const NativeVideoCodec* s) { return (u32)(s - NV->codecs); }
 #define HOST(s) (&g_host.native_video.codecs[codec_index(s)])
+
+/* What a save state cannot hold: a picture received and not yet written, and the packets kept for a decoder that took
+   over. A codec that is merely configured is safe to save; after a load its decoder is absent, and the game configures
+   it again before it decodes. A save drops what only the host holds, so the game loses at most one frame of the movie
+   it plays. Called only by a save, never by a load */
+void native_video_drop_pending(void) {
+    pm_lock(&g_host.native_video.lock);
+    for (u32 i = 0; i < NVIDEO_CODECS; i++) {
+        NativeVideoCodec* s = &NV->codecs[i];
+        NativeVideoDecoder* d = &HOST(s)->decoder;
+        if (!s->obj) continue;
+        if (HOST(s)->frame && HOST(s)->frame->buf[0]) {
+            LOG("gsv: the save drops codec %u's decoded picture, which the game had not taken\n", i);
+            av_frame_unref(HOST(s)->frame);
+        }
+        if (d->nreplay) {
+            u32 k;
+            LOG("gsv: the save drops codec %u's %u kept packet(s)\n", i, d->nreplay);
+            for (k = 0; k < d->nreplay; k++) av_packet_free(&d->replay[k]);
+            d->nreplay = d->replayed = 0;
+        }
+    }
+    pm_unlock(&g_host.native_video.lock);
+}
+
+/* why native_video_busy said yes: the first codec that blocks, and what it holds */
+void native_video_busy_why(char* why, size_t whysize) {
+    for (u32 i = 0; i < NVIDEO_CODECS; i++) {
+        NativeVideoCodec* s = &NV->codecs[i];
+        if (!s->obj) continue;
+        if (HOST(s)->frame && HOST(s)->frame->buf[0]) {
+            snprintf(why, whysize, "codec %u holds a decoded picture the game has not taken", i);
+            return;
+        }
+        if (HOST(s)->decoder.nreplay) {
+            snprintf(why, whysize, "codec %u keeps %u packet(s) for a decoder that took over", i,
+                     HOST(s)->decoder.nreplay);
+            return;
+        }
+    }
+}
+int native_video_busy(void) {
+    for (u32 i = 0; i < NVIDEO_CODECS; i++) {
+        NativeVideoCodec* s = &NV->codecs[i];
+        if (!s->obj) continue;
+        if (HOST(s)->frame && HOST(s)->frame->buf[0]) return 1;
+        if (HOST(s)->decoder.nreplay) return 1;
+    }
+    return 0;
+}
+/* A codec the state kept is configured but has no host decoder: say so once per codec, so a decode that fails after a
+   load names the reason instead of looking like a driver fault */
+void native_video_state_loaded(void) {
+    for (u32 i = 0; i < NVIDEO_CODECS; i++) {
+        NativeVideoCodec* s = &NV->codecs[i];
+        if (s->obj && s->state != NVIDEO_NEW && HOST(s)->decoder.way == NVIDEO_DECODER_NONE)
+            LOG("gsv: video codec %u came back configured from a state; the game configures it again before it decodes\n", i);
+    }
+}
 
 /* the decoder thread let go of codec s (of every codec, s NULL): a command that changes the codec's decoder, its images
    or a pool waits for that first. The lock held */
