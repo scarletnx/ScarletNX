@@ -1989,6 +1989,16 @@ setting Constant banks by address
     help serves takes the mirror's address of its guest bytes (gpu_mirror_sync=3), and no copy. Every other bank takes
     help the address of its copy, as it does now. Needs constant buffer windows, bufferDeviceAddress and
     help shaderInt64. A Maxwell program also needs a push of 240 bytes, and no descriptor heaps
+setting Merge draws
+    key draw_merge
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = draws in a row that record nothing between them but their own blocks become one indirect draw
+    help (docs/dev/gpu-draw-path.md, step 5). A vertex program finds its block by DrawIndex, and passes the block's
+    help place to the fragment program. For SM86 programs with cb_address=1, and a device with shaderDrawParameters
+    help and multiDrawIndirect
 setting Maxwell texture table
     key maxwell_texture_table
     int 0 1
