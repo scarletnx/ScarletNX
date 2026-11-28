@@ -44,7 +44,7 @@ static void shell_quote(char* out, size_t size, const char* path) {
 int main(int argc, char** argv) {
     const char *dir = NULL, *out = NULL;
     int validate = 0, verbose = 0, flush = SH_FTZ_MODE, dispatch_reconverge = 0, opt = 0;
-    int tex_table = 0, pool_map = 0, gbuf_address = 0, cb_address = 0, table_asked = 0;
+    int tex_table = 0, pool_map = 0, gbuf_address = 0, cb_address = 0, table_asked = 0, draw_index = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--out") && i + 1 < argc)
             out = argv[++i];
@@ -72,6 +72,8 @@ int main(int argc, char** argv) {
             tex_table = gbuf_address = 1;
         else if (!strcmp(argv[i], "--cb-address")) /* and constant banks by address (ShCaps.cb_address) */
             tex_table = gbuf_address = cb_address = 1;
+        else if (!strcmp(argv[i], "--draw-index")) /* and each block by DrawIndex (ShCaps.draw_index, draw_merge) */
+            tex_table = gbuf_address = cb_address = draw_index = 1;
         else if (!strcmp(argv[i], "--direct")) { /* accepted for older corpus commands */
         } else if (argv[i][0] != '-' && !dir)
             dir = argv[i];
@@ -99,6 +101,7 @@ int main(int argc, char** argv) {
         g_spirv_translate.pool_map = (unsigned)pool_map;
         g_spirv_translate.gbuf_address = (unsigned)gbuf_address;
         g_spirv_translate.cb_address = (unsigned)cb_address;
+        g_spirv_translate.draw_index = (unsigned)draw_index;
     }
     /* a Maxwell program has no pool map and no global memory by address: its texture table only where --tex-table
        asks (maxwell_texture_table), and its banks by address need only the windows (vk/pipeline.c) */

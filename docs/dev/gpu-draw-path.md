@@ -154,14 +154,23 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    mirror keeps a bit for each page that a result of `g_pend_blk` covers. The watch of the pending pages sets it at
    each add and each landing, and each sync sets it again from the results that are left. A read of the mirror
    refuses those pages, with no lookup in the draw. Only the writes in place (UMA) keep their check.
-5. **The merge**: indirect draws with a count (`VK_KHR_draw_indirect_count`) and the block by `gl_DrawID` first,
-   as most drivers have them, then device-generated commands where a run of draws needs more than that.
+5. **The merge** (`draw_merge=1`). Done for SM86. The push of an SM86 draw is only where its block starts, so its
+   vertex program finds its block at the push plus `DrawIndex` blocks, and gives that place to the fragment program in
+   a flat varying (generic 24, `SH_DRAW_INDEX_LOCATION`). A program whose SPH uses that generic keeps the push. A draw
+   that records nothing after the draw before it, of the same kind and instances, whose block is the next one, joins
+   the run of that draw. The run is one `vkCmdDraw*Indirect` from staging, and a run of one draw is a plain draw. The
+   run waits in `render.c`, and the next command of any thread records it first (`rec_run_end`). Maxwell comes next:
+   its push holds all the block's words, so its programs must read them from the block first.
 6. **Fewer draws after the merge.** Count the Vulkan draw calls a present that remain after step 5, and why each run
    ends: a change of pipeline, of a set, of a render pass, or a barrier. If many remain, find the cause that ends the
    most runs, and cut it. Examples are draws that differ only in a dynamic state that the block can hold, sets that
    differ only in textures that the texture table can hold, and render passes that split for a clear or a copy that
    the GPU can do in the pass. Gate: the count of draw calls a present and the renderer thread's ms a present drop,
-   with the same picture.
+   with the same picture. Also probe a reorder: in each span where the order does not change the pixels (depth less
+   with writes, no blend, no stencil writes, the same targets), count the calls if the draws were grouped by their
+   state. A reorder needs the block's place in each indirect record, not the adjacent blocks of a run.
+7. **`draw_batches=2`.** The batch workers record into lists of their own, and their draws join no run now. Give each
+   list its own run, and end the run where the list ends.
 
 ## Measurements before step 1
 
@@ -311,8 +320,27 @@ After the change, one run of 90 s for each side in the same world:
 - Fewer ranges are refused, and the compares stay clean. The cause is not examined yet. The old check read the
   results' GPU pages, and the bits read the guest pages that the mirror holds.
 
+## Measurements of step 5
+
+Two pairs of runs of 150 s in the world of the Switch 2 version of one game (`draw_batches=0`, `gpu_mirror_sync=3`,
+`cb_address=1`) on the RTX 4090. The times are ns a draw, from the second pair. The fps are of the world, after the
+load.
+
+| | step 4 | step 5 |
+| --- | --- | --- |
+| Vulkan draw calls a present | about 6,700 | about 1,970 (3.4 draws a call) |
+| binds and record | 542 | 376 |
+| the push constants | 60 | 34 |
+| the draw command | 242 | 86 |
+| setup to the binds | 1,300 | 1,308 |
+| fps, first pair | 42.7 to 44.7 | 44.7 to 46.0 |
+| fps, second pair | 43.5 to 44.9 | 45.4 to 46.0 |
+
+- The validation layer shows no new VUID with the merge, and the picture is the same.
+- The probe before the step expected 840 to 1,050 calls a present. About twice that many remain. Step 6 must find
+  what ends the runs.
+
 ## Out of scope
 
 - Textures by address. The views are images that the runtime makes.
 - Programs that are not SM86, and UMA devices.
-- `draw_batches=2`.

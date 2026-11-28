@@ -854,6 +854,14 @@ void vk_pipeline_init(void) {
                                               ? "constant banks read by device address from the draw's block"
                                               : "off, as it needs constant buffer windows, bufferDeviceAddress and "
                                                 "shaderInt64, and for Maxwell programs a plain push of 240 bytes");
+    /* runs of draws as one indirect draw (render.c's draw runs): each SM86 vertex program's block by DrawIndex */
+    g_spirv_translate.draw_index = g_settings.merge_draws && g_shader_sm86 && g_spirv_translate.cb_address &&
+                                   g_vk.has_shader_draw_parameters && g_vk.feat.multiDrawIndirect;
+    if (g_settings.merge_draws)
+        LOG("vulkan: draw_merge=1: %s\n", g_spirv_translate.draw_index
+                                              ? "draws in a row become one indirect draw, each block found by DrawIndex"
+                                              : "off, as it needs SM86 programs, cb_address=1, shaderDrawParameters "
+                                                "and multiDrawIndirect");
     /* SM86 programs' plain textures through the texture table (table.c), a set after the stages' sets: where the
        constant buffers are in windows (the words take one), and the device pushes the words' offsets and binds one
        more set. With descriptor buffers the table has a buffer of its own, which lasts from frame to frame: without
@@ -3752,7 +3760,7 @@ static void pf_key(char* out, size_t n, size_t* guest) {
                   arrays,
                   (u32)g_spirv_translate.split_sets,
                   (u32)g_spirv_translate.cb_windows | (u32)g_spirv_translate.cb_sizes << 1 |
-                      (u32)g_spirv_translate.cb_address << 2,
+                      (u32)g_spirv_translate.cb_address << 2 | (u32)g_spirv_translate.draw_index << 3,
                   (u32)g_spirv_translate.tex_table | (u32)g_spirv_translate.pool_map << 1,
                   (u32)g_spirv_translate.gbuf_address,
                   (u32)g_spirv_translate.vertex_fetch,
