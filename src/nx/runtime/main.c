@@ -817,8 +817,15 @@ static void report_lock_waits(void) {
         else
             snprintf(who, sizeof who, "host thread %llu %s", (unsigned long long)w[i].tid,
                      w[i].cond ? "waits on a condition with" : "waits for");
-        WARN("  %s mutex base%+lld, called from pm_lock%+lld\n", who,
-             (long long)((intptr_t)w[i].m - (intptr_t)pm_wait_base()), (long long)((intptr_t)w[i].at - (intptr_t)pm_lock));
+        {
+            long long at = (long long)((intptr_t)w[i].at - (intptr_t)pm_lock);
+            const char* named = pm_lock_name(w[i].m);
+            if (named)
+                WARN("  %s the \"%s\" mutex, called from pm_lock%+lld\n", who, named, at);
+            else
+                WARN("  %s mutex base%+lld, called from pm_lock%+lld\n", who,
+                     (long long)((intptr_t)w[i].m - (intptr_t)pm_wait_base()), at);
+        }
     }
 }
 void resources_text(char* out, size_t size) {
