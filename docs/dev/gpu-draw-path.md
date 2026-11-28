@@ -157,12 +157,12 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
 5. **The merge** (`draw_merge=1`). Done for SM86. The push of an SM86 draw is only where its block starts, so its
    vertex program finds its block at the push plus `DrawIndex` blocks, and gives that place to the fragment program in
    a flat varying (generic 24, `SH_DRAW_INDEX_LOCATION`). A program whose SPH uses that generic keeps the push. A draw
-   that records nothing after the draw before it, of the same kind and instances, whose block is the next one, joins
-   the run of that draw. The run is one `vkCmdDraw*Indirect` from staging, and a run of one draw is a plain draw. The
+   that records nothing after the draw before it, of the same kind, whose block is the next one, joins the run of
+   that draw. Each draw keeps its own counts and first instance in its indirect record. The run is one `vkCmdDraw*Indirect` from staging, and a run of one draw is a plain draw. The
    run waits in `render.c`, and the next command of any thread records it first (`rec_run_end`). A Maxwell program
    reads each word of its push from the block's copy of the draw's words (`shader_push_read`), and only the block's
    place (`SH_PUSH_BLOCK_AT`) from the push. So a Maxwell draw that can join pushes only that uvec4. A pre-draw
-   capture still reads its push, and its draws join no run.
+   capture reads its stamp the same way, so its draws join runs too.
 6. **Fewer draws after the merge.** Count the Vulkan draw calls a present that remain after step 5, and why each run
    ends: a change of pipeline, of a set, of a render pass, or a barrier. If many remain, find the cause that ends the
    most runs, and cut it. Examples are draws that differ only in a dynamic state that the block can hold, sets that
@@ -171,7 +171,30 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    with the same picture. Also probe a reorder: in each span where the order does not change the pixels (depth less
    with writes, no blend, no stencil writes, the same targets), count the calls if the draws were grouped by their
    state. A reorder needs the block's place in each indirect record, not the adjacent blocks of a run.
-7. **`draw_batches=2`.** The batch workers record into lists of their own, and their draws join no run now. Give each
+
+   Done: a draw with another count of instances or another first instance joins a run (each indirect record holds
+   its own, where the device has `drawIndirectFirstInstance`). An SM86 fragment program that reads nothing of the
+   block takes the mark that it can be in a run. Each recording slot takes its draw blocks from a part of the stage
+   ring of its own, 256 blocks at a time, so that another stage between two draws leaves no gap between their blocks.
+   A Maxwell pre-draw capture reads its stamp through `shader_push_read`, so its draws join runs too. The
+   pipeline binds that end the most runs now all change a program, so dynamic state cannot remove them, and the
+   renderer thread spends most of its time before the binds (the measurements below).
+7. **Maxwell as good as SM86.** Before step 8, bring the Maxwell draws to the draws a call and the binds and record
+   ns a draw of the SM86 draws. After the cuts of step 6, one Switch 2 world drew 7.6 draws a call, and one Switch 1
+   world drew 2.5. In the Switch 1 world the runs end at the push of other words (`rec_push`, 388 a present), at set
+   binds (328), at vertex buffer binds (321), at vertex input (187) and at pipeline binds (175). Each is state that an
+   SM86 draw reads from its block or by address, and a Maxwell draw still binds. Cut them in that order, measured as
+   step 6 does: the push words that a program reads from the push and not from its block, the sets that differ only
+   in a bank or a texture that the block or the texture table can hold, and the vertex streams that the vertex
+   program can fetch by address (`vertex_fetch`). Gate: the Switch 1 world draws as many draws a call as the Switch 2
+   world, and the renderer thread's ms a present drop, with the same picture.
+
+   Before those, the front end's waits for queued writes (8.7 ms a present in the Switch 1 world, the measurements
+   of step 6). The compute engine's launch reads its launch description after the list of recent writes lost
+   writes, and then waits for the renderer thread. The list must keep every write that has not run, or a lost write
+   must stop only the reads over its own bytes. Then move the 11,409 constant buffer writes a present to the GPU, a
+   copy into a version of the bank that the next draws read by address, as the SM86 draws read theirs.
+8. **`draw_batches=2`.** The batch workers record into lists of their own, and their draws join no run now. Give each
    list its own run, and end the run where the list ends.
 
 ## Measurements before step 1
@@ -359,11 +382,54 @@ One pair of runs of 150 s in the world of the Switch 1 version of one game (`dra
 
 - `snx-shaderc --validate` translates the 310 programs of the world's corpus in each form (with and without
   `--draw-index` and `--cb-address`). 136 of 136 vertex programs and 152 of 156 fragment programs find their block by
-  DrawIndex. The other 4 use generic 24, or read their inputs per vertex.
+  DrawIndex. The other 4 are pre-draw captures, which step 6 lets find theirs.
 - The first build missed one read of the push, the instance's base in `sm53_io_spirv.h`. A joined draw then took the
   run's first draw's base, and the loading screen's text was not drawn. A scan of the SPIR-V for push reads other
   than the block's place found it.
 - `vk_validation=1` shows no new VUID.
+
+## Measurements of step 6
+
+Runs of 150 s with the step's cuts added one at a time, on the RTX 4090. The Switch 2 world is the one of step 5's
+SM86 measurements, and the Switch 1 world the one of its Maxwell measurements. A probe named the command that ended
+each run, the first reason that a draw did not join the run before it, and the reason that a draw was not held.
+
+| Switch 2 world, a present | step 5 | no instance match, fragment mark | blocks in a part |
+| --- | --- | --- | --- |
+| draws a call | 3.2 | 6.2 | 7.6 |
+| Vulkan draw calls | about 1,535 | about 1,183 | about 970 |
+| draws that did not join the run before | 821 (676 of another first instance, 140 a gap between blocks) | 249 (each a gap) | 6 |
+| draws held by no run | 590 (581 fragment programs that keep the push) | 14 | 14 |
+| the draw command, ns a draw | 95 | 58 | 47 |
+| fps | uneven (streaming) | 46.2 to 46.4 | 44.9 to 46.8 |
+
+| Switch 1 world, a present | step 5 | no instance match | blocks in a part | pre-draw captures |
+| --- | --- | --- | --- | --- |
+| draws a call | 2.1 | 2.4 | 2.5 | 2.5 |
+| draws that did not join the run before | 416 (278 of another first instance, 131 a gap) | 141 (each a gap) | 3 | 1.2 |
+| draws held by no run | 821 (818 pre-draw captures) | 838 | 838 | 1.6 |
+| fps | 28.8 to 31.4 | 30.9 to 35.1 | 30.6 to 34.3 | 31.1 to 33.7 |
+
+- The first build of the part packed the blocks at their 648 bytes. A block's place counts in 16-byte units, so the
+  programs read every second block 8 bytes early, and the device was lost in each run. Each block now starts at its
+  stride.
+- `snx-shaderc --validate` translates the 937 SM86 programs (926 translated, 11 unsupported, 0 failed) and the 310
+  Maxwell programs in each form. `vk_validation=1` shows no new VUID.
+- In the Switch 2 world the runs now end at pipeline binds (553 a present), query ends (209) and index buffer binds
+  (112). Of the pipeline binds, 494 change both programs, 33 the fragment program and 25 the vertex program. None
+  changes only state that could be dynamic. In the Switch 1 world the runs end at the push of other words (388), set
+  binds (328), vertex buffer binds (321), vertex input (187) and pipeline binds (175): step 7.
+- The calls fell, but the Switch 2 world's frame rate did not. Its renderer thread is busy 19.0 ms of a 21.6 ms
+  present, and the draws take 17.7 ms of it, 2,434 ns each: resolve 564, setup to the binds 1,317 (two stage sets
+  692, vertex buffers 347, storage 132, the rest 137), binds and record 325. The sampler finds no function that
+  leads: the draw itself 17%, the C library's copies 11% (`own_stage`, the push records, `vertex_input_set`,
+  `table_words`), `stage_set_` 9%, and the clock reads of `draw_timing` 4.6%. Step 8 sets up the draws on more than
+  one thread.
+- In the Switch 1 world the front end waited 0.39 times a present for a queued write before a read, 22 ms each at
+  the median (8.7 ms a present). Each wait is the compute engine's launch (`launch` in `compute.c`), which reads its
+  launch description while the renderer thread is behind. The list of recent writes (`GQ_RECENT`, 16,384) had lost
+  writes each time: with 11,409 constant buffer writes a present and the renderer thread more than a present behind,
+  `gq_read` cannot find the write over the bytes, and waits for every write over their pages. Step 7.
 
 ## Out of scope
 
