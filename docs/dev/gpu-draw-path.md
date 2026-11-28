@@ -179,7 +179,26 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    A Maxwell pre-draw capture reads its stamp through `shader_push_read`, so its draws join runs too. The
    pipeline binds that end the most runs now all change a program, so dynamic state cannot remove them, and the
    renderer thread spends most of its time before the binds (the measurements below).
-7. **Maxwell as good as SM86.** Before step 8, bring the Maxwell draws to the draws a call and the binds and record
+7. **`draw_batches=2`.** The batch workers record into lists of their own, and their draws join no run now. Give each
+   list its own run, and end the run where the list ends. Before the workers, cut the setup of each draw, which
+   costs 2,434 ns a draw on the renderer thread in the Switch 2 world (the measurements of step 6): a worker that
+   sets up half the draws at that cost still leaves the renderer thread most of a present.
+
+   Cut so far: where the GPU mirror serves a draw's constant banks, vertices and indices (`gpu_mirror_sync=3`), the
+   draw no longer prefetches the buffer cache's entries for them, which no lookup then read (the buffer cache served
+   4,200 of 3.4 million constant banks in 600 presents). The setup to the binds went from 1,335 to about 1,250 ns a
+   draw, and the world from about 46.0 to 47.6 frames a second. Tried and dropped: a memo of the mirror's answer for
+   each range, under the stamps of the storage memo (`StorageRecent`). It kept 43% of the lookups, but the time of a
+   lookup stayed the same (about 150 ns a draw for the constant banks, 110 for the vertex streams): a kept answer
+   misses the cache as the lookup did. The rest of the setup is spread over lookups of about 30 to 40 ns each, each
+   a cache miss, so the next cut must touch less memory a draw, not skip work.
+
+   A probe matched each draw of that world (about 7,280 a frame) with the draws of the last frame. 79.5% had the
+   state of a draw of the last frame (the pipeline entry, the programs, the targets and the textures), and 55.0% the
+   same vertex and index ranges too. Only 10.8% had it at the same place in the frame, and 1.6% in the same order.
+   0.7% also had the same constant banks. So a memo of each draw's results by its state can work, and a record of
+   them in draw order cannot. The constant banks need a lookup each draw.
+8. **Maxwell as good as SM86.** After step 7, bring the Maxwell draws to the draws a call and the binds and record
    ns a draw of the SM86 draws. After the cuts of step 6, one Switch 2 world drew 7.6 draws a call, and one Switch 1
    world drew 2.5. In the Switch 1 world the runs end at the push of other words (`rec_push`, 388 a present), at set
    binds (328), at vertex buffer binds (321), at vertex input (187) and at pipeline binds (175). Each is state that an
@@ -194,8 +213,6 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    writes, and then waits for the renderer thread. The list must keep every write that has not run, or a lost write
    must stop only the reads over its own bytes. Then move the 11,409 constant buffer writes a present to the GPU, a
    copy into a version of the bank that the next draws read by address, as the SM86 draws read theirs.
-8. **`draw_batches=2`.** The batch workers record into lists of their own, and their draws join no run now. Give each
-   list its own run, and end the run where the list ends.
 
 ## Measurements before step 1
 
@@ -418,18 +435,18 @@ each run, the first reason that a draw did not join the run before it, and the r
 - In the Switch 2 world the runs now end at pipeline binds (553 a present), query ends (209) and index buffer binds
   (112). Of the pipeline binds, 494 change both programs, 33 the fragment program and 25 the vertex program. None
   changes only state that could be dynamic. In the Switch 1 world the runs end at the push of other words (388), set
-  binds (328), vertex buffer binds (321), vertex input (187) and pipeline binds (175): step 7.
+  binds (328), vertex buffer binds (321), vertex input (187) and pipeline binds (175): step 8.
 - The calls fell, but the Switch 2 world's frame rate did not. Its renderer thread is busy 19.0 ms of a 21.6 ms
   present, and the draws take 17.7 ms of it, 2,434 ns each: resolve 564, setup to the binds 1,317 (two stage sets
   692, vertex buffers 347, storage 132, the rest 137), binds and record 325. The sampler finds no function that
   leads: the draw itself 17%, the C library's copies 11% (`own_stage`, the push records, `vertex_input_set`,
-  `table_words`), `stage_set_` 9%, and the clock reads of `draw_timing` 4.6%. Step 8 sets up the draws on more than
+  `table_words`), `stage_set_` 9%, and the clock reads of `draw_timing` 4.6%. Step 7 sets up the draws on more than
   one thread.
 - In the Switch 1 world the front end waited 0.39 times a present for a queued write before a read, 22 ms each at
   the median (8.7 ms a present). Each wait is the compute engine's launch (`launch` in `compute.c`), which reads its
   launch description while the renderer thread is behind. The list of recent writes (`GQ_RECENT`, 16,384) had lost
   writes each time: with 11,409 constant buffer writes a present and the renderer thread more than a present behind,
-  `gq_read` cannot find the write over the bytes, and waits for every write over their pages. Step 7.
+  `gq_read` cannot find the write over the bytes, and waits for every write over their pages. Step 8.
 
 ## Out of scope
 
