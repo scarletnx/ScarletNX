@@ -280,6 +280,35 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      texture's handle and indexes the table on the GPU, and the draw writes no texture descriptors. About 150 of the
      280 ns a draw of the textures parts.
 
+   - **7f. GPU-driven draws.** After 7c to 7e, an SM86 draw that the mirror can serve is a record of guest state
+     and a draw command. The CPU then writes only the record into a ring: the guest GPU addresses and sizes of the
+     banks, the streams, the indices and the read-only storage, the texture handles, and the draw's arguments. It
+     makes no lookup, no check of the pages and no set. Before the run's render pass, a compute pass reads each
+     record, resolves each address through the copy of the GPU MMU's runs (7c), and writes the draw block and a
+     `VkDrawIndexedIndirectCommand`. A run of draws with one pipeline is one `vkCmdDrawIndexedIndirectCount`, and
+     each draw finds its block by `gl_DrawID`.
+
+     The CPU's check of each range must go first, as the CPU cannot know a draw's refusals without it. Each kind of
+     refusal must stop, or the GPU must serve it:
+     - Under a GPU result (about 1,525 vertex streams and 271 read-only storage ranges a present): the result writes
+       into the mirror, or lands there on the GPU before the run (the hazard "GPU results not landed yet").
+     - Written by the runtime or the CPU since the sync (about 913 constant banks a present): the pages that the CPU
+       wrote are copied into the mirror before the run (as 7a does). A write between two draws of one submission
+       then reaches the draws before it too. So first count the writes over a range that an earlier draw of the same
+       submission read. If any are found, those banks take versions on the GPU, as step 8 does for the constant
+       buffer writes.
+     - Inline banks (11% of the banks): step 8's copies on the GPU, read by address.
+     - Owned by the GPU: the owner's landing (`vk_mirror_landed`) marks the pages before the run.
+
+     A draw that can still be refused (a range the mirror has no granule for, an unaligned index range) keeps the
+     current path and ends the run. Order: (1) the count of the writes inside one submission and of the draws that
+     each kind of refusal would keep from the path. (2) The ring, the compute pass and the indirect draws, for the
+     banks and the streams, with textures and storage on the current path. (3) The rest, after 7d and 7e. Gate: the
+     renderer thread's ms a present drop by most of the setup that the path removes, the GPU's busy time a present
+     stays within noise, and the picture is the same. Expected: of the about 1,530 ns a draw of the setup and the
+     binds, 600 to 900 removed, about 60 frames a second or more, if the renderer thread stays the limit. The CPU
+     still resolves each draw's pipeline and writes its record.
+
    Expected in that world: 300 to 600 ns a draw, 2.2 to 4.4 ms of the renderer thread's 19 ms a present, about 53
    to 60 frames a second from 47.6, if the renderer thread stays the limit. The estimates of steps 1 to 4 came in
    high (770 ns a draw expected), so each sub-step measures its own share.
