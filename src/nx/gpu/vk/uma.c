@@ -237,7 +237,7 @@ typedef struct {
     u64 dmabuf_max;         /* what one udmabuf holds, whole windows */
     char why[96];           /* why the last region couldn't be made, for the log */
     u64 bound;              /* the submit that last read guest memory in place (vk_submit_number) */
-    Seen seen[256];         /* the ranges hz_mark marked, with their submit */
+    Seen seen[256];         /* the ranges hz_mark marked, whole pages (page_span), with their submit */
     WritePages live;        /* the submit that last read each page in place */
     WritePages front;       /* the pages the runtime wrote (gmem_write): never read in place again */
     u64 lag_lo, lag_hi;     /* live stamps from lag_lo on may have been read up to submit lag_hi (vk_uma_settle) */
@@ -247,7 +247,7 @@ typedef struct {
     Out* out;
     PendPages out_pages;
     WritePages written, read; /* the pages written and read in place since the last barrier: barrier_no + 1 */
-    Seen rmemo[VK_RC_SLOTS][256]; /* the ranges note_read stamped since that barrier, by the draws' slot */
+    Seen rmemo[VK_RC_SLOTS][256]; /* the ranges note_read stamped since that barrier, whole pages, by the draws' slot */
     u64 barrier_no;
     /* placed maps: the chunks, sorted by cpu, and those given back until their last binding's submit is done; each
        table changed under lk too, as vk_uma_import_in reads them on any thread */
@@ -1991,7 +1991,17 @@ void vk_uma_ordered(void) {
     g_uma.order_sub = vk_submit_number();
     g_uma.order_asked = 0;
 }
+/* [*cpu, *cpu + *len) out to whole pages: the tables stamp pages (rg_stamp, write_pages_stamp), so the range's stamp
+   is that of its pages. A memo by them meets the draws that read other bytes of the same pages: a third of one game's
+   stamps of reads in place */
+static void page_span(u64* cpu, u64* len) {
+    const u64 lo = *cpu & ~0xFFFull;
+    *len = ((*cpu + *len + 0xFFF) & ~0xFFFull) - lo;
+    *cpu = lo;
+}
 static void note_read(u64 cpu, u64 len) {
+    if (!len) return;
+    page_span(&cpu, &len);
     Seen* m = &g_uma.rmemo[vk_render_slot()][(u32)(((cpu ^ (len << 32)) * 0x9E3779B97F4A7C15ull) >> 56)];
     if (m->cpu == cpu && m->len == len && m->sub == g_uma.barrier_no + 1) return;
     *m = (Seen){cpu, len, g_uma.barrier_no + 1};
@@ -2309,6 +2319,8 @@ void vk_uma_gpu_wrote(u64 cpu, u64 len) {
 /* the pages of [cpu, cpu + len) as read in place by the submit being recorded: once a submit for each range, as draws
    bind the same ranges again and again */
 static void hz_mark(u64 cpu, u64 len) {
+    if (!len) return;
+    page_span(&cpu, &len);
     u32 h = (u32)(((cpu ^ (len << 32)) * 0x9E3779B97F4A7C15ull) >> 56);
     if (g_uma.seen[h].cpu == cpu && g_uma.seen[h].len == len && g_uma.seen[h].sub == g_uma.bound) return;
     g_uma.seen[h].cpu = cpu;

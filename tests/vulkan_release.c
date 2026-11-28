@@ -782,6 +782,29 @@ int main(void) {
     vk_release_drain();
     assert(!g_rpg[rix_find(g_rpg, RPG_N - 1, 4096)].key && !g_rpg[rix_find(g_rpg, RPG_N - 1, 0x7000)].key);
     assert(lock_depth == 0 && events_signaled == 5 && !events_due); /* payload writes signal nothing */
+    /* the payloads queued in one page count it once in the pending pages (rix_pages): the first one adds it, the ones
+       after it move no count of results added, and the page stays pending, through the other GPU page that shows it
+       too, until the last of them is performed. A payload that isn't whole words keeps a count of its own */
+    const u64 adds0 = atomic_load_explicit(&g_rpages.adds, memory_order_relaxed);
+    assert(!vk_release_pending(0x10200, 4) && pend_empty(&g_rpages));
+    for (u32 i = 0; i < 3; i++) {
+        word4 = 40 + i;
+        vk_submit(0, 0, 0);
+        vk_release_write(0x10200 + 0x100 * i, &word4, 4);
+    }
+    assert(atomic_load_explicit(&g_rpages.adds, memory_order_relaxed) == adds0 + 1 && g_rpages.total == 1);
+    assert(vk_release_pending(0x10f00, 4) && vk_release_pending(0x20200, 4) && !vk_release_pending(0x11000, 4));
+    value = 43;
+    vk_release_write(0x10f01, &value, 1);
+    assert(g_rodd == 1 && g_rpages.total == 2);
+    assert(atomic_load_explicit(&g_rpages.adds, memory_order_relaxed) == adds0 + 2);
+    vk_release_need(0x10200, 4); /* the oldest alone */
+    assert(g_rtail == g_rhead - 3 && snx_ld_le32(memory + 4096 + 0x200) == 40 && g_rpages.total == 2);
+    assert(vk_release_pending(0x10300, 4) && vk_release_pending(0x20300, 4));
+    vk_release_drain();
+    assert(g_rhead == g_rtail && !g_rodd && memory[4096 + 0xf01] == 43 && snx_ld_le32(memory + 4096 + 0x400) == 42);
+    assert(!vk_release_pending(0x10200, 4) && !vk_release_pending(0x20f00, 4) && pend_empty(&g_rpages));
+    assert(!g_rpg[rix_find(g_rpg, RPG_N - 1, 4096)].key);
     /* a dispatch left in the submission being recorded (compute.c on unified memory): the stream's end submits it,
        once, and not one left in an earlier submission */
     u64 submitted = submits;
