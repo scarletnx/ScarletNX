@@ -76,7 +76,11 @@ phase from 370 to 351 ns. The earlier rewrite plan (dirty marks for each state g
    aligned to the index size keeps the current path.
 5. **Then the merge.** A draw is then a block and a draw command. Draws in a row with the same pipeline and sets
    become rows of one buffer, which `VK_EXT_device_generated_commands` (push data tokens with descriptor heaps) or
-   multi-draw can take in one call. The merge probe measured 63% fewer calls for that grouping.
+   multi-draw can take in one call. The merge probe measured 63% fewer calls for that grouping. A third form is
+   `vkCmdDrawIndexedIndirectCount` (`VK_KHR_draw_indirect_count`, core in Vulkan 1.2, so nearly every desktop driver
+   has it): the rows are indirect draw records, the count is a word in a buffer, and each draw finds its block by
+   `gl_DrawID` (`shaderDrawParameters`). It needs no device-generated commands and no change of push data between
+   the rows, as each row's block holds what the push held.
 
 The textures stay on the current path at first. A texture view is an image that the runtime makes, so the CPU must
 still resolve a TIC to its surface. The resolve mark of `claude/renderer-cuts` (0f034cff5) and the texture repeat
@@ -139,11 +143,15 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    it waits to land. Other ranges keep their lookup, a queued write of the same submit among them (the write watch
    marks its pages). The check mode compares the mirror with the bytes that the lookup bound. Gate: no difference
    in the world, and the vertex buffer and storage phases drop.
-3. **Constant banks by address** in the translator and the draw block, for the banks that no upload in the submit
-   touches. Gate: `snx-shaderc --validate` on the corpus, the same picture, the constants phase drops, and the GPU's
-   busy time stays within 10%.
+3. **Constant banks by address** in the translator and the draw block (`cb_address=1`). An SM86 vertex or fragment
+   program reads each bank below `uniform_cbufs` from a 64-bit base in the per-draw block (`SH_DRAW_CB_BASE`), and
+   the bank's size there bounds the reads. A bank that the mirror serves takes the mirror's address of its bytes.
+   Every other bank (inline, written in the submit, under a GPU result) takes the address of today's copy, so the
+   program has one form of load. The Maxwell translator gets the same in a second part. Gate: `snx-shaderc
+   --validate` on the corpus, the same picture, the constants phase drops, and the GPU's busy time stays within 10%.
 4. **Remove the per-draw checks** that the sync makes redundant for those draws.
-5. **The merge** with device-generated commands.
+5. **The merge**: indirect draws with a count (`VK_KHR_draw_indirect_count`) and the block by `gl_DrawID` first,
+   as most drivers have them, then device-generated commands where a run of draws needs more than that.
 
 ## Measurements before step 1
 
@@ -216,6 +224,27 @@ Measured on 2026-11-28 in world runs (`draw_batches=0`, `draw_timing=1`) on the 
   over one vertex range differed. In each, the CPU wrote the range and the tracking took in the write only at a later
   epoch. The lookup had the new bytes, and the mirror had them one sync later.
 - `draw_state_check=1` in the world logged no difference.
+
+## Measurements of step 3 (SM86)
+
+Measured on 2026-11-28 in world runs (`draw_batches=0`, `gpu_mirror_sync=3`) on the RTX 4090. The times are ns a draw.
+
+| Phase | Step 2 | `cb_address=1` |
+| --- | --- | --- |
+| setup to the binds | 1,603 | 1,391 |
+| constants, a stage set | 206 to 218 | 134 to 138 |
+| images and the set, a stage set | 64 | 43 |
+| binds and record | 484 | 546 |
+
+- **Frame rate:** about 43.5 fps, against 42 for step 2.
+- **Served banks:** the mirror serves about 34,600 of 35,800 bank bindings a present. Of the others, 726 are on pages
+  that the runtime wrote since the sync, 342 have their first copy at the submit's end, and 208 are on pages that the
+  CPU wrote since the sync.
+- **The GPU's busy time** (`vk_gpu_profile=1`): 7.30 ms a present, against 7.24 for step 2.
+- **The corpus** of the world (937 programs) translates with `--sm86 --cb-address --pool-map`, 926 of them, and
+  `spirv-val` finds no fault. The other 11 are unsupported in both forms.
+- **Binds and record** went up about 60 ns, in the push constants and the draw command. A draw writes only the bases of
+  the banks that its programs read, which took the push part from 82 to 66 ns.
 
 ## Out of scope
 

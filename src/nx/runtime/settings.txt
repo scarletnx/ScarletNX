@@ -1978,6 +1978,17 @@ setting Constant buffers by address
     help 1 = with descriptor heaps, a constant buffer that a shader reads only at constant offsets is mapped by its
     help address, and its draws write no descriptor for it. A read at an offset from a register keeps the
     help descriptor, whose range bounds it. 0 = a descriptor for every constant buffer
+setting Constant banks by address
+    key cb_address
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = an SM86 vertex or fragment program reads its constant banks by device address, from a base in its
+    help per-draw block, in place of uniform buffers (docs/dev/gpu-draw-path.md, step 3). A bank that the GPU mirror
+    help serves takes the mirror's address of its guest bytes (gpu_mirror_sync=3), and no copy. Every other bank takes
+    help the address of its copy, as it does now. Needs constant buffer windows, bufferDeviceAddress and
+    help shaderInt64
 setting Constant buffer windows
     key vk_cb_windows
     int 0 2
