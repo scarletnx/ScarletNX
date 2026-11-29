@@ -673,13 +673,6 @@ static int savable(char* why, size_t whysize) {
                 snprintf(why, whysize, "the game has loaded code modules (NROs), which states don't hold yet");
                 return -1;
             }
-    if (native_video_busy()) {
-        /* which part of the video the state cannot hold, and for which codec: a picture not yet written, or the packets
-           kept for a decoder that took over */
-        native_video_busy_why(why, whysize);
-        if (!why[0]) snprintf(why, whysize, "the game is playing a movie, whose decoder states don't hold");
-        return -1;
-    }
     return 0;
 }
 
@@ -1275,8 +1268,6 @@ int state_save(const char* path, char* why, size_t whysize) {
         WARN("state: %s wasn't saved: %s\n", path, why);
         return -1;
     }
-    /* a movie in flight holds a picture and packets that the file cannot take: drop them, and the game takes the next one */
-    native_video_drop_pending();
     if (savable(why, whysize) || (has_nvn && nvn_state_save(&nio, why, whysize))) {
         SNX_ZONE_T(z_nosave, "state save refused", "%s", why[0] ? why : "can't be saved");
         goto resume;
@@ -1328,6 +1319,10 @@ int state_save(const char* path, char* why, size_t whysize) {
         goto end;
     }
     r = sw_finish(w, why, whysize);
+    /* the file is whole: a movie in flight holds a picture and packets that it cannot take, so they are dropped now, and
+       the game takes the next one. The last step of a save that worked, because a save that does not work must leave
+       the game as it was */
+    if (!r) native_video_drop_pending();
 end:
     if (g_gpu_mapping_end) g_gpu_mapping_end();
 resume:

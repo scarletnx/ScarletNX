@@ -256,11 +256,10 @@ int native_video_gpu_unmap(u32 image, u32 address_space, u64 first, u64 last);  
 /* FFmpeg's picture f (4:2:0 planes of 8 bits, or a GPU image Vulkan Video decoded into) written into image id of pool
    p, as a codec writes its output: 1 when written. The codecs', and tests/vulkan_video_av1.inc's */
 int native_video_image_write(const NativeVideoPool* p, u32 id, const struct AVFrame* f);
-/* a codec is open: a save state can't hold FFmpeg's pictures */
-int native_video_busy(void);
-void native_video_state_loaded(void);
-void native_video_busy_why(char* why, size_t whysize);
+/* a save's last step: drops what a file cannot hold (a decoded picture, the packets kept for a decoder that took
+   over). Called only when the state will be written, because a refused save must leave the game as it was */
 void native_video_drop_pending(void);
+void native_video_state_loaded(void);
 
 /* ---- gsv.c's, for native_video.c */
 /* count native image numbers in a row, the first returned: 0 when none are left */

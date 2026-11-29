@@ -187,31 +187,6 @@ void native_video_drop_pending(void) {
     pm_unlock(&g_host.native_video.lock);
 }
 
-/* why native_video_busy said yes: the first codec that blocks, and what it holds */
-void native_video_busy_why(char* why, size_t whysize) {
-    for (u32 i = 0; i < NVIDEO_CODECS; i++) {
-        NativeVideoCodec* s = &NV->codecs[i];
-        if (!s->obj) continue;
-        if (HOST(s)->frame && HOST(s)->frame->buf[0]) {
-            snprintf(why, whysize, "codec %u holds a decoded picture the game has not taken", i);
-            return;
-        }
-        if (HOST(s)->decoder.nreplay) {
-            snprintf(why, whysize, "codec %u keeps %u packet(s) for a decoder that took over", i,
-                     HOST(s)->decoder.nreplay);
-            return;
-        }
-    }
-}
-int native_video_busy(void) {
-    for (u32 i = 0; i < NVIDEO_CODECS; i++) {
-        NativeVideoCodec* s = &NV->codecs[i];
-        if (!s->obj) continue;
-        if (HOST(s)->frame && HOST(s)->frame->buf[0]) return 1;
-        if (HOST(s)->decoder.nreplay) return 1;
-    }
-    return 0;
-}
 /* A codec the state kept is configured but has no host decoder: say so once per codec, so a decode that fails after a
    load names the reason instead of looking like a driver fault */
 void native_video_state_loaded(void) {
