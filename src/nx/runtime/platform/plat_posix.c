@@ -411,6 +411,13 @@ static int traps_by_signal(void) { return g_settings.memory_traps == 1; }
 static int g_uffd_minor_on(void);
 void plat_vm_track(u8* p, u64 size) {
     int by_signal = g_settings.write_tracking == 1, no_ww = g_settings.write_tracking == 2;
+#if defined(__APPLE__)
+    /* Auto compares contents on Apple rather than taking page protection: measured on an M5 with one game, the
+       protection lost writes (a 3D layer frozen over a live UI for two minutes while the game ran) and ran at 6.6
+       frames a second, where comparing contents stayed correct at 14.2, same save, same script. write_tracking=1
+       still arms the traps, for their own diagnosis */
+    if (g_settings.write_tracking == 0) no_ww = 1;
+#endif
 #if SNX_UFFD
     int fd = -1, pm;
     u64 wp = no_ww || by_signal ? 0 : UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED;
