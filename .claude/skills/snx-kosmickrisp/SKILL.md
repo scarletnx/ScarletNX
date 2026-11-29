@@ -11,7 +11,7 @@ hosts and is the interim driver. Mesa has no iOS support for KosmicKrisp today, 
 design considered iOS. When that support arrives, this skill covers it too.
 
 The driver belongs to a host. The project keeps a fork of Mesa at `scarletnx/mesa`, and `<mesa>` below is a checkout of
-it. Ask for the path of the checkout when the task needs the source, and do not assume one.
+it. Ask the owner for the path of the checkout when the task needs the source, and do not assume one.
 
 ## Where the pieces are
 
