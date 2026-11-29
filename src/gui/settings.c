@@ -3,6 +3,7 @@
 #include "gui/settings.h"
 #include "3ds/runtime/main.h"
 #include "common/utilities/bits.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/common.h"
 #include "common/utilities/config_file.h"
 #include "common/utilities/game_ini.h"
@@ -205,8 +206,8 @@ static int read_list(GuiSettings* s, const char* runtime, int game) {
         v->values = values;
         v->type_text = !strcmp(field[3], "text");
         v->number = field[3][0] == 'i' || field[3][0] == 'f' ? field[3][0] : 0;
-        v->lo = strtod(field[4], NULL);
-        v->hi = strtod(field[5], NULL);
+        v->lo = snx_strtod(field[4], NULL);
+        v->hi = snx_strtod(field[5], NULL);
         v->only = *field[9] ? field[9] : NULL;
         v->needs_build = !strcmp(field[10], "needs-build");
         if (!words && !boxes &&
@@ -214,8 +215,8 @@ static int read_list(GuiSettings* s, const char* runtime, int game) {
             GuiThemeKey* k = &s->keys[s->count - 1];
             k->numeric = 1;
             k->whole = field[3][0] == 'i';
-            k->lo = strtod(field[4], NULL);
-            k->hi = strtod(field[5], NULL);
+            k->lo = snx_strtod(field[4], NULL);
+            k->hi = snx_strtod(field[5], NULL);
         }
         v->fallback = v->def = field[2];
         s->keys[s->count - 1].def = v->def;                /* what a number's row shows when it is emptied */
@@ -314,7 +315,7 @@ static int custom_fits(const GuiSetting* v, const char* value) {
     double x;
     if (!*value || strlen(value) >= sizeof v->text || (!v->open && !v->slider)) return 0;
     if (!v->number) return !strchr(value, '|');
-    x = strtod(value, &end);
+    x = snx_strtod(value, &end);
     if (end == value || *end || x != x || x < v->lo || x > v->hi) return 0;
     return v->number == 'f' || x == (double)(long long)x;
 }
@@ -701,14 +702,14 @@ int gui_settings_step_number(GuiSettings* s, int row, int step) {
     double now, to;
     char text[64];
     if (!k || k->type != GUI_KEY_TEXT || !k->numeric || v->needs_build) return 0;
-    now = strtod(v->text[0] ? v->text : v->def ? v->def : "0", NULL);
+    now = snx_strtod(v->text[0] ? v->text : v->def ? v->def : "0", NULL);
     if (k->whole)
         to = now + (step < 0 ? -1 : 1);
     else
         to = ini_float_step(now, k->lo, k->hi, step);
     to = to < k->lo ? k->lo : to > k->hi ? k->hi : to;
     if (to == now) return 0;
-    snprintf(text, sizeof text, k->whole ? "%.0f" : "%g", to);
+    snx_snprintf_c(text, sizeof text, k->whole ? "%.0f" : "%g", to);
     snprintf(v->text, sizeof v->text, "%s", text);
     return 1;
 }
@@ -722,14 +723,14 @@ static int steps(const GuiSettings* s, int row) {
 /* the steps of a slider's row past value, a number its steps' values are in order of: how many */
 static int steps_below(const GuiSettings* s, int row, double value) {
     int n = steps(s, row), k = 0;
-    while (k < n && strtod(s->values[row].values[k], NULL) < value) ++k;
+    while (k < n && snx_strtod(s->values[row].values[k], NULL) < value) ++k;
     return k;
 }
 int gui_settings_slide(GuiSettings* s, int row, int step) {
     int n = steps(s, row), to, below;
     if (!n) return 0;
     if (s->values[row].custom && s->values[row].word == s->values[row].custom) { /* off its steps: the next one */
-        below = steps_below(s, row, strtod(s->values[row].text, NULL));
+        below = steps_below(s, row, snx_strtod(s->values[row].text, NULL));
         s->values[row].word = snx_clamp_int(step < 0 ? below - 1 : below, 0, n - 1);
         return 1;
     }
@@ -749,8 +750,9 @@ int gui_settings_slide_to(GuiSettings* s, int row, int at) {
 int gui_settings_knob(const GuiSettings* s, int row) {
     int n = steps(s, row);
     if (n > 1 && s->values[row].custom && s->values[row].word == s->values[row].custom) { /* by its value */
-        double first = strtod(s->values[row].values[0], NULL), last = strtod(s->values[row].values[n - 1], NULL);
-        double at = (strtod(s->values[row].text, NULL) - first) * 1000.0 / (last - first);
+        double first = snx_strtod(s->values[row].values[0], NULL),
+               last = snx_strtod(s->values[row].values[n - 1], NULL);
+        double at = (snx_strtod(s->values[row].text, NULL) - first) * 1000.0 / (last - first);
         return last > first ? snx_clamp_int((int)(at + 0.5), 0, 1000) : 0;
     }
     return n > 1 ? s->values[row].word * 1000 / (n - 1) : 0;
@@ -873,7 +875,7 @@ static int own_on(const GuiSettings* s, const char* key) {
 /* a and b the same value: the same number when both are one, else the same text */
 static int same_value(const char* a, const char* b) {
     char *a_end, *b_end;
-    double x = strtod(a, &a_end), y = strtod(b, &b_end);
+    double x = snx_strtod(a, &a_end), y = snx_strtod(b, &b_end);
     if (a_end != a && !*a_end && b_end != b && !*b_end) return x == y;
     return !strcmp(a, b);
 }

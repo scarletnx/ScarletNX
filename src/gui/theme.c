@@ -4,6 +4,7 @@
 #include "gui/i18n.h"
 #include "gui/model.h" /* GUI_TEXT_MAX */
 #include "gui/steps.h" /* GuiProgress */
+#include "common/utilities/c_locale.h"
 #include "common/utilities/common.h"
 #include "common/utilities/config_file.h"
 #include "common/utilities/ini_lines.h"
@@ -202,7 +203,7 @@ static int number(const char* value, int whole, double lo, double hi, char* out,
     out[n] = 0;
     while (*value == ' ' || *value == '\t') value++;
     if (*value || (!digits && !fraction)) return 0; /* " ." and "-" alone take no number */
-    d = strtod(out, &end);
+    d = snx_strtod(out, &end);
     if (end == out || *end || d != d) return 0;
     if (!whole && lo > 0 && d == 0) return 0; /* 0 is no scale where the range starts above it */
     if (d < lo) {
@@ -217,7 +218,7 @@ static int number(const char* value, int whole, double lo, double hi, char* out,
         if ((double)v != d) return 0;
         snprintf(out, size, "%lld", v);
     } else /* a scale as it reads: 2.0 as 2, 01.60 as 1.6, .25 as 0.25 */
-        snprintf(out, size, "%g", d);
+        snx_snprintf_c(out, size, "%g", d);
     return clamped ? 2 : 1;
 }
 const char* gui_theme_section_about(const char* section) {
