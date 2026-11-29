@@ -207,7 +207,7 @@ executable. The app is signed without the hardened runtime, so `MAP_JIT` needs n
 
 ### Running a game on iOS
 
-The iPhone prepares the game itself: it extracts the dump and recompiles it with its own LLVM. Super Meat Boy takes
+The iPhone prepares the game itself: it extracts the dump and recompiles it with its own LLVM. One game takes
 about two minutes on an iPhone 14 Pro, with the app in the foreground and the screen on.
 
 You do not need to put files in the right folders. The app copies the `prod.keys` you pick into `keys/` and a dump you
@@ -283,15 +283,17 @@ games from running:
   6,632 frames and draws a black frame, so the loss is not the only defect there. Two runs with a warm shader cache
   made no frame over 120 ms and lost the device at the same frames, thus the compile time is not the cause. Runs that
   skipped four of the twelve compute programs lost the device, and runs that kept six, seven or eight of them ran
-  1,701 to 2,021 frames without a loss, so the fault depends on how much compute runs and not on one program. This Mac
-  gives compute no queue of its own, thus its dispatches and the frame's drawing share one queue, and the device is lost
-  there all the same. Its frame also draws with vertical stripes on KosmicKrisp. The loss is not attributed yet, and
-  The driver does attribute the failure: Metal returns `MTL4CommandQueueErrorTimeout` for the command queue, so the
-  device is lost to a submission whose GPU work overruns the time Metal allows, and not to a bad access or to memory.
-  That submission is the one that reads a result the GPU owns, and it waits for the work queued before it. A load that
-  queues two thousand texture swizzles in one frame leaves eight seconds of GPU work behind them, and the readback that
-  drains it is the commit Metal kills. Its cause is the size of the burst, and not any one shader.
-  MoltenVK has not been measured on this game for want of a build of our fork with the pipeline fixes.
+  1,701 to 2,021 frames without a loss, so the fault depends on how much compute runs and not on one program.
+  KosmicKrisp gives compute no queue of its own, thus its dispatches and the frame's drawing share one queue, and the
+  device is lost there all the same. Its frame also draws with vertical stripes on KosmicKrisp.
+
+  The driver attributes the loss: Metal returns `MTL4CommandQueueErrorTimeout` for the command queue, so a submission
+  whose GPU work overruns the time that Metal allows loses the device, and not a bad access or memory. That
+  submission is the one that reads a result that the GPU owns, and it waits for the work queued before it. A load
+  that queues two thousand texture swizzles in one frame leaves eight seconds of GPU work behind them, and the
+  readback that drains it is the commit that Metal kills. Its cause is the size of the burst, and not any one shader.
+  MoltenVK has not been measured on this game, because the fork that the app carries has no build with the pipeline
+  fixes yet.
 - **Game modules on iOS, one game checked.** iOS loads no code it did not ship with, so a game's code is a pack of
   objects (`scarletnx -r Game --target ios` writes `<id>_code.snxobj`, 64-bit games only) that the app loads into
   memory a debugger made executable (`load_pack` in `src/nx/runtime/main.c`, the JIT loader's iOS arena in

@@ -1,104 +1,102 @@
 ---
 name: snx-gpu-driver
-description: Build the KosmicKrisp driver, deploy it into a game folder, and diagnose a refusal or a device lost. Use it when you change the Metal driver on an Apple platform. Use it when a driver refuses a shader module. Use it when the GPU fails, or when a driver feature needs measurement against the emulated path.
+description: "Cover the boundary between the runtime and a GPU driver. It gives the drivers of each host, the way that the runtime picks one, and the build of a driver that the runtime carries. It also gives the layer that owns a refused shader or a lost device. Use it when a driver refuses a shader module, or when it loses the device. Use it when a host has more than one driver and a fault moves between them. Use it before you build or deploy a driver that the runtime carries."
 ---
 
-# Work on the graphics driver
+# Work at the driver boundary
 
-## Scope
+The runtime writes Vulkan calls. A driver of the host implements them. Most hosts have more than one driver. The host
+has its own, the runtime can carry one, a player can add a package, and a test can use a software driver. This skill
+covers the choice between them and the layer that owns a fault.
 
-This skill covers the Metal path: **macOS on Apple Silicon** and **iOS/iPadOS**. KosmicKrisp is a Mesa driver for
-Apple's GPU family, so it runs on those hosts only.
+This skill does not cover the runtime's own Vulkan code. A defect there is a question for the Vulkan expert.
 
-It does not cover these hosts:
+## The drivers of each host
 
-- **Linux**, Linux on an Intel Mac and Linux on Apple Silicon (Asahi). Those use a native Vulkan driver from
-  Mesa (radv, anv, agx) and have no Metal layer. Do not deploy a dylib there, and do not expect Metal diagnostics.
-- **An Intel Mac that runs macOS.** Metal exists, but Apple's GPU family and this driver's assumptions do not apply.
+| Host | The drivers |
+| --- | --- |
+| Windows | The vendor driver of the GPU: AMD, NVIDIA or Intel. |
+| Linux | Mesa's driver for the GPU (`radv`, `anv`, `agx`, `panvk`), or the NVIDIA driver. `lavapipe` is a software driver for a test. |
+| macOS | KosmicKrisp, which is experimental, or MoltenVK. The two go over Metal. |
+| iOS | MoltenVK, which the app links. The system loads no Vulkan driver from a file. |
+| Android | The system's driver, or a driver package that the player added, such as Turnip or PanVK. |
 
-The hardware-codec rule below follows the same boundary: VideoToolbox on Apple platforms, and the platform's own
-decoder (VA-API or V4L2) on Linux.
+`docs/layers/gpu/driver-quirks.md` gives what each driver gets wrong, what the renderer does about it, and the ban
+table that holds it. Read that page before you call a behaviour a driver defect.
 
-The driver is KosmicKrisp, a Mesa driver that implements Vulkan on Metal. The fork is outside the ScarletNX
-repository.
+## The way that the runtime picks a driver
 
-## Build
-```sh
-cd ~/Projects/Emulation/mesa
-export PATH="/opt/homebrew/opt/llvm/bin:$PATH"   # meson configured with llvm-ar; it is not on PATH by default
-ninja -C build-kk
-```
-A build without that PATH fails at the archive step with `llvm-ar: command not found`. The object files still build, so
-the failure looks unrelated.
+- The `vulkan_driver` setting (`auto`, `moltenvk` or `kosmickrisp`) selects the driver on macOS. On every other host
+  the game runs the system's driver, and the setting does nothing. `docs/user/settings.md` gives the details.
+- `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` names an ICD. The runtime loads that ICD before the others.
+- The first `vulkan:` line of the log gives the driver that runs, and the reason. Read that line first.
+- `VK_LOADER_DEBUG=driver,layer` shows the ICD files that the loader read, and the layer that it loaded.
 
-## Deploy
-Two copies exist. A game folder has its own driver, and `build/macos` in the ScarletNX tree has another. A stale copy
-makes an instrumentation change look inert.
-```sh
-G="$HOME/Library/Application Support/scarletnx/recompiled/<id>"
-cp build-kk/src/kosmickrisp/vulkan/libvulkan_kosmickrisp.dylib "$G/libvulkan_kosmickrisp.dylib"
-```
-Run a game from its own folder, not from the ScarletNX build folder. The build folder's ICD is often stale, and the
-runtime then stops with `VK_ERROR_INCOMPATIBLE_DRIVER`.
+## The layer that owns the fault
 
-## After a runtime build, the shader cache is cold
-A rebuilt runtime makes the game's shader cache cold. The first run then spends minutes on pipeline compiles.
-Cached pipelines cost 1.3 to 1.7 seconds each in this tree, and fresh ones up to 10 seconds. Do not read a low
-frame rate in that window as a regression.
+Run one build, one save and one script on two drivers. That comparison decides the owner:
 
-## Dump and validate a module the driver refused
-The shared layer has a dump on the pipeline path. Set `MESA_KK_DUMP_SPIRV` to a folder.
-It writes each module that `spirv_to_nir` refused, named `pipeline-fail-NNN.spv`, and logs the stage and the entry
-point. Then:
-```sh
-SDK=~/VulkanSDK/1.4.363.0/macOS/bin
-"$SDK/spirv-val" /tmp/kk-spv/pipeline-fail-000.spv
-"$SDK/spirv-dis" /tmp/kk-spv/pipeline-fail-000.spv | head -40
-```
-An invalid module is the runtime's bug, not the driver's. A valid module that the driver refuses is a driver bug.
+- One driver draws and the other refuses or faults: the runtime and the game are sound enough, and the driver is the
+  suspect.
+- Both drivers fail in the same way: read the runtime first.
+- The host has one driver only: use `--vk_validation=1` and the validation layer. It names the call and the rule.
 
-## Separate a device lost from a heap problem
-Read these lines in order. They answer most losses without more work.
-- `submission N took X ms, N encoders, N barriers`: one submission held the GPU too long.
-- `command queue error`: the platform refused or timed out the queue.
-- `device lost: heap 0 in use A of B MiB`: a heap near its budget points at memory, a heap at a third does not.
-- `vk_sub_report`: the last submissions with their draw, dispatch and pass counts, and the host stack.
+A driver must refuse what the Vulkan specification forbids. Do not accept a module to make a game run. A refusal
+usually names a caller bug.
+
+## A refused shader module
+
+1. Run with `--vk_validation=1` and the validation layer. The Vulkan SDK installs the layer. If it is absent, ask the
+   owner to install the SDK, and give the reason. Do not install it yourself.
+2. Take the module. `--shader_corpus=DIR` records each translated program that the runtime sends, as
+   `<key>_<stage>.snxs` (`src/nx/gpu/shader/corpus.c`). A driver that dumps its own stages gives a better file. On
+   KosmicKrisp, `MESA_KK_DEBUG=msl` logs the MSL that the driver emits.
+3. Run `spirv-val` on the module. An invalid module is the runtime's bug. A valid module that the driver refuses is a
+   driver bug.
+4. Run the same module on a second driver. That run names the side of the boundary.
+
+## A lost device
+
+The runtime logs `vulkan:` with the `VkResult` and the call that returned it. The host names the reason:
+
+- macOS and iOS: the Metal error of the driver, for example `MTL4CommandQueueErrorTimeout` from KosmicKrisp.
+- Linux: the kernel log has a line from `amdgpu`, `i915` or the NVIDIA module.
+- Windows: the event log of the vendor driver has the fault.
+
+Read that line before you form a theory. `--vk_checkpoints=1` also writes the draw or the dispatch that each queue
+reached, on a driver with `VK_NV_device_diagnostic_checkpoints`.
+
+## A driver that the runtime carries
+
+Only Apple carries one today. The macOS app holds KosmicKrisp or MoltenVK, and each game folder holds its own copy.
+The build writes that copy, so a fresh build replaces it, and a stale copy makes a change look inert. Check the
+timestamp before you debug.
+
+The game folder is `recompiled/<id>/` of the data folder (`SNX_RECOMPILED_DIR`). Run the game from that folder, not
+from the build tree. The build tree's ICD can be stale, and the runtime then stops with
+`VK_ERROR_INCOMPATIBLE_DRIVER`.
 
 ## Measure
-Run the same route with and without the change. Keep the save, the script and the driver the same.
-Take the frame rate from the `perf:` lines, and the draws from the `draws, N skipped` lines.
-Report the share of five-second windows at or above the target, not only the best window.
+
+Change one thing. Keep the save, the script, the resolution and the driver the same. Do not build while a game runs.
+The two share the GPU, and every number is wrong.
+
+- `perf: N frames a second over N s` gives the frame rate.
+- `--stats` gives the draws, the dispatches and the waits, by caller.
+- Give the whole series of five-second windows, not only the best window.
 
 ## Rules
+
 - A driver must refuse what the specification forbids. Fix the caller.
-- Advertise a new extension only behind the experimental flag until its pipeline path exists.
-- Do not build while a game runs. The two share the GPU, and every number is wrong.
+- Advertise a new extension only behind the driver's experimental flag, until its pipeline path exists.
+- Do not add a driver to the ban table without a measurement and a test that holds it.
+- Keep a software driver for a test. Do not let it be the default where hardware exists.
 
 ## Hardware codecs
 
-Use the hardware unit when the host has one. On macOS, video decode and encode go through VideoToolbox
-(`VTDecompressionSession` and `VTCompressionSession`), not through a software codec. The same rule holds for every
-conversion with a hardware path: the GPU's compute, the VideoToolbox blocks, and the media engines of the host.
+Use the hardware unit where the host has one. On Apple that is VideoToolbox, on Linux VA-API or V4L2, on Windows
+Media Foundation. Keep one software fallback, for a codec or a format that the hardware refuses. Log the path that
+ran, one time. Do not let a software path be the default where hardware exists.
 
-- Check the host first. Ask VideoToolbox whether it supports the codec, the profile and the pixel format.
-- Keep one software fallback, for a codec or format that hardware refuses. Log which path ran, once.
-- Never let a software path be the default when hardware exists. The frame cost is the reason this project exists.
-- A software path that stays needs a measurement that names its share of a frame. Record the measurement beside it.
-
-Today `src/nx/gpu/video/nvdec.c` decodes H.264, VP8 and VP9 with FFmpeg's libavcodec on the CPU. On macOS that is a
-VideoToolbox candidate. `vic.c` composes on the GPU already.
-
-## Tools to reach for
-
-- **Vulkan validation**: search for `VkLayer_khronos_validation.json` under `/usr/local/share/vulkan`,
-  `/opt/homebrew/share/vulkan` and `$HOME/VulkanSDK`, then run with `VK_LAYER_PATH=<that directory>
-  VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` and `--vk_validation=1`. If the layer is absent, ask the owner to
-  install the Vulkan SDK and say why. A validation message names the call and the VUID. This driver needs it, because
-  its failures are usually a rule the application broke.
-- **Metal API validation**: `MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog` (modes: ignore, assert, nslog, oslog,
-  exception). Any other value aborts inside Metal). Read it with `log stream`.
-- **Metal shader validation**: `MTL_SHADER_VALIDATION=1 MTL_SHADER_VALIDATION_REPORT_TO_STDERR=1`.
-- **GPU timeline**: `xctrace record --template 'Metal System Trace' --launch -- ./<game> ...`, then `open -a Instruments`.
-  `xctrace list templates` shows what the host has.
-- **Offline shader check**: `xcrun metal -x metal -std=metal3.0 -c file.msl`, `spirv-val` for the SPIR-V. Both come with
-  the Xcode command line tools and the Vulkan SDK. If either is absent, ask the owner to install it and say why.
+`src/nx/gpu/video/nvdec.c` decodes H.264 and VP9 with FFmpeg on the CPU today. On Apple, VideoToolbox is the candidate
+for that work.
