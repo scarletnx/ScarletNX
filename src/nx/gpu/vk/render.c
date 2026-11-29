@@ -11673,10 +11673,11 @@ static int cont_stages(const VkSh* vs, const VkSh* fs) {
     for (int i = 0; i < 2; i++) {
         const VkSh* s = st[i];
         if (!s) continue;
-        if (s->si.gbuf_wmask || s->si.root_max || s->si.nimg || s->si.cb_sizes != 2 || shader_vk_set(s->stage) != i ||
-            (i == 0 && s->si.ntex))
-            return 0;
         const u32 banks = s->si.cbuf_mask & 0x3FFFFu;
+        /* a stage that reads no bank has no bank sizes in the block (cb_sizes 0), and nothing to look up again */
+        if (s->si.gbuf_wmask || s->si.root_max || s->si.nimg || (banks && s->si.cb_sizes != 2) ||
+            shader_vk_set(s->stage) != i || (i == 0 && s->si.ntex))
+            return 0;
         if (banks >> g_spirv_translate.uniform_cbufs) return 0; /* a bank past them binds in the set */
     }
     return vs != NULL;
