@@ -71,6 +71,9 @@ typedef struct {
     /* with tex_table: by plain slot, the image table of its kind (0 for a slot with a descriptor of its own), the
        samplers' table, and the draw's words (SNX_VKB_TEXWORDS) and their pointer type to a u32 */
     u32 tbl_images[SH_MAXTEX], tbl_samplers, tbl_words, tbl_words_ptr;
+    /* the word of the draw's words where the texture words start: past a fetching vertex program's record
+       (SH_RECORD_FETCH_TEX), else 0 */
+    u32 tbl_word0;
     /* the last stage before rasterization takes its position's x and y from pixels (SNX_SH_WINDOW_XY), and gives
        it a viewport swizzle (the key's SNX_SH_SWIZZLE and its fields, else 0), in shader_vertex_position_fix */
     int window_xy;
@@ -664,6 +667,7 @@ typedef struct {
     u32 vec3_i32;
     u32 zero_f;
     u32* inputs;
+    u32 input_storage; /* the inputs' storage class: Private where a vertex program fetches them (vertex_fetch) */
     u32* outputs;
     u32* input_component_type;
     u32* input_vec_type;

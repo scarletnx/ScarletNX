@@ -2170,6 +2170,15 @@ setting Maxwell texture table
     help 1 = a Maxwell vertex or fragment program reads its plain textures through the texture table, as SM86 programs
     help do: one word a texture in the draw's words, in place of a descriptor in its stage's set. A program with an
     help integer texture or a pre-draw capture keeps its descriptors
+setting Maxwell vertex fetch
+    key maxwell_vertex_fetch
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = a Maxwell vertex program fetches its own attributes by device address from the words of its record, as
+    help SM86 programs do, in place of vertex input. Then a change of vertex buffers or vertex formats ends no draw run.
+    help It needs maxwell_texture_table=1, bufferDeviceAddress, shaderInt64 and draw parameters
 setting Constant buffer windows
     key vk_cb_windows
     int 0 2
