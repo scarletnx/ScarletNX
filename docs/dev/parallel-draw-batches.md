@@ -417,6 +417,80 @@ was not recording (`VUID-vkCmdPipelineBarrier2-commandBuffer-recording`), and th
 thread. The ring has one batch again. Only a thread that records into a list batches apart, and `list_pause` puts
 that batch into the list before the list goes into the ring.
 
+### A scene that the renderer thread limits: game-0f645a44 (2026-11-29)
+
+game-0f645a44's open world is such a scene. On main (ec3b86316), on an RX 9070 XT with RADV, uncapped, on the A/B
+route of 160 s:
+
+- `vk_gpu_profile=1` gives the GPU queue busy 2.9 ms of a 10.8 ms present (25 to 27% in all 15 windows). Of the
+  idle time, 3.75 ms is the CPU still recording, 2.68 ms is the time after a submit before the GPU starts (25.4
+  submissions, 23.4 of them `GPU idle`), and 1.47 ms is between frames.
+- The renderer thread runs 3,448 records a present in 8.55 ms. Draw setup is 3,075 draws at 2.88 µs each.
+- `perf` (cycles:u) puts 29% of the process in the renderer thread. In that thread, `render_draw_main` takes 14.7%
+  (self), the pthread mutex calls 11.2%, and `stage_set_` 7.5%. The rest is a long tail. The mutex callers are
+  `vk_lock` in `vkr_draw`, `mem_lock` in `mem_mapped_run` and the lock of `own_hash` in `range_owned`, which a draw
+  takes again for each lookup.
+
+The split loses here. `draw_batches=2` ran at 81.4 fps in two runs, against 91.1 and 92.8 with it off. It made 64
+splits a present. The worker waited in `rdep_wait` 31.6 times a present, as its half sampled a target of the renderer
+thread's half (the deferred passes sample targets that the frame drew a few passes before). The joins waited 2.72 ms
+a present, and the renderer thread's time stayed at 9.07 ms.
+
+A prototype that did not split again at a point (key: the running draw's targets and the run's length) where the
+worker waited before brought the waits to 20.6 a present and the joins to 1.92 ms. It ran at 85.9 fps against 93.4
+off. The dependencies do not repeat at a point from frame to frame.
+
+A worker's half that ends at the draw that reads a target of the other half gains nothing over `rdep_wait`: the
+worker's draws before that one already run beside the other half, and the rest run after it either way. So in a
+scene with dependencies this dense, the split gains only with the check of
+[Split points with no dependency](#split-points-with-no-dependency) before the kick, which needs the second half's
+texture headers resolved first. Form A (lookups in order, the encoding on workers) gives little here: the Vulkan
+recorder thread already encodes the commands (6% of the process in `perf`), so the renderer thread's 8.5 ms a
+present are the lookups and the setup themselves.
+
+A second prototype predicted the dependency by program: where the worker waited, it kept the sampled target's range
+under the fragment program's address (two ranges a program), and a later worker's half ended before a draw whose
+program had sampled a target of the other half (a cut). No rollback is needed for that: the worker has recorded
+nothing of the draw, the renderer thread applies each record to its own copy anyway, and the join skips only the
+records the worker took (`gpu_ds_batch_done`). It cut 70% of the splits and gave back about 1,700 records a present,
+but the waits rose to 55 and 63 a present, as the renderer thread split the rest again and the new halves met other
+targets. It ran at 80.8 and 75.7 fps against 88.3 and 83.2 off. In this game, most draws of a run sample a target
+that the run drew a few draws before (a chain of post passes), so no split point inside a run is free of them.
+The lever left for this scene is the cost of each draw's setup on the renderer thread: the locks it takes again at
+each lookup (11% of the thread), and the tail in `render_draw_main` and `stage_set_`.
+
+What that setup costs, and what did not cut it (same route, main and the branch of `1f5cd9bf6` and `a5ea9b143`):
+
+- `draw_timing=1`: about 2,700 ns a draw. Resolve 735 to 860, the stage sets 860 to 970 (2 a draw: `cb_get` 270,
+  `desc_set_cached` 150 to 180), vertex buffers 200 to 250, indices and the pass 160 to 190, binds and record 340 to
+  370.
+- `perf` with DWARF stacks, inclusive in the renderer thread: `render_draw_main` 48% (13% its own), `stage_set_` 18%,
+  `tex_resolve` 12% (the memo's checks 10%), `buf_get_` 10%, `vk_uma_read` 8%, `cb_get` 7%, `fs_key` 6%,
+  `draw_find` 4%. The hottest source line holds 0.33% of the samples: the cost is spread over the whole path.
+- `draw_prep=1` takes ahead 1.7% of the draws, doubles the resolve on the renderer thread (about 1,560 ns) and adds a
+  join of about 490 ns a draw. It ran at 79.4 and 55.2 fps against 84.4 and 72.2 off.
+- A skip of `stage_set_` for a draw whose inputs repeat the draw before it covers little: `DS_BIND`'s generation
+  equals the last draw's in 7% of the draws, as each draw binds the constant buffers of its own object. With all the
+  groups but `DS_INLINE` equal and `PrepStamps` unchanged, 4.3% of the draws. The log's "same pipeline and sets"
+  (56% of the draws) counts sets that come out equal from inputs that changed.
+- `cb_get` misses a third of its lookups. With 8,192 entries by address in place of 1,024, the misses only move
+  from "another address" to "another epoch" (the last frame's entries), and 2.3% of those still have a buffer of
+  their own: the rest were bound for a submission. A cut there needs constant buffer bindings that last across
+  frames, under the write tracking.
+- The worker's waits in `tex_resolve` (draw_batches=2, 37 a present): 90% for a texture of its own over a target's
+  memory, which takes the target's pixels (texture.c `tex_take_drawn`), and 10% for the target itself. Deferring
+  layouts to the splice, as the journal does, leaves the 90%: what a take copies depends on the target's state after
+  the other half drew it. A split that does not wait needs the worker to record the take before that, from the state
+  the target will have, or textures that are the target's image (docs/dev/one-image.md).
+
+Two other results of the same route:
+
+- With no `shader_generation` step at the NVN barriers that invalidate shaders, 575,000 failed checks of kept draws a
+  window go away, but the frame rate stays the same (92.8 and 93.3 against 94.6 and 90.7). That check costs nothing
+  that the frame rate shows.
+- `nvn2vk` (MIT) splits its recordings each 512 draws and 2 ms, and keeps uniform updates in the pass. ScarletNX
+  already submits 25 times a present and keeps uniform updates in the pass. So neither is the gap here.
+
 ## Split runs: who owns the state of a draw (design)
 
 Status: a design. One Switch game's measurements (about 2,100 draws a present) showed what remains after the share
