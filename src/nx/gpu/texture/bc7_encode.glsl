@@ -1071,7 +1071,8 @@ uvec4 Encode() {
         }
         /* with a hint: the partition it names alone, in each mode with two subsets, and the rotation it names */
         if (hint_on && j > 0u &&
-            (j < shapes ? hint_part >= 64u || ((j - 1u) & 1u) != 0u || j == 5u : (j - shapes) / 3u != hint_rot))
+            (j < shapes ? hint_part >= 64u || ((j - 1u) & 1u) != 0u || j == 5u
+                        : (((j - shapes) * 11u) >> 5u) != hint_rot))
             continue;
         if (j == 1u && !hint_on && !choice_on) {
             BlockSums();
@@ -1119,11 +1120,13 @@ uvec4 Encode() {
             sh_ib = (BC7_IB >> ms) & 15u;
             sh_mask = 15u;
         } else {
-            /* rotation, then modes 5, 4 and 4 with the other index selection */
-            const uint d = j - shapes, m = d % 3u;
-            mode = m == 0u ? 5u : 4u;
-            rot = d / 3u;
-            isb = m == 2u ? 1u : 0u;
+            /* rotation, then modes 5, 4 and 4 with the other index selection: d = 3 rot + m is below 12, so rot = d / 3
+               is (d * 11) >> 5, and m = 0 (mode 5) and m = 2 (isb) are every third bit of a constant, from bit 0 and
+               from bit 2 (ucas: equal for every d < 12) */
+            const uint d = j - shapes;
+            mode = 4u + ((0x249u >> d) & 1u);
+            rot = (d * 11u) >> 5u;
+            isb = (0x924u >> d) & 1u;
             steps = 2u;
             Rotate(rot);
             SetShape(1u, 0u);
