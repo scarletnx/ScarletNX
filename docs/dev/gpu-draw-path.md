@@ -369,6 +369,14 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      whose resolve the memo kept take its word with no view, sampler or table lookup (about 60 to 80 ns a slot, 100 to
      130 ns a draw).
 
+     Tried in shadow and dropped: the parts kept by the write events alone (`draw-cost.md`, its step 2), keyed by the
+     program, the pools, the targets and the handles with no stamps, and valid while the generations of the textures
+     and of their headers hold. Over all the stages, 1,024 parts a stage, in the world a present: 7,283 sets with
+     textures, 4,027 claimed kept with none wrong, but `TexPart` already keeps about 4,220 at about 4 ns, and makes
+     again only 1,153 of the claimed. At about 328 ns each that is at most 0.38 ms a present, against the check of
+     the generations on the 3,000 sets that `TexPart` misses (about 0.25 ms) and the write intake that the events need
+     (about 0.4 ms). The estimate of 1.3 ms took the claims as mostly new.
+
    - **7f. GPU-driven draws.** After 7c to 7e, an SM86 draw that the mirror can serve is a record of guest state
      and a draw command. The CPU then writes only the record into a ring: the guest GPU addresses and sizes of the
      banks, the streams, the indices and the read-only storage, the texture handles, and the draw's arguments. It
