@@ -40,6 +40,8 @@ u64 gmmu_translate(u64 gva);
 /* The bytes from gva on, at most max, that stay contiguous in guest memory, with gva's guest address in *cpu. 0 when
    gva's page isn't mapped */
 u64 gmmu_run(u64 gva, u64 max, u64* cpu);
+/* the GPU MMU table's changes so far (maps and unmaps, counted at their start and their end) */
+u64 gmmu_changes(void);
 /* Points the pages of [gva, gva + size) at guest memory from cpu on, the renderer told (its mapping bracket): what
    nvhost-as-gpu's MapBufferEx does, and a test without the ioctls */
 void gmmu_map(u64 gva, u64 cpu, u64 size);

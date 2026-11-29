@@ -5085,7 +5085,7 @@ static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_siz
         g_cb_rec_mask[t_rc][vs_fs] |= 1u << i;
     }
     const u32 reads = sz < guest_size ? sz : guest_size;
-    if (g_settings.gpu_mirror_sync == 3 && a && mirror_read(a, sz, 4, 0, &cpu)) {
+    if (g_settings.gpu_mirror_sync == 3 && a && g_draw_depth == 1 && vk_mirror_bank(a, sz, &cpu)) {
         at = vk_mirror_address() + cpu;
         if (g_settings.gpu_resolve_check || block) vk_gmmu_rec(a, reads, at, 1, block);
     } else {
