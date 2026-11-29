@@ -269,6 +269,41 @@ records, about 150 to 250 ns. The mirror's checks of the banks, streams and indi
 until the GPU can tell which pages it serves (7f C in `gpu-draw-path.md`). The textures (292 ns) are the largest
 part, and a kept draw has the handles of the draw before it (`kr_handles_hold`): its texture words are that draw's.
 
+The kept textures part under the pool map (`tex_part_mapped=1`, as built) keeps 58% of the parts. The textures part of
+a stage set went from 186 to 170 ns, and the setup of a kept draw from 1,057 to 984 ns. That is about 0.14 ms a
+present, inside the noise of the frame rate.
+
+#### What a kept draw shares with the draw before it
+
+One run (probe, not committed, `tex_part_mapped=1`) compared each kept draw that follows a kept draw of the same entry
+with that draw. 1.03 million of the 1.28 million kept draws in 600 presents did. The block words came from 1 pair in 64
+(15,621 blocks). The staging of the blocks is write-combined, and a probe that read each block fell to 3 fps.
+
+| The same as the draw before | Share |
+| --- | --- |
+| The vertex and fragment sets, the index buffer, the pool map's words | 100% |
+| The banks' sizes | 99.8% |
+| The storage, the vertex streams | 96% |
+| The push words, and all of the block except the bank addresses | 96% |
+| The place of the indices | 87% |
+| The bank addresses | 26% |
+
+All of them joined the run of the draw before. So in 96% of these draws, only the bank addresses and in 13% the
+first index are new. This gives 3a as a short path on the CPU, before the GPU pass:
+
+- The draw takes its block, and copies into it the block of the draw before from a CPU copy of it (never from the
+  staging). It writes the bank addresses as `cb_address` does now (`vk_mirror_bank`, and the record of `vk_gmmu_rec`).
+- It binds no set, keeps the vertex input and the dynamic state, and joins the run with its own first index.
+- It checks only what can make the copy wrong: the storage's addresses from the bank words, the streams' ranges and
+  their mirror memos, and the texture handles (`kr_handles_hold`, as phase 1 does). A check that fails takes the full
+  path.
+
+Estimate: the setup of these draws from about 1,000 ns to 400 to 500 ns (the bank lookups, the storage read, the
+stream memos and the index stay), on about 1,700 draws a present: about 0.9 ms. Some of the binds (vertex input,
+dynamic state, the commits, about 150 ns) can go too, about 0.25 ms more. 3b then moves the bank addresses to the GPU
+pass (`vk_gmmu_resolve_blocks`), but the mirror's check of each bank stays on the CPU until 7f C. The extension is
+`bufferDeviceAddress`, in use. No other extension is needed for 3a.
+
 ## The gain
 
 From the costs above, on the renderer thread, a present:
