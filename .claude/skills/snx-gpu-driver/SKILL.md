@@ -28,12 +28,16 @@ table that holds it. Read that page before you call a behaviour a driver defect.
 
 - The `vulkan_driver` setting (`auto`, `moltenvk` or `kosmickrisp`) selects the driver on macOS. `docs/user/settings.md`
   gives the details.
-- The `gpu_driver` setting selects a driver package on Android. The launcher puts packages in `gpu_drivers/` of the
-  data folder, and the runtime loads one in a linker namespace of its own
-  (`src/common/gpu/vk/gpu_driver_android.c`). A package loads on Android 9 or later, on arm64, with an Adreno, a Mali
-  or an Xclipse GPU.
+- The `gpu_driver` setting selects a driver package on Android. The launcher's **GPU Drivers** page adds a zip to
+  `gpu_drivers/` of the data folder. The zip holds `meta.json` and the driver's libraries, in libadrenotools' format.
+  The runtime loads one in a linker namespace of its own (`src/common/gpu/vk/gpu_driver_android.c`). A package loads
+  on Android 9 or later, on arm64, with an Adreno, a Mali or an Xclipse GPU.
+- The Vita runtime takes the same setting (`--gpu-driver=`), through the same loader. A driver without
+  `VK_EXT_external_memory_host` makes it copy guest memory, which is slower.
 - `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` names an ICD, and any host takes it. The runtime loads that ICD before the
   others.
+- `SDL_VULKAN_LIBRARY` names the Vulkan library itself. `vulkan_driver=auto` leaves that library alone, and a
+  checkout's test uses this variable.
 - A host can also run another installed driver with no setting at all. A package can replace the system's driver, and
   a second ICD can sit beside it. `lavapipe` is a software driver for a test.
 - The first `vulkan:` line of the log gives the driver that runs, and the reason. Read that line first.
