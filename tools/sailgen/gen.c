@@ -3223,23 +3223,56 @@ int sg_generate(const char* roots_path, const char* const* backend_paths, int ba
             "answers 1\n"
             "   when the word is its (emitted, or UNDEF), 0 when it hands it on to the next clause that matches it */\n");
         sg_out("static int %s(SgCtx* g) {\n", name);
+        /* a decoder of 32-bit words alone tests only the clauses the word's top byte allows, in their order: the
+           first that takes the word is the one a chain of them all would reach */
+        int by_byte = 1, live = 0;
         for (i = 0; i < clause_count; ++i) {
-            const char* decode = sg_str(g_parse.defs[clauses[i].decode].name);
-            long long since = root_since(decode);
             if (clauses[i].decoder != d || clauses[i].skipped) continue;
             if (clauses[i].shadowed) {
-                sg_out("    /* %s: its words are %s's */\n", decode,
+                sg_out("    /* %s: its words are %s's */\n", sg_str(g_parse.defs[clauses[i].decode].name),
                        sg_str(g_parse.defs[clauses[clauses[i].shadowed - 1].decode].name));
                 continue;
             }
-            if (since)
-                sg_out(
-                    "    if ((g->word & 0x%0*llxu) == 0x%0*llxu && sg_ArchVersion(g) >= %lld && sg_%s(g)) return 1;\n",
-                    clauses[i].width / 4, clauses[i].mask, clauses[i].width / 4, clauses[i].value, since, decode);
-            else
-                sg_out("    if ((g->word & 0x%0*llxu) == 0x%0*llxu && sg_%s(g)) return 1;\n", clauses[i].width / 4,
-                       clauses[i].mask, clauses[i].width / 4, clauses[i].value, decode);
+            ++live;
+            if (clauses[i].width != 32) by_byte = 0;
         }
+        if (live < 32) by_byte = 0; /* a short chain is as fast */
+        unsigned char done[256] = {0};
+        if (by_byte) sg_out("    switch (g->word >> 24) {\n");
+        for (unsigned b = 0; b < (by_byte ? 256u : 1u); ++b) {
+            if (done[b]) continue;
+            if (by_byte) {
+                /* the bytes whose clauses are this one's, under one case */
+                for (unsigned o = b; o < 256; ++o) {
+                    int same = 1;
+                    for (i = 0; i < clause_count && same; ++i) {
+                        if (clauses[i].decoder != d || clauses[i].skipped || clauses[i].shadowed) continue;
+                        same = !((((SgU64)b << 24) ^ clauses[i].value) & clauses[i].mask & 0xFF000000u) ==
+                               !((((SgU64)o << 24) ^ clauses[i].value) & clauses[i].mask & 0xFF000000u);
+                    }
+                    if (!same) continue;
+                    done[o] = 1;
+                    sg_out("    case 0x%02x:\n", o);
+                }
+            }
+            for (i = 0; i < clause_count; ++i) {
+                const char* decode = sg_str(g_parse.defs[clauses[i].decode].name);
+                long long since = root_since(decode);
+                if (clauses[i].decoder != d || clauses[i].skipped || clauses[i].shadowed) continue;
+                if (by_byte && ((((SgU64)b << 24) ^ clauses[i].value) & clauses[i].mask & 0xFF000000u)) continue;
+                if (since)
+                    sg_out("    %sif ((g->word & 0x%0*llxu) == 0x%0*llxu && sg_ArchVersion(g) >= %lld && sg_%s(g)) "
+                           "return 1;\n",
+                           by_byte ? "    " : "", clauses[i].width / 4, clauses[i].mask, clauses[i].width / 4,
+                           clauses[i].value, since, decode);
+                else
+                    sg_out("    %sif ((g->word & 0x%0*llxu) == 0x%0*llxu && sg_%s(g)) return 1;\n",
+                           by_byte ? "    " : "", clauses[i].width / 4, clauses[i].mask, clauses[i].width / 4,
+                           clauses[i].value, decode);
+            }
+            if (by_byte) sg_out("        break;\n");
+        }
+        if (by_byte) sg_out("    }\n");
         sg_out("    return 0;\n}\n\n");
     }
     return sg_flush(out_path);
