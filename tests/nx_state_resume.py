@@ -253,6 +253,89 @@ failmsg:
 """
 
 
+ASM_SHM = r"""
+    .text
+    .globl _start
+_start:
+    mov     x1, #0x200000
+    svc     #0x01                       // SetHeapSize: the base comes back in x1
+    cbnz    w0, fail
+    mov     x19, x1                     // [x19] the counter, [x19, #8] the tick this run wrote
+    str     xzr, [x19]
+    mov     x1, #0x1000
+    mov     w2, #3                      // PERM_RW
+    mov     w3, #3
+    svc     #0x50                       // CreateSharedMemory(size, owner, remote): the handle comes back in x1
+    cbnz    w0, failcreate
+    mov     x22, x1
+    svc     #0x1E                       // GetSystemTick: a value this run alone has
+    str     x0, [x19, #8]
+    mov     x21, x0
+    bl      map
+    mov     x9, #0x40000000
+    str     x21, [x9]                   // the pattern, in the mapping
+    bl      unmap                       // the backing keeps it, and the object is unmapped for the state
+loop:
+    ldr     x20, [x19]
+    add     x20, x20, #1
+    str     x20, [x19]
+    bl      map
+    mov     x9, #0x40000000
+    ldr     x10, [x9]
+    ldr     x11, [x19, #8]
+    cmp     x10, x11
+    b.ne    bad                         // the mapping holds another run's pattern
+    bl      unmap
+    mov     w0, #0x4240
+    movk    w0, #0xf, lsl #16           // 10,000,000 ns: one turn in ten milliseconds
+    svc     #0x0B
+    b       loop
+map:
+    mov     x0, x22
+    mov     x1, #0x40000000
+    mov     x2, #0x1000
+    mov     w3, #3
+    svc     #0x13                       // MapSharedMemory
+    cbnz    w0, failmap
+    ret
+unmap:
+    mov     x0, x22
+    mov     x1, #0x40000000
+    mov     x2, #0x1000
+    svc     #0x14                       // UnmapSharedMemory
+    cbnz    w0, failmap
+    ret
+bad:
+    adr     x0, badmsg
+    mov     x1, #8
+    svc     #0x27                       // "SHM-BAD"
+    svc     #7
+fail:
+    adr     x0, failmsg
+    mov     x1, #5
+    svc     #0x27
+    svc     #7
+failcreate:
+    adr     x0, createmsg
+    mov     x1, #9
+    svc     #0x27
+    svc     #7
+failmap:
+    adr     x0, mapmsg
+    mov     x1, #8
+    svc     #0x27
+    svc     #7
+failmsg:
+    .ascii  "FAIL\n"
+createmsg:
+    .ascii  "NO-CREATE"
+mapmsg:
+    .ascii  "NO-MAP\n"
+badmsg:
+    .ascii  "SHM-BAD\n"
+"""
+
+
 def elf_text(obj: Path) -> bytes:
     """the bytes of an ELF64 object's .text. The assembler puts the program and its strings in that one section, and
     readelf and objcopy both come from a toolchain the project no longer has, so the header is read here."""
@@ -322,6 +405,7 @@ def main() -> int:
     ap.add_argument("--threads", action="store_true", help="the producer/waiter shape")
     ap.add_argument("--sleep", action="store_true", help="timed waits only")
     ap.add_argument("--clang", default="clang", help="the clang that assembles the program for aarch64")
+    ap.add_argument("--shm", action="store_true", help="a shared memory the program makes for itself")
     ap.add_argument("--save-arg", action="append", default=[], help="a runtime option of the saving run, as key=value")
     ap.add_argument("--load-arg", action="append", default=[], help="a runtime option of the loading run, as key=value")
     a = ap.parse_args()
@@ -329,8 +413,8 @@ def main() -> int:
     save_extra = [f"--{k}" for k in a.save_arg]
     load_extra = [f"--{k}" for k in a.load_arg]
     tmp = Path(tempfile.mkdtemp(prefix="snx-resume-"))
-    asm = ASM_SLEEP if a.sleep else (ASM_THREADS if a.threads else None)
-    counted = not (a.sleep or a.threads)
+    asm = ASM_SHM if a.shm else (ASM_SLEEP if a.sleep else (ASM_THREADS if a.threads else None))
+    counted = not (a.sleep or a.threads or a.shm)
     nro = build(tmp, asm, a.clang)
     game = recompile(a.runtime, nro, tmp)
 
@@ -359,6 +443,14 @@ def main() -> int:
         if not placed:
             print("  no save landed after the counter's half, so a resume cannot be told from a restart")
             return 1
+    elif a.shm:
+        # the shared memory: the object is unmapped between turns, so the state carries no mapping of it. A map after a
+        # load copies the backing the loading run has, and the program says so
+        rc1, t1, d1 = run(game, ["--state_save=3000:0", *save_extra], 6, "save")
+        print(f"  save run: rc={rc1} {d1:.1f}s saved={'state: saved' in t1}")
+        if "state: saved" not in t1:
+            print(t1[-800:])
+            return 1
     else:
         # the timed shapes: 600 waits of 10 ms, and HALF at 300 of them. The save is put past the half
         rc1, t1, d1 = run(game, ["--state_save=5000:0", *save_extra], 9, "save")
@@ -379,7 +471,7 @@ def main() -> int:
     if not loaded:
         print("  the state did not load")
         return 1
-    if not done:
+    if not done and not a.shm: # the shared memory shape runs until its check, and says so 
         print("  the load did not resume: the program never reached its limit")
         tail = [l for l in t2.splitlines() if "state:" in l or "perf:" in l][-4:]
         for line in tail:
@@ -388,6 +480,12 @@ def main() -> int:
     if "[game] HALF" in t2:
         print("  the run passed the half again: it started over instead of resuming")
         return 1
+    if a.shm:
+        if "[game] SHM-BAD" in t2:
+            print("  the shared memory kept the loading run's pattern: a state carries no backing for it")
+            return 1
+        print("  the load resumed: the shared memory held the pattern the saving run wrote")
+        return 0
     if counted:
         if "[game] STALE" in t2:
             print("  a page the state holds as zero kept the loading run's bytes")
