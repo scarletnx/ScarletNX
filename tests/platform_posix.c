@@ -1247,17 +1247,16 @@ int main(int argc, char** argv) {
         CHECK(opened && found && probe && probe() == 42, "a library opened was not found, or its function");
         /* its every part read in and mapped, the 4 MB it never reads among them; an address in no object, nothing */
         char said[512];
-#if !defined(__APPLE__)
-        long before = rss_kb(SNX_TEST_DL_PROBE);
-#endif
         size_t got = plat_dl_resident(sym, said, sizeof said);
         printf("  %s\n", said);
 #if defined(__APPLE__) /* dyld lists no object's parts */
         CHECK(!got && strstr(said, "is not read ahead"), "plat_dl_resident said nothing of doing nothing on macOS");
 #else
         CHECK(got >= (4u << 20) && strstr(said, " parts "), "plat_dl_resident did not cover the probe's 4 MB part");
+        /* the probe's mappings hold the 4 MB after it, in all. Not the growth: part of it can be resident before
+           the call, from the loader's touches and the kernel's fault-around (more with large folios). */
         if (strstr(said, "(MADV_POPULATE_READ)"))
-            CHECK(rss_kb(SNX_TEST_DL_PROBE) - before >= 4000,
+            CHECK(rss_kb(SNX_TEST_DL_PROBE) >= 4000,
                   "MADV_POPULATE_READ left the probe's unread part unmapped");
         void* heap = malloc(1u << 20);
         CHECK(heap && !plat_dl_resident(heap, said, sizeof said) && strstr(said, "no loaded object holds the address"),
