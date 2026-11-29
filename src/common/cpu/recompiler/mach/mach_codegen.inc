@@ -523,6 +523,7 @@ static void forget(Unit* u) {
 
 /* flush where control goes on at target (the next instruction, a branch's): what is dead there needs no store */
 static SnxU64 dead_at(Unit* u, SnxU64 target);
+static SnxU64 flags_dead_from(const Unit* u, size_t index);
 static SnxU32 vdead_at(Unit* u, SnxU64 target);
 static void flush_to(Unit* u, SnxU64 target) {
     u->g->x.end_dead = dead_at(u, target);
@@ -2105,6 +2106,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
     case SNX_A64_FLOW_BL:
         target = snx_a64_branch_target(&insn, address);
         sg_GPR_write(g, 30, sgx_const(64, next));
+        x->end_dead = flags_dead_from(u, index);
         flush(u);
         call_masks(u, index);
         if (!call_or_stub(u, target, 0)) return 0;
@@ -2115,6 +2117,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
         if (!sg_decode(g) || x->unmade || !g->branched) return 0; /* it writes the link register */
         machine_target(u, SGX_FN_CALLDYN, g->target);
         call_masks(u, index);
+        x->end_dead = flags_dead_from(u, index);
         flush(u);
         after_call(u);
         check_return(u, next);
@@ -2191,6 +2194,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
             sgx_in(st, 0, v);
             st->disp = (int)offsetof(CPU, pc);
         }
+        x->end_dead = flags_dead_from(u, index);
         flush(u);
         leave(u);
         terminal = 1;
@@ -2212,7 +2216,10 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
     }
     /* off the end, or the next instruction not the function's (its addresses are sorted: next is the following
        index's where the function has it) */
-    if (!terminal && !(index + 1 < f->count && snx_function_address(f, index + 1) == next)) { region_call(u, next, 1); }
+    if (!terminal && !(index + 1 < f->count && snx_function_address(f, index + 1) == next)) {
+        x->end_dead = dead_at(u, next);
+        region_call(u, next, 1);
+    }
     return 1;
 }
 
@@ -2428,6 +2435,215 @@ static void vregs_of(SnxU32 w, SnxU32* use, SnxU32* def) {
 
 /* each instruction's live-in set (u->live), by the successors (the next where it falls through, an inner branch's
    target; LIVE_ALL past the function): backward passes until nothing changes. NULL where it can't be had */
+#ifdef MG_FLAGS_AT_CALLS
+/* ---- NZCV across calls (SnxNativeOptions.flag_reads) ----
+   AAPCS64 keeps no flag across a call, so a function's code takes NZCV as dead at a call, a return and a branch out
+   of it, and stores none of it there, but where the program itself reads the flags: a function that reads them
+   before it writes them, from its start (SNX_FLAGS_IN: a call of it and a branch to it keep them), and one a call
+   of which is followed by a read of them (SNX_FLAGS_OUT: its returns keep them, and those of the functions it
+   branches to, which return for it). The byte past the functions' is the program's: SNX_FLAGS_IN where any function
+   has it (a call or a branch through a register may reach it, so each keeps them).
+   What is taken from the ABI, with no way to hold it to the program: a call leaves the caller's flags nobody's (a
+   function that writes none on its way does not hand its caller's back), and a read after a call through a register,
+   or of a function outside the program, reads what was last stored (mach_flag_reads counts those calls: where the
+   callee returns, each is code whose flags are not exact). A function's
+   switch (a branch through a register to its own code) hands its cases no flag of the function's caller: with them
+   inside the function it is exact (the branch reads every flag, as a table recovered too far has cases anywhere). So does code the program's functions do not hold: another
+   module's, the run-time compiler's. */
+/* whether a branch to target finds the flags read: a function's start by its byte, any other place (the middle of
+   a function) read for all that is known */
+static int flags_read_at(const SnxCodegen* c, const unsigned char* reads, SnxU64 target) {
+    const SnxFunction* g = snx_codegen_function(c, target);
+    return g ? reads[g - c->functions] & SNX_FLAGS_IN : 1;
+}
+/* and a call of it: what is no function of the program reads none (the ABI's rule) */
+static int flags_read_by(const SnxCodegen* c, const unsigned char* reads, SnxU64 target) {
+    const SnxFunction* g = snx_codegen_function(c, target);
+    return g ? reads[g - c->functions] & SNX_FLAGS_IN : 0;
+}
+/* whether word w reads NZCV, *def 1 where it writes all four, by A64's encoding groups (the Arm ARM's C4.1): the
+   instructions that read a flag are B.cond, the conditional selects and compares, ADC and SBC, FCSEL and FCCMP, MRS
+   NZCV, CFINV, AXFLAG and XAFLAG, and RMIF, SETF8 and SETF16 keep some of them (read, as far as this goes); no load,
+   store or other branch reads one. A word of no group here reads them, for all that is known */
+static int nzcv_of(SnxU32 w, int* def) {
+    const int s = w >> 29 & 1, ands = (w >> 29 & 3) == 3;
+    *def = 0;
+    switch (w >> 25 & 15) {
+        case 8:
+        case 9: /* data processing, immediate: ADDS and SUBS, ANDS */
+            if ((w & 0x1F800000) == 0x11000000) *def = s;
+            if ((w & 0x1F800000) == 0x12000000) *def = ands;
+            return 0;
+        case 10:
+        case 11:                                                         /* branches, exceptions, system */
+            if ((w & 0xFF000000) == 0x54000000) return (w & 0xE) != 0xE; /* B.cond, BC.cond */
+            if ((w & 0xFFFFFFE0) == 0xD51B4200) return *def = 1, 0;      /* MSR NZCV */
+            return (w & 0xFFFFFFE0) == 0xD53B4200 ||
+                   (w & 0xFFFFF09F) == 0xD500401F; /* MRS NZCV; CFINV, XAFLAG, AXFLAG */
+        case 4:
+        case 6:
+        case 12:
+        case 14: return 0; /* loads and stores */
+        case 5:
+        case 13:                                                                         /* data processing, register */
+            if ((w & 0x1F000000) == 0x0A000000) return *def = ands, 0;                   /* ANDS, BICS */
+            if ((w & 0x1F000000) == 0x0B000000) return *def = s, 0;                      /* ADDS, SUBS */
+            if ((w & 0x1FE00000) == 0x1A000000) return *def = s && !(w >> 10 & 0x3F), 1; /* ADC, SBC; RMIF, SETF */
+            if ((w & 0x1FE00000) == 0x1A400000) return *def = 1, 1;                      /* CCMN, CCMP */
+            if ((w & 0x1FE00000) == 0x1A800000) return 1;                                /* CSEL, CSINC, CSINV, CSNEG */
+            if ((w & 0x1FE00000) == 0x1AC00000) return *def = s, 0; /* two sources: SUBPS's flags */
+            return 0;
+        case 7:
+        case 15:                                                    /* SIMD and floating point */
+            if ((w & 0x5F200C00) == 0x1E200400) return *def = 1, 1; /* FCCMP, FCCMPE */
+            if ((w & 0x5F200C00) == 0x1E200C00) return 1;           /* FCSEL */
+            if ((w & 0x5F203C00) == 0x1E202000) *def = 1;           /* FCMP, FCMPE */
+            return 0;
+        default: return 1;
+    }
+}
+/* how the instruction of f at address a (its word w) reads NZCV: 1 where an instruction of the program does (a
+   call's callee, what a branch through a register may reach), 2 where it is a return whose callers read them; *def 1
+   where it writes them or leaves them another's (a call). A branch through a register with a recovered table is a
+   switch's (*jumps 1: the function's own liveness has it read every flag; the program's pass follows it nowhere), any
+   other one leaves the function; a system call and a trap read none */
+static int flags_use(const SnxCodegen* c, const unsigned char* reads, const SnxFunction* f, const SnxA64Insn* insn,
+                     SnxU32 w, SnxU64 a, int* def, int* jumps) {
+    const size_t self = (size_t)(f - c->functions), n = c->function_count;
+    *def = *jumps = 0;
+    switch (insn->flow) {
+        case SNX_A64_FLOW_BL: *def = 1; return flags_read_by(c, reads, snx_a64_branch_target(insn, a)) != 0;
+        case SNX_A64_FLOW_BLR: *def = 1; return reads[n] & SNX_FLAGS_IN;
+        case SNX_A64_FLOW_RET: return reads[self] & SNX_FLAGS_OUT ? 2 : 0;
+        case SNX_A64_FLOW_BR: {
+            SnxU64 cases[SNX_JUMP_TABLE_MAX];
+            *jumps = snx_codegen_jump_table((SnxCodegen*)c, a, cases, SNX_JUMP_TABLE_MAX) != 0;
+            return reads[n] & SNX_FLAGS_IN;
+        }
+        case SNX_A64_FLOW_SVC:
+        case SNX_A64_FLOW_BRK:
+        case SNX_A64_FLOW_UNDEF: return 0;
+        default: return nzcv_of(w, def);
+    }
+}
+/* f's NZCV alone under reads: 1 where its start reads the flags before it writes them (a return's read, of flags
+   the function wrote none of, is not one: the caller's are not handed back). Each call a read follows marks its
+   callee SNX_FLAGS_OUT, and a function marked so marks those it branches to; a function newly marked is one to scan
+   again (again's byte). A call
+   so followed whose callee takes no mark is counted, where sites is not NULL: [0] through a register, [1] of a
+   function outside the program; and [2] the branches through a register a marked function leaves by. work: room for
+   4 bytes and 2 ints an instruction */
+static int flags_scan(const SnxCodegen* c, const SnxFunction* f, unsigned char* reads, unsigned char* work, int* succ,
+                      unsigned char* again, size_t* sites) {
+    const size_t n = f->count, self = (size_t)(f - c->functions);
+    unsigned char *use = work, *def = work + n, *live = work + 2 * n, *flow = work + 3 * n;
+    size_t i, start = n;
+    int changed, passes = 0;
+    for (i = 0; i < n; ++i) {
+        const SnxU64 a = snx_function_address(f, i);
+        SnxU32 w = 0;
+        SnxA64Insn insn;
+        int d = 0, jumps = 0, falls;
+        (void)snx_codegen_word((SnxCodegen*)c, a, &w);
+        snx_a64_decode_word(w, c->features, &insn);
+        use[i] = (unsigned char)flags_use(c, reads, f, &insn, w, a, &d, &jumps);
+        def[i] = (unsigned char)d;
+        live[i] = 0;
+        flow[i] = (unsigned char)insn.flow;
+        if (a == f->start) start = i;
+        falls = insn.flow != SNX_A64_FLOW_B && insn.flow != SNX_A64_FLOW_BR && insn.flow != SNX_A64_FLOW_RET &&
+                insn.flow != SNX_A64_FLOW_UNDEF && insn.flow != SNX_A64_FLOW_BRK;
+        /* -1 none, -2 out with the flags read there, -3 out with them dead */
+        succ[2 * i] = !falls                                                 ? -1
+                      : i + 1 < n && snx_function_address(f, i + 1) == a + 4 ? (int)i + 1
+                      : flags_read_at(c, reads, a + 4)                       ? -2
+                                                                             : -3;
+        succ[2 * i + 1] = -1;
+        if (insn.flow == SNX_A64_FLOW_B || insn.flow == SNX_A64_FLOW_BC) {
+            const SnxU64 t = snx_a64_branch_target(&insn, a);
+            succ[2 * i + 1] = snx_function_contains(f, t) ? (int)index_of(f, t) : flags_read_at(c, reads, t) ? -2 : -3;
+            if (!snx_function_contains(f, t) && (reads[self] & SNX_FLAGS_OUT)) {
+                const SnxFunction* g = snx_codegen_function(c, t);
+                if (g && !(reads[g - c->functions] & SNX_FLAGS_OUT))
+                    reads[g - c->functions] |= SNX_FLAGS_OUT, again[g - c->functions] = 1;
+            }
+        }
+        if (sites && insn.flow == SNX_A64_FLOW_BR && !jumps && (reads[self] & SNX_FLAGS_OUT)) ++sites[2];
+    }
+    /* live: 1 a read ahead, 2 a return's */
+    do {
+        changed = 0;
+        for (i = n; i-- > 0;) {
+            int out = 0, k;
+            for (k = 0; k < 2; ++k) {
+                const int sx = succ[2 * i + k];
+                out |= sx == -2 ? 1 : sx >= 0 ? live[sx] : 0;
+            }
+            out = use[i] | (def[i] ? 0 : out);
+            if (out != live[i]) live[i] = (unsigned char)out, changed = 1;
+        }
+    } while (changed && ++passes < 64);
+    if (changed) return -1; /* no fixed point */
+    for (i = 0; i + 1 < n; ++i) {
+        const SnxFunction* g = NULL;
+        if ((flow[i] != SNX_A64_FLOW_BL && flow[i] != SNX_A64_FLOW_BLR) || succ[2 * i] < 0 || !live[succ[2 * i]])
+            continue;
+        if (flow[i] == SNX_A64_FLOW_BL) {
+            SnxU32 w = 0;
+            SnxA64Insn insn;
+            const SnxU64 a = snx_function_address(f, i);
+            (void)snx_codegen_word((SnxCodegen*)c, a, &w);
+            snx_a64_decode_word(w, c->features, &insn);
+            g = snx_codegen_function(c, snx_a64_branch_target(&insn, a));
+        }
+        if (!g) {
+            if (sites) ++sites[flow[i] == SNX_A64_FLOW_BL];
+        } else if (!(reads[g - c->functions] & SNX_FLAGS_OUT))
+            reads[g - c->functions] |= SNX_FLAGS_OUT, again[g - c->functions] = 1;
+    }
+    return start < n && live[start] & 1;
+}
+/* reads: the codegen's functions' bytes and the program's, as above; sites, where not NULL, the three counts of
+   flags_scan. A scan's marks are other functions' premises: a function whose returns come to keep the flags is
+   scanned again, and every one when a function comes to read them from its start (its callers are any), until a
+   round marks nothing; with no end in 16 rounds every flag is kept. The counts cost a scan of every function more */
+static void mach_flag_reads(const SnxCodegen* c, unsigned char* reads, size_t* sites) {
+    const size_t n = c->function_count;
+    size_t i, most = 1, left = n;
+    unsigned char *work, *again = (unsigned char*)malloc(n + 1);
+    int *succ, round;
+    memset(reads, 0, n + 1);
+    if (sites) sites[0] = sites[1] = sites[2] = 0;
+    for (i = 0; i < n; ++i)
+        if (c->functions[i].count > most) most = c->functions[i].count;
+    work = (unsigned char*)malloc(4 * most);
+    succ = (int*)malloc(2 * most * sizeof *succ);
+    if (again) memset(again, 1, n + 1);
+    for (round = 0; work && succ && again && left && round < 16; ++round) {
+        int all = 0;
+        for (i = 0; i < n; ++i) {
+            int in;
+            if (!again[i]) continue;
+            again[i] = 0;
+            in = flags_scan(c, &c->functions[i], reads, work, succ, again, NULL);
+            if (in < 0) goto all;
+            if (in && !(reads[i] & SNX_FLAGS_IN)) reads[i] |= SNX_FLAGS_IN, reads[n] |= SNX_FLAGS_IN, all = 1;
+        }
+        if (all) memset(again, 1, n);
+        for (i = 0, left = 0; i < n; ++i) left += again[i];
+    }
+    if (work && succ && again && !left) {
+        /* the counts, by one more scan of each function under the marks as they ended */
+        for (i = 0; sites && i < n; ++i) (void)flags_scan(c, &c->functions[i], reads, work, succ, again, sites);
+        free(work), free(succ), free(again);
+        return;
+    }
+all:
+    free(work), free(succ), free(again);
+    memset(reads, SNX_FLAGS_IN | SNX_FLAGS_OUT, n + 1);
+}
+#endif
+
 static void liveness(Unit* u, const SnxFunction* f) {
     SnxU64 *use, *def;
     SnxU32 *vuse, *vdef;
@@ -2470,6 +2686,23 @@ static void liveness(Unit* u, const SnxFunction* f) {
             SnxU64 t = snx_a64_branch_target(&insn, a);
             succ[2 * i + 1] = snx_function_contains(f, t) ? (int)index_of(f, t) : -2; /* -2: out, all live */
         }
+#ifdef MG_FLAGS_AT_CALLS
+        if (u->options->flag_reads) {
+            /* NZCV by the program's own reads of it across calls: a call's, a return's and a register branch's
+               (every register still read), and out of the function (-3: all live but the flags) */
+            const unsigned char* reads = u->options->flag_reads;
+            int k, d = 0, jumps = 0;
+            if (insn.flow == SNX_A64_FLOW_BL || insn.flow == SNX_A64_FLOW_BLR || insn.flow == SNX_A64_FLOW_RET ||
+                insn.flow == SNX_A64_FLOW_BR) {
+                if (!flags_use(u->codegen, reads, f, &insn, w, a, &d, &jumps) && !jumps) use[i] &= ~LIVE_NZCV;
+                if (d) def[i] |= LIVE_NZCV;
+            }
+            for (k = 0; k < 2; ++k)
+                if (succ[2 * i + k] == -2 &&
+                    !flags_read_at(u->codegen, reads, k ? snx_a64_branch_target(&insn, a) : a + 4))
+                    succ[2 * i + k] = -3;
+        }
+#endif
         u->live[i] = 0;
         u->vlive[i] = 0;
     }
@@ -2507,6 +2740,8 @@ static void liveness(Unit* u, const SnxFunction* f) {
             for (k = 0; k < 2; ++k) {
                 int sx = succ[2 * i + k];
                 if (sx == -2) out = LIVE_ALL, vout = ~0u;
+                else if (sx == -3)
+                    out |= LIVE_ALL & ~LIVE_NZCV, vout = ~0u;
                 else if (sx >= 0)
                     out |= u->live[sx], vout |= u->vlive[sx];
             }
@@ -2521,8 +2756,20 @@ static void liveness(Unit* u, const SnxFunction* f) {
 /* what is dead where control goes to instruction index (or past the function: nothing), for the store pass; SP and
    what no register is never */
 static SnxU64 dead_at(Unit* u, SnxU64 target) {
-    if (!u->live || !snx_function_contains(u->f, target)) return 0;
+    if (!u->live) return 0;
+    if (!snx_function_contains(u->f, target)) {
+#ifdef MG_FLAGS_AT_CALLS
+        /* out of the function: the flags where nothing of the program reads them there */
+        if (u->options->flag_reads && !flags_read_at(u->codegen, u->options->flag_reads, target)) return LIVE_NZCV;
+#endif
+        return 0;
+    }
     return ~u->live[index_of(u->f, target)] & LIVE_ALL & ~((SnxU64)1 << 31);
+}
+/* the flags dead where the function's instruction at index, a call or a return, ends a region: every register is the
+   callee's or the caller's to read, the flags only where liveness has the instruction read them */
+static SnxU64 flags_dead_from(const Unit* u, size_t index) {
+    return u->live && index < u->f->count ? ~u->live[index] & LIVE_NZCV : 0;
 }
 static SnxU32 vdead_at(Unit* u, SnxU64 target) {
     if (!u->vlive || !snx_function_contains(u->f, target)) return 0;

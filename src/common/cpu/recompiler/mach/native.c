@@ -141,6 +141,12 @@ int snx_native_cached_object(SnxCodegen* codegen, size_t first, size_t last, con
     return snx_native_object(codegen, first, last, options, made, object, size, error, error_size);
 }
 
+int snx_native_flag_reads(const char* triple, const SnxCodegen* codegen, unsigned char* reads) {
+    if (triple ? !snx_native_target(triple) : snx_x64_available() || !snx_arm64_available()) return 0;
+    snx_arm64_flag_reads(codegen, reads, NULL);
+    return 1;
+}
+
 #ifdef __APPLE__
 #include <TargetConditionals.h>
 #endif

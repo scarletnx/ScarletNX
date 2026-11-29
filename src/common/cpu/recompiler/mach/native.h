@@ -35,7 +35,17 @@ typedef struct {
     int sail_alone;
     /* where not NULL, the unit's SSA as the back end counted it, added to it (mach_codegen.inc's machines) */
     SnxSsaCount* ssa;
+    /* where not NULL, how the program reads NZCV across its calls (snx_native_flag_reads): a byte for each of the
+       codegen's functions and one more for the program. A back end that takes it (arm64's) stores the flags at a
+       call, a return and a branch out of a function only where they are read there; NULL, at every one */
+    const unsigned char* flag_reads;
 } SnxNativeOptions;
+/* SnxNativeOptions.flag_reads' bits. A function's: it reads the flags before it writes them, from its start; a call
+   of it is followed by a read of them. The program's: some function has the first */
+enum { SNX_FLAGS_IN = 1, SNX_FLAGS_OUT = 2 };
+/* reads (the codegen's function_count + 1 bytes) filled for the back end that makes this host's module, or the
+   triple's (snx_native_target): 1, 0 where that back end takes none (reads is left as it was) */
+int snx_native_flag_reads(const char* triple, const SnxCodegen* codegen, unsigned char* reads);
 
 /* what r's modules are made without (SnxNativeOptions.without), as a test of it asks: words is kept as it is */
 struct snx_recompiler;

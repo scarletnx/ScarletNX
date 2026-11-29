@@ -56,6 +56,7 @@ typedef struct {
     const SnxBoundBranch* bound;
     size_t bound_count;
     SnxU64* imports;
+    unsigned char* flag_reads; /* SnxNativeOptions.flag_reads, NULL where the back end takes none */
     size_t import_count;
     Unit* units;
     size_t count, next, done;
@@ -148,6 +149,7 @@ static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) 
     options.refused = &u->x64_refused;
     u->ssa = (SnxSsaCount){0};
     options.ssa = &u->ssa;
+    options.flag_reads = q->flag_reads;
     if (q->bound_count) {
         options.bound = bound_at;
         options.bound_user = q;
@@ -442,6 +444,11 @@ int snx_build_module_a64(SnxProgram* loaded, const SnxCodegenOptions* options, c
     }
     q.codegen = &codegen;
     q.build = build;
+    q.flag_reads = (unsigned char*)snx_alloc(codegen.function_count + 1);
+    if (!snx_native_flag_reads(build->triple, &codegen, q.flag_reads)) {
+        free(q.flag_reads);
+        q.flag_reads = NULL;
+    }
     /* the host's native back end for this host's module (mach/native.h), or the one that makes another machine's
        objects (snx_native_target: iOS's). With every call through the table (hook_direct_calls) its calls go through
        CPU.disp too */
@@ -670,6 +677,7 @@ done:
     for (i = 0; i < q.count; ++i) free(q.units[i].x64);
     free(q.units);
     free(q.imports);
+    free(q.flag_reads);
     free(inputs);
     free(module_object);
     free(linked.data);
