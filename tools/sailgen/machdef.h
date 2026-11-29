@@ -30,8 +30,34 @@ static inline void sgx_bytes(SgXBuf* b, const char* hex) {
         sgx_byte(b, (unsigned char)v);
     }
 }
+/* n bytes at once: the buffer's count read and written once, not at each byte. Past its room, the bytes that fit, as
+   sgx_byte */
+static inline void sgx_put(SgXBuf* b, const unsigned char* bytes, size_t n) {
+    const size_t at = b->n, room = at < b->cap ? b->cap - at : 0, fit = n < room ? n : room;
+    if (fit > 16)
+        memcpy(b->p + at, bytes, fit);
+    else if (fit) {
+        unsigned char* const to = b->p + at;
+        for (size_t k = 0; k < fit; ++k) to[k] = bytes[k]; /* an instruction's few: no call */
+    }
+    b->n = at + n;
+}
 static inline void sgx_imm(SgXBuf* b, long long v, int bytes) {
+    unsigned char le[8];
+    const size_t at = b->n;
     int i;
+    for (i = 0; i < 8; ++i) le[i] = (unsigned char)((unsigned long long)v >> (8 * i));
+    if ((bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8) && at + (size_t)bytes <= b->cap) {
+        /* the sizes immediates and displacements have: one store each */
+        switch (bytes) {
+            case 1: b->p[at] = le[0]; break;
+            case 2: memcpy(b->p + at, le, 2); break;
+            case 4: memcpy(b->p + at, le, 4); break;
+            default: memcpy(b->p + at, le, 8); break;
+        }
+        b->n = at + (size_t)bytes;
+        return;
+    }
     for (i = 0; i < bytes; ++i) sgx_byte(b, (unsigned char)((unsigned long long)v >> (8 * i)));
 }
 
