@@ -120,6 +120,7 @@ checked with `draw_state_check=1` and an A/B before the next one starts.
 | 3c | the textures of a kept draw | `VK_EXT_descriptor_heap`, then `VK_EXT_descriptor_buffer`, then sets with update after bind | heaps and buffers on but not used (Automatic `vk_descriptors_mode` gives sets on this GPU), sets in use | the draw's own set: the full path |
 | 3d | vertex buffers of programs that do not fetch | `VK_EXT_device_generated_commands` or `VK_KHR_device_address_commands` | not used, not used | those draws take the full path |
 | 3e | runs across program changes | `VK_EXT_device_generated_commands` (an indirect execution set) | not used | one indirect call for each run of one program |
+| 3f | the copies, compares and clears of each draw's setup (all draws, full and kept) | none for the CPU cuts; for the copied banks, the GPU resolve's composed banks (`gpu_resolve`, `vk/gmmu_resolve.comp`) | in use | the CPU copies as now |
 
 **3a: the short path.** Before `render_draw_main`, a draw whose kept resolve holds (`kr_holds`, phase 1) does not
 enter it. It writes a packet into the draw block, with no work on its streams, banks or textures:
@@ -172,6 +173,30 @@ If that share is large, 3d comes last.
 **3e: runs across program changes.** A change of program is now the most common end of a run.
 `VK_EXT_device_generated_commands` with an indirect execution set of shader objects lets the pass change the program
 inside a run, with push data for each draw. Without it, each run of one program is one indirect call.
+
+**3f: the copies, compares and clears of the setup.** The host sampler (`profile=1`, 90 s of the race, 35,903 samples
+of the renderer thread) puts 7.8% of the thread in the C library's `memcpy`, `memset` and `memcmp` (`ucrtbase.dll`),
+and 1.3% in `___chkstk_ms`, the probe of the large stack frames. The timers of `draw_timing=1` spread this time over
+every part, so no split showed it. By the calling line, in samples:
+
+| Samples | Caller | What it is | Route |
+| --- | --- | --- | --- |
+| 385 | `own_stage` (`memory/own.c`) | the CPU copy of a bank or range that the mirror does not serve | GPU first: the banks that the resolve composes on the GPU (A3 of 7f in `gpu-draw-path.md`) take no CPU copy |
+| 211 | `rec_CmdPushConstants` (`record.c`) | the copy of the push words into the record | fewer pushes: a draw that joins a run pushes nothing |
+| 194 | `vertex_input_set` | the compare of the vertex input state, also for programs that fetch (`no_vertices`) | skip for a program that fetches, where the pipeline has the layout static |
+| 189 | `table_words` | the compare of the texture words with the last ones | the stage's texture words kept with the textures part (`TexPart`): the same part gives the same words |
+| 84 | `draw_storage_read` | the clear of the storage's counts and attributes | clear only what the stage reads |
+| 80 | `ds_apply` (`gpu/renderer.c`) | the copy of a state group into the draw state | |
+| about 1,640 | others, each under 60 | | |
+
+Already tried and not gained: static buffers for the stack frames of `stage_set_` and `desc_set_cached`, and the
+vertex input compared by a plan serial (2026-11-23, `renderer-micro-opts-no-gain`). So the order is the GPU route for
+the copied banks first, then the compares that a kept part already answers. The gain is at most the 7.8%, about 1.4
+ms a present, and each cut alone is about 0.5% of the thread.
+
+The same sampler puts 4,888 samples (13.6%) in `ntdll.dll` under `gq_run`. The records' timers found no record that
+waits ("Measured before the build of 3a"), so that wait is first timed directly in `gq_run`, before it counts as a
+cost of the draws.
 
 Not usable here: `VK_EXT_mesh_shader` (banned on this driver, `extension_bans.txt`). `VK_EXT_multi_draw` (not used)
 gives a run's draws in one CPU call, but it needs the CPU numbers of each draw, so it is only a fallback for 3b on a
