@@ -117,7 +117,7 @@ checked with `draw_state_check=1` and an A/B before the next one starts.
 | --- | --- | --- | --- | --- |
 | 3a | the short path and the packet | `bufferDeviceAddress` | in use | no slice: the full path |
 | 3b | banks, streams and storage to the GPU pass | `bufferDeviceAddress`, `VK_KHR_draw_indirect_count` | in use, core | no slice |
-| 3c | the textures of a kept draw | `VK_EXT_descriptor_heap` | on, not used by the draws (`vk_descriptors_mode` below 2) | the pool map table in sets (the shelved skip) |
+| 3c | the textures of a kept draw | `VK_EXT_descriptor_heap`, then `VK_EXT_descriptor_buffer`, then sets with update after bind | heaps and buffers on but not used (Automatic `vk_descriptors_mode` gives sets on this GPU), sets in use | the draw's own set: the full path |
 | 3d | vertex buffers of programs that do not fetch | `VK_EXT_device_generated_commands` or `VK_KHR_device_address_commands` | not used, not used | those draws take the full path |
 | 3e | runs across program changes | `VK_EXT_device_generated_commands` (an indirect execution set) | not used | one indirect call for each run of one program |
 
@@ -147,10 +147,21 @@ of a fetch), so a moved stream no longer ends the run. 3a and 3b together remove
 index and most of the binds from a kept draw: about 1,000 of its 1,741 ns.
 
 **3c: textures that change.** A kept draw whose handles differ from the last draw's (20% of the hits) needs its own
-textures. With `VK_EXT_descriptor_heap` (`vk_descriptors_mode=2`), the program indexes the heap by the texture's
-handle. The pool map gives the records on the GPU, so the draw makes and binds no set. One run with heaps gave 49.4
-against 47.3 fps with sets. Without heaps, the shelved pool map skip (`pool_map_skip=2`) gives the same table in sets.
-That skip gained nothing alone, because its draws still entered the draw path. Here they do not.
+textures. The pool map gives each texture's record on the GPU, and the pass of 3b writes the table slot of each of
+the draw's texture slots into its block. The program then reads its textures through the texture table
+(`table.c`), which each descriptor model has already, so the draw makes and binds no set of its own. The order of
+the models is the one of `vk_descriptors_mode`:
+
+1. `VK_EXT_descriptor_heap`: the table is a run of each heap (`vk_descriptor_heaps_table`), and the program indexes
+   it by the slot. Nothing binds for each draw. One run with heaps gave 49.4 against 47.3 fps with sets.
+2. `VK_EXT_descriptor_buffer`: the table is a descriptor buffer of its own, which lasts the run. It binds once a
+   command buffer, at buffer index 1 (`vk_descriptors_table`), and a draw binds no offset of its own.
+3. Sets: the table is one set with update after bind and partly bound slots. It binds once a command buffer. This
+   needs the update-after-bind limits that `vk_table_init` checks (the table's images and samplers and 1,024 more).
+
+A device that has none of the three, or whose limits are too low, keeps the draw's own set, and its kept draws take
+the full path. The shelved pool map skip (`pool_map_skip=2`) gave the table in sets alone. It gained nothing,
+because its draws still entered the draw path. Here they do not.
 
 **3d: programs that do not fetch.** A vertex program that reads its attributes through vertex input needs its
 buffers bound. `VK_EXT_device_generated_commands` binds them from a token that the pass writes for each draw.
@@ -177,6 +188,37 @@ device with no indirect count. Each extension needs a check that the driver give
 These assume that the kept draws are 60% of the draws (phase 1's count) and that their vertex programs fetch. The
 other 40% keep the full path. The phase 3 row of "The gain" assumes that templates of earlier draws hit as well, which
 needs a kept resolve for each template, not only the last draw's.
+
+#### Measured before the build of 3a
+
+Three runs of the race with the GPU paths on and `draw_kept_resolve=1` (probes, not committed):
+
+- **The kept draws.** Of 2.34 million in 600 presents, all have a vertex program that fetches its attributes, all are
+  indexed from an index buffer, and none is indirect. Since the draw before, the bank bindings moved in 98%, the
+  index in 25%, the vertex streams in 13% and the inline block in 11%. So 3d is not needed in this scene.
+- **The present.** A timer around `vkr_present_buffer` gave 0.06 ms of a 23.8 ms present, and the wait for the frame
+  slot (`vk_cmd`) took no time in the steady part. The sampler put 28% of the renderer thread's samples in a wait
+  under `gq_run`, but the records' time by kind (`draw_timing=1`) finds no record that waits. The sampler's stack walk
+  gave the wrong frame.
+- **The records by kind** (`draw_timing=1`, one window): the draws 10.0 ms a present at 2,816 ns each. The other
+  kinds are each below 0.3 ms. The renderer thread ran its records 17.1 to 19.3 ms of each 22 ms present in the
+  steady windows (78% to 88%).
+- **The draw phases** (`draw_timing=1`, 600 presents):
+
+  | Draws | Count | Resolve | Setup to the binds | Binds and record |
+  | --- | --- | --- | --- | --- |
+  | Resolved in full | 1,051,051 | 1,510 ns | 1,777 ns | 399 ns |
+  | Kept or made ahead | 1,085,046 | 148 ns | 1,052 ns | 278 ns |
+
+So the kept draws cost 1.5 us each, and the draws resolved in full cost 3.7 us each. The full ones take about 6.5 ms
+a present, and the kept ones about 2.7 ms. 3a and 3b cut only the kept draws: the entry and the resolve (about
+100 ns), and the constants, streams and storage of the setup (about 400 ns), about 0.9 ms a present in all.
+
+The draws resolved in full are mostly draws of a template that is not the last draw's: 856,000 "another entry" and
+611,000 "none kept" in phase 1's counts. A kept resolve for each template (a `DrawPrep` in each `DrawKept` entry, not
+only the last draw's) would take their resolve from 1,510 ns to about 150 to 370 ns. That is about 2 ms a present
+from the resolve alone, before any change to the setup. So the order of phase 3 is now: a kept resolve for each
+template first, then 3a and 3b for all the kept draws.
 
 ## The gain
 
