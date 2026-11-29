@@ -54,6 +54,7 @@
 #include "snx_settings.h"
 
 OwnState g_own = {.lk = PMUTEX_INIT, .trap_lk = PMUTEX_INIT};
+static _Atomic u64 g_own_adds; /* own_adds */
 /* this thread lets go of the producer's lock in a landing that goes on without it (land_pages, land_start) */
 static _Thread_local int t_own_window;
 #define OWN_REGION_SHIFT 16 /* the 64 KiB regions of g_own.region (OwnState.region) */
@@ -211,6 +212,7 @@ static void insert_nl(u32 i, const Own* o) {
     cover_nl(o, 1);
     atomic_store_explicit(&g_own.nown, atomic_load_explicit(&g_own.nown, memory_order_relaxed) + 1,
                           memory_order_release);
+    atomic_fetch_add_explicit(&g_own_adds, 1, memory_order_release);
 }
 static int page_owned_nl(u64 page) {
     u32 i = first_after_nl(page);
@@ -381,6 +383,7 @@ static void own_replace(u64 lo, u64 hi, const Own* nw, u32 n, ResList* rel) {
                 sizeof *g_own.ent * (size_t)(atomic_load_explicit(&g_own.nown, memory_order_relaxed) - to));
     atomic_store_explicit(&g_own.nown, atomic_load_explicit(&g_own.nown, memory_order_relaxed) - removed + added,
                           memory_order_release);
+    if (added) atomic_fetch_add_explicit(&g_own_adds, 1, memory_order_release);
     for (u32 k = 0; k < n; k++) {
         g_own.ent[from + k] = nw[k];
         cover_nl(&nw[k], 1);
@@ -1009,6 +1012,7 @@ int own_begin(u64 addr, u64 size, void* res, u64 res_off) {
     return 0;
 }
 
+u64 own_adds(void) { return atomic_load_explicit(&g_own_adds, memory_order_acquire); }
 u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
     u64 end = addr + size;
     u32 i, n = 0;
