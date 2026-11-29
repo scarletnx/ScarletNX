@@ -317,9 +317,25 @@ What the shadow costs, and what the skip will keep of it:
 - The intake of the events, 0.15 to 0.45 ms a present. A repeated event is queued once until a record is made valid
   again, and a bitmap of the 64 KiB buckets with records lets most events return at once. Without these, a target
   drawn again at each draw sent about 22,600 events a present, which cost 10.9 ms.
-- The walk of the CPU's writes, 0.8 to 1.4 ms a present, about 1.4 µs for each valid record. This is most of what the
-  skip would save, so it is the next cut: one question for each texture range, the quick answer first
-  (`vk_written_quick`), or the runs that the mirror's sync takes at each submit.
+- The walk of the CPU's writes, 0.8 to 1.4 ms a present, about 1.4 µs for each valid record. Now about 0.05 ms, as
+  below.
+
+The walk is cut. A timer of the quick and the full questions found that the walk ran at the first draw of each epoch,
+before the scanner thread had taken that epoch's leaves in. So each first question about a 4 MiB leaf scanned it on
+the renderer thread: 116 full questions a present at about 7 µs each, against 0.02 ms for all the quick ones. Now a
+record is asked at its first claim in an epoch (`tic_fresh`), with the host addresses that it keeps from the note. On
+the race, all the questions are quick then.
+
+That ask later in the frame cleared 2,338 records a present for CPU writes, where the walk cleared 101. The game
+writes the headers of its next frames beside the ones that a frame reads, and the stamp of a 4 KiB page covers 128
+headers. So a header is now compared by its 32 bytes, which the record keeps, not asked by its page. After that, no
+record was cleared by a CPU write, and the right claims went up from about 9,900 to 20,400 a present.
+
+With twice the valid records, the intake grew to 1.9 ms a present, because most buckets that an event hit held only
+records that were no longer valid. The bit of a bucket now means that it can hold a valid record: an event clears it
+where it finds none, and a record made valid sets its bits again. The list of valid records loses the invalid ones at
+each epoch. A run of 200 s then gave 0 wrong claims, about 20,400 right claims a present, 0.33 ms for the intake and
+0.05 ms for the asks. About 40,000 node visits a present remain, because many records share their buckets.
 
 **8. Render targets published only when memory needs them.** A profile of 2026-11-23 of an Ounce game's race, on a
 discrete GPU whose driver imports guest memory as dma-bufs (udmabuf), found `vk_surf_publish` at 21.5% of the GPU
