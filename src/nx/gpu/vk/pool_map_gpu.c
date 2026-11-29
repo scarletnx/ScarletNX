@@ -28,6 +28,7 @@
 #include "nx/gpu/vk/pending_pages.h"
 #include "nx/gpu/vk/pool_map.h"
 #include "nx/hle/services/nvdrv.h"
+#include "nx/memory/mem.h"
 #include "nx/runtime/platform/log.h"
 
 #define TIC_PAGES   (1u << (20 - SH_MAP_PAGE_SHIFT))
@@ -52,12 +53,21 @@ typedef struct {
     VkImage img;
     u32 wgen, takes, lod_floor, clock;
     u64 gva, size, indexed_gva, indexed_size;
+    /* guest memory behind the texels and the header, each one run of it, or NULL (the texels are asked by GPU address then, and the header claims nothing).
+       They hold while the record is valid: a change of the GPU's page tables clears every record */
+    const u8* host;
+    const u8* hhost;
+    u32 asked;   /* the g_sk.seq its CPU writes were last asked in, 0 none since it was made valid */
+    u8 head[32]; /* its header's bytes when it was made valid */
 } GpuTic;
 typedef struct {
     VkSampler smp[2];
     u16 slot[2];
     u8 valid, cleared, listed, header_indexed; /* as GpuTic's, a bit for the plain and the compare sampler */
     u32 clock;
+    const u8* hhost; /* as GpuTic's */
+    u32 asked;
+    u8 head[32];
 } GpuTsc;
 static struct {
     /* the records of the pools of the draws */
@@ -247,11 +257,12 @@ static struct {
     u32 cap, used;
     SkipNode* node;
     u32 nnode, node_cap;
-    /* the valid records, and a few that were (taken out at the next walk) */
+    /* the valid records, and a few that were (taken out at the next write epoch) */
     u32* list;
     u32 nlist, list_cap;
     u32 epoch;
     int epoch_known;
+    u32 seq; /* the write epochs seen, from 1 */
     u64 gmmu;
     /* a bit for each bucket below 1 << SKIP_VA_BITS that has nodes: an event over buckets with none returns at a test
        of a word for each 64 of them, where a target drawn again sends its whole range at each draw */
@@ -311,6 +322,12 @@ static i64 bucket_at(u64 b, int make) {
             return j;
         }
     }
+}
+/* the bits of the buckets over [gva, gva + n): a record over them was made valid */
+static void bits_set(u64 gva, u64 n) {
+    for (u64 b = gva >> SKIP_BUCKET; b <= (gva + n - 1) >> SKIP_BUCKET && b < (1ull << (SKIP_VA_BITS - SKIP_BUCKET));
+         b++)
+        g_sk.bits[b >> 6] |= 1ull << (b & 63);
 }
 /* entry in the index over [gva, gva + n): 0 where memory ran out */
 static int index_add(u64 gva, u64 n, u32 entry) {
@@ -378,18 +395,23 @@ static void apply(u64 gva, u64 n, u32 why) {
         }
         const i64 at = bucket_at(b, 0);
         if (at < 0) continue;
+        int live = 0; /* a valid record left in the bucket */
         for (u32 k = g_sk.head[at]; k; k = g_sk.node[k - 1].next) {
             const u32 e = g_sk.node[k - 1].entry;
             if (e & SKIP_TSC) {
                 GpuTsc* s = tsc_rec(e & ~SKIP_TSC);
                 if (s && s->valid && overlaps(gva, n, g_pg.smp_pool + (u64)(e & ~SKIP_TSC) * 32, 32)) clear_tsc(s, why);
+                live |= s && s->valid;
             } else {
                 GpuTic* r = tic_rec(e);
                 if (r && r->valid &&
                     (overlaps(gva, n, r->gva, r->size) || overlaps(gva, n, g_pg.tex_pool + (u64)e * 32, 32)))
                     clear_tic(r, why);
+                live |= r && r->valid;
             }
         }
+        /* none valid: the next events pass the bucket at its bit, until a record over it is made valid (bits_set) */
+        if (!live && b < mapped) g_sk.bits[b >> 6] &= ~(1ull << (b & 63));
     }
 }
 void vk_pool_gpu_event(u64 gva, u64 n, u32 why) {
@@ -431,8 +453,55 @@ static int cpu_written(u64 gva, u64 size, u32 since) {
     }
     return 0;
 }
-/* the events queued since the last draw, the page tables, and in a new write epoch the CPU's writes over each valid
-   record */
+/* guest memory behind [gva, gva + size) if it is one run of it, else NULL */
+static const u8* host_run(u64 gva, u64 size) {
+    u64 cpu = 0;
+    return gmmu_run(gva, size, &cpu) == size ? GP(cpu) : NULL;
+}
+/* cpu_written over a range of guest memory: the quick answer where its leaves are taken in for this epoch (by the
+   scanner, or an earlier question), else the full one */
+static int host_written(const u8* host, u64 size, u32 since) {
+    int w = vk_written_quick(host, size, since);
+    if (w < 0) {
+        g_sk.n.ask_full++;
+        w = vk_written_since(host, size, since);
+    }
+    return w != 0;
+}
+/* whether a header's 32 bytes are other than the record's: its bytes, not its page, as the game writes the headers of
+   its next frames beside the ones a frame reads, and a page's write marks all 128 of them */
+static int header_moved(const u8* host, const u8 head[32]) { return !host || memcmp(host, head, 32) != 0; }
+/* whether a valid record's memory is as the CPU left it at its clock. Asked at the record's first claim in each write
+   epoch, not in a walk at the epoch's start: there the scanner had not taken the leaves in yet, and each first question
+   about a leaf scanned it on this thread (about 7 us a leaf on the race). The CPU's writes found clear the record */
+static int tic_fresh(GpuTic* r, u32 tic) {
+    if (r->asked == g_sk.seq) return 1;
+    const u64 w0 = plat_ns();
+    const u32 now = vk_ww_now(); /* before a byte is asked */
+    g_sk.n.asked++;
+    const int w = header_moved(r->hhost, r->head) ||
+                  (r->host ? host_written(r->host, r->size, r->clock) : cpu_written(r->gva, r->size, r->clock));
+    if (w)
+        clear_tic(r, POOL_SKIP_EV_CPU);
+    else
+        r->clock = now, r->asked = g_sk.seq;
+    g_sk.n.ask_ns += plat_ns() - w0;
+    return !w;
+}
+static int tsc_fresh(GpuTsc* s, u32 tsc) {
+    if (s->asked == g_sk.seq) return 1;
+    const u64 w0 = plat_ns();
+    const u32 now = vk_ww_now();
+    g_sk.n.asked++;
+    const int w = header_moved(s->hhost, s->head);
+    if (w)
+        clear_tsc(s, POOL_SKIP_EV_CPU);
+    else
+        s->clock = now, s->asked = g_sk.seq;
+    g_sk.n.ask_ns += plat_ns() - w0;
+    return !w;
+}
+/* the events queued since the last draw, the page tables, and a new write epoch */
 static void skip_take_events(void) {
     if (!skip_on()) return;
     const u64 t0 = plat_ns();
@@ -463,44 +532,24 @@ static void skip_take_events(void) {
     }
     const u32 epoch = vk_ww_epoch();
     if (!g_sk.epoch_known || epoch != g_sk.epoch) {
-        const u64 w0 = plat_ns();
         g_sk.epoch = epoch;
         g_sk.epoch_known = 1;
-        const u32 now = vk_ww_now(); /* before a byte is asked */
-        g_sk.n.walks++;
+        g_sk.seq++; /* each record's CPU writes are asked again, at its first claim (tic_fresh) */
+        g_sk.n.epochs++;
+        /* the records that went invalid out of the list, so that it holds the valid ones for clear_all and the index
+           (index_again) */
         for (u32 i = 0; i < g_sk.nlist;) {
             const u32 e = g_sk.list[i];
-            int keep = 0;
-            if (e & SKIP_TSC) {
-                GpuTsc* s = tsc_rec(e & ~SKIP_TSC);
-                if (s && s->valid) {
-                    g_sk.n.walked++;
-                    if (cpu_written(g_pg.smp_pool + (u64)(e & ~SKIP_TSC) * 32, 32, s->clock))
-                        clear_tsc(s, POOL_SKIP_EV_CPU);
-                    else
-                        s->clock = now;
-                }
-                keep = s && s->valid;
-                if (s && !keep) s->listed = 0;
-            } else {
-                GpuTic* r = tic_rec(e);
-                if (r && r->valid) {
-                    g_sk.n.walked++;
-                    if (cpu_written(r->gva, r->size, r->clock) ||
-                        cpu_written(g_pg.tex_pool + (u64)e * 32, 32, r->clock))
-                        clear_tic(r, POOL_SKIP_EV_CPU);
-                    else
-                        r->clock = now;
-                }
-                keep = r && r->valid;
-                if (r && !keep) r->listed = 0;
-            }
-            if (keep)
+            GpuTic* r = e & SKIP_TSC ? NULL : tic_rec(e);
+            GpuTsc* s = e & SKIP_TSC ? tsc_rec(e & ~SKIP_TSC) : NULL;
+            if (r ? r->valid : s ? s->valid : 0) {
                 i++;
-            else
-                g_sk.list[i] = g_sk.list[--g_sk.nlist];
+                continue;
+            }
+            if (r) r->listed = 0;
+            if (s) s->listed = 0;
+            g_sk.list[i] = g_sk.list[--g_sk.nlist];
         }
-        g_sk.n.walk_ns += plat_ns() - w0;
     }
     g_sk.n.take_ns += plat_ns() - t0;
 }
@@ -567,9 +616,15 @@ static void skip_note(u32 handle, u32 cls, int num, int shadow, const Surf* t) {
         r->valid = 0; /* another texture or another state: the classes vouched for before go */
     r->t = t, r->img = t->img, r->wgen = t->wgen, r->takes = t->takes, r->lod_floor = t->lod_floor;
     r->gva = t->gva, r->size = t->size;
-    /* its texels matched memory at its tracking clock (tex_check): the walks ask from there */
+    /* its texels matched memory at its tracking clock (tex_check): the asks start there */
     if (!r->valid) {
         r->clock = t->wseen ? t->wseen : now;
+        r->host = host_run(t->gva, t->size);
+        r->hhost = host_run(g_pg.tex_pool + (u64)tic * 32, 32);
+        r->asked = 0;
+        if (r->hhost) memcpy(r->head, r->hhost, 32);
+        bits_set(t->gva, t->size);
+        bits_set(g_pg.tex_pool + (u64)tic * 32, 32);
         atomic_fetch_add_explicit(&g_sk.valids, 1, memory_order_release);
     }
     if (r->valid >> cls & 1 && (r->num[cls] != num || r->tsc[cls] != tsc))
@@ -580,6 +635,10 @@ static void skip_note(u32 handle, u32 cls, int num, int shadow, const Surf* t) {
     if (!r->listed) r->listed = (u8)list_add(tic);
     if (!s->valid) {
         s->clock = now;
+        s->hhost = host_run(g_pg.smp_pool + (u64)tsc * 32, 32);
+        s->asked = 0;
+        if (s->hhost) memcpy(s->head, s->hhost, 32);
+        bits_set(g_pg.smp_pool + (u64)tsc * 32, 32);
         atomic_fetch_add_explicit(&g_sk.valids, 1, memory_order_release);
     }
     s->valid |= (u8)(1u << shadow);
@@ -591,13 +650,13 @@ void vk_pool_gpu_judge(u32 handle, u32 cls, int num, int shadow, VkImageView vie
                        const Surf* t) {
     if (!skip_on()) return;
     const u32 tic = handle & 0xFFFFFu, tsc = (handle >> 20) & 0xFFFu;
-    const GpuTic* r = tic_rec(tic);
-    const GpuTsc* s = tsc_rec(tsc);
+    GpuTic* r = tic_rec(tic);
+    GpuTsc* s = tsc_rec(tsc);
     /* a record of another number kind or sampler header, or on a page that this draw changed (not in the draw's map),
        claims nothing */
     const int claim = r && s && (r->valid >> cls & 1) && (s->valid >> shadow & 1) && r->slot[cls] && s->slot[shadow] &&
                       r->num[cls] == num && r->tsc[cls] == tsc && !g_pg.tic_dirty[tic >> SH_MAP_PAGE_SHIFT] &&
-                      !g_pg.tsc_dirty[tsc >> SH_MAP_PAGE_SHIFT];
+                      !g_pg.tsc_dirty[tsc >> SH_MAP_PAGE_SHIFT] && tic_fresh(r, tic) && tsc_fresh(s, tsc);
     if (!claim) {
         g_sk.n.unclaimed[!r || !(r->valid >> cls & 1) ? (r ? r->cleared : 0) : s ? s->cleared : 0]++;
     } else {
@@ -802,16 +861,17 @@ void vk_pool_gpu_log(u64 presents) {
     LOG("vulkan: pool map skip (shadow), a present: %.1f claims right, wrong: %.1f another view or sampler, %.1f another "
         "texture, %.1f loaded again, %.1f a target taken; unclaimed: %.1f never valid, %.1f by a GPU-side write, %.1f a "
         "surface, %.1f a result pending, %.1f a CPU write, %.1f a view gone, %.1f an image swap, %.1f all; cleared %.1f "
-        "GPU, %.1f surface, %.1f pending, %.1f CPU, %.1f swap, %.1f all; %.1f events, %.1f walks over %.1f records; %.3f ms taking events in, %.3f ms "
-        "of it in the walks; %u records valid, %u index nodes\n",
+        "GPU, %.1f surface, %.1f pending, %.1f CPU, %.1f swap, %.1f all; %.1f events, %.1f write epochs, %.1f records asked "
+        "for the CPU's writes (%.1f full questions); %.3f ms taking events in, %.3f ms asking; %u records valid, %u "
+        "index nodes\n",
         D(right), D(wrong[POOL_SKIP_WRONG_UNTAKEN]), D(wrong[POOL_SKIP_WRONG_TEXTURE]),
         D(wrong[POOL_SKIP_WRONG_LOADED]), D(wrong[POOL_SKIP_WRONG_TAKEN]), D(unclaimed[POOL_SKIP_EV_NONE]),
         D(unclaimed[POOL_SKIP_EV_GPU]), D(unclaimed[POOL_SKIP_EV_SURFACE]), D(unclaimed[POOL_SKIP_EV_PENDING]),
         D(unclaimed[POOL_SKIP_EV_CPU]), D(unclaimed[POOL_SKIP_EV_VIEW]), D(unclaimed[POOL_SKIP_EV_SWAP]),
         D(unclaimed[POOL_SKIP_EV_ALL]), D(cleared[POOL_SKIP_EV_GPU]), D(cleared[POOL_SKIP_EV_SURFACE]),
         D(cleared[POOL_SKIP_EV_PENDING]), D(cleared[POOL_SKIP_EV_CPU]), D(cleared[POOL_SKIP_EV_SWAP]),
-        D(cleared[POOL_SKIP_EV_ALL]), D(events), D(walks), D(walked), D(take_ns) / 1e6, D(walk_ns) / 1e6, g_sk.nlist,
-        g_sk.nnode);
+        D(cleared[POOL_SKIP_EV_ALL]), D(events), D(epochs), D(asked), D(ask_full), D(take_ns) / 1e6, D(ask_ns) / 1e6,
+        g_sk.nlist, g_sk.nnode);
 #undef D
     sw = *k;
 }
