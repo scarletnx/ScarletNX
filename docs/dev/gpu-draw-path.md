@@ -283,6 +283,19 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      of the async check. The draw phases read the TSC with no fence, so the cache misses of the resolve that are still
      open when the setup starts go to the first part of the setup. So about 140 ns a draw of the vertex part is
      vertex work, which 7f removes. The rest is the resolve's misses.
+
+     The draw phases with a fenced clock (LFENCE before and after each read of the TSC) did not place those misses:
+     the fences stopped the overlap of the misses, and each phase grew (render_draw_main 2,074 to 2,952 ns a draw). The
+     host's sampler (`profile=1`, 12,587 samples of the renderer thread in 40 s of the world) found no load that
+     stands out in `render_draw_main`. No line has more than 0.3% of the thread's samples, besides the reads of the
+     TSC of `draw_timing` itself (`ph_now`, about 3.5% in all its callers). So there is no one miss to cut. The time
+     is spread over the setup's loads. What the sampler did find:
+     - About 22% of the renderer thread's samples are in `ZwWaitForAlertByThreadId` under a queued call of `gq_run`,
+       and 1.4% under lock waits: the thread waits, it does not work.
+     - The log has one finish a present at `vk_mirror_mem_need` (`mirror.c`, a CPU read of mirror bytes still
+       pending): 600 finishes in 600 presents, 585 ms, about 1 ms a present.
+     - `ZwGetWriteWatch` of the write scan (`plat_ww_scan`) takes about 2% of the thread.
+     - `fetch_records` clears all 32 records of the block for each draw, also for a draw with 2 attributes (0.5%).
    - **7d. Read-only storage the same way**, through the address record (`gbuf_address`): about 100 of its 200 ns a
      draw.
    - **7e. The SM86 texture table**, as the Maxwell plain textures have (`2c189f52b`): the program reads the
