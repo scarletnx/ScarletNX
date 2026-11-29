@@ -29,6 +29,7 @@
 static PMutex g_wlk = PMUTEX_INIT;
 static WritePages g_wgpu, g_wcpu;
 static _Atomic u64 g_wgen;
+static _Atomic u64 g_wgen_other; /* the last generation of a write other than a constant buffer upload */
 static _Atomic int g_wcheck = -1; /* gpu_page_check, -1 until read */
 static int wcheck_on(void) {
     int c = atomic_load_explicit(&g_wcheck, memory_order_relaxed);
@@ -119,6 +120,8 @@ static _Atomic u64 g_wsurface[WKINDS];
    touched */
 static void publish(u64 gen, int kind) {
     atomic_store_explicit(&g_wkind[gen % WKINDS], (u8)kind, memory_order_relaxed);
+    /* before g_wgen: a reader that sees the generation sees it here too (gpu_mem_generation_other) */
+    if (kind != GPU_WRITE_CB) atomic_store_explicit(&g_wgen_other, gen, memory_order_release);
     atomic_store_explicit(&g_wgen, gen, memory_order_release);
     if (g_whits_over)
         atomic_store_explicit(&g_wgran_all, gen, memory_order_release);
@@ -266,6 +269,7 @@ void gpu_mem_written_cpu(u64 cpu, u64 size) {
     pm_unlock(&g_wlk);
 }
 u64 gpu_mem_generation(void) { return atomic_load_explicit(&g_wgen, memory_order_acquire); }
+u64 gpu_mem_generation_other(void) { return atomic_load_explicit(&g_wgen_other, memory_order_acquire); }
 int gpu_mem_watch(u64 gva, u64 size) {
     if (!size || wcheck_on()) return 0; /* gpu_page_check's answers by guest address: no quick answer past them */
     if (gva + size - 1 < gva || (gva + size - 1) >> WW_SHIFT >= WW_BITS) return 0;
