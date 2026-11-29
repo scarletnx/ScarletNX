@@ -274,6 +274,15 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      The other half is the loop and the set's own work. A table of the GPU MMU's runs on the GPU removes only the run's
      part of the 13 ns, as the CPU must still find the pages that the mirror can't serve. Expected: 20 to 30 ns a draw.
      The inline banks go to the GPU with step 8's copies of the constant buffer writes: about 30 ns a draw more.
+
+     A probe of the vertex buffers part (305 ns a draw in the world, 1.97 streams a draw) split it into the time
+     before the stream loop (163 ns), the streams' plan with the scans of the last vertex (15 ns), and the stream
+     lookups (127 ns, about 50 ns a stream less the probe's clock). A stream lookup costs about four times a bank's,
+     probably because a stream spans more pages of bits (not measured). The code before the loop does almost nothing:
+     a second probe found no copy of a resolve made ahead (0% of the draws), 13 ns of prefetches and traces, and 8 ns
+     of the async check. The draw phases read the TSC with no fence, so the cache misses of the resolve that are still
+     open when the setup starts go to the first part of the setup. So about 140 ns a draw of the vertex part is
+     vertex work, which 7f removes. The rest is the resolve's misses.
    - **7d. Read-only storage the same way**, through the address record (`gbuf_address`): about 100 of its 200 ns a
      draw.
    - **7e. The SM86 texture table**, as the Maxwell plain textures have (`2c189f52b`): the program reads the
