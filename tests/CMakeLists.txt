@@ -228,6 +228,13 @@ if(Python3_Interpreter_FOUND AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY AND CMAKE_S
                          --runtime $<TARGET_FILE:scarletnx> --clang "${SNX_TEST_CLANG}"
                          --save-arg alias_pool=0 --load-arg alias_pool=0)
         set_tests_properties(nx_state_resume PROPERTIES TIMEOUT 900)
+        # the same, for the one class of memory the memory section cannot reach: a shared memory's pages on a host with
+        # no pool. alias_pool=0 is what puts the host on that path
+        add_test(NAME nx_state_resume_shm
+                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/nx_state_resume.py"
+                         --runtime $<TARGET_FILE:scarletnx> --clang "${SNX_TEST_CLANG}" --shm
+                         --save-arg alias_pool=0 --load-arg alias_pool=0)
+        set_tests_properties(nx_state_resume_shm PROPERTIES TIMEOUT 900)
     else()
         message(STATUS "nx_state_resume: left out, no clang to assemble the test's NRO")
     endif()
