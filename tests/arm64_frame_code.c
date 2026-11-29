@@ -5,7 +5,7 @@
    whole frame and each LDP X29, X30, [SP], #(96 + slots) undoes it. Larger ones (past the pre-index's reach) are a
    SUB SP, SP, #slots before that STP and an ADD SP after each LDP, the function made again so. Each row is a function
    of its words and a RET, made for a host of no optional feature (its AES and CRC32 helpers' calls keep values in
-   slots): its first word past the entry's check (MOVZ X16, CMP X1, X16 and B.NE: off Windows the target is checked
+   slots): its first word past the entry's check (MOVZ X16, CMP X1, X16, B.EQ and a B: off Windows the target is checked
    before the frame), whether a SUB or ADD of SP is in it, and another target's entry's frame the same. recompiler_arm64_frame and _plain_crc32 hold such
    code to LLVM's; Windows' frame stays as x64_elf.c's unwinder reads it (recompiler_arm64win).
      snx-test-arm64-frame-code [--print]
@@ -63,14 +63,15 @@ static const unsigned char* text_of(const unsigned char* o, size_t size, size_t*
 static int stp_frame(uint32_t w) { return (w & 0xFFC07FFFu) == 0xA9807BFDu; } /* STP X29, X30, [SP, #-n]! */
 static int ldp_frame(uint32_t w) { return (w & 0xFFC07FFFu) == 0xA8C07BFDu; } /* LDP X29, X30, [SP], #n */
 static int sp_imm(uint32_t w) { return (w & 0xBF8003FFu) == 0x910003FFu; }    /* ADD or SUB SP, SP, #n */
-/* the words of the entry's check at the code's start: MOVZ X16 and its MOVKs, CMP X1, X16, B.NE; 0 for none */
+/* the words of the entry's check at the code's start: MOVZ X16 and its MOVKs, CMP X1, X16, B.EQ over a B; 0 for none */
 static size_t entry_check(const unsigned char* t, size_t n) {
     size_t k = 0;
     if (n < 12 || (snx_ld_le32(t) & 0xFF80001Fu) != 0xD2800010u) return 0;
     for (k = 4; k + 8 <= n && (snx_ld_le32(t + k) & 0xFF80001Fu) == 0xF2800010u; k += 4) {}
-    if (k + 8 > n || snx_ld_le32(t + k) != 0xEB10003Fu || (snx_ld_le32(t + k + 4) & 0xFF00001Fu) != 0x54000001u)
+    if (k + 12 > n || snx_ld_le32(t + k) != 0xEB10003Fu || snx_ld_le32(t + k + 4) != 0x54000040u ||
+        (snx_ld_le32(t + k + 8) & 0xFC000000u) != 0x14000000u)
         return 0;
-    return (k + 8) / 4;
+    return (k + 12) / 4;
 }
 /* the bytes an STP's pre-index or an LDP's post-index moves SP by */
 static int pair_bytes(uint32_t w) {

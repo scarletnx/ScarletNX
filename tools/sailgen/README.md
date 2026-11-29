@@ -582,6 +582,13 @@ host's own (FEAT_CRC32) or the exact helper, the barriers the guest's (DMB ISH, 
 after it and a release store DMB ISH around it, and the ABI (AAPCS64: the state in X19, the frame below the saved X29,
 X30, X19 and X20; X16 and X17 the assembler's). It builds on any host: the code it writes is arm64's.
 
+A guest function compares the target it is entered with (X1) with its start before its frame, in words its address
+alone decides (MOVZ and MOVKs of X16, CMP, B.EQ over a B to another target's way), so a call of one of the program's
+functions at its start comes in past them and gives no target: the unit's own BL goes there, and a call of another
+unit's function is a relocation with that many bytes for its addend (`mach_codegen.inc`'s `past_check`,
+`arm64_codegen.c`'s `mg_entry_at`; `arm64_entry_code`). A JIT unit's call out of it, a call through a slot and
+Windows' functions, whose check stays past the prologue, give the target as before.
+
 Windows on Arm's convention is AAPCS64 too, with X18 the system's (no value's here), so the code for it
 (`SNX_ARM64_F_WIN`) is the same words but for a guest function's frame (`arm64_codegen.c`): there its spill slots are
 below the saved registers, a SUB of SP after the prologue's last save, the form the unwinder reads; elsewhere above

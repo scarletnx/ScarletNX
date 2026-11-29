@@ -2,7 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 /* What the arm64 back end stores and loads of the guest registers it keeps in host ones (its pins), in functions of
    a call: each row's words and a RET are a function, whose code a call of its start runs (every branch both ways but
-   the entry's check, CMP X1, X16 then B.NE: the way of another target, which takes a frame of its own) has at most the
+   the entry's check, CMP X1, X16, B.EQ and a B: the way of another target, which takes a frame of its own) has at most the
    row's stores of the pins to the state and loads of them back, and of ADDs of X19 to reach a field (X19 holds the state's address SNX_ARM64_STATE_BIAS past
    it, so the V registers' 16 bytes take LDR's scaled offset). A call stores the pins written since the state was last in step with them, and reloads the
    ones live where it returns; the prologue loads those live at the entry (mach_codegen.inc's pin_dirt and live sets).
@@ -93,8 +93,8 @@ static const unsigned char* text_of(const unsigned char* o, size_t size, size_t*
     return NULL;
 }
 /* the words a call of the function's start runs, from its first: mark[i] 1 for word i. Every branch is followed both
-   ways (a BR's table not at all: the table's jumps are counted alone) but the entry's check's B.NE, right after CMP X1,
-   X16: X1 is the start there */
+   ways (a BR's table not at all: the table's jumps are counted alone) but the entry's check's, right after CMP X1,
+   X16: X1 is the start there, so its B.EQ is taken and the B past it is another target's way */
 static void call_path(const unsigned char* t, size_t n, unsigned char* mark) {
     size_t words = n / 4, top = 0, *stack = (size_t*)malloc((words + 1) * sizeof *stack);
     if (!stack) return;
@@ -109,8 +109,8 @@ static void call_path(const unsigned char* t, size_t n, unsigned char* mark) {
             if ((w & 0xFC000000u) == 0x14000000u) /* B */
                 to = (long long)i + ((long long)(w & 0x3FFFFFFu) ^ 0x2000000) - 0x2000000, on = 0;
             else if ((w & 0xFF000010u) == 0x54000000u) { /* B.cond */
-                if ((w & 15) != 1 || !i || snx_ld_le32(t + 4 * (i - 1)) != 0xEB10003Fu)
-                    to = (long long)i + ((long long)(w >> 5 & 0x7FFFF) ^ 0x40000) - 0x40000;
+                to = (long long)i + ((long long)(w >> 5 & 0x7FFFF) ^ 0x40000) - 0x40000;
+                if (!(w & 15) && i && snx_ld_le32(t + 4 * (i - 1)) == 0xEB10003Fu) on = 0;
             } else if ((w & 0x7E000000u) == 0x34000000u) /* CBZ, CBNZ */
                 to = (long long)i + ((long long)(w >> 5 & 0x7FFFF) ^ 0x40000) - 0x40000;
             else if ((w & 0x7E000000u) == 0x36000000u) /* TBZ, TBNZ */
