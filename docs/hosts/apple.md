@@ -200,9 +200,9 @@ framework.
 
 Code compiled while a game runs on macOS, 32-bit games' blocks and the runtime JIT's functions, goes through the
 runtime's own loader (`src/common/cpu/recompiler/loader/code_loader.c`). The arm64 back end
-(`src/common/cpu/recompiler/arm64`) writes it as ELF objects with Darwin's calling convention, and the loader places
-them in `MAP_JIT` memory, which each thread sees either writable or executable. The app is signed without the
-hardened runtime, so `MAP_JIT` needs no entitlement.
+(`src/common/cpu/recompiler/arm64`) writes it as ELF objects with Darwin's calling
+convention, and the loader places them in `MAP_JIT` memory, which each thread sees either writable or executable.
+The app is signed without the hardened runtime, so `MAP_JIT` needs no entitlement.
 
 ### Running a game on iOS
 
@@ -274,7 +274,7 @@ games from running:
 
 - **A game's frame on a Mac.** The recompiler links an arm64 Mach-O dylib
   (`src/common/cpu/recompiler/object/link_macho.c`) from ELF objects, the arm64 back end's and the runtime library's,
-  with the ad hoc signature ld64 gives one, which Apple silicon needs to run it. A Mac loads one and a game runs;
+  with the ad hoc signature ld64 gives one, which Apple silicon needs to run it. A Mac loads one and a game runs.
   MoltenVK still loses the GPU in some scenes (see [A GPU lockup on MoltenVK](#a-gpu-lockup-on-moltenvk)).
 - **One game on KosmicKrisp.** game-6f172f55 loads its interior and then loses the GPU device at frames 642 to 719, in
   every configuration tried: shadows off, half resolution textures, workaround 2 of the driver disabled, shaders
@@ -300,7 +300,7 @@ games from running:
 - **32-bit games on iOS.** Their blocks are compiled at run time (`src/nx/runtime/arm.c`,
   `src/common/cpu/arm/exec.c`), which needs memory that becomes executable. iOS gives that only to an app that may JIT.
 - **Preparing on Windows.** The arm64 back end makes a pack's code on every host but Windows, whose build writes COFF
-  objects alone: `--target ios` fails there. The iPhone prepares games itself now.
+  objects alone: `--target ios` fails there. The iPhone prepares games itself.
 - **JIT without StikDebug.** The app still needs a debugger attached, which StikDebug gives ([#598](https://github.com/scarletnx/ScarletNX/issues/598)).
 - **The 3DS, Vita and Linux drivers** are not built for iOS (`SNX_BUILD_3DS`, `SNX_BUILD_VITA`, `SNX_BUILD_GNUABI`),
   nor the Linux one for macOS.
@@ -377,6 +377,5 @@ cmake --build --preset ios
 cpack --config build/ios/CPackConfig.cmake -B out     # out/ScarletNX-ios-arm64.ipa
 ```
 
-The presets' `CMAKE_OSX_DEPLOYMENT_TARGET` are the oldest systems the apps run on: macOS 13.0 and iOS 16.0. FFmpeg,
-OpenSSL and the recompiler's runtime library are built outside CMake's compiles and get the SDK, architecture and
-oldest version from `cmake/apple.cmake`.
+The presets' `CMAKE_OSX_DEPLOYMENT_TARGET` are the oldest systems the apps run on: macOS 13.0 and iOS 16.0. FFmpeg, OpenSSL and the recompiler's runtime library are built outside
+CMake's compiles and get the SDK, architecture and oldest version from `cmake/apple.cmake`.
