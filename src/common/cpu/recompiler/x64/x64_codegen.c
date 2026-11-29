@@ -285,7 +285,11 @@ static void pins_of(Unit* u, SgXBuf* b, int store, int caller) {
         sgx_put(b, mov, 3);
         sgx_imm(b, (long long)offsetof(CPU, mem), 4);
     }
-    for (n = 0; n < 32; ++n) {
+    /* the registers one of the two masks names, the lowest first: the others have nothing here */
+    const SnxU32 general = (SnxU32)(store ? u->pin_wr & u->cur_dirty : u->pin_sel);
+    const SnxU32 vector = store ? u->vpin_wr & u->vcur_dirty : u->vpin_sel;
+    for (SnxU32 left = general | vector; left; left &= left - 1) {
+        n = (int)snx_ctz32(left);
         if (u->pin[n] >= 0 && (!caller || u->pin[n] == 10 || u->pin[n] == 11) &&
             (store ? (u->pin_wr & u->cur_dirty) >> n & 1 : u->pin_sel >> n & 1)) {
             int p = u->pin[n];
