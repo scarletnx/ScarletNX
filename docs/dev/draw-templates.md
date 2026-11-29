@@ -560,6 +560,25 @@ frame check) and `draw_find`: the sampler puts 375 samples there, 56 in the kept
 resolve of a draw is mostly that fixed entry, not its lookups. So the cut of the resolve that is left is a draw path
 that does not enter `render_draw_main` for a kept draw at all. That is phase 3: the packet of a draw.
 
+**A kept resolve for each entry (probe, 2026-11-29).** The draws that fail for "another entry" and "none kept" are
+half of the draws that take the full resolve. A probe kept each entry's last kept resolve, with its fragment key memo,
+in a table of 1,024 by entry. Where the draw before's failed for those two reasons, it ran the same checks against the
+entry's own one. In one window of 600 presents of the race:
+
+- With the checks as they are, none held. Each failed at the groups: the front end gives a group a new generation at
+  each change, so a pattern of A, B, A never comes back to A's generations.
+- With the key's groups taken as `draw_find` matched them (by content), and the targets, the dynamic state and the
+  viewports compared by bytes: 64,116 held, of 836,078 (7.7%). The others failed for the key (200,560, the entry
+  held another key since), the groups (159,429: the bytes of the dynamic state differed for 101,260, of the viewports
+  for 51,716, of the targets for 29,688), the stamps (107,841) and the handles (102,049).
+- Where the stamps failed, all of them moved together (the frame, the present, the epoch of the write watch), and the
+  resolves that held were 15 draws old on average. An entry's resolve holds inside one frame. It does not hold across
+  frames, because the stamps of `prep_stamps` move at each present.
+
+So the gain is about 107 draws a present at about 2.2 us each, about 0.2 ms. A kept resolve that holds across frames
+needs a check of each read it made, in place of the stamps, and that is the full resolve's memos again. This change is
+not built.
+
 ### Phase 2 as built before
 
 Step 2 of item 7b in `draw-cost.md` is phase 2 on the CPU side: with `pool_map_skip=2`, a plain slot whose pool map
