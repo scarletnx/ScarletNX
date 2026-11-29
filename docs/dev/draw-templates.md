@@ -439,6 +439,24 @@ So a cut of the full draws starts at their textures. The GPU route is 3c: the po
 the GPU, and the program reads it through the texture table, so a draw resolves no texture on the CPU. What stays on
 the CPU is the surface use of each texture (its layout and the order of later writes), which the GPU cannot see.
 
+**The skip again, on top of the kept textures part (2026-11-29).** The shelved skip (`pool_map_skip=2`, commit
+`79d3a05e6` on `shelve/pool-map-skip-on`) was put on this branch's head, with `tex_part_mapped=1`, and run in the race
+for 150 s a side with one binary and a warm cache:
+
+| | Skip off | Skip on |
+| --- | --- | --- |
+| Frames a second (the last window) | 44.2 | 41.8 |
+| The renderer thread a present | 7,713 records in 17.30 ms | 7,777 records in 18.04 ms |
+| A full draw: resolve, setup, binds (ns) | 1,124, 1,618, 390 | 1,171, 1,584, 389 |
+| The textures part of a stage set (ns) | 170 | 155 |
+
+The textures part is already small: the kept part (`tex_part_mapped`) answers 58% of the parts, and the average is 170
+ns, not the 248 ns of the splits before it. A skipped slot still claims its record, notes the read or touches the
+texture, notes the sample for the batch probe, asks the layout, and touches its table slot. A set with a skipped slot
+also loses the kept part. So the skip saves 15 ns a set, and the run on lost 0.7 ms of the renderer thread
+elsewhere. The skip stays shelved. Bindless textures through the pool map are already what the draws use, so the
+textures of a full draw are at most about 0.7 us of it now, and no change of the texture path alone can take more.
+
 ## The gain
 
 From the costs above, on the renderer thread, a present:
