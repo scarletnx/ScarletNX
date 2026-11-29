@@ -2552,17 +2552,23 @@ static void emit_encoder(unsigned fi) {
     sg_out("/* %s: %s (the SDM's %s) */\n", f->text, f->row->c[0], f->page->name);
     sg_out("static inline void sgx_e_%s(SgXBuf* b, const unsigned char* r, long long imm, int cc) {\n", name);
     sg_out("    (void)r, (void)imm, (void)cc;\n");
-    for (i = 0; i < f->nprefix; ++i) sg_out("    sgx_byte(b, 0x%02X);\n", f->prefix[i]);
+    /* the instruction's bytes where they go in the buffer, its count written once; with less room than the longest
+       instruction, in a vector of its own that sgx_put cuts to the room */
+    sg_out(
+        "    unsigned char own[SGX_ENC_MOST];\n    const int room = b->n <= b->cap && b->cap - b->n >= SGX_ENC_MOST;\n");
+    sg_out("    unsigned char* const t = room ? b->p + b->n : own;\n    size_t n = 0;\n");
+    for (i = 0; i < f->nprefix; ++i) sg_out("    t[n++] = 0x%02X;\n", f->prefix[i]);
     if (f->vex) {
         /* C4, then R X B (inverted) and the map, then W, vvvv (inverted), L and pp (Vol. 2A, 2.3.5) */
-        sg_out("    sgx_byte(b, 0xC4);\n");
-        sg_out("    sgx_byte(b, (unsigned char)(0x%02X", f->vex_map | (reg < 0 ? 0x80 : 0) | (rm < 0 ? 0x60 : 0));
+        sg_out("    t[n++] = 0xC4;\n");
+        sg_out("    t[n++] = (unsigned char)(0x%02X", f->vex_map | (reg < 0 ? 0x80 : 0) | (rm < 0 ? 0x60 : 0));
         if (reg >= 0) sg_out(" | (r[%d] < 8 ? 0x80 : 0)", reg);
         if (rm >= 0) sg_out(" | ((r[%d] & 15) < 8 ? 0x20 : 0) | (sgx_rex_x(b, r[%d]) ? 0 : 0x40)", rm, rm);
-        sg_out("));\n");
-        sg_out("    sgx_byte(b, (unsigned char)(0x%02X", (f->vex_w << 7) | (f->vex_l << 2) | f->vex_pp | (vvvv < 0 ? 0x78 : 0));
+        sg_out(");\n");
+        sg_out("    t[n++] = (unsigned char)(0x%02X",
+               (f->vex_w << 7) | (f->vex_l << 2) | f->vex_pp | (vvvv < 0 ? 0x78 : 0));
         if (vvvv >= 0) sg_out(" | ((~r[%d] & 15) << 3)", vvvv);
-        sg_out("));\n");
+        sg_out(");\n");
     } else {
         /* REX: W, R (ModRM.reg's fourth bit), B (ModRM.rm's or the opcode register's); and for a byte register 4 to
            7, SPL to DIL rather than AH to BH (Vol. 2A, 2.2.1.2) */
@@ -2570,40 +2576,44 @@ static void emit_encoder(unsigned fi) {
         int need8 = 0;
         for (k = 0; k < f->nops; ++k)
             if (f->op[k].kind == OK_REG && f->op[k].size == 8) need8 = 1;
-        if (f->rex_w && reg < 0 && bsrc < 0) sg_out("    sgx_byte(b, 0x48);\n");
+        if (f->rex_w && reg < 0 && bsrc < 0)
+            sg_out("    t[n++] = 0x48;\n");
         else if (reg >= 0 || bsrc >= 0 || f->rex_w) {
             sg_out("    {\n        unsigned rex = 0x%02X", f->rex_w ? 0x48 : 0x40);
             if (reg >= 0) sg_out(" | (r[%d] >> 3) << 2", reg);
             if (bsrc >= 0) sg_out(" | (r[%d] & 15) >> 3", bsrc);
             if (rm >= 0) sg_out(" | sgx_rex_x(b, r[%d])", rm);
             sg_out(";\n");
-            if (f->rex_w) sg_out("        sgx_byte(b, (unsigned char)rex);\n");
+            if (f->rex_w)
+                sg_out("        t[n++] = (unsigned char)rex;\n");
             else {
                 sg_out("        if (rex != 0x40");
                 if (need8)
                     for (k = 0; k < f->nops; ++k)
                         if (f->op[k].kind == OK_REG && f->op[k].size == 8) sg_out(" || (r[%d] >= 4 && r[%d] < 8)", k, k);
-                sg_out(") sgx_byte(b, (unsigned char)rex);\n");
+                sg_out(") t[n++] = (unsigned char)rex;\n");
             }
             sg_out("    }\n");
         }
     }
     for (i = 0; i < f->nopc; ++i) {
-        if (i == last && f->plus_r && opreg >= 0) sg_out("    sgx_byte(b, (unsigned char)(0x%02X | (r[%d] & 7)));\n", f->opc[i], opreg);
+        if (i == last && f->plus_r && opreg >= 0)
+            sg_out("    t[n++] = (unsigned char)(0x%02X | (r[%d] & 7));\n", f->opc[i], opreg);
         else if (i == last && f->cc >= 0)
-            sg_out("    sgx_byte(b, (unsigned char)(0x%02X | (cc & 15)));\n", f->opc[i] & 0xF0);
+            sg_out("    t[n++] = (unsigned char)(0x%02X | (cc & 15));\n", f->opc[i] & 0xF0);
         else
-            sg_out("    sgx_byte(b, 0x%02X);\n", f->opc[i]);
+            sg_out("    t[n++] = 0x%02X;\n", f->opc[i]);
     }
     if (f->modrm >= 0) {
         /* ModRM (and a memory operand's SIB and displacement: sgx_modrm) */
-        sg_out("    sgx_modrm(b, ");
+        sg_out("    n = sgx_modrm_to(b, t, n, ");
         if (f->modrm == 8 && reg >= 0) sg_out("r[%d] & 7", reg);
         else
             sg_out("%d", f->modrm & 7);
         sg_out(", %s);\n", rm >= 0 ? (rm == 0 ? "r[0]" : rm == 1 ? "r[1]" : rm == 2 ? "r[2]" : "r[3]") : "0");
     }
-    if (f->imm_bytes) sg_out("    sgx_imm(b, imm, %d);\n", f->imm_bytes);
+    if (f->imm_bytes) sg_out("    n = sgx_imm_to(t, n, imm, %d);\n", f->imm_bytes);
+    sg_out("    if (room) b->n += n;\n    else\n        sgx_put(b, own, n);\n");
     sg_out("}\n\n");
 }
 

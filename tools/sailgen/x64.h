@@ -27,6 +27,34 @@ static inline unsigned sgx_rex_x(const SgXBuf* b, int rm) { return rm >= 16 && b
 /* ModRM: a register (0 to 15, mod 11), or the memory at a register (16 + it) plus b->index (when not -1) plus
    b->disp: mod 00 without a displacement (but for RBP and R13, which mean RIP or a displacement there), 01 of 8 bits,
    10 of 32; a SIB for an index, or for RSP and R12 as the base (Vol. 2A, 2.1.5, tables 2-2 and 2-3) */
+/* the most bytes an encoder composes before it writes them: prefixes, VEX or REX, the opcode, ModRM, SIB, a
+   displacement and an immediate */
+#define SGX_ENC_MOST 24
+/* the same into t from n, for an instruction composed whole: the count after it. b gives the operand (disp, index)
+   and takes rip_at, counted from where t will be written, the buffer's end now */
+static inline size_t sgx_modrm_to(SgXBuf* b, unsigned char* t, size_t n, int reg, int rm) {
+    int base, mod, sib;
+    if (rm == SGX_RIP) {
+        t[n++] = (unsigned char)((reg & 7) << 3 | 5);
+        b->rip_at = b->n + n;
+        for (int k = 0; k < 4; ++k) t[n++] = 0;
+        return n;
+    }
+    if (rm < 16) {
+        t[n++] = (unsigned char)(0xC0 | (reg & 7) << 3 | (rm & 7));
+        return n;
+    }
+    base = rm - 16;
+    mod = b->disp == 0 && (base & 7) != 5 ? 0 : b->disp >= -128 && b->disp < 128 ? 1 : 2;
+    sib = b->index >= 0 || (base & 7) == 4;
+    t[n++] = (unsigned char)(mod << 6 | (reg & 7) << 3 | (sib ? 4 : (base & 7)));
+    if (sib) t[n++] = (unsigned char)((b->index >= 0 ? (b->index & 7) : 4) << 3 | (base & 7));
+    if (mod == 1)
+        t[n++] = (unsigned char)b->disp;
+    else if (mod == 2)
+        for (int k = 0; k < 4; ++k) t[n++] = (unsigned char)((unsigned)b->disp >> (8 * k));
+    return n;
+}
 static inline void sgx_modrm(SgXBuf* b, int reg, int rm) {
     int base, mod, sib;
     unsigned char m[6]; /* ModRM, SIB, a displacement: written at once */
@@ -51,6 +79,11 @@ static inline void sgx_modrm(SgXBuf* b, int reg, int rm) {
     else if (mod == 2)
         for (int k = 0; k < 4; ++k) m[n++] = (unsigned char)((unsigned)b->disp >> (8 * k));
     sgx_put(b, m, n);
+}
+/* an immediate's low bytes into t from n: the count after them */
+static inline size_t sgx_imm_to(unsigned char* t, size_t n, long long v, int bytes) {
+    for (int i = 0; i < bytes; ++i) t[n++] = (unsigned char)((unsigned long long)v >> (8 * i));
+    return n;
 }
 
 /* the host's features a candidate may need (CPUID's), SgX.features */
