@@ -2752,7 +2752,6 @@ static void choose_pins(Unit* u, const SnxFunction* f) {
         for (i = 0; i < f->count; ++i) {
             SnxU32 w = 0, vuse = 0, vdef = 0, m;
             SnxU64 wt, use, def;
-            unsigned r;
             if (f->leaders[i]) rd = wr = vrd = vwr = 0, memseen = 0;
             (void)snx_codegen_word((SnxCodegen*)u->codegen, snx_function_address(f, i), &w);
             wt = 1ull << (3 * loop[i]);
@@ -2780,11 +2779,10 @@ static void choose_pins(Unit* u, const SnxFunction* f) {
             for (m = vuse | vdef; m; m &= m - 1) vuses[snx_ctz32(m)] += wt;
             regs_of(w, &use, &def);
             if (use == LIVE_ALL) continue; /* a call, a return, what isn't classified: a flush anyway */
-            for (r = 0; r < 32; ++r) {
-                SnxU32 bit = 1u << r;
-                if ((use >> r & 1) && !(wr & bit) && !(rd & bit)) weight[r] += wt, rd |= bit;
-                if ((def >> r & 1) && !(wr & bit)) weight[r] += wt, wr |= bit;
-            }
+            for (m = (SnxU32)use & ~wr & ~rd; m; m &= m - 1) weight[snx_ctz32(m)] += wt;
+            rd |= (SnxU32)use & ~wr;
+            for (m = (SnxU32)def & ~wr; m; m &= m - 1) weight[snx_ctz32(m)] += wt;
+            wr |= (SnxU32)def;
         }
     }
     nhosts = fixed ? MG_NPINS_FIXED : MG_NPINS;
