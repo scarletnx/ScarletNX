@@ -811,7 +811,7 @@ static _Thread_local u32 t_gen;
 typedef char snx_check_guest_stats_slots[KTHREAD_MAX < GSTAT_SLOTS ? 1 : -1];
 static void thread_main(void* p) {
     KThread* t = (KThread*)p;
-    t_gen = __atomic_load_n(&g_host.thread.gen, __ATOMIC_SEQ_CST);
+    t_gen = atomic_load_explicit(&g_host.thread.gen, memory_order_seq_cst);
     t_hle.thread.cur = t;
     atomic_store_explicit(&g_host.thread.host_tid[kt_ix(t) - 1], plat_tid(), memory_order_relaxed);
 #if defined(SNX_TRACY)
@@ -833,7 +833,7 @@ static void thread_main(void* p) {
         snprintf(hint, sizeof hint, "core %u", (unsigned)k);
         SNX_THREAD_NAME_HINT(t->name[0] ? t->name : "guest", hint);
     }
-    __atomic_add_fetch(&g_host.thread.nhost, 1, __ATOMIC_ACQ_REL);
+    atomic_fetch_add_explicit(&g_host.thread.nhost, 1, memory_order_acq_rel);
     thread_run(t, t->entry);
 }
 /* the host thread holds a reference from here until svc_exit_thread. The state is read and set in one hold of the
@@ -884,7 +884,7 @@ void svc_exit_thread(KThread* t) {
     guest_stats_thread_end(kt_ix(t));
     kobj_unref(&t->o);
     gvk_scratch_free();
-    __atomic_sub_fetch(&g_host.thread.nhost, 1, __ATOMIC_ACQ_REL);
+    atomic_fetch_sub_explicit(&g_host.thread.nhost, 1, memory_order_acq_rel);
     plat_thread_exit();
 }
 
@@ -983,11 +983,11 @@ int kthread_wait(PCond* c, PMutex* m, i64 timeout_ns) {
    them): the load raises the generation, wakes every one, and counts them gone (nhost). What a thread held of g_hle (references,
    a pool slot) goes with the g_hle the load writes over, so a thread only lets go of the host lock it holds */
 void kthread_retire_check(PMutex* held) {
-    if (t_gen == __atomic_load_n(&g_host.thread.gen, __ATOMIC_ACQUIRE)) return;
+    if (t_gen == atomic_load_explicit(&g_host.thread.gen, memory_order_acquire)) return;
     if (held) pm_unlock(held);
     guest_stats_thread_end(kt_ix(kthread_cur()));
     gvk_scratch_free();
-    __atomic_sub_fetch(&g_host.thread.nhost, 1, __ATOMIC_ACQ_REL);
+    atomic_fetch_sub_explicit(&g_host.thread.nhost, 1, memory_order_acq_rel);
     SNX_FIBER_LEAVE_ALL(); /* this host thread ends inside its guest's wait */
     plat_thread_exit();
 }
@@ -995,7 +995,7 @@ int kernel_retire(int timeout_ms) {
     u64 t0 = plat_ns();
     u32 i;
     pm_lock(&g_host.kernel.klock);
-    __atomic_add_fetch(&g_host.thread.gen, 1u, __ATOMIC_ACQ_REL); /* every host thread of the old game now retires */
+    atomic_fetch_add_explicit(&g_host.thread.gen, 1u, memory_order_acq_rel); /* every host thread of the old game now retires */
     for (i = 0; i < KTHREAD_MAX; i++) kt_notify(&g_hle.thread.threads[i]);
     klock_unlock();
     for (i = 0; i < KTHREAD_MAX; i++) {
@@ -1006,10 +1006,10 @@ int kernel_retire(int timeout_ms) {
         pc_broadcast(c);
         pm_unlock(m);
     }
-    while (__atomic_load_n(&g_host.thread.nhost, __ATOMIC_ACQUIRE) > 0) {
+    while (atomic_load_explicit(&g_host.thread.nhost, memory_order_acquire) > 0) {
         if (plat_ns() - t0 >= (u64)timeout_ms * 1000000u) {
             WARN("state: %d guest threads didn't end within %d ms\n",
-                 __atomic_load_n(&g_host.thread.nhost, __ATOMIC_ACQUIRE), timeout_ms);
+                 atomic_load_explicit(&g_host.thread.nhost, memory_order_acquire), timeout_ms);
             return -1;
         }
         plat_sleep_ns(1000000);
@@ -1024,7 +1024,7 @@ int kernel_retire(int timeout_ms) {
 static void thread_resume_main(void* p) {
     KThread* t = (KThread*)p;
     int park = t->park;
-    t_gen = __atomic_load_n(&g_host.thread.gen, __ATOMIC_SEQ_CST);
+    t_gen = atomic_load_explicit(&g_host.thread.gen, memory_order_seq_cst);
     (void)plat_thread_exact_timers();
     {
         char hint[16];
@@ -1033,7 +1033,7 @@ static void thread_resume_main(void* p) {
     }
     t_hle.thread.cur = t;
     atomic_store_explicit(&g_host.thread.host_tid[kt_ix(t) - 1], plat_tid(), memory_order_relaxed);
-    __atomic_add_fetch(&g_host.thread.nhost, 1, __ATOMIC_ACQ_REL);
+    atomic_fetch_add_explicit(&g_host.thread.nhost, 1, memory_order_acq_rel);
     kthread_hold_point(t, park);
     if (park == PARK_ENTER || park == PARK_SERVICE) {
         if (g_arm_mod)

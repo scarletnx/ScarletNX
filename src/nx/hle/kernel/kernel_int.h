@@ -263,8 +263,8 @@ typedef struct {
     /* a save state's load (thread.c): the guest threads' host threads running, the game's generation, which a load raises
        so that the host threads of the game it replaces end, and the service wait each is in (kthread_wait), where it is
        woken to */
-    int nhost;
-    u32 gen;
+    _Atomic int nhost;
+    _Atomic u32 gen;
     struct {
         PCond* c;
         PMutex* m;
