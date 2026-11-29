@@ -230,9 +230,11 @@ static u32 g_nblk, g_capblk;
    until it moves, a run mem_mapped_run found mapped stays mapped, so each thread keeps the runs it found, one per
    megabyte granule of the address they were found for (direct mapped). The GPU thread asks this of every buffer and
    page run it touches, about two million times a second in one game, across more blocks than a few kept runs held:
-   with one run kept, or a handful searched, it took g_mem_lk and searched the blocks for most of them */
+   with one run kept, or a handful searched, it took g_mem_lk and searched the blocks for most of them. 64 slots
+   (granules 64 MB apart shared one) left 6% of the renderer thread's 3.4 million lookups a second in another game's
+   open world to the lock, nearly all of them from a shared slot; 1024 slots (1 GB apart) left 1.2% */
 static _Atomic u64 g_unmap_gen = 1;
-#define MEM_RUNS 64
+#define MEM_RUNS 1024
 #define MEM_RUN_SLOT(a) (((a) >> 20) & (MEM_RUNS - 1))
 /* this thread's state */
 static _Thread_local struct {
