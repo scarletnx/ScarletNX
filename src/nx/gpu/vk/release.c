@@ -65,7 +65,8 @@ static int g_rthread;
 /* the guest pages queued payloads cover, so a read or write that meets none (almost all) skips the queue: added when a
    payload is queued, removed when it is written, both under vk_lock, and a change of the GMMU performs the releases
    whose payloads meet its range, with those before them, before their translation changes (vk_release_drain_gpu from
-   vkr_mapping_begin), so a payload loses the pages it gained */
+   vkr_mapping_begin), so a payload loses the pages it gained. A payload in the word index counts its page once for
+   all the payloads queued there (rix_track): the first one queued adds it, the last one performed takes it away */
 static PendPages g_rpages = {.also = &g_pend_blk};
 _Atomic u64 g_vk_release_forwards;
 
@@ -103,10 +104,10 @@ static u64 rix_add(Rix* t, u32 mask, u64 key, u64 seq) {
     return before;
 }
 /* the oldest release over key is performed: an entry left with none goes, the ones after it in its run moving back
-   (linear probing's deletion, without tombstones) */
-static void rix_remove(Rix* t, u32 mask, u64 key) {
+   (linear probing's deletion, without tombstones). 1 when it went */
+static int rix_remove(Rix* t, u32 mask, u64 key) {
     u32 i = rix_find(t, mask, key), j, k;
-    if (!t[i].key || --t[i].n) return;
+    if (!t[i].key || --t[i].n) return 0;
     t[i].key = 0;
     for (j = (i + 1) & mask; t[j].key; j = (j + 1) & mask) {
         k = rix_home(t[j].key, mask);
@@ -119,17 +120,22 @@ static void rix_remove(Rix* t, u32 mask, u64 key) {
         t[j].n = 0;
         i = j;
     }
+    return 1;
 }
 /* a payload release is queued as seq or performed (delta -1): performed in queue order, it is the oldest of its words
-   and of its page */
-static void rix_track(Release* r, u64 seq, int delta) {
+   and of its page. 1 when its pages gain or lose it in g_rpages (rix_pages): a payload in the word index only when it
+   is the first queued in its page or the last performed there. The others met their page counted already, so a
+   lookup there finds the queue all the same, and nothing that was looked up without a hit had that page. One game
+   queues about 1,300 reports a present in a few pages, and each one counted its page in three tables and moved the
+   count of results added, which made the draws after it check their textures and buffers again */
+static int rix_track(Release* r, u64 seq, int delta) {
     if (delta > 0) {
         u64 c = gmmu_translate(r->gva);
         r->cpu = c && !(c & 3) && !(r->len & 3) && (c & 4095) + r->len <= 4096 ? c : 0;
     }
     if (!r->cpu) {
         g_rodd += delta;
-        return;
+        return 1;
     }
     for (u32 o = 0; o < r->len; o += 4) {
         if (delta > 0)
@@ -137,10 +143,16 @@ static void rix_track(Release* r, u64 seq, int delta) {
         else
             rix_remove(g_rix, RIX_N - 1, r->cpu + o);
     }
-    if (delta > 0)
-        g_rprev[seq % RQ_N] = rix_add(g_rpg, RPG_N - 1, r->cpu & ~4095ull, seq);
+    if (delta > 0) return (g_rprev[seq % RQ_N] = rix_add(g_rpg, RPG_N - 1, r->cpu & ~4095ull, seq)) == ~0ull;
+    return rix_remove(g_rpg, RPG_N - 1, r->cpu & ~4095ull);
+}
+/* the pages of r's payload gain (delta 1) or lose it in g_rpages: its one page, as it was translated when queued, in
+   the word index, else as its GPU range translates */
+static void rix_pages(const Release* r, int delta) {
+    if (r->cpu)
+        pend_add_pages(&g_rpages, r->cpu >> 12, r->cpu >> 12, delta);
     else
-        rix_remove(g_rpg, RPG_N - 1, r->cpu & ~4095ull);
+        pend_add(&g_rpages, r->gva, r->len, delta);
 }
 
 /* Timestamp reports (stamp.c) go when the stream lets them, as the other releases do, with the GPU thread's time:
@@ -293,11 +305,11 @@ static void release_through(u64 gate, u64 cgate) {
             break;
         }
         r = g_rq[atomic_load_explicit(&g_rtail, memory_order_relaxed) % RQ_N];
-        if (r.gva) rix_track(&r, atomic_load_explicit(&g_rtail, memory_order_relaxed), -1);
+        const int pages = r.gva && rix_track(&r, atomic_load_explicit(&g_rtail, memory_order_relaxed), -1);
         atomic_store_explicit(&g_rtail, atomic_load_explicit(&g_rtail, memory_order_relaxed) + 1, memory_order_relaxed);
         if (r.pred > 0) vk_query_pred_drop((u32)r.pred - 1); /* the draws recorded with it may still hold it */
         if (r.dpred > 0) vk_query_pred_drop((u32)r.dpred - 1);
-        if (r.gva) pend_add(&g_rpages, r.gva, r.len, -1);
+        if (pages) rix_pages(&r, -1);
         if (!r.gva) {
             /* release_value sees the transfer from queued to completed atomically. */
             perform(&r);
@@ -420,10 +432,10 @@ static void release(Release* r) {
             atomic_store_explicit(&r->cgate, atomic_load_explicit(&prev->cgate, memory_order_relaxed),
                                   memory_order_relaxed);
     }
-    if (r->gva) rix_track(r, atomic_load_explicit(&g_rhead, memory_order_relaxed), 1);
+    const int pages = r->gva && rix_track(r, atomic_load_explicit(&g_rhead, memory_order_relaxed), 1);
     g_rq[atomic_load_explicit(&g_rhead, memory_order_relaxed) % RQ_N] = *r;
     atomic_store_explicit(&g_rhead, atomic_load_explicit(&g_rhead, memory_order_relaxed) + 1, memory_order_relaxed);
-    if (r->gva) pend_add(&g_rpages, r->gva, r->len, 1);
+    if (pages) rix_pages(r, 1);
     if (!r->gva && r->id < SYNC_N) atomic_fetch_add_explicit(&g_rincr[r->id], 1, memory_order_release);
     atomic_store_explicit(&g_gpu_releases, 1, memory_order_release);
     if (!g_rthread) {

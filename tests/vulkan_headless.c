@@ -88,11 +88,12 @@ static void kind_land(void) {
 }
 /* the BC7 encoder's frames (vk_tex_later_frame) until every ASTC texture held as BC7 is, or until a frame does nothing
    (a texture whose load failed waits for it): the images a check compares are BC7 then. No wait for the GPU: a check
-   that holds a submission at a gate drains too. A texture whose kind is still on its way waits for it (kind_land). The
-   frames it took */
+   that holds a submission at a gate drains too. The kinds of new textures land first (kind_land): under astc_textures's
+   default a new ASTC texture waits for its blocks' kind before the encoder takes it. The frames it took */
 static u32 later_drain(void) {
     VkLaterStats a, b;
     u32 frames = 0;
+    kind_land();
     for (vk_tex_later_stats(&a); a.waiting; a = b) {
         vk_lock();
         vk_tex_later_frame();
@@ -1687,24 +1688,20 @@ static int gpu_unpack(const VkFmt* f, const u32* src, u32 n, u32* depth, u8* ste
     return 0;
 }
 
-/* astc_mode: where the GPU samples BCn but not ASTC, an ASTC texture is held as BC7 by BC7 (2), as RGBA8 by Exact (1),
-   and by Auto (0, the default) as the GPU's memory has room now (gpu/texture/astc_bc.h; RGBA8 as the device starts,
-   with no trim yet: vulkan_astc_later.inc's al_auto follows it); where the GPU samples ASTC, all three keep the game's
+/* astc_textures: where the GPU samples BCn but not ASTC, an ASTC texture is held as BC7 by BC7 (0, the default, from
+   the start) and by BC7 at load (2), as RGBA8 by Exact (1); where the GPU samples ASTC, all three keep the game's
    blocks */
 static int check_astc_mode(void) {
-    u64 usage, budget;
-    vk_mem_use(&usage, &budget);
     for (int mode = 0; mode < 3; mode++) {
-        g_settings.astc_mode = mode;
-        const int bc7 = mode == 2 || (mode == 0 && g_vk.astc_auto.bc7);
+        g_settings.astc_textures = mode;
+        const int bc7 = mode != 1;
         const VkFormat want = g_vk.feat.textureCompressionASTC_LDR    ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK
                               : g_vk.feat.textureCompressionBC && bc7 ? VK_FORMAT_BC7_UNORM_BLOCK
                                                                       : VK_FORMAT_R8G8B8A8_UNORM;
         CHECK(vk_tic_format(0x40, 0).vk == want && vk_astc_bc7() == bc7);
     }
-    g_settings.astc_mode = 0;
-    printf("astc_mode: Auto holds ASTC textures as %s here (a budget of %llu MB now), Exact as RGBA8, BC7 as BC7\n",
-           g_vk.astc_auto.bc7 ? "BC7" : "RGBA8", (unsigned long long)(budget >> 20));
+    g_settings.astc_textures = 0;
+    printf("astc_textures: BC7 and BC7 at load hold ASTC textures as BC7 here, Exact as RGBA8\n");
     return 0;
 }
 
@@ -4705,7 +4702,7 @@ static int check_sparse_pieces_batched(void) {
    mapped tiles and mip tails alone */
 #define RS_TILE 0x10000u
 /* the format such a texture is made in: NVN's, its tile's texels across and down, and its image's blocks (texels
-   across and bytes): RGBA8, or ASTC 4x4 held as BC7 (astc_mode=2), whose image is compared with the same texture made
+   across and bytes): RGBA8, or ASTC 4x4 held as BC7 (astc_textures=0), whose image is compared with the same texture made
    whole, not with memory */
 typedef struct {
     const char* name;
@@ -5097,18 +5094,18 @@ static int check_resident_texture(void) {
                             most, n));
     return 0;
 }
-/* the same for an ASTC 4x4 texture held as BC7 (astc_mode=2), whose tiles of 64x64 blocks are BC7's 256x256 texels:
+/* the same for an ASTC 4x4 texture held as BC7 (astc_textures=0), whose tiles of 64x64 blocks are BC7's 256x256 texels:
    its bound tiles are decoded where they lie, its image the same texture's made whole there and zeros elsewhere */
 static int check_resident_astc(void) {
-    const int had = g_settings.astc_mode;
+    const int had = g_settings.astc_textures;
     RsTex probe;
-    g_settings.astc_mode = 2;
+    g_settings.astc_textures = 0;
     rs_make(&probe, &RS_ASTC4, 256, 1, 0xA10000000ull);
     const VkFmt f = vk_tic_format(probe.tic[0], 0);
     if (f.conv != VKC_ASTC || f.vk != VK_FORMAT_BC7_UNORM_BLOCK) {
         printf("resident texture ASTC: the GPU %s, skipped\n",
                f.conv != VKC_ASTC ? "samples ASTC as it is" : "holds no ASTC texture as BC7");
-        g_settings.astc_mode = had;
+        g_settings.astc_textures = had;
         return 0;
     }
     /* the decoder's and the encoder's buffers made first, by a texture of its own mapped whole, made BC7 between
@@ -5134,7 +5131,7 @@ static int check_resident_astc(void) {
                                   HEAP_BASE + 0x1200000, one, 5);
     failed |= resident_texture(&RS_ASTC4, 512, 1, 0xA40000000ull, 0xA50000000ull, 0xA60000000ull, HEAP_BASE + 0x1200000,
                                most, 5);
-    g_settings.astc_mode = had;
+    g_settings.astc_textures = had;
     return failed;
 }
 
@@ -5354,26 +5351,27 @@ static int resident_astc_blocks(void) {
     return 0;
 }
 static int check_resident_astc_stacks(void) {
-    const int had = g_settings.astc_mode;
-    g_settings.astc_mode = 2;
+    const int had = g_settings.astc_textures;
+    g_settings.astc_textures = 0;
     const int failed = resident_astc_stacks() || resident_astc_blocks();
-    g_settings.astc_mode = had;
+    g_settings.astc_textures = had;
     return failed;
 }
 
 /* An ASTC array is uploaded a level at a time over all its layers (vk_astc_upload_layers): a layer and level at a time,
    each layer's encoder dispatch waited for the one before, and one game's arrays of 118 layers of 128x128 in 8 levels
-   took 667 ms of an RX 6700 XT as BC7 (docs/layers/gpu/astc.md). Held as BC7 (astc_mode 2), the encoder makes its BC7 image
-   between frames a level at a time too, all the layers in one dispatch; and each layer's image is the one its memory
-   makes as a 2D texture on its own, as BC7 and as RGBA8 (astc_mode 1) */
+   took 667 ms of an RX 6700 XT as BC7 (docs/layers/gpu/astc.md). Held as BC7 (astc_textures 0), the encoder makes its BC7 image
+   between frames in one encode, its whole levels with all their layers (texture.c later_encode); and each layer's image
+   is the one its memory makes as a 2D texture on its own, as BC7 and as RGBA8 (astc_textures 1) */
 static int astc_array_levels(int mode) {
     static const RsFmt as_rgba8 = {"ASTC 4x4 as RGBA8", NVN_FORMAT_RGBA_ASTC_4x4, 256, 1, 4, 1};
     const RsFmt* as = mode == 1 ? &as_rgba8 : &RS_ASTC4;
     const u32 layers = 8; /* 7 levels each: rs_image's 64 regions */
-    const u64 cpu = HEAP_BASE + 0x1E000000 + (u64)mode * 0x100000;
+    const u64 place = mode == 1 ? 1 : 2; /* apart from the other checks' places: one address space for all */
+    const u64 cpu = HEAP_BASE + 0x1E000000 + place * 0x100000;
     RsTex arr;
-    g_settings.astc_mode = mode;
-    rs_make(&arr, as, 64, layers, 0xA80000000ull + (u64)mode * 0x1000000);
+    g_settings.astc_textures = mode;
+    rs_make(&arr, as, 64, layers, 0xA80000000ull + place * 0x1000000);
     arr.tex.d.flags = 0; /* made whole, as a game's texture is */
     nvn_tex_layout(&arr.tex.d, &arr.lay);
     nvn_tic_encode(&arr.tex, NULL, 0, 0, arr.tic);
@@ -5396,11 +5394,9 @@ static int astc_array_levels(int mode) {
     const u32 frames = later_drain();
     const u64 dispatches = vk_astc_dispatches() - before;
     CHECK(t && t->layers == layers && t->levels == arr.levels);
-    if (dispatches != (mode == 1 ? 0 : arr.levels) || frames != (mode == 1 ? 0u : 1u)) {
-        fprintf(stderr,
-                "ASTC array of %u layers in %u levels, %s: %llu encoder dispatches in %u frames, not %u in %u\n",
-                layers, arr.levels, as->name, (unsigned long long)dispatches, frames, mode == 1 ? 0 : arr.levels,
-                mode == 1 ? 0u : 1u);
+    if (dispatches != (mode == 1 ? 0u : 1u) || frames != (mode == 1 ? 0u : 1u)) {
+        fprintf(stderr, "ASTC array of %u layers in %u levels, %s: %llu encodes in %u frames, not %u in %u\n", layers,
+                arr.levels, as->name, (unsigned long long)dispatches, frames, mode == 1 ? 0u : 1u, mode == 1 ? 0u : 1u);
         return 1;
     }
     u8* image = rs_image(t, &arr);
@@ -5434,9 +5430,9 @@ static int astc_array_levels(int mode) {
     return 0;
 }
 static int check_astc_array_levels(void) {
-    const int had = g_settings.astc_mode;
-    int failed = astc_array_levels(2) || astc_array_levels(1);
-    g_settings.astc_mode = had;
+    const int had = g_settings.astc_textures;
+    int failed = astc_array_levels(0) || astc_array_levels(1);
+    g_settings.astc_textures = had;
     return failed;
 }
 
@@ -5617,11 +5613,12 @@ static int resident_in_flight(const RsFmt* as, u64 gva, u64 ref_gva, u64 cpu) {
     return 0;
 }
 static int check_resident_texture_in_flight(void) {
-    const int had = g_settings.astc_mode;
+    const int had = g_settings.astc_textures;
     CHECK(!resident_in_flight(&RS_RGBA8, 0x960000000ull, 0, HEAP_BASE + 0x1300000));
-    g_settings.astc_mode = 2; /* held as BC7 where the GPU samples BCn and not ASTC; rs_device_can skips it elsewhere */
+    g_settings.astc_textures =
+        0; /* held as BC7 where the GPU samples BCn and not ASTC; rs_device_can skips it elsewhere */
     int failed = resident_in_flight(&RS_ASTC4, 0xA70000000ull, 0xA80000000ull, HEAP_BASE + 0x1300000);
-    g_settings.astc_mode = had;
+    g_settings.astc_textures = had;
     return failed;
 }
 /* copies of the CPU's bytes one after another with no draw between them (a game's load through the GL layer, 256 MiB
@@ -7995,6 +7992,7 @@ static int check_finish_lets_go(void) {
 #include "vulkan_tex_partial.inc"
 #include "vulkan_texture_quiet.inc"
 #include "vulkan_cube_take.inc"
+#include "vulkan_take_levels.inc"
 #include "vulkan_rt_stride.inc"
 #include "vulkan_texture_quiet_other.inc"
 #include "vulkan_memo_over_target.inc"
@@ -8183,6 +8181,7 @@ static int check_hmma_file_key(void) {
 #include "vulkan_fragment_barrier.inc"
 #include "vulkan_capture_cap.inc"
 #include "vulkan_trim.inc"
+#include "vulkan_stamp_runtime.inc"
 #include "vulkan_owned_page_reads.inc"
 #include "vulkan_owned_kept_copy.inc"
 #include "vulkan_writeback_sweep.inc"
@@ -8900,12 +8899,16 @@ static int run_headless(int argc, char** argv) {
             result = check_texture_quiet_alias();
         else if (!strcmp(name, "cube_take"))
             result = check_cube_take();
+        else if (!strcmp(name, "take_levels"))
+            result = check_take_levels();
         else if (!strcmp(name, "rt_stride"))
             result = check_rt_stride() || check_rt_stride_apart();
         else if (!strcmp(name, "cube_take_frames"))
             result = check_cube_take_frames();
         else if (!strcmp(name, "texture_quiet"))
             result = check_texture_quiet();
+        else if (!strcmp(name, "stamp_runtime"))
+            result = check_stamp_runtime();
         else if (!strcmp(name, "draw_texture"))
             result = check_draw_texture();
         else if (!strcmp(name, "descriptor_memo"))
@@ -9170,6 +9173,7 @@ static int run_headless(int argc, char** argv) {
         if (!strcmp(name, "pages_counts") && ++ran) CHECK(!check_uma_pages_counts());
         if (!strcmp(name, "pages_partial") && ++ran) CHECK(!check_uma_pages_partial());
         if (!strcmp(name, "pages_old") && ++ran) CHECK(!check_uma_pages_old());
+        if (!strcmp(name, "soon") && ++ran) CHECK(!check_uma_soon());
         if (!strcmp(name, "texture_region") && ++ran) CHECK(!check_uma_texture_region());
         if (!strcmp(name, "dma_region") && ++ran) CHECK(!check_uma_dma_region());
 #if !defined(_WIN32)
@@ -9199,7 +9203,7 @@ static int run_headless(int argc, char** argv) {
                     "dispatch_open, "
                     "nvdec, prefetch, texture_pending, dispatch_constants, "
                     "dispatch_table, header_words, placed, placed_view, logged_back, trapped_window, copies, "
-                    "pages_producers, pages_counts, pages_partial, pages_old, "
+                    "pages_producers, pages_counts, pages_partial, pages_old, soon, "
                     "texture_region, dma_region, region_dmabuf_trap, "
                     "region_watch, region_letgo, region_dead_bind, region_watch_frames, region_watch_writes, "
                     "region_watch_engine, region_table, region_stays, "
@@ -9250,6 +9254,7 @@ static int run_headless(int argc, char** argv) {
         CHECK(!check_uma_pages_producers());
         CHECK(!check_uma_pages_partial());
         CHECK(!check_uma_pages_old());
+        CHECK(!check_uma_soon());
         CHECK(!check_uma_texture_region());
         CHECK(!check_uma_dma_region());
         CHECK(!check_uma_alias_in_place());
@@ -9505,6 +9510,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_blit());
     CHECK(!check_blit_bands());
     CHECK(!check_take_after_writes());
+    CHECK(!check_take_levels());
     CHECK(!check_rt_drop());
     CHECK(!check_targets_kept());
     CHECK(!check_uma_in_flight());
@@ -9547,6 +9553,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_uma_pages_producers());
     CHECK(!check_uma_pages_partial());
     CHECK(!check_uma_pages_old());
+    CHECK(!check_uma_soon());
     CHECK(!check_uma_texture_region());
     CHECK(!check_uma_dma_region());
     CHECK(!check_uma_alias_in_place());
@@ -9661,6 +9668,9 @@ static int run_headless(int argc, char** argv) {
                (unsigned long long)waits, (unsigned long long)wait_ms, (unsigned long long)max_ms, opt_workers);
         CHECK(opt_workers <= 1);
     }
+    /* last: once a game reports timestamps they stay on, and lavapipe's read of one waits while a submission is held
+       behind a gate, as the checks above hold theirs until they open it themselves */
+    CHECK(!check_stamp_runtime());
     CHECK(!snx_remove_tree(root));
     CHECK(!ini_dir || !snx_remove_tree(ini_dir));
     free(ini_dir);

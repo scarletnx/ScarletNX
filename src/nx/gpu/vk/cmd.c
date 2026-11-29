@@ -143,6 +143,9 @@ static struct {
     u32 cap_gen;
     u64 submits[VK_SUB_N]; /* submissions since the start, by why (statistics, tests) */
     u32 stage_told; /* the staging ring's memory type is in the log */
+    /* bus transfers crossing host/mapped memory over 600 presents by size bucket: [0] uploads, [1] readbacks; by
+       draw slot, as g_xfer, for a split run's worker takes from its own rings */
+    u64 bus_n[VK_RC_SLOTS][2][VK_BUS_BUCKETS], bus_bytes[VK_RC_SLOTS][2][VK_BUS_BUCKETS];
 } g_cmd;
 
 static Frame g_fr[VK_FRAMES];
@@ -377,6 +380,8 @@ void vk_wait_semaphore(VkSemaphore sem, u64 value) {
                game */
             if (r == VK_ERROR_DEVICE_LOST) {
                 vk_ck_report();
+                if (vk_lock_held() && !vk_share_on())
+                    vk_surf_census_log("the GPU was lost"); /* what the memory held, for the report */
                 fatal("vulkan: the GPU device was lost (driver reset or crash)");
             }
             return;
@@ -385,6 +390,7 @@ void vk_wait_semaphore(VkSemaphore sem, u64 value) {
         VkResult rn = vkGetSemaphoreCounterValue(g_vk.dev, sem, &now);
         if (rn == VK_ERROR_DEVICE_LOST) { /* the wait's own way: taken as done, the caller lands what never ran */
             VK_OK(rn);
+            if (vk_lock_held() && !vk_share_on()) vk_surf_census_log("the GPU was lost");
             vk_lost_stop("vulkan: the GPU device was lost (driver reset or crash)");
         }
         if (!VK_OK(rn)) return;
@@ -710,6 +716,13 @@ static struct {
     int line;
     u64 n, bytes;
 } g_device_sites[DEVICE_SITES];
+static void bus_note(u32 slot, u32 ring, u32 where, u64 size) {
+    if (where == XFER_DEVICE) return;
+    const u32 dir = ring == XRING_BACK || ring == XRING_READBACK ? 1u : 0u;
+    const u32 b = vk_bus_bucket(size);
+    g_cmd.bus_n[slot][dir][b]++;
+    g_cmd.bus_bytes[slot][dir][b] += size;
+}
 void vk_stage_report(void) {
     static const char* const ring[XRING_N] = {"staging", "output", "back", "device", "readback", "stream"};
     char line[512];
@@ -726,6 +739,22 @@ void vk_stage_report(void) {
         line, (unsigned long long)(vk_ring_bytes() >> 20), (unsigned long long)atomic_load_explicit(&g_cmd.made, memory_order_relaxed),
         (unsigned long long)g_cmd.spilled);
     memset(g_xfer, 0, sizeof g_xfer);
+    u64 bus_n[2][VK_BUS_BUCKETS] = {0};
+    double bus_mb[2][VK_BUS_BUCKETS] = {0};
+    for (u32 slot = 0; slot < VK_RC_SLOTS; slot++)
+        for (u32 d = 0; d < 2; d++)
+            for (u32 k = 0; k < VK_BUS_BUCKETS; k++) {
+                bus_n[d][k] += g_cmd.bus_n[slot][d][k];
+                bus_mb[d][k] += (double)g_cmd.bus_bytes[slot][d][k] / 1048576.0;
+            }
+    LOG("vulkan: bus transfers over 600 presents by size (<64K / <1M / <16M / >=16M): uploads %llu/%llu/%llu/%llu "
+        "(%.1f/%.1f/%.1f/%.1f MB), readbacks %llu/%llu/%llu/%llu (%.1f/%.1f/%.1f/%.1f MB)\n",
+        (unsigned long long)bus_n[0][0], (unsigned long long)bus_n[0][1], (unsigned long long)bus_n[0][2],
+        (unsigned long long)bus_n[0][3], bus_mb[0][0], bus_mb[0][1], bus_mb[0][2], bus_mb[0][3],
+        (unsigned long long)bus_n[1][0], (unsigned long long)bus_n[1][1], (unsigned long long)bus_n[1][2],
+        (unsigned long long)bus_n[1][3], bus_mb[1][0], bus_mb[1][1], bus_mb[1][2], bus_mb[1][3]);
+    memset(g_cmd.bus_n, 0, sizeof g_cmd.bus_n);
+    memset(g_cmd.bus_bytes, 0, sizeof g_cmd.bus_bytes);
     for (u32 i = 0; i < DEVICE_SITES && g_device_sites[i].file; i++) {
         const char* f = strrchr(g_device_sites[i].file, '/');
         if (g_device_sites[i].n)
@@ -975,6 +1004,7 @@ u8* vk_stream_upload(u64 size, u64 align, VkBuffer* buf, u64* off) {
     chunk_written(c);
     if (at + size > c->handed) c->handed = at + size;
     g_xfer[vk_render_slot()][XRING_STREAM][c->in] += size;
+    bus_note(vk_render_slot(), XRING_STREAM, c->in, size);
     g_cmd.stream_since += c->big ? c->size : size;
     *buf = c->buf;
     *off = at;
@@ -1088,6 +1118,7 @@ static int ring_fast(Frame* f, u32 ring, u64 size, u64 align, VkBuffer* buf, u64
     if (!r->cur || size > r->size || at + size > r->size) return 0;
     r->used = at + size;
     g_xfer[slot][ring][r->in] += size;
+    bus_note(slot, ring, r->in, size);
     *buf = r->buf;
     *off = at;
     if (mem) *mem = r->mem;
@@ -1121,6 +1152,7 @@ static int ring_take(Frame* f, u32 ring, u64 size, u64 align, VkBuffer* buf, u64
         f->filled += c->size;
         if (size > c->handed) c->handed = size;
         g_xfer[rs][ring][c->in] += size;
+        bus_note(rs, ring, c->in, size);
         *buf = c->buf;
         *off = 0;
         if (mem) *mem = c->mem;
@@ -1980,6 +2012,7 @@ u8* vk_readback_buffer(u64 size, VkBuffer* buf) {
         g_rb_in = xfer_where(&info);
     }
     g_xfer[vk_render_slot()][XRING_READBACK][g_rb_in] += size;
+    bus_note(vk_render_slot(), XRING_READBACK, g_rb_in, size);
     *buf = g_rb;
     return g_rb_ptr;
 }

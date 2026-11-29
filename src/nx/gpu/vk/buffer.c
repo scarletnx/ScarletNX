@@ -5287,6 +5287,19 @@ int vk_buf_move(VkCommandBuffer cb, u32 i, DevMem from, u64* bytes) {
     return 1;
 }
 
+u64 vk_buf_reclaim_ended(u32 before, u64 want) {
+    u64 freed = 0;
+    for (u32 i = g_buffer.head, next; i && freed < want && (i32)(g_vb[i].used - before) < 0; i = next) {
+        next = g_vb[i].own_next;
+        if (gmmu_translate(g_vb[i].start)) continue;
+        const u64 len = g_vb[i].len;
+        freed += len;
+        drop_own(i);
+        vk_defer_bytes(len);
+    }
+    return freed;
+}
+
 u64 vk_buf_reclaim(u32 before, u64 want) {
     u64 freed = 0;
     while (g_buffer.head && freed < want && (i32)(g_vb[g_buffer.head].used - before) < 0) {
@@ -5471,6 +5484,7 @@ static void buf_frame(void) {
             (unsigned long long)(wlog[0] - wlog_was[0]), (unsigned long long)(wlog[1] - wlog_was[1]),
             (unsigned long long)(wlog[2] - wlog_was[2]));
         memcpy(wlog_was, wlog, sizeof wlog_was);
+        vk_gfx_image_report(); /* the draws' and the dispatches' storage images, without buffer_copy_stats too */
     }
     if (copy_stats_on() && g_vk_present % 600 == 0) {
         LOG("vulkan: buffer bytes over 600 presents: uncached=%llu zero=%llu calls=%llu peak=%llu staged=%llu owned=%llu bound=%llu owner_bound=%llu writeback=%llu/%llu waits=%llu/%llums reused=%llu\n",
@@ -5575,7 +5589,6 @@ static void buf_frame(void) {
             (unsigned long long)g_alias_why[VK_ALIAS_ALIGN], (unsigned long long)g_alias_why[VK_ALIAS_WRITE],
             (unsigned long long)g_alias_why[VK_ALIAS_READ], (unsigned long long)g_alias_why[VK_ALIAS_SPLIT],
             (unsigned long long)g_alias_why[VK_ALIAS_CHANGED]);
-        vk_gfx_image_report();
         shape_report();
         pool_report();
         vk_pages_log();

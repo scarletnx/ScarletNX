@@ -1047,7 +1047,7 @@ static int ext_stage(u64 a, u64 end, u8* dst) {
    largest part of another game's renderer thread */
 static void stage_cpu(u64 addr, u64 a, u64 b, u8* dst, const u8* mirror) {
     while (a < b) {
-        u64 page = a & ~(g_own.page - 1), end = page + g_own.page, off, own_end = end;
+        u64 page = a & ~(g_own.page - 1), end = page + g_own.page, off;
         int owned;
         pm_lock(&g_own.lk);
         atomic_fetch_add_explicit(&g_own.stage_looks, 1, memory_order_relaxed);
@@ -1055,32 +1055,15 @@ static void stage_cpu(u64 addr, u64 a, u64 b, u8* dst, const u8* mirror) {
         u32 i = first_after_nl(page);
         owned = i < n && g_own.ent[i].lo < end;
         /* none: no entry before the page of the next one, which starts past this page */
-        if (!owned)
-            end = i < n ? g_own.ent[i].lo & ~(g_own.page - 1) : b;
-        else { /* the entry's pages: each the owner's, or landed since, which reads the same through the mirror */
-            own_end = (g_own.ent[i].hi + g_own.page - 1) & ~(g_own.page - 1);
-            /* through the mirror: every page of the entries that each start before the pages of the ones before */
-            if (mirror)
-                for (i++; i < n && g_own.ent[i].lo < own_end && own_end < b; i++) {
-                    const u64 e = (g_own.ent[i].hi + g_own.page - 1) & ~(g_own.page - 1);
-                    if (e > own_end) own_end = e;
-                }
-        }
+        if (!owned) end = i < n ? g_own.ent[i].lo & ~(g_own.page - 1) : b;
+        /* through the mirror: every page of the entries that each start before the pages of the ones before end */
+        else if (mirror)
+            for (; i < n && g_own.ent[i].lo < end && end < b; i++) {
+                const u64 e = (g_own.ent[i].hi + g_own.page - 1) & ~(g_own.page - 1);
+                if (e > end) end = e;
+            }
         pm_unlock(&g_own.lk);
         if (end > b) end = b;
-        if (own_end > b) own_end = b;
-        /* through the mirror, the entry's pages that follow on in the pool with one look: a look for each page was
-           the most of the renderer thread's lock calls in one game's town, about 3% of its time */
-        u64 run = 0;
-        if (owned && mirror && own_end > end) {
-            run = mem_pool_run(a, own_end - a, &off);
-            atomic_fetch_add_explicit(&g_own.stage_pool_looks, 1, memory_order_relaxed);
-        }
-        if (run) {
-            memcpy(dst + (a - addr), mirror + off, (size_t)run);
-            a += run;
-            continue;
-        }
         if (owned && !mirror) { /* in place: the page's shadow (own_stage landed a page with none first) */
             const u8* sh = NULL;
             /* through a buffer of this thread's: dst is written with no lock of ours held, as a write to it that

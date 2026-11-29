@@ -97,6 +97,11 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
     s->stage = stage;
     s->access = access;
 }
+/* surface.c's census of the caches' images, which cmd.c logs when the GPU is lost: none here */
+int vk_surf_census_log(const char* when) {
+    (void)when;
+    return 0;
+}
 /* surface.c's table: the textures a case lists (live_cases), by address. Other cases list none, so a failed cache read
    finds no texture to load again (astc.c's cache_failed) and no level is copied from another texture (live_level) */
 #define LISTED 8 /* at least LIVE */
@@ -595,7 +600,7 @@ static void both_modes(u32 bw, u32 bh) {
     free(srgb);
 }
 
-/* uploads random blocks into a BC7 image, as texture.c does where the GPU samples BCn but not ASTC (astc_mode=0), and
+/* uploads random blocks into a BC7 image, as texture.c does where the GPU samples BCn but not ASTC (astc_textures=0), and
    compares each level's blocks with the CPU decoder's texels encoded by the same encoder run on the CPU
    (tests/glsl/bc7_cpu.cpp): the strips that start on whole 4x4 blocks, the second dispatch and the copy of the
    blocks, byte for byte */

@@ -143,7 +143,7 @@ typedef struct {
     /* optional features that were enabled */
     VkPhysicalDeviceFeatures feat;
     int has_divisor;    /* VK_EXT_vertex_attribute_divisor: instance divisors above 1 */
-    int astc_bc7_could; /* the GPU samples BCn but not ASTC: astc_mode=2 holds its ASTC textures as BC7 */
+    int astc_bc7_could; /* the GPU samples BCn but not ASTC: astc_textures=2 holds its ASTC textures as BC7 */
     /* the images ran short of memory (surface.c's trim): with bcn_astc's Auto the BC1 textures made from now on are
        ETC2 RGB8A1, half ASTC 4x4's bytes (format.c). A texture keeps the format it was made with, so ETC2 takes
        ASTC's place as textures are evicted and loaded again */
@@ -153,12 +153,8 @@ typedef struct {
     int bc7_dot;
     /* the block formats the device samples, whether turned on or not (vk_blocks_want): VK_BLOCKS_* bits */
     u32 blocks_have;
-    /* astc_mode's Auto: whether the ASTC textures that load now are held as BC7, which follows the GPU's memory as the
-       game runs (gpu/texture/astc_bc.h; device.c vk_astc_auto_trimmed, vk_astc_auto_present), and always is for an
-       Ounce program. vk_astc_bc7 says what the mode in effect holds them as */
-    SnxAstcAuto astc_auto;
-    /* ASTC held as BC7 is encoded as each texture loads, with no RGBA8 image before it: astc_mode=3, or its Auto for an
-       Ounce program, as feat/ounce holds them (texture.c's tex_create) */
+    /* ASTC held as BC7 is encoded as each texture loads, with no RGBA8 image before it: astc_textures=2 (texture.c's
+       tex_create) */
     int astc_at_load;
     /* VK_EXT_vertex_input_dynamic_state in effect (vertex_input.h's choice): each draw sets its vertex layout, which
        pipelines leave out of their keys */
@@ -657,8 +653,8 @@ enum {
 void vk_uma_refused(int why);
 void vk_uma_writes_commit(void);                         /* the draw or dispatch was recorded */
 /* the compute program whose writes vk_uma_writes_commit takes next, 0 for a draw's (compute.c sets it around the
-   commit); vk_uma_read_soon(prog): a CPU reader waited for its writes while they were unsubmitted, so its dispatches
-   go to the GPU at once */
+   commit); vk_uma_read_soon(prog): a CPU reader waited for its writes while they were unsubmitted, and one waited for
+   a write of it in the last 600 presents, so its dispatches go to the GPU at once */
 void vk_uma_writer(u64 prog);
 int vk_uma_read_soon(u64 prog);
 void vk_uma_writes_abort(void);                          /* it wasn't */
@@ -1300,10 +1296,9 @@ enum { VK_BLOCKS_ASTC = 1, VK_BLOCKS_ETC2 = 2, VK_BLOCKS_BC = 4 };
 void vk_blocks_want(const VkPhysicalDeviceFeatures* have, VkPhysicalDeviceFeatures* want);
 /* the log's line for each family of block textures (ASTC, ETC2 and EAC, BCn): sampled as the games' blocks, encoded
    again on the GPU, or decoded, and into what; a warning where a setting asks for what the GPU lacks. Once the device
-   is made and astc_mode chosen */
+   is made and astc_textures chosen */
 void vk_blocks_say(void);
-/* the ASTC textures the GPU decodes are held as BC7: astc_mode's BC7, or its Auto on a device that started with little
-   memory (gpu/texture/astc_bc.h) */
+/* the ASTC textures the GPU decodes are held as BC7: astc_textures's BC7 or BC7 at load (gpu/texture/astc_bc.h) */
 int vk_astc_bc7(void);
 /* the images ran short of memory, why said: g_vk.bc1_tight from now on (format.c). 1 when that changes what BC1
    textures become, which the log then says */
@@ -1469,6 +1464,8 @@ typedef struct Surf {
     u32 wgen_prev; /* wgen before the last write (vk_surf_wrote) */
     u8 predraw;     /* a copy in crop that is a feedback draw's save attachment of set predraw - 1 (vk_rt_save) */
     u8 corner;      /* a copy in crop that a texture reads as a corner or in another format (rt_crop): its why + 1 */
+    u8 copy_why;    /* a copy in crop: the VK_RT_COPY_ reason it was made for (a later bind may reuse it), a feedback
+                       draw's save copy VK_RT_COPY_FEEDBACK */
     struct Surf* next; /* copies: the next copy of the same render target */
     /* its row in surface.c's table, 0 when it is in none (copies, the CPU frame). The row holds its hash chain, its
        recency list and its place in the list of ended textures */
@@ -1497,8 +1494,9 @@ typedef struct Surf {
        (gpu/vk/texture.c tex_bind). mem is VK_NULL_HANDLE, and bytes counts the memory bound now */
     u8 sparse;
     /* its image is in system memory (texture.c vk_tex_demote, a render target's surface.c rt_demote), bytes 0 while it
-       is: sys_bytes its size */
+       is: sys_bytes its size; sys_read_at / sys_reads count touches in the current present (PCIe read pressure) */
     u8 demoted;
+    u32 sys_read_at, sys_reads;
     u64 sys_bytes;
     /* render targets the caches would have let go with pixels memory lacks, kept (surface.c rt_aside): the guest's
        memory as of then, its write-tracking clock (aside_wseen, 0 without tracking: aside_hash its bytes' hash), so
@@ -1530,13 +1528,8 @@ typedef struct Surf {
        in, plus one (0: never) */
     u8 bc7_hot;
     u32 bc7_wrote;
-    /* an ASTC texture held Exact when astc_mode's Auto turned to BC7 (vk_tex_later_exact), its memory unchanged since
-       it loaded: its next use reads its blocks again from memory, as a load held as BC7 does, unless it was loaded
-       again since (its wgen then, texture.c later_reread) */
-    u8 bc7_reread;
-    u32 bc7_reread_wgen;
-    /* textures: an ASTC one under astc_mode's Auto whose blocks' kind the GPU reads (texture.c's kind_frame), made in
-       the format Auto holds one of unknown kind in, its blocks kept (bc7.kept) for the read and for the BC1, BC4 or BC5
+    /* textures: an ASTC one under astc_textures's BC7 whose blocks' kind the GPU reads (texture.c's kind_frame), made in
+       BC7, as one of unknown kind, its blocks kept (bc7.kept) for the read and for the BC1, BC4 or BC5
        image made from them where the kind takes one. kind_want: the read is to come or on its way (the texture is in
        kind_frame's queue); kind_tries: the reads recorded; kind_slot: the one on its way (astc.c's slot plus one, 0:
        none), of the blocks of write generation kind_wgen; kind_key: the kind memo's key of the bytes it was made from
@@ -1724,6 +1717,8 @@ enum {
     VK_IMG_KEEP_N
 };
 void vk_gfx_image_keep_note(int why); /* a dispatch's storage image's bind, counted for vk_gfx_image_report */
+/* the binds counted so far by what each did, and the kept dispatches' images published since when something read them */
+void vk_gfx_image_keep_stats(u64 why[VK_IMG_KEEP_N], u64* compute_published);
 /* a draw's writes to s's storage image, size bytes, to write back over original, s's bytes from before the draw
    (the queue frees it), or over the bytes the write-back after leaves; or kept (keep, its held reference the
    queue's), published at the release */
@@ -1891,20 +1886,71 @@ VkImageAspectFlags vk_aspect(const VkFmt* f);
 u64 vk_surf_reclaim(int kind, u32 before, u64 want, int lossy);
 /* the render targets later ones drew all over (no pixels to lose), last used before `before`, up to `want` bytes */
 u64 vk_rt_reclaim_superseded(u32 before, u64 want);
+/* the presents a copy of a render target (texture.c rt_copy) stays with no bind asking for it, before rt_copy lets it
+   go when its target is asked for another copy */
+#define VK_RT_COPY_PRESENTS 60u
+/* the presents a copy of a live render target stays with no bind asking for it, before a trim under pressure lets it
+   go (surface.c rt_copies_reclaim): a game at a dynamic resolution asks again for the copies of the sizes it goes back
+   to, and at 60 presents one racing game's copies were let go and made again 5,792 times in five minutes, 12 GB */
+#define VK_RT_COPY_TRIM_PRESENTS 600u
+/* a copy of a render target, already off its target's list: its image and views go when the frames are done */
+void vk_rt_copy_free(Surf* x);
 /* the textures that took pixels from targets and whose memory later targets drew all over since, last used before
    `before`, up to `want` bytes */
 u64 vk_tex_reclaim_superseded(u32 before, u64 want);
 /* t took pixels from a target now: only targets drawn after this cover its memory (vk_tex_reclaim_superseded) */
 void vk_tex_took(Surf* t);
 void vk_surf_stats(int kind, u32* count, u64* bytes, u32* parked);
+/* Why a render target's pixels were copied into another image: a texture reads its bytes as another color format of
+   the same texel size, a corner of it, or both (texture.c rt_crop); a draw samples the target it renders to where no
+   feedback loop takes it (vk_rt_snapshot); a program that counts texels reads a scaled target at the guest's size
+   (rt_guest); a target taking an address starts from the pixels of the one in another format that it parks there
+   (surface.c rt_take_pixels). Which of them a view of the target could replace, and what each costs a frame in copies
+   and in rendering passes ended, decides whether targets take other formats' views */
+enum {
+    VK_RT_COPY_FORMAT,
+    VK_RT_COPY_CROP,
+    VK_RT_COPY_FORMAT_CROP,
+    VK_RT_COPY_FEEDBACK,
+    VK_RT_COPY_GUEST,
+    VK_RT_COPY_TAKE,
+    VK_RT_COPY_N
+};
+/* statistics: the caches' textures and render targets by what their images hold (vk_surf_census_kind), how many, the
+   bytes of the GPU's own memory they take and those of system memory (demoted); a target's copies are the targets'
+   line's (vk_rt_census) */
+enum {
+    VK_CENSUS_ASTC_DECODED, /* ASTC decoded (to RGBA8 for LDR) */
+    VK_CENSUS_ASTC_BC7,     /* ASTC held as BC7 */
+    VK_CENSUS_ASTC_BCN,     /* ASTC held as BC1, BC4 or BC5 by its blocks' kind */
+    VK_CENSUS_ASTC,         /* ASTC as it is, where the GPU samples it */
+    VK_CENSUS_BC,           /* BC1 to BC7 as they are */
+    VK_CENSUS_DECODED,      /* another format converted on upload (ETC2, EAC, BC the GPU lacks, 16-bit packings) */
+    VK_CENSUS_PLAIN,        /* uncompressed, as the guest has it */
+    VK_CENSUS_RT,           /* render targets */
+    VK_CENSUS_KINDS
+};
+typedef struct {
+    u32 n[VK_CENSUS_KINDS];
+    u64 bytes[VK_CENSUS_KINDS], sys[VK_CENSUS_KINDS];
+} VkSurfCensus;
+int vk_surf_census_kind(const Surf* s);
+const char* vk_surf_census_name(int kind);
+void vk_surf_census(VkSurfCensus* c);
+/* the census as one log line, saying when (every 600 presents, an allocation found no memory, the GPU was lost); 0
+   when the caches hold none, or when this thread does not hold vk_lock exclusively (or a split run is active) */
+int vk_surf_census_log(const char* when);
 /* statistics: the caches' render targets by what they hold: [0] nothing, as later ones drew all over them
    (rt_superseded), [1] what memory holds or nothing at all, [2] pixels memory lacks; how many of each are parked; and
-   the copies of them (texture.c rt_copy), which go with them */
+   the copies of them (texture.c rt_copy), which go with them, also by the reason each was made for, and those let go so
+   far as no bind asked for them (surface.c rt_copies_let_go) */
 typedef struct {
     u32 n[3], parked[3];
     u64 bytes[3];
     u32 copies;
-    u64 copy_bytes;
+    u64 copy_bytes, copies_gone, copies_gone_bytes;
+    u32 copies_by[VK_RT_COPY_N]; /* the copies by the reason they were made for (Surf.copy_why) */
+    u64 copy_bytes_by[VK_RT_COPY_N];
 } VkRtKinds;
 void vk_rt_kinds(VkRtKinds* k);
 /* statistics: each texture (VK_LRU_TEX) or render target (VK_LRU_RT) of the caches given to fn, which changes none */
@@ -1948,6 +1994,7 @@ int vk_tex_finer(Surf* t);
    1 when it went. vk_tex_sysmem_stats: textures moved out and back, and the bytes in system memory now */
 u64 vk_tex_demote(Surf* t);
 int vk_tex_promote(Surf* t);
+void vk_tex_sys_left(Surf* t);
 void vk_tex_sysmem_stats(u64* out, u64* back, u64* bytes);
 u64 vk_mirror_system(void); /* mirror.c: its granules that took system memory so far */
 /* surface.c: once a present, the demoted textures the last presents used moved back while the GPU's memory has room */
@@ -1965,6 +2012,24 @@ typedef struct {
        as the guest had written their memory meanwhile */
     u64 kept, reloads;
 } VkRtSysStats;
+/* Size buckets for system-memory residency and CPU<->GPU bus transfers: < 64 KiB, < 1 MiB, < 16 MiB, >= 16 MiB */
+enum { VK_BUS_LT64K, VK_BUS_LT1M, VK_BUS_LT16M, VK_BUS_GE16M, VK_BUS_BUCKETS };
+static inline u32 vk_bus_bucket(u64 bytes) {
+    return bytes < (64ull << 10)   ? VK_BUS_LT64K
+           : bytes < (1ull << 20)  ? VK_BUS_LT1M
+           : bytes < (16ull << 20) ? VK_BUS_LT16M
+                                   : VK_BUS_GE16M;
+}
+typedef struct {
+    u32 frames;       /* presents with at least one GPU use of a demoted surface since the last report */
+    u64 touches;      /* total touches of demoted surfaces since the last report */
+    u64 unique_bytes; /* sum of per-present unique bytes of demoted surfaces touched */
+    u64 peak_bytes;   /* peak single-present unique bytes touched */
+    u64 bw_promotes;  /* promotions made under PCIe read-bandwidth pressure */
+    u64 bucket_touches[VK_BUS_BUCKETS];      /* touches per size bucket since the last report */
+    u64 bucket_unique_bytes[VK_BUS_BUCKETS]; /* sum of per-present unique bytes touched per size bucket */
+} VkSysBwStats;
+void vk_sys_bw_stats(VkSysBwStats* st);
 void vk_rt_sys_stats(VkRtSysStats* st);
 /* surface.c: once a present, shed textures used lately a level finer while the heap has room */
 void vk_tex_refine_frame(void);
@@ -1974,15 +2039,6 @@ void vk_tex_shed_stats(u64* made, u64* bytes, u64* coarser, u64* finer);
    never bound */
 void vk_tex_half_stats(u64* made, u64* bytes);
 u64 vk_mem_trimmed(void); /* statistics: the bytes vk_mem_trim freed */
-/* astc_mode's Auto follows the memory (gpu/texture/astc_bc.h): vk_astc_auto_trimmed, at the end of each trim that ran,
-   with the use it counted (an allocation's extra bytes in it), what it left (the use less what it freed, an
-   allocation that found no memory left out) and the budget, turns it to BC7; vk_astc_auto_present, at each present
-   after the trim, turns it to Exact again where the room is back, and opens the BC7 cache once it holds them as BC7.
-   Each switch is said in the log with the use, the budget and the room. vk_astc_auto_say: Auto's state for the stats
-   of the last 600 presents (renderer.c) */
-void vk_astc_auto_trimmed(u64 usage, u64 left, u64 budget, int force);
-void vk_astc_auto_present(void);
-void vk_astc_auto_say(void);
 /* the system's word that its memory runs short (why, its words), from any thread; at the renderer's next present
    (vk_mem_release_run, under vk_lock) the caches free all they can make again that the last two presents didn't use,
    whatever the budget, and four presents later the log says how much went and how far the renderer's memory blocks
@@ -2350,12 +2406,15 @@ int vk_astc_upload_layers(VkCommandBuffer cb, Surf* t, u32 w, u32 h, u32 level, 
    dst, a BC7 image of t's shape in TRANSFER_DST_OPTIMAL: the blocks an upload straight to BC7 makes. y is a multiple
    of vk_bc7_kept_unit(t), the block rows after which a 4x4 block starts on a block row again (1, 2 or 4), and n too
    unless the strip ends the level; more than one slice are whole ones; the strip's BC7 blocks are vk_bc7_strip_blocks
-   at most. 0 when no descriptor set is left */
+   at most. 0 when no descriptor set is left. vk_bc7_encode_kept_levels: levels whole levels from `level` on, every
+   slice and row of each, the same way in one encode and one copy where each level took its own: levels of one
+   encoder build (vk_bc7_build), vk_bc7_strip_blocks at most in all */
 int vk_astc_keep(Surf* t);
 void vk_astc_unkeep(Surf* t);
 u64 vk_astc_kept_bytes(void);
 u32 vk_bc7_kept_unit(const Surf* t);
 int vk_bc7_encode_kept(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 z, u32 nz, u32 y, u32 n);
+int vk_bc7_encode_kept_levels(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 levels);
 /* The same blocks kept, while it is not known yet, for the GPU's read of what they hold (texture.c's kind_frame,
    gpu/texture/astc_kind.h). vk_astc_kind_read: astc_kind.comp over every level of every layer of what t keeps, after
    the copies into it, its words (four a level of each layer, layer after layer: the first block of each kind bit in
@@ -2384,7 +2443,7 @@ u32 vk_bc7_build(u32 w, u32 h, u32 d);
 /* bc7_cache.c: the BC7 blocks of ASTC levels encoded before, kept in memory while the game runs: the levels used
    most, up to a bound. VK_BC7_ENCODER_VERSION goes into every key: bump it when what the encoder writes changes, as a
    level's choice of build does */
-#define VK_BC7_ENCODER_VERSION 1
+#define VK_BC7_ENCODER_VERSION 2
 /* content (two words, zero to start) with n bytes at p mixed in: an ASTC level's guest bytes and its layout's words */
 void vk_bc7_content(u64 content[2], const void* p, u64 n);
 /* what else changes a level's blocks: its size, its slices (depth) or layers, the footprint, the sRGB decode mode and
@@ -2424,22 +2483,45 @@ typedef struct {
     u64 bytes, levels; /* held now; keys met, held or not */
 } VkBc7CacheStats;
 void vk_bc7_cache_stats(VkBc7CacheStats* s);
+/* bc7_choices.c: the BC7 encoder's choices by level (vk_bc7_key's key), a word a block, 0 where none is known: the
+   level's words, NULL where none are kept for a level of n blocks (find), or made zero for one (take: NULL where
+   there is no memory); a strip's come back from its encode (put: count words from block first); a strip's blocks
+   given choices, of which known had one (given); the levels and bytes kept, and the blocks given and known so far
+   (stats); the game's file read as the device starts (load: the levels read; its path kept) and written there at the
+   exit (save) */
+u16* vk_bc7_choices_find(const u64 key[2], u64 n);
+u16* vk_bc7_choices_take(const u64 key[2], u64 n);
+void vk_bc7_choices_put(const u64 key[2], u64 n, u64 first, const void* got, u64 count);
+void vk_bc7_choices_given(u64 blocks, u64 known);
+void vk_bc7_choices_stats(u64* levels, u64* bytes, u64* given, u64* known);
+/* the bytes the BC7 encoder's kept choices may take, in memory and in the game's file (bc7_choices.c) */
+u64 vk_bc7_choices_cap(void);
+/* The encoder's strips between frames (the levels a texture keeps for its BC7 image) timed on the GPU since the
+   start, as the fast build's are (VK_BC7_TIMED more pairs): the strips and the ns, blocks and blocks given a kept
+   choice of those, and apart the strips whose every block had a kept choice and those with none (the whole search);
+   untimed: strips that found no pair free */
+typedef struct {
+    u64 strips, ns, blocks, known, all_ns, all_blocks, none_ns, none_blocks, untimed;
+} VkBc7LaterTime;
+void vk_bc7_later_time(VkBc7LaterTime* t);
+u64 vk_bc7_choices_load(const char* path);
+void vk_bc7_choices_save(void);
 u64 vk_bc7_strip_blocks(void); /* the BC7 blocks vk_bc7_encode_kept makes at once at most */
 /* the image levels (or regions of them) uploaded as BC7 so far, the levels the BC7 cache gave (here or between frames),
    their bytes, and the bytes they would have taken as RGBA8 */
 void vk_astc_stats(u64* levels, u64* hits, u64* bytes, u64* rgba8_bytes);
 u64 vk_astc_bc7_copies(void); /* BC7 levels copied from another texture's image in place of a BC7 cache read */
 /* An ASTC texture whose blocks hold no more than BC1, BC4 or BC5 do (gpu/texture/astc_kind.h; texture.c picks it under
-   astc_mode's Auto) is held in that format, uploaded straight to it by vk_astc_upload (astc_bcn.comp), no RGBA8 image
+   astc_textures's BC7) is held in that format, uploaded straight to it by vk_astc_upload (astc_bcn.comp), no RGBA8 image
    before it: its encoders are a pass each, near the decoder's cost. vk_astc_bcn: 1, 4 or 5 for such a texture's image
    format, BC1 (RGBA, sRGB or not), BC4 or BC5 (UNORM), 0 for any other; vk_astc_bcn_name its name. vk_astc_bcn_stats:
    the levels (or regions) uploaded as BC1, BC4 and BC5 so far, their bytes and what they would take as RGBA8 */
 u32 vk_astc_bcn(VkFormat f);
 const char* vk_astc_bcn_name(u32 kind);
 void vk_astc_bcn_stats(u64 levels[3], u64 bytes[3], u64 rgba8_bytes[3]);
-/* What astc_mode's Auto found an ASTC texture's blocks to hold, read from their endpoint modes on the GPU after it is
+/* What astc_textures's BC7 found an ASTC texture's blocks to hold, read from their endpoint modes on the GPU after it is
    made or loaded again (texture.c's vk_tex_kind_frame, gpu/texture/astc_kind.h): the BCn format they take (luminance in
-   sRGB BC1, as BC4 has no sRGB), or why none does and the texture is held as Auto holds the rest (colour with alpha,
+   sRGB BC1, as BC4 has no sRGB), or why none does and the texture is held as BC7 as the rest (colour with alpha,
    colour on more than one line a 4x4 block, luminance with alpha in sRGB, which BC5 has not, the error colour or HDR,
    or blocks not read: a sparse texture, no room to keep its blocks, or reads that never came back) */
 enum {
@@ -2484,6 +2566,7 @@ int vk_bc7_cache_level(VkCommandBuffer cb, Surf* t, const u64 key[2], u32 level,
 int vk_bc7_capture_level(VkCommandBuffer cb, VkImage img, const u64 key[2], u32 level, u32 w, u32 h, u32 slices,
                          int is3d);
 u64 vk_astc_dispatches(void); /* the BC7 encoder's dispatches so far */
+u64 vk_astc_barriers(void);   /* the barriers astc.c recorded so far */
 /* A very large level (astc_quick_mtexels or more megatexels, every layer of a 2D array and slice of a 3D level
    counted) held as BC7 at load takes the encoder's quick build in the frame that uploads it, and its fast build is made
    in the background (astc.c). vk_astc_quick: whether a level of w x h texels and depth slices or layers is one, with
@@ -2524,7 +2607,7 @@ int vk_astc_quick_measure(int on);
    Both functions run under vk_lock. Cumulative time is in nanoseconds, including time inside the driver. */
 void vk_texture_pipeline_made(u64 ns);
 void vk_texture_pipeline_stats(u64* count, u64* ns);
-/* the bytes of the ASTC textures decoded to RGBA8 so far (astc_mode=1, or a GPU without BCn) */
+/* the bytes of the ASTC textures decoded to RGBA8 so far (astc_textures=1, or a GPU without BCn) */
 u64 vk_astc_rgba8_bytes(void);
 
 /* vic.c: the VIC composition as a compute shader, recorded in the frame's command buffer, its output planes
@@ -2762,13 +2845,7 @@ int vk_rt_move(VkCommandBuffer cb, Surf* s, u64* bytes);
 #define VK_BC7_LATER_BLOCKS (1u << 15)
 /* s goes: its place in the queue and the BC7 image being made for it with it (surface.c surf_free) */
 void vk_tex_later_forget(Surf* s);
-/* astc_mode's Auto turned to BC7 (device.c vk_astc_auto_trimmed): the ASTC textures it held Exact, as RGBA8, whose
-   memory still holds what they loaded from, are read again from it at their next use, their blocks kept, and go to the
-   encoder as ones held as BC7 do (Liz's choice, of keeping every Exact texture's blocks or of leaving them RGBA8); the
-   others stay Exact. How many go, and the bytes of their RGBA8 images */
-void vk_tex_later_exact(u32* textures, u64* bytes);
-/* the bytes of the ASTC textures held as BC7 images now (astc_mode's Auto: what it needs room for to turn Exact
-   again, snx_astc_auto_room). A walk over the textures, under vk_lock */
+/* the bytes of the ASTC textures held as BC7 images now. A walk over the textures, under vk_lock */
 u64 vk_tex_astc_bc7_bytes(void);
 /* statistics since the start: textures made BC7, the RGBA8 bytes that freed, encodes started over for a write or
    given up, blocks encoded, textures held Exact for their writes and made BC7 again after; and now: textures waiting,
@@ -3007,6 +3084,8 @@ void vk_buf_writable_commit(void);
    commit moved it staged one */
 u64 vk_buf_commits_staged(void);
 void vk_buf_mem_need(u64 gva, u64 len);
+/* own buffers last used before `before` whose guest GPU mapping is gone, oldest first, up to `want` bytes */
+u64 vk_buf_reclaim_ended(u32 before, u64 want);
 /* own buffers last used before the present `before`, the least recently used first, dropped until `want` bytes went
    (their ranges are copied again when next read). Returns the bytes */
 u64 vk_buf_reclaim(u32 before, u64 want);
@@ -3541,6 +3620,8 @@ void vk_tex_take_log(void);
 /* those counts since the last log: targets and storage surfaces taken, refused for their format class, scaled, at no
    level or layer, with newer memory, then the loads of pieces that left some out and their bytes */
 void vk_tex_take_counts(u64 out[8]);
+/* the drawn targets a texture did not take because their level had no memory and found none (tex_take_drawn), so far */
+u64 vk_tex_take_unbound(void);
 /* since the last log: the texture checks, those quiet (one compare), and those draw_state_check=1 found changed */
 void vk_tex_check_counts(u64* checks, u64* quiet, u64* quiet_wrong);
 /* the full checks since the last log by what ended the quiet: never quiet, a present, an epoch, a write; then the epochs
@@ -3881,21 +3962,6 @@ extern u64 g_vk_targets_kept;
    through a copy instead (gpu/vk/render.c); the times a target's pixels were copied into a copy of it, for those draws
    and for textures that read a target as another size or format (gpu/vk/texture.c) */
 extern u64 g_vk_fb_draws, g_vk_fb_barriers, g_vk_fb_restarts, g_vk_rt_copies, g_vk_rt_copy_writes;
-/* Why a render target's pixels were copied into another image: a texture reads its bytes as another color format of
-   the same texel size, a corner of it, or both (texture.c rt_crop); a draw samples the target it renders to where no
-   feedback loop takes it (vk_rt_snapshot); a program that counts texels reads a scaled target at the guest's size
-   (rt_guest); a target taking an address starts from the pixels of the one in another format that it parks there
-   (surface.c rt_take_pixels). Which of them a view of the target could replace, and what each costs a frame in copies
-   and in rendering passes ended, decides whether targets take other formats' views */
-enum {
-    VK_RT_COPY_FORMAT,
-    VK_RT_COPY_CROP,
-    VK_RT_COPY_FORMAT_CROP,
-    VK_RT_COPY_FEEDBACK,
-    VK_RT_COPY_GUEST,
-    VK_RT_COPY_TAKE,
-    VK_RT_COPY_N
-};
 #define VK_RT_COPY_PAIRS 8
 typedef struct {
     u64 written[VK_RT_COPY_N]; /* copies whose pixels were copied (a copy reused as it is counts nothing) */
@@ -3918,6 +3984,7 @@ typedef struct {
    and not after); bytes its texels'; from and to the formats it went between */
 void vk_rt_copy_count(int why, int ended, u64 bytes, VkFormat from, VkFormat to);
 void vk_rt_copy_counts(VkRtCopyCounts* out); /* since the last stats line */
+const char* vk_rt_copy_why(int why);         /* a VK_RT_COPY_ reason's name for the log */
 void vk_rt_copy_log(void);                   /* a stats line of them, a present, then counted again from 0 */
 /* statistics: the guest's full barriers not recorded, as no command came after the one before them in the submission
    (renderer.c vkr_method_barrier) */
@@ -4087,6 +4154,11 @@ void vk_stamp_fold(u64 done);
 /* the runtime's own GPU work recorded between these, which the reports' times leave out (stamp.c); they nest */
 void vk_stamp_runtime_begin(void);
 void vk_stamp_runtime_end(void);
+/* those stretches so far: the ones marked, the ones whose mark found every timestamp of the pool waiting for its
+   submission (their GPU time stays in the reports' spans), and the GPU time left out, in ns. vk_stamp_log: a line of
+   the three over the last presents presents, when any stretch was made */
+void vk_stamp_runtime_stats(u64* marks, u64* lost, u64* ns);
+void vk_stamp_log(u32 presents);
 void vk_stamp_reset(void); /* clear timeline epoch on save-state load (vkr_reset) */
 /* a fresh pair of the GPU's clock and the client's, for the track's calibration (0 without the extension) */
 int vk_gpuprof_clock(i64* cpu, i64* gpu);

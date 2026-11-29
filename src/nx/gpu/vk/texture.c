@@ -1039,6 +1039,8 @@ u64 vk_tex_coarser(Surf* t) {
 }
 int vk_tex_can_coarsen(const Surf* t) {
     if (!t->img || !g_vk.has_view_min_lod) return 0;
+    /* a level's pixels taken from drawn targets are nowhere else: memory has none to load it from again */
+    if (t->took_drawn) return 0;
     if (t->sparse) {
         const VkSparseShape* sh = vk_image_sparse_shape(t->img);
         if (t->shed && g_settings.texture_system_memory) return sh && t->sys_levels + 1u < sh->tail_first;
@@ -1367,7 +1369,9 @@ static int later_rgba8_again(Surf* t) {
 /* makes t's BC7 image on from where the encoder got, up to left BC7 blocks, from the ASTC blocks t keeps
    (vk_bc7_encode_kept): the RGBA8 image is not read. A strip is whole rows of ASTC blocks, so the frame's first one
    (begun 0: nothing was made in this frame yet) goes whatever its size, and one that the blocks left don't hold waits
-   for the next frame. The blocks it took */
+   for the next frame. Whole levels one after another that the blocks left hold are one encode
+   (vk_bc7_encode_kept_levels): a texture's small levels, a few blocks each, took one each, with its barriers and
+   fills, which cost the GPU about as much as one of thousands of blocks. The blocks it took */
 static u32 later_encode(VkCommandBuffer cb, Surf* t, u32 left, int begun) {
     const int is3d = t->type == VK_IMAGE_VIEW_TYPE_3D;
     const u64 cap = vk_bc7_strip_blocks();
@@ -1391,6 +1395,35 @@ static u32 later_encode(VkCommandBuffer cb, Surf* t, u32 left, int begun) {
             used += (u32)((slice_blocks * slices + 15) / 16);
             t->bc7.level++;
             atomic_fetch_add_explicit(&g_tex_cache_hits, 1, memory_order_relaxed);
+            continue;
+        }
+        if (!t->bc7.slice && !t->bc7.row && slice_blocks * slices <= room && slice_blocks * slices <= cap) {
+            /* this level whole, and the whole levels after it that the blocks left and the scratch hold, up to one of
+               another build or one the BC7 cache has (copied from it next): one encode */
+            const u32 build = vk_bc7_build(lw, lh, is3d ? slices : 1);
+            u64 blocks = slice_blocks * slices;
+            u32 count = 1;
+            for (u32 k = l + 1; k < t->levels && k < VK_TEX_MAX_LEVELS; k++, count++) {
+                const u32 kw = t->w >> k ? t->w >> k : 1, kh = t->h >> k ? t->h >> k : 1;
+                const u32 kz = is3d ? (t->depth3d >> k ? t->depth3d >> k : 1) : t->layers;
+                const u64 more = (u64)((kw + 3) / 4) * ((kh + 3) / 4) * kz;
+                if (blocks + more > room || blocks + more > cap || vk_bc7_build(kw, kh, is3d ? kz : 1) != build ||
+                    ((t->bc7.keyed >> k & 1) && vk_bc7_cache_find(t->bc7.key[k]) == more * 16))
+                    break;
+                blocks += more;
+            }
+            SNX_ZONE_TV(z_enc, "texture BC7 encode", blocks * 16, "%ux%u levels %u to %u", lw, lh, l, l + count - 1);
+            if (!vk_bc7_encode_kept_levels(cb, t, t->bc7.img, l, count)) break;
+            used += (u32)blocks;
+            for (u32 k = l; k < l + count; k++) {
+                /* each level's blocks read back for the cache, where it has room for them now */
+                const u32 kw = t->w >> k ? t->w >> k : 1, kh = t->h >> k ? t->h >> k : 1;
+                const u32 kz = is3d ? (t->depth3d >> k ? t->depth3d >> k : 1) : t->layers;
+                if (k < VK_TEX_MAX_LEVELS && (t->bc7.keyed >> k & 1))
+                    vk_bc7_capture_level(cb, t->bc7.img, t->bc7.key[k], k, kw, kh, kz, is3d);
+                atomic_fetch_add_explicit(&g_tex_cache_misses, 1, memory_order_relaxed);
+            }
+            t->bc7.level += count;
             continue;
         }
         u32 nz = 1, n;
@@ -1803,15 +1836,14 @@ void vk_tex_defrag_frame(u64 frame_ns, u64 period_ns) {
 }
 
 /* ------------------------------------------------------------ ASTC held by what its blocks hold */
-/* Under astc_mode's Auto, on a GPU that samples BCn but not ASTC, an ASTC texture whose blocks hold luminance alone is
+/* Under astc_textures's BC7 (0), on a GPU that samples BCn but not ASTC, an ASTC texture whose blocks hold luminance alone is
    held as BC4, luminance and alpha as BC5, opaque colour on one line a 4x4 block as BC1 (gpu/texture/astc_kind.h, read
    from each block's endpoint modes), whatever the room: an eighth, a quarter and an eighth of RGBA8's memory, BC1 and
    BC4 half of BC7's. Their encoders are a pass each, near the decoder's cost: a new texture's image in its format is
    made from its kept blocks once the GPU has read their kind (vk_tex_kind_frame), and one whose bytes the memo knows,
-   or that loads again, goes up straight to it (vk_astc_upload). The rest is held as Auto holds it, Exact or BC7 by the
-   room. Not a 3D texture, nor one with holes in its mapping (BC7 whatever the mode) */
+   or that loads again, goes up straight to it (vk_astc_upload). The rest is held as BC7. Not a 3D texture, nor one with holes in its mapping (BC7 whatever the mode) */
 static int astc_by_kind(const VkFmt* f, VkImageViewType vt, int holes) {
-    return f->conv == VKC_ASTC && g_settings.astc_mode == 0 && g_vk.feat.textureCompressionBC && !holes &&
+    return f->conv == VKC_ASTC && g_settings.astc_textures == 0 && g_vk.feat.textureCompressionBC && !holes &&
            vt != VK_IMAGE_VIEW_TYPE_3D;
 }
 /* ------------------------------------------------------------ textures in system memory */
@@ -1847,14 +1879,20 @@ u64 vk_tex_demote(Surf* t) {
     g_sys_bytes += bytes;
     return was;
 }
+void vk_tex_sys_left(Surf* t) {
+    if (t->is_rt || !t->demoted) return;
+    t->demoted = 0;
+    g_sys_bytes -= t->sys_bytes;
+    t->sys_bytes = 0;
+    t->sys_reads = 0;
+    t->sys_read_at = 0;
+}
 int vk_tex_promote(Surf* t) {
     if (!t->demoted || !tex_moves(t)) return 0;
     DevMemWant want = {.at = DM_DEVICE, .image = 1, .low = !t->took_drawn, .moves = t->movable}; /* low: a texture's */
     u64 bytes;
     if (!tex_move_now(t, &want, &bytes)) return 0;
-    t->demoted = 0;
-    g_sys_bytes -= t->sys_bytes;
-    t->sys_bytes = 0;
+    vk_tex_sys_left(t);
     g_sys_back++;
     return 1;
 }
@@ -2174,7 +2212,12 @@ static void tex_hosted_publish(Surf* t) {
 static int tex_upload(Surf* t) {
     tex_hosted_publish(t);
     SNX_ZONE_V(z, "texture upload", t->size);
+    /* the console's GPU samples guest memory where it is: the upload is the runtime's own work, which a game that
+       sizes its frame by its GPU timer must not count (stamp.c). In a racing game's race the uploads were 2.3 ms of
+       the 13.7 ms a present its timer read, and 6 ms of 14.8 where memory ran short */
+    vk_stamp_runtime_begin();
     int r = tex_upload_(t);
+    vk_stamp_runtime_end();
     SNX_ZONE_END(z);
     return r;
 }
@@ -2686,7 +2729,13 @@ static Surf* tex_create(u64 gva, u32 w, u32 h, u32 layers, u32 d3, u32 levels, V
        level never bound: sampled at half its resolution from the start, a quarter of its bytes left. Its size stays
        the texture's, so textureSize and texelFetch read as the game's, and the level comes back as a shed one's does,
        when there is room (vk_tex_finer) */
-    const int can_shed = !holes && !written && bl && levels > 1 && type != VK_IMAGE_VIEW_TYPE_3D &&
+    /* Not one with drawn targets over its memory: its texels come from them, a level at a time (tex_take_drawn), and
+       memory has none of them to load a level from when it comes back. A game that blurs its frame down a chain of
+       targets samples each of them through one header of five levels: made at half its resolution, the first level's
+       pixels went into memory that was not there, and every pass after it read zeros */
+    Surf* over;
+    const int drawn = vk_rt_drawn_in(gva, gva + layer_size * layers, &over, 1) > 0;
+    const int can_shed = !holes && !written && !drawn && bl && levels > 1 && type != VK_IMAGE_VIEW_TYPE_3D &&
                          g_vk.has_view_min_lod &&
                          (f.conv == VKC_NONE ||
                           (f.conv == VKC_ASTC && !(is_bc7(f.vk) && !g_vk.astc_at_load) && !vk_astc_bcn(f.vk)));
@@ -2695,10 +2744,10 @@ static Surf* tex_create(u64 gva, u32 w, u32 h, u32 layers, u32 d3, u32 levels, V
     int sparse = (holes || shed) && bl && !msaa && g_vk.sparse && g_vk.resident &&
                  (type == VK_IMAGE_VIEW_TYPE_3D ? g_vk.feat.sparseResidencyImage3D : g_vk.feat.sparseResidencyImage2D);
     /* held as BC7: RGBA8 until the encoder has made its BC7 image between frames (vk_tex_later_frame). Not one with
-       holes (BC7 for them whatever astc_mode says, tex_from_tic): its RGBA8 image is what took the GPU past its memory,
+       holes (BC7 for them whatever astc_textures says, tex_from_tic): its RGBA8 image is what took the GPU past its memory,
        and a sparse one's BC7 image from the encoder would have all its memory. It goes up as BC7 straight
-       (vk_astc_upload), a sparse one only where it has memory. Nor with g_vk.astc_at_load (astc_mode=3, or Auto for an
-       Ounce program): each such texture is encoded as it loads, with no RGBA8 image before it */
+       (vk_astc_upload), a sparse one only where it has memory. Nor with g_vk.astc_at_load (astc_textures=2): each
+       such texture is encoded as it loads, with no RGBA8 image before it */
     if (f.conv == VKC_ASTC && is_bc7(f.vk) && !holes && !g_vk.astc_at_load) {
         t->bc7_later = 1;
         t->f.vk = later_rgba8(f.vk);
@@ -2845,13 +2894,15 @@ static void rt_copy_present(void) {
     if (g_copy_stats.present_ended > n->most_ended) n->most_ended = g_copy_stats.present_ended;
     g_copy_stats.present = g_copy_stats.present_ended = 0;
 }
+static const char* const g_rt_copy_why[VK_RT_COPY_N] = {[VK_RT_COPY_FORMAT] = "another format",
+                                                        [VK_RT_COPY_CROP] = "a corner",
+                                                        [VK_RT_COPY_FORMAT_CROP] = "a corner in another format",
+                                                        [VK_RT_COPY_FEEDBACK] = "a draw sampling its target",
+                                                        [VK_RT_COPY_GUEST] = "the guest's size",
+                                                        [VK_RT_COPY_TAKE] = "a target taking another's pixels"};
+const char* vk_rt_copy_why(int why) { return why >= 0 && why < VK_RT_COPY_N ? g_rt_copy_why[why] : "none"; }
 void vk_rt_copy_log(void) {
-    static const char* const why[VK_RT_COPY_N] = {[VK_RT_COPY_FORMAT] = "another format",
-                                                  [VK_RT_COPY_CROP] = "a corner",
-                                                  [VK_RT_COPY_FORMAT_CROP] = "a corner in another format",
-                                                  [VK_RT_COPY_FEEDBACK] = "a draw sampling its target",
-                                                  [VK_RT_COPY_GUEST] = "the guest's size",
-                                                  [VK_RT_COPY_TAKE] = "a target taking another's pixels"};
+    const char* const* why = g_rt_copy_why;
     const VkRtCopyCounts* n = &g_copy_stats.n;
     const double presents = n->presents ? (double)n->presents : 1;
     u64 all = 0;
@@ -2918,18 +2969,12 @@ static Surf* rt_copy(Surf* rt, u32 w, u32 h, const VkFmt* as, int why, int pixel
         if (!x->predraw && x->crop_thread == thread && x->w == w && x->h == h && x->sw == cw && x->sh == ch &&
             x->f.vk == f.vk)
             c = x;
-        else if ((i32)(g_vk_present - (u32)x->last_used) > 60 && (!vk_share_on() || x->crop_thread == thread)) {
+        else if ((i32)(g_vk_present - (u32)x->last_used) > (i32)VK_RT_COPY_PRESENTS &&
+                 (!vk_share_on() || x->crop_thread == thread)) {
             /* not another draw thread's in a split: its texture memo can hold the copy, and reads it with no lock.
-               The table's epoch at the copy's address moves, so that no memo keeps it after this */
+               The table's epoch at the copy's address moves (vk_rt_copy_free), so that no memo keeps it after this */
             *pp = x->next;
-            vk_surf_changed(x->gva);
-            for (int i = 0; i < x->nsv; i++) vk_defer_image(VK_NULL_HANDLE, 0, x->sv[i].v, VK_NULL_HANDLE);
-            if (x->att) vk_defer_image(VK_NULL_HANDLE, 0, x->att, VK_NULL_HANDLE);
-            if (x->att_linear) vk_defer_image(VK_NULL_HANDLE, 0, x->att_linear, VK_NULL_HANDLE);
-            vk_defer_image(x->img, x->mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
-            vk_defer_bytes(x->bytes);
-            SNX_MEM_FREE_D(x, "render targets"); /* crop: rt_copy allocated it with this kind; surf_free reports it too */
-            free(x);
+            vk_rt_copy_free(x);
             continue;
         }
         pp = &x->next;
@@ -2950,6 +2995,7 @@ static Surf* rt_copy(Surf* rt, u32 w, u32 h, const VkFmt* as, int why, int pixel
         c->type = rt->type;
         c->is_rt = 1;       /* sampled like one; not in the table, so never found as one */
         c->crop_thread = thread;
+        c->copy_why = (u8)why;
         c->msaa = rt->msaa; /* a multisampled target's copy has its samples, which a copy takes as they are */
         c->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         if (c->msaa &&
@@ -2988,7 +3034,10 @@ static Surf* rt_copy(Surf* rt, u32 w, u32 h, const VkFmt* as, int why, int pixel
     if (!pixels) return c;
     if (guest && (c->crop_gen != rt->wgen || !copy_reusable(c))) {
         const int open = vk_render_begun();
-        if (!rt_copy_guest(rt, c, sw, sh)) return NULL; /* asked for again at its next use */
+        vk_stamp_runtime_begin(); /* the runtime's own work, as the copy below */
+        const int copied = rt_copy_guest(rt, c, sw, sh);
+        vk_stamp_runtime_end();
+        if (!copied) return NULL; /* asked for again at its next use */
         c->crop_gen = rt->wgen;
         copy_made(c);
         g_vk_rt_copy_writes++;
@@ -2999,6 +3048,10 @@ static Surf* rt_copy(Surf* rt, u32 w, u32 h, const VkFmt* as, int why, int pixel
     if (!copy_reusable(c) ||
         (c->crop_gen != rt->wgen && !(reuse && c->fb_gen == rt->wgen && c->crop_gen != ~0u && c->crop_epoch == epoch))) {
         const int open = vk_render_begun();
+        /* the console's GPU reads the target's corner, or its bytes as another format, where they are: the copy is
+           the runtime's own work, left out of the reports' spans (stamp.c). 0.34 ms of the 13.7 ms a present a racing
+           game's GPU timer read in its race */
+        vk_stamp_runtime_begin();
         VkCommandBuffer cb = vk_cmd();
         VkImageCopy r[2];
         vk_surf_use(cb, rt, VK_LAYOUT(TRANSFER_SRC_OPTIMAL), VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -3020,6 +3073,7 @@ static Surf* rt_copy(Surf* rt, u32 w, u32 h, const VkFmt* as, int why, int pixel
         r[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
         rec_CmdCopyImage(cb, rt->img, VK_LAYOUT(TRANSFER_SRC_OPTIMAL), c->img,
                          VK_LAYOUT(TRANSFER_DST_OPTIMAL), rt->f.stencil ? 2 : 1, r);
+        vk_stamp_runtime_end();
         c->crop_gen = rt->wgen;
         c->crop_epoch = epoch;
         c->fb_gen = rt->wgen;
@@ -3174,6 +3228,7 @@ Surf* vk_rt_save(Surf* rt, u32 set) {
         c->type = VK_IMAGE_VIEW_TYPE_2D;
         c->is_rt = 1; /* sampled like one; not in the table, so never found as one */
         c->predraw = (u8)(set + 1);
+        c->copy_why = VK_RT_COPY_FEEDBACK;
         c->layout = VK_IMAGE_LAYOUT_UNDEFINED;
         VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                   VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
@@ -3491,7 +3546,7 @@ static int tex_patch_pitch(Upload* u, const TexPieces* p) {
 /* the ASTC blocks of one level of one layer (lsz bytes at gva) that its bytes [a, b) lie in, decoded again a run of
    blocks of one row of blocks at a time, as level_patch_bl loads them: the layout of a surface that row high and that
    run wide, which astc_rows deswizzles. A run starts on a GOB, 4 ASTC blocks across, and is 8 << lbh block rows high
-   (or ends at the level's edge), so it holds whole the 4x4 blocks a texture held as BC7 (astc_mode=0) encodes from its
+   (or ends at the level's edge), so it holds whole the 4x4 blocks a texture held as BC7 (astc_textures=0) encodes from its
    texels, whatever the footprint: 4 and 8 blocks are whole multiples of lcm(4, bw) / bw and lcm(4, bh) / bh, which
    are 1, 2 or 4. Each BC7 block then takes the texels it takes in the whole level's upload, its neighbours' too */
 static int level_patch_astc(Upload* u, const UpLevel* lv, u64 gva, u64 lsz, u32 lbh, u32 lbd, u64 a, u64 b) {
@@ -3683,7 +3738,14 @@ static int tex_zero(Surf* t) {
 }
 /* t, a texture with holes in its mapping: its image cleared, then the blocks of its mapped runs loaded; loaded whole
    when they are more than half of it. 1 when the image has them */
+static int tex_load_pieces_(Surf* t);
 static int tex_load_pieces(Surf* t) {
+    vk_stamp_runtime_begin(); /* an upload, as tex_upload's: the runtime's own work */
+    const int loaded = tex_load_pieces_(t);
+    vk_stamp_runtime_end();
+    return loaded;
+}
+static int tex_load_pieces_(Surf* t) {
     TexPieces p;
     TexRuns r = {0, t->gva, 0, 0, 0, 0, &p};
     u64 sum = 0;
@@ -3834,33 +3896,6 @@ static void tex_settle(Surf* t, u64 gva, int changed, int count) {
         t->tfull = g_vk_present;
     }
 }
-/* ------------------------------------------------------------ Auto's turn to BC7: the Exact ones read again */
-/* t's memory still holds what it was loaded from: unwritten since, where write tracking watches it, else the hash it
-   was loaded with (tex_hash) */
-static int later_same(const Surf* t) {
-    const int w = tex_written_since(t, t->gva, NULL);
-    return w >= 0 ? !w : t->hash && tex_hash(t) == t->hash;
-}
-typedef struct {
-    u32 textures;
-    u64 bytes;
-} LaterExact;
-/* an ASTC texture held Exact, as RGBA8, whose header takes BC7 now (a 3D one only where the device makes 3D BC7
-   images, vk_tic_format_3d) and whose memory is unchanged: marked to be read again (later_reread) */
-static void later_exact(Surf* t, void* ctx) {
-    LaterExact* took = ctx;
-    if (t->f.conv != VKC_ASTC || t->bc7_later || t->bc7_reread || t->sparse || t->bricks || t->msaa || t->piecewise ||
-        !t->upload_valid || (t->f.vk != VK_FORMAT_R8G8B8A8_UNORM && t->f.vk != VK_FORMAT_R8G8B8A8_SRGB))
-        return;
-    const u32 w0 = t->fkey & 0x7FFFF;
-    const int srgb = (int)(t->fkey >> 31);
-    if (!is_bc7((t->type == VK_IMAGE_VIEW_TYPE_3D ? vk_tic_format_3d(w0, srgb) : vk_tic_format(w0, srgb)).vk)) return;
-    if (!later_same(t)) return;
-    t->bc7_reread = 1;
-    t->bc7_reread_wgen = t->wgen;
-    took->textures++;
-    took->bytes += t->bytes;
-}
 static void astc_bc7_held(Surf* t, void* ctx) {
     if (t->f.conv == VKC_ASTC && is_bc7(t->f.vk)) *(u64*)ctx += t->bytes;
 }
@@ -3868,33 +3903,6 @@ u64 vk_tex_astc_bc7_bytes(void) {
     u64 bytes = 0;
     vk_surf_textures(astc_bc7_held, &bytes);
     return bytes;
-}
-void vk_tex_later_exact(u32* textures, u64* bytes) {
-    LaterExact took = {0, 0};
-    vk_surf_textures(later_exact, &took);
-    *textures = took.textures;
-    *bytes = took.bytes;
-}
-/* t marked to be read again (vk_tex_later_exact), once its check found it as memory has it: loaded again from memory
-   now as one held as BC7 between frames is, its RGBA8 image the same and its blocks kept, then queued for the encoder
-   (tex_upload), while this present's reads again are under LATER_REREAD_BYTES of RGBA8 (one at least): the frame after
-   the switch would otherwise decode at once every texture it draws. One loaded again since it was marked (its memory
-   changed, which the check found), or met after Auto turned Exact again, stays Exact. NULL where the load failed, which
-   the next present's check tries again */
-#define LATER_REREAD_BYTES (16ull << 20)
-static struct {
-    u32 present; /* the present the bytes are of, plus one */
-    u64 bytes;
-} g_reread;
-static Surf* later_reread(Surf* t) {
-    if (!t->bc7_reread) return t;
-    if (g_reread.present != g_vk_present + 1) g_reread.present = g_vk_present + 1, g_reread.bytes = 0;
-    if (g_reread.bytes && g_reread.bytes + t->bytes > LATER_REREAD_BYTES) return t;
-    t->bc7_reread = 0;
-    if (t->wgen != t->bc7_reread_wgen || !vk_astc_bc7()) return t;
-    g_reread.bytes += t->bytes;
-    t->bc7_later = 1;
-    return tex_upload(t) ? t : NULL;
 }
 /* t, a texture found for a header: still as guest memory has it (re-uploaded where it changed), or NULL when its
    upload failed. gva is its address */
@@ -3986,14 +3994,9 @@ static Surf* tex_check_memory(Surf* t, u64 gva) {
     }
     return t->upload_valid ? t : NULL;
 }
-/* tex_check_memory, then the read again that Auto's turn to BC7 asked for (later_reread) */
-static Surf* tex_check_full(Surf* t, u64 gva) {
-    Surf* r = tex_check_memory(t, gva);
-    return r ? later_reread(r) : NULL;
-}
 /* A texture whose last full check left it whole (Surf.quiet) gives the same answer to another while nothing that
-   check asks about can have changed since: a present (the schedule of the checks by contents, the LRU's touch, Auto's
-   turn to BC7), a CPU write on its pages in a new write tracking epoch, or a GPU-side write on its own granules
+   check asks about can have changed since: a present (the schedule of the checks by contents, the LRU's touch), a CPU
+   write on its pages in a new write tracking epoch, or a GPU-side write on its own granules
    (gpu_mem_granules_generation: the engines, results, mapping changes and constant buffer uploads, by GPU page). A
    draw's check of it is then one compare. Every draw of a frame checked each of its textures in full: the memory's
    records (gpu_mem_dirty_since), the LRU's touch, and the CPU's writes in each epoch, about 3% of the GPU thread in
@@ -4006,10 +4009,10 @@ static Surf* tex_check_counted(Surf* t, u64 gva) {
     const u64 gw = watched ? gpu_mem_granules_generation(gva, t->size) : 0;
     const u32 present = g_vk_present, epoch = vk_ww_epoch();
     const u32 wgen = t->wgen;
-    Surf* r = tex_check_full(t, gva);
+    Surf* r = tex_check_memory(t, gva);
     if (!r || r->wgen != wgen) g_tex_checks.changed++;
     if (r) {
-        r->quiet = r == t && watched && r->upload_valid && !r->bc7_reread && gw != ~(u64)0;
+        r->quiet = r == t && watched && r->upload_valid && gw != ~(u64)0;
         r->q_gw = gw;
         r->q_present = present;
         r->q_epoch = epoch;
@@ -4020,7 +4023,7 @@ static Surf* tex_check_counted(Surf* t, u64 gva) {
    again, or finds it gone, is a write the quick check missed */
 static Surf* tex_quiet_cross(Surf* t, u64 gva) {
     const u32 wgen = t->wgen;
-    Surf* r = tex_check_full(t, gva);
+    Surf* r = tex_check_memory(t, gva);
     if (r != t || t->wgen != wgen) {
         g_tex_checks.quiet_wrong++;
         LOG_LIMIT(16,
@@ -4035,7 +4038,7 @@ static Surf* tex_quiet_cross(Surf* t, u64 gva) {
 /* whether t, quiet since its last full check, still is: no GPU-side write on its own granules, and in a new epoch no
    CPU write on its pages where write tracking took them in for the epoch already (vk_written_quick). A write on
    another granule leaves it as it was. It crosses a present on the same terms, and takes the work a full check does
-   once a present: the LRU's touch, and Auto's cooling of a texture held Exact. In one game's race about 85% of the
+   once a present: the LRU's touch, and the cooling of a texture held Exact for its writes. In one game's race about 85% of the
    full checks came from the new present alone, with no write on the texture. What ended it goes in *why: 1 a present
    (with a write tracking epoch that can't tell), 2 an epoch, 3 a write */
 static int quiet_own(Surf* t, u64 gva, int* why) {
@@ -4075,8 +4078,8 @@ static Surf* tex_check(Surf* t, u64 gva) {
        old texels. Published first, it does */
     if (vk_gfx_image_pending_besides(gva, t->size, t)) vk_gfx_image_mem_need(gva, t->size);
     int why = 0;
-    /* what can change t outside a check (a failed load, a level given up, Auto's read again) */
-    if (t->quiet && gva == t->gva && t->upload_valid && !t->bc7_reread) {
+    /* what can change t outside a check (a failed load, a level given up) */
+    if (t->quiet && gva == t->gva && t->upload_valid) {
         if (quiet_own(t, gva, &why)) {
             g_tex_checks.quiet++;
             Surf* r = g_settings.draw_state_check ? tex_quiet_cross(t, gva) : t;
@@ -4388,14 +4391,14 @@ texture_from_memory:
         gmmu_pieces(gva, sz, tex_run, &runs);
         holes = runs.mapped < sz;
     }
-    /* ASTC that the GPU decodes and format.c leaves RGBA8 (astc_mode=1, or a 3D texture where the device has no 3D
+    /* ASTC that the GPU decodes and format.c leaves RGBA8 (astc_textures=1, or a 3D texture where the device has no 3D
        BC7 images): encoded again as BC7 all the same, where the GPU samples BCn, when its mapping has holes. That is a
        game's sparse texture, as big as 68 layers of 8192x8192 with seven of them mapped, which as RGBA8 took more
        memory than the GPU had: 341 MB a mapped layer as RGBA8, which filled a 12 GB GPU, 85 as BC7 */
     if (f.conv == VKC_ASTC && g_vk.feat.textureCompressionBC &&
         (f.vk == VK_FORMAT_R8G8B8A8_UNORM || f.vk == VK_FORMAT_R8G8B8A8_SRGB) && holes)
         f.vk = f.vk == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_BC7_SRGB_BLOCK : VK_FORMAT_BC7_UNORM_BLOCK;
-    /* astc_mode's Auto: BC4, BC5 or BC1 where its blocks hold no more (astc_by_kind). Bytes whose kind was read before
+    /* astc_textures's Auto: BC4, BC5 or BC1 where its blocks hold no more (astc_by_kind). Bytes whose kind was read before
        (the memo, by their hash, which the change checks take below too: hashed here when the CPU reads them as one
        run, no byte of theirs the GPU's) go up straight in its format; the others as Auto holds one of unknown kind,
        their kind read on the GPU from the blocks the upload keeps (vk_tex_kind_frame) */
@@ -5183,6 +5186,33 @@ void vk_tex_take_log(void) {
    sampled several frames later. Targets are never block compressed, but a compressed texture takes a target whose
    texels are as many bytes as its blocks, a texel for a block: a game compressing on the GPU draws the blocks so (one
    game's text labels, BC5 drawn as RGBA32UI) */
+/* The level a drawn target's pixels go into gets its memory back, where the texture samples from a coarser one (made
+   at half its resolution, or shed since): 1 when the level has memory. No trim inside it, as the search holds the
+   targets it found. A level between it and the floor it had has memory and no texels then: the texture loads again at
+   its next use, and takes its targets again */
+static int take_level_back(Surf* t, u32 level) {
+    if (!t->sparse) return 0;
+    const u32 had = t->lod_floor;
+    g_bind_no_trim = 1;
+    t->lod_floor = level;
+    const int r = tex_bind_at(t, 0);
+    g_bind_no_trim = 0;
+    if (r < 0) t->lod_floor = had; /* nothing was bound */
+    if (t->lod_floor > level) return 0;
+    if (had > level + 1) t->upload_valid = 0;
+    return 1;
+}
+/* the drawn targets a texture did not take for want of memory in their level, so far */
+static u64 g_takes_unbound;
+u64 vk_tex_take_unbound(void) { return g_takes_unbound; }
+/* The copies of a search are the runtime's own work, one stretch a search (stamp.c): the console's GPU samples the
+   target's memory where it is. Opened at the search's first copy, so a search that copies nothing writes no mark: a
+   racing game's race took 139 targets a present, 0.96 ms of the 13.7 ms its GPU timer read */
+static void take_stretch(int* open) {
+    if (*open) return;
+    vk_stamp_runtime_begin();
+    *open = 1;
+}
 static void tex_take_drawn(Surf* t) {
     /* a storage surface its texture hosts: what it takes is its host's to take, into the host's image */
     if (t && t->host) {
@@ -5204,6 +5234,7 @@ static void tex_take_drawn(Surf* t) {
     Surf** d = small;
     u64 stride = t->layer_size;
     u64 hi = t->gva + t->size;
+    int stretch = 0; /* a copy of this search opened the runtime's stretch (take_stretch) */
     int n = vk_rt_drawn_in(t->gva, hi, d, 32);
     if (n > 32) {
         d = malloc((size_t)n * sizeof *d);
@@ -5227,6 +5258,7 @@ static void tex_take_drawn(Surf* t) {
             t->h == s->h << ds_msaa_log2_y(s->msaa) && (s->layers == 1 || s->layer_size == stride) && vk_ms_moves(s) &&
             !copied_into(s, t) && vk_rt_drawn_fresh(s)) {
             u32 count = s->layers < t->layers ? s->layers : t->layers;
+            take_stretch(&stretch);
             vk_render_end();
             VkCommandBuffer cb = vk_cmd();
             for (u32 k = 0; k < count; k++) {
@@ -5286,6 +5318,7 @@ static void tex_take_drawn(Surf* t) {
                     settled = 0;
                     continue;
                 }
+                take_stretch(&stretch);
                 VkCommandBuffer cb = copy_begin(s, t);
                 if (scaled) {
                     VkImageSubresourceLayers all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, t->depth3d};
@@ -5341,6 +5374,7 @@ static void tex_take_drawn(Surf* t) {
                     (lbd || source_size == slab) && vk_rt_drawn_fresh(s)) {
                     u64 z = ((off - lo) / slab << lbd) + (off - lo) % slab / step;
                     if (z < ld) {
+                        take_stretch(&stretch);
                         if (copy_layers(copy_begin(s, t), s, t, l, (u32)z, 1, lw, lh, 1))
                             mark_copied(s, t);
                         else
@@ -5361,6 +5395,18 @@ static void tex_take_drawn(Surf* t) {
             g_takes.stale++;
             continue;
         }
+        if (at.l < t->lod_floor && !take_level_back(t, at.l)) {
+            /* a copy into it would go nowhere: said, and tried again at the texture's next bind */
+            g_takes_unbound++;
+            LOG_LIMIT(8,
+                      "vulkan: the %ux%u render target at %llx is not taken into level %u of the %ux%u texture of %u "
+                      "levels at %llx: the texture is sampled from level %u on and its level %u found no memory\n",
+                      s->w, s->h, (unsigned long long)s->gva, at.l, t->w, t->h, t->levels, (unsigned long long)t->gva,
+                      t->lod_floor, at.l);
+            settled = 0;
+            continue;
+        }
+        take_stretch(&stretch);
         if (copy_layers(copy_begin(s, t), s, t, at.l, at.layer, at.count, at.lw, at.lh, 0)) {
             mark_copied(s, t);
             /* the last take of it: from now on it draws into t's image (docs/dev/one-image.md). Its format, its
@@ -5383,6 +5429,7 @@ static void tex_take_drawn(Surf* t) {
         } else
             settled = 0;
     }
+    if (stretch) vk_stamp_runtime_end();
     if (t->patch_run >= 8 && !t->take_said) take_say(t, d, n, NULL);
     if (d != small) free(d);
     if (settled && vk_rt_take_gen() == gen) {
@@ -5436,7 +5483,7 @@ static Surf* tex_recheck_ahead(Surf* t) {
         gpu_spec_fail("a texture under compute results");
         return t;
     }
-    if (!t->quiet || !t->upload_valid || t->bc7_reread || !quiet_own(t, t->gva, &why)) {
+    if (!t->quiet || !t->upload_valid || !quiet_own(t, t->gva, &why)) {
         gpu_spec_fail("a texture to check in full");
         return t;
     }

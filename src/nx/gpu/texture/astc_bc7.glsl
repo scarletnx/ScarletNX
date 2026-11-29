@@ -19,6 +19,12 @@
    is that many invocations, each of which takes a listed block and gives it the whole search: every group is at the
    same work. The blocks are the ones a single pass writes (0, which the builds with no search past mode 6 are).
 
+   A block goes by its number in the strip, which is where it goes in the output and its choice's place: the strip's
+   slices one after another, rows of 4x4 blocks a slice. A strip of a texture's whole levels (levels > 1) has each
+   level's blocks after the one before's, in the input as in the output, so the small levels of a texture take one
+   dispatch of each pass where each took two and their barriers (vk/astc.c bc7_transcode). The first pass is an
+   invocation a number, 64 a workgroup whatever the rows' width.
+
    A block's texels are the ones astc.comp writes for them, and a block past the strip's edge repeats its last texels
    (which adds no colour to the line), so without hints (below) the blocks are those bc7_encode.glsl makes of the
    decoded strip: the tests hold them to that, byte for byte (tests/glsl/astc_bc7_glsl.cpp, tests/astc_vulkan.c). */
@@ -43,19 +49,34 @@
 #endif
 
 void main() {
-    const uint cx = (width + 3u) >> 2u, cy = (height + 3u) >> 2u;
 #if SNX_BC7_PASS == 2
-    /* a listed block: its number is (z * cy + by) * cx + bx */
     if (gl_GlobalInvocationID.x >= work_count) return;
     const uint at = work_list[gl_GlobalInvocationID.x];
-    const uint row = at / cx, bx = at - row * cx, z = row / cy, by = row - z * cy;
 #else
-    const uint bx = gl_GlobalInvocationID.x, by = gl_GlobalInvocationID.y, z = gl_WorkGroupID.z;
-    if (bx >= cx || by >= cy) return;
+    const uint at = gl_GlobalInvocationID.x;
 #endif
-    /* the block's texels, its last ones the strip's where it passes the edge, and the ASTC blocks they lie in */
+    /* the block's level: the strip's first, or one of the levels after it, each half as wide and high as the one
+       before (and as deep, a volume's), its ASTC blocks after the one before's. Its blocks from first on in the strip,
+       ASTC blocks from base on in the input */
+    uint lw = width, lh = height, lnx = blocks_x, lny = blocks_y, lnz = depth, base = in_base, first = 0u;
+    uint cx = (lw + 3u) >> 2u, cy = (lh + 3u) >> 2u;
+    for (uint k = 1u; k < levels && at - first >= cx * cy * lnz; k++) {
+        first += cx * cy * lnz;
+        base += lnx * lny * lnz;
+        lw = max(lw >> 1u, 1u);
+        lh = max(lh >> 1u, 1u);
+        lnz = deep != 0u ? max(lnz >> 1u, 1u) : lnz;
+        lnx = ((lw + block_w - 1u) * recip_w) >> 18u;
+        lny = ((lh + block_h - 1u) * recip_h) >> 18u;
+        cx = (lw + 3u) >> 2u;
+        cy = (lh + 3u) >> 2u;
+    }
+    if (at - first >= cx * cy * lnz) return; /* past the strip, in the first pass's last workgroup */
+    const uint row = (at - first) / cx, bx = at - first - row * cx, z = row / cy, by = row - z * cy;
+    /* the block's texels, its last ones its level's in the strip where it passes the edge, and the ASTC blocks they
+       lie in */
     const uint x0 = bx * 4u, y0 = by * 4u;
-    const uint x1 = min(x0 + 3u, width - 1u), y1 = min(y0 + 3u, height - 1u);
+    const uint x1 = min(x0 + 3u, lw - 1u), y1 = min(y0 + 3u, lh - 1u);
     const uint ax0 = (x0 * recip_w) >> 18u, ax1 = (x1 * recip_w) >> 18u;
     const uint ay0 = (y0 * recip_h) >> 18u, ay1 = (y1 * recip_h) >> 18u;
     /* each texel's set, a nibble a texel: the block it is in (0 to 3) and its partition there; and the rotation
@@ -64,7 +85,7 @@ void main() {
     bool mixed = false;
     for (uint ay = ay0; ay <= ay1; ay++) {
         for (uint ax = ax0; ax <= ax1; ax++) {
-            blk = astc_data[in_base + (z * blocks_y + ay) * blocks_x + ax];
+            blk = astc_data[base + (z * lny + ay) * lnx + ax];
             DecodeBlock();
             const uint info = TILE(F_INFO, 0u);
             if (Bits(info, 8u, 1u) != 0u) {
@@ -90,6 +111,8 @@ void main() {
         }
     }
     hint_on = false;
+    choice = choices[at];
+    choice_on = choice != 0u;
     if (SNX_BC7_HINTS != 0 && !mixed) {
         /* the texels not of the first texel's set, a bit each, and whether they are all of one other set */
         const uint s0 = set_lo & 15u;
@@ -124,10 +147,11 @@ void main() {
 #if SNX_BC7_PASS == 1
     if (enc_more) {
         const uint n = atomicAdd(work_count, 1u);
-        work_list[n] = (z * cy + by) * cx + bx;
+        work_list[n] = at;
         atomicMax(work_groups, (n >> 6u) + 1u);
         return;
     }
 #endif
-    bc7_blocks[(z * cy + by) * cx + bx] = block;
+    bc7_blocks[at] = block;
+    choices[at] = EncodeChoice();
 }

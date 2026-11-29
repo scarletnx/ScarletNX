@@ -1046,10 +1046,17 @@ void vk_pipeline_init(void) {
             fatal("vulkan: cannot create compute pipeline layout");
     }
     if (!g_vk_playout) fatal("vulkan: cannot create shader pipeline layout");
-    /* the BC7 blocks of earlier ASTC encodes, where ASTC textures are held as BC7 (astc.c): started now, or by
-       astc_mode's Auto once it holds them as BC7 (vk_astc_auto_present) */
+    /* the BC7 blocks of earlier ASTC encodes, where ASTC textures are held as BC7 (astc.c) */
     g_pipeline.bc7_cache = 1;
     if (vk_astc_bc7()) vk_pipeline_bc7_cache();
+    /* the BC7 encoder's choices of earlier runs (bc7_choices.c), which the levels they saw take in place of the
+       search; written back at the exit */
+    if (vk_astc_bc7()) {
+        char choices[1400];
+        snprintf(choices, sizeof choices, "%s/%s.bc7choice", g_pipeline.cache_dir, g_exename);
+        snx_path_native(choices);
+        vk_bc7_choices_load(choices);
+    }
     { /* the files earlier versions kept that cache in: said once a run, and left where they are */
         char old[1400];
         snprintf(old, sizeof old, "%s/%s.vkbc7", g_pipeline.cache_dir, g_exename);
@@ -3698,8 +3705,9 @@ static void pf_load_pipe(void* ctx, const u64 m[5], const void* key, u32 keylen)
    field or a key word (vk_shader_get's mask) comes to mean something else, so that the records of an earlier build
    are dropped rather than made into pipelines and shaders of the wrong state. 7: a PipeKey holds the fragment
    module's specialization constants (fs_spec), which a record of 6 has nowhere: it would be made as a pipeline of the
-   default constants, whatever alpha function and origin its program was drawn with */
-#define PF_GUEST_VERSION 7
+   default constants, whatever alpha function and origin its program was drawn with. 8: raised with every other kept
+   cache's version, so that no record an earlier build wrote is read again */
+#define PF_GUEST_VERSION 8
 /* The file's key: whatever changes the SPIR-V translation makes or what a PipeKey means. First its guest part, which
    the PF_SOURCE and PF_PIPE records depend on (pf_open): the device; the features and limits the translator,
    vk_shader_get and pipe_create consult; the sizes of what those records hold whole. Then the rest, which only the

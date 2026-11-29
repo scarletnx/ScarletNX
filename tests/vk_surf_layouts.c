@@ -143,7 +143,6 @@ PFN_vkGetPhysicalDeviceImageFormatProperties vkGetPhysicalDeviceImageFormatPrope
 void vk_all_barrier(VkCommandBuffer cb) { STUB(); }
 void vk_stamp_runtime_begin(void) {}
 void vk_stamp_runtime_end(void) {}
-void vk_astc_auto_trimmed(u64 usage, u64 left, u64 budget, int force) { STUB(); }
 int vk_astc_bc7(void) { STUB(); }
 void vk_astc_forget(const Surf* t, u32 level) { STUB(); }
 u64 vk_astc_rgba8_bytes(void) { STUB(); }
@@ -182,6 +181,7 @@ VkResult vk_image_view_create(VkDevice device, const VkImageViewCreateInfo* info
     STUB();
 }
 void vk_lock(void) { STUB(); }
+int vk_lock_held(void) { return 1; }
 int vk_mem_heap(void) { STUB(); }
 void vk_mem_use(u64* usage, u64* budget) { STUB(); }
 u64 vk_mem_heap_use(void) { STUB(); }
@@ -378,6 +378,7 @@ void vk_rec_defer(VkDeferFn fn, const void* arg, u64 size) {
     (void)size;
     (void)fn;
 }
+_Atomic int g_vk_share_on;
 void vk_share_lock(void) {}
 void vk_share_unlock(void) {}
 _Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
