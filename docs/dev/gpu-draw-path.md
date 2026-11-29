@@ -307,6 +307,16 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      (0cacb9a51a). So the gate is not the cause. To remove the finish, the binding must take its original bytes with
      no landing: on the GPU from the mirror, as an earlier result's bytes are copied over guest memory's
      (`pending == 2`, `out_rebase`), with the landing of the draw's bytes after the harvest of the program's.
+
+     Tried and dropped: the binding took guest memory's bytes as its original with no landing, and the buffer that
+     the draw writes took the mirror's bytes by a GPU copy (`vk_mirror_slice_at`). The finishes at
+     `vk_mirror_mem_need` went from 600 (566 ms) to about 1,300 (about 205 ms) every 600 presents, in two runs: the
+     CPU's read back of the same buffers then needed the programs' writes, a shorter finish each. The frame rate
+     stayed at 46.3 and 47.8 against 47.2, as a finish holds `vk_lock` at either place. The user saw slight flicker
+     in both runs and none in a run without the change. The draws' results land before the mirror's harvest of the
+     same submission (`vk_buf` landing, then `vk_mirror_done`), and a harvest over a page with no shadow lands the
+     programs' bytes over the draw's. So the finish must go at the CPU's read too: the game reads after it waits
+     for the work, which the runtime must not count done before the GPU has done it.
    - **7d. Read-only storage the same way**, through the address record (`gbuf_address`): about 100 of its 200 ns a
      draw.
    - **7e. The SM86 texture table**, as the Maxwell plain textures have (`2c189f52b`): the program reads the
