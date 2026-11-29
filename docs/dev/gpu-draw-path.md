@@ -412,6 +412,27 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      binds, 600 to 900 removed, about 60 frames a second or more, if the renderer thread stays the limit. The CPU
      still resolves each draw's pipeline and writes its record.
 
+     Part (1), measured on 2026-11-29 in the Switch 2 world (`draw_batches=0`, `gpu_mirror_sync=3`, `cb_address=1`,
+     `draw_merge=1`), a present of about 7,270 draws:
+     - Draws that the mirror refuses nothing: about 2,550. Inline banks are on about 4,200 draws, but they are no
+       refusal for the path: `cb_get` copies them into the upload ring and the draw block takes that copy's address.
+       The other refusals are on at most about 1,410 draws (a bank the CPU wrote 410, one the runtime wrote 300, a
+       vertex range under a result 270, storage under a result 260, no run 145). So 80% of the draws or more can take
+       the path.
+     - Reads of a range written in its submission after a draw of it read it served: 71 to 98 (15 to 27 draws).
+     - The current path already reads the banks, the streams and the storage by address, from the draw block and the
+       stage record, and joins a run into one indirect draw. With the checks kept, the ring removes almost nothing:
+       each check gives the address the compute pass would compute. The gain is the checks themselves.
+     - The checks' time (TSC around each, less an empty pair): a served bank 29 ns (34,500 a present), a served
+       vertex or index range 43 ns (20,900), 1.9 ms a present in all. The refused ones and their copies 0.35 ms, of
+       which the inline banks' copies are 0.25. So the sync of the CPU's writes alone saves about 0.1 ms, and the
+       ceiling of the whole step is about 1.9 ms a present.
+     - Dropped: a memo of the served answers for each range, kept while the submission, the write tracking's epoch,
+       the runtime's writes, the pending pages' changes and the GPU mappings held. It served 24,800 checks a present
+       (45%), but a hit cost 26 ns (7 of them the check of writes in place), and the misses grew. The checks cost 2.4
+       ms a present with it. A check is mostly the reads of the granule's state, as a memo lookup is, so only the
+       ring with the sync removes it. 32 submissions a present also end each memo 32 times.
+
    The extensions of the test device (an RTX 4090, driver 621.01, Vulkan 1.4 on the driver, 1.3 in the renderer)
    for each sub-step. "In use" are on in the runtime's log, the others are in `vulkaninfo` and not in `src/`:
 
