@@ -360,6 +360,15 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      the sets that come back in one submission are few. A part valid past them needs the texture table that the
      writes keep valid (`draw-cost.md`, its step 2), about 0.4 ms a present.
 
+     A third probe timed each slot of a part made again (about 1.6 slots a draw), about 100 ns a slot less the
+     probe's clock: the resolve with the memo's checks (`tex_resolve`) about 15 ns, the view (`tex_bind_view`) about
+     18, the sampler (`tex_bind_sampler`) about 20, the layout use (`vk_surf_use`) about 8, and the checks between
+     them about 40. The table words (`vk_table_words_near`) add about 13 ns a set. So the memo's checks, which the
+     events of `draw-cost.md` replace, are about 15% of a slot. What a slot could skip is the path from a resolved
+     handle to its word: an entry for each handle and use that holds the word, the texture and its layout lets a slot
+     whose resolve the memo kept take its word with no view, sampler or table lookup (about 60 to 80 ns a slot, 100 to
+     130 ns a draw).
+
    - **7f. GPU-driven draws.** After 7c to 7e, an SM86 draw that the mirror can serve is a record of guest state
      and a draw command. The CPU then writes only the record into a ring: the guest GPU addresses and sizes of the
      banks, the streams, the indices and the read-only storage, the texture handles, and the draw's arguments. It
