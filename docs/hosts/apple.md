@@ -88,9 +88,8 @@ so the claim must not be made.
 
 **Compile time.** Metal took 25 to 100 seconds to compile one compute program of that game, from 68,880 bytes of guest
 code to 2,646,252 bytes of SPIR-V, 38 times its size. Each of the 24 frames over 10 seconds in the logs measured so far
-followed a pipeline creation. The runtime sets `MTLLibraryOptimizationLevel` to size, which is what halved the graphics
-compile time, and it is not enough here. The runtime can shrink the module, and the two parts that are its own are the
-bindless descriptor arithmetic, 29 per cent of the module, and the flush above, 14 per cent.
+followed a pipeline creation. The runtime can shrink the module, and the two parts that are its own are the bindless
+descriptor arithmetic, 29 per cent of the module, and the flush above, 14 per cent.
 
 The compile time is a cost of its own and not the cause of a lost device. With the shader cache of that game warm, two
 runs of the same replay made no frame over 120 ms and lost the device at frames 660 and 644, the same place as the runs
@@ -101,8 +100,8 @@ A related defect is in the driver's own advert and not in the runtime: KosmicKri
 module that declares the preserve mode relies on the report.
 
 **Tensor work.** Metal 4 has a tensor API (`MTLTensor`, `MTLTensorDescriptor`, `MTLTensorExtents`, and the
-`MTLTensorUsage` options for compute, render and machine learning) with 4-bit and 8-bit data types on macOS 26.4 and
-later. KosmicKrisp does not use it: a search of its sources finds no tensor path at all. Work that a game does with a
+`MTLTensorUsage` options for compute, render and machine learning) from macOS 26.0, with 4-bit data types from 26.4.
+KosmicKrisp does not use it: a search of its sources finds no tensor path at all. Work that a game does with a
 tensor shape therefore runs as ordinary shader arithmetic, which is correct and far slower than the hardware path. That
 costs nothing today, because no game that runs here has been measured needing it, and it is not the cause of the lost
 device above. When a title with a learned upscaler or a learned denoiser arrives, mapping its matrix-shaped compute onto
