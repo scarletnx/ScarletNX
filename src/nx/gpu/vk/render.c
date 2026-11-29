@@ -5050,6 +5050,18 @@ static u16 g_cb_sizes[RC_SLOTS][2][18];
 /* and with ShCaps.cb_address, each bank's device address (SH_DRAW_CB_BASE), and the banks that have one in this draw */
 static u64 g_cb_base[RC_SLOTS][2][18];
 static u32 g_cb_base_mask[RC_SLOTS][2];
+/* gpu_resolve: the banks of g_cb_base_mask whose word in the block the GPU writes (vk_gmmu_resolve_blocks) */
+static u32 g_cb_rec_mask[RC_SLOTS][2];
+/* the device address of this draw's block, the last buffer's kept for each slot */
+static u64 draw_block_address(void) {
+    static VkBuffer last[RC_SLOTS];
+    static u64 at[RC_SLOTS];
+    if (last[t_rc] != g_draw_block[t_rc].b) {
+        at[t_rc] = vk_buffer_address(g_draw_block[t_rc].b);
+        last[t_rc] = g_draw_block[t_rc].b;
+    }
+    return at[t_rc] + g_draw_block[t_rc].base + (u64)g_draw_block[t_rc].at * 16;
+}
 /* the device address of buffer b, the last one asked for each slot kept */
 static u64 cb_buffer_address(VkBuffer b) {
     static VkBuffer last[RC_SLOTS];
@@ -5067,16 +5079,21 @@ static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu);
    an inline bank, a bank written in this submission, or one under a GPU result. sz is cb_range's */
 static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_size, int vs_fs) {
     const u64 a = ds->bind.cb_inline[stage][i] == DS_CB_MEMORY ? ds->bind.cb_addr[stage][i] : 0;
-    u64 cpu = 0, at;
+    u64 cpu = 0, at, block = 0;
+    if (g_settings.gpu_resolve && a && g_draw_block[t_rc].data) { /* the word that the GPU writes */
+        block = draw_block_address() + 4 * ((vs_fs ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2 * (u32)i);
+        g_cb_rec_mask[t_rc][vs_fs] |= 1u << i;
+    }
+    const u32 reads = sz < guest_size ? sz : guest_size;
     if (g_settings.gpu_mirror_sync == 3 && a && mirror_read(a, sz, 4, 0, &cpu)) {
         at = vk_mirror_address() + cpu;
-        if (g_settings.gpu_resolve_check) vk_gmmu_rec(a, sz < guest_size ? sz : guest_size, at, 1); /* what it reads */
+        if (g_settings.gpu_resolve_check || block) vk_gmmu_rec(a, reads, at, 1, block);
     } else {
         VkBuffer b;
         u64 o;
         if (!cb_get(ds, stage, i, sz, 0, &b, &o)) return 0;
         at = cb_buffer_address(b) + o;
-        if (g_settings.gpu_resolve_check && a) vk_gmmu_rec(a, sz < guest_size ? sz : guest_size, at, 0);
+        if ((g_settings.gpu_resolve_check && a) || block) vk_gmmu_rec(a, reads, at, 0, block);
     }
     g_cb_base[t_rc][vs_fs][i] = at;
     g_cb_base_mask[t_rc][vs_fs] |= 1u << i;
@@ -5430,6 +5447,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     if ((u32)shader_vk_set(s->stage) < 2) {
         memset(g_cb_dyn[t_rc][shader_vk_set(s->stage)], 0, sizeof g_cb_dyn[t_rc][0]);
         g_cb_base_mask[t_rc][shader_vk_set(s->stage)] = 0;
+        g_cb_rec_mask[t_rc][shader_vk_set(s->stage)] = 0;
     }
     for (u32 banks = s->si.cbuf_mask & 0x3FFFFu; banks; banks &= banks - 1) { /* the banks the program has */
         const int i = (int)snx_ctz32(banks);
@@ -10938,8 +10956,10 @@ resolved:
             for (u32 st = 0; st < 2; st++)
                 for (u32 m = g_cb_base_mask[t_rc][st]; m; m &= m - 1) {
                     const u32 k = snx_ctz32(m), w = 4 * ((st ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2 * k);
-                    snx_st_le32(block + w, (u32)g_cb_base[t_rc][st][k]);
-                    snx_st_le32(block + w + 4, (u32)(g_cb_base[t_rc][st][k] >> 32));
+                    /* 0 where the GPU writes it (gpu_resolve): a draw that reads 0 shows a word it missed */
+                    const u64 v = g_cb_rec_mask[t_rc][st] >> k & 1 ? 0 : g_cb_base[t_rc][st][k];
+                    snx_st_le32(block + w, (u32)v);
+                    snx_st_le32(block + w + 4, (u32)(v >> 32));
                 }
         if (run_hold) {
             /* the draw command pushes it, or joins the run before it (run_draw) */

@@ -10,13 +10,19 @@
      covers it, its composed words must be the mirror's.
    - A bank the CPU refused, and took a copy of: the composed words must be the copy's. The copy path keeps the banks
      that the record marks (Rec.flags), and the resolve does not compare them.
-   The counts go to host memory. CMake compiles it into SPIR-V at build time (cmake/glsl.cmake). */
+   The counts go to host memory.
+   Step B (gpu_resolve=1, MODE_BLOCKS): a second dispatch, in the upload command buffer before the draws, writes each
+   bank's address into its word of the draw's block (Rec.block): the mirror's address that it resolves for a bank the
+   mirror served, the copy's for one the CPU copied. CMake compiles it into SPIR-V at build time (cmake/glsl.cmake). */
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words {
     uint w[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Slot {
+    uint w[2];
 };
 /* Rec.flags: the copy path keeps the bank */
 const uint REC_OWNED_MANY = 4u; /* more parts that a GPU owner holds than the log takes */
@@ -25,6 +31,7 @@ const uint REC_NO_COPY = 16u;   /* a page that the mirror has no copy of yet: it
 struct Rec {
     uint64_t gva;    /* the bank's guest GPU address */
     uint64_t expect; /* the CPU's answer: the mirror's address, or its copy's */
+    uint64_t block;  /* the device address of the bank's word in its draw's block (MODE_BLOCKS), or 0 */
     uint size;       /* the bytes that its program reads */
     uint log;        /* the log's entries before its draw */
     uint served;     /* 1: the mirror served it, 0: a copy */
@@ -64,7 +71,10 @@ layout(push_constant) uniform Params {
     uint64_t log;
     uint64_t counts;
     uint64_t mirror; /* the mirror's address of guest address 0 */
+    uint mode;       /* MODE_COMPARE or MODE_BLOCKS */
+    uint nrec;       /* the records: the workgroups are 65,535 in x, and rows of them in y */
 } p;
+const uint MODE_COMPARE = 1u, MODE_BLOCKS = 2u;
 
 const uint NONE = 0xFFFFFFFFu;
 const uint MAX_HITS = 256u;
@@ -81,8 +91,24 @@ uint guest_page(uint64_t pg) {
 }
 
 void main() {
-    Rec r = Recs(p.recs).r[gl_WorkGroupID.x];
+    uint at = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+    if (at >= p.nrec) return;
+    Rec r = Recs(p.recs).r[at];
     uint lid = gl_LocalInvocationID.x;
+    if (p.mode == MODE_BLOCKS) {
+        if (lid != 0u || r.block == 0ul) return;
+        uint64_t got = r.expect;
+        if (r.served != 0u) {
+            uint64_t first = r.gva >> 12, last = (r.gva + uint64_t(max(r.size, 1u)) - 1ul) >> 12;
+            uint g0 = guest_page(first);
+            bool run = g0 != NONE;
+            for (uint64_t pg = first + 1ul; run && pg <= last; pg++) run = guest_page(pg) == g0 + uint(pg - first);
+            got = run ? p.mirror + (uint64_t(g0) << 12) + (r.gva & 4095ul) : 0ul;
+        }
+        Slot(r.block).w[0] = uint(got);
+        Slot(r.block).w[1] = uint(got >> 32);
+        return;
+    }
     if (lid == 0u) {
         s_nhits = 0u;
         s_bad = 0u;

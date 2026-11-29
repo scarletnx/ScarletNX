@@ -48,6 +48,7 @@ enum {
 };
 typedef struct {
     u64 gva, expect;
+    u64 block; /* gpu_resolve: the device address of the bank's word in its draw's block */
     u32 size, log, served, flags;
 } GtRec;
 /* GtEnt.pad0 */
@@ -67,7 +68,9 @@ typedef struct {
 } GtCounts;
 typedef struct {
     u64 l1, pool, recs, log, counts, mirror;
+    u32 mode, nrec;
 } GtParams;
+enum { MODE_COMPARE = 1, MODE_BLOCKS = 2 }; /* gmmu_resolve.comp */
 
 static struct {
     int on; /* 0 not made yet, 1 made, -1 off */
@@ -92,6 +95,8 @@ static struct {
     VkPipelineLayout layout;
     VkPipeline pipe;
     GtCounts seen; /* the counts at the last log */
+    u64 staged;    /* the device address of this submission's records in staging, for the blocks' dispatch */
+    u32 nstaged;
 } g_gt = {.lk = PMUTEX_INIT};
 
 /* first-level entry i's block again, from the CPU's table: made where the CPU has one and this none */
@@ -208,18 +213,23 @@ static void log_scanned(u64 cpu, u64 n) {
     g_gt.scanned += n / 4096;
     log_add(cpu, n, 1);
 }
-void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served) {
-    if (!g_settings.gpu_resolve_check || !make()) return;
-    if (g_gt.epoch != vk_ww_epoch() + 1) { /* the CPU's writes that this epoch's checks know of */
-        g_gt.epoch = vk_ww_epoch() + 1;
-        vk_mirror_scan_written(log_scanned);
-    }
+void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
+    if (!(g_settings.gpu_resolve_check || g_settings.gpu_resolve) || !make()) return;
     if (g_gt.nrec == g_gt.caprec) {
         const u32 c = g_gt.caprec ? g_gt.caprec * 2 : 4096;
         GtRec* grown = realloc(g_gt.rec, (size_t)c * sizeof *grown);
         if (!grown) fatal("Out of memory for the GPU MMU table's records");
         g_gt.rec = grown;
         g_gt.caprec = c;
+    }
+    if (!g_settings.gpu_resolve_check) { /* the address alone */
+        g_gt.rec[g_gt.nrec++] =
+            (GtRec){.gva = gva, .expect = expect, .block = block, .size = size, .served = served != 0};
+        return;
+    }
+    if (g_gt.epoch != vk_ww_epoch() + 1) { /* the CPU's writes that this epoch's checks know of */
+        g_gt.epoch = vk_ww_epoch() + 1;
+        vk_mirror_scan_written(log_scanned);
     }
     /* a copied bank: its pages that the game's CPU wrote since the scan of this epoch (the tracking can know of them
        now), and its bytes that a GPU owner holds (the copy took them from the owner's resource, so the log takes them
@@ -247,8 +257,8 @@ void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served) {
     for (u64 pg = gva >> 12, pe = (gva + (size ? size : 1) - 1) >> 12; !served && !flags && pg <= pe; pg++)
         if (!gmmu_translate(pg << 12)) flags |= REC_NO_GUEST;
     if (!served && !(flags & REC_NO_GUEST) && !vk_mirror_synced(cpu, size)) flags |= REC_NO_COPY;
-    g_gt.rec[g_gt.nrec++] =
-        (GtRec){.gva = gva, .expect = expect, .size = size, .log = log, .served = served != 0, .flags = flags};
+    g_gt.rec[g_gt.nrec++] = (GtRec){
+        .gva = gva, .expect = expect, .block = block, .size = size, .log = log, .served = served != 0, .flags = flags};
 }
 void vk_gmmu_resolve_submit(void) {
     if (g_gt.on <= 0) return;
@@ -280,17 +290,26 @@ void vk_gmmu_resolve_submit(void) {
     pm_unlock(&g_gt.lk);
     const u32 nrec = g_gt.nrec;
     g_gt.nrec = 0;
-    if (!p) return;
+    g_gt.nstaged = 0;
+    if (!p) {
+        if (nrec && g_settings.gpu_resolve) fatal("vulkan: no staging for the GPU resolve's %u records", nrec);
+        return;
+    }
+    g_gt.staged = vk_buffer_address(sb) + so;
+    g_gt.nstaged = nrec;
+    if (!g_settings.gpu_resolve_check) return;
     const GtParams pc = {.l1 = g_gt.addr[0],
                          .pool = g_gt.addr[1],
-                         .recs = vk_buffer_address(sb) + so,
+                         .recs = g_gt.staged,
                          .log = ep ? vk_buffer_address(eb) + eo : 0,
                          .counts = g_gt.addr[2],
-                         .mirror = vk_mirror_address()};
+                         .mirror = vk_mirror_address(),
+                         .mode = MODE_COMPARE,
+                         .nrec = nrec};
     VkCommandBuffer cb = vk_cmd();
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_gt.pipe);
     rec_CmdPushConstants(cb, g_gt.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-    rec_CmdDispatch(cb, nrec < 65535 ? nrec : 65535, 1, 1);
+    rec_CmdDispatch(cb, nrec < 65535 ? nrec : 65535, (nrec + 65534) / 65535, 1);
     const VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                                 .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                                 .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
@@ -299,6 +318,40 @@ void vk_gmmu_resolve_submit(void) {
     const VkDependencyInfo d = {
         .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
     rec_CmdPipelineBarrier2(cb, &d);
+}
+void vk_gmmu_resolve_blocks(VkCommandBuffer up) {
+    if (g_gt.on <= 0 || !g_settings.gpu_resolve || !g_gt.nstaged) return;
+    const u32 nrec = g_gt.nstaged;
+    g_gt.nstaged = 0;
+    const GtParams pc = {.l1 = g_gt.addr[0],
+                         .pool = g_gt.addr[1],
+                         .recs = g_gt.staged,
+                         .counts = g_gt.addr[2],
+                         .mirror = vk_mirror_address(),
+                         .mode = MODE_BLOCKS,
+                         .nrec = nrec};
+    /* the mirror's first copies before it: the table's and the records' host writes are visible at the submit */
+    const VkMemoryBarrier2 before = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                     .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                     .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                                     .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                     .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT};
+    const VkDependencyInfo db = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &before};
+    rec_CmdPipelineBarrier2(up, &db);
+    rec_CmdBindPipeline(up, VK_PIPELINE_BIND_POINT_COMPUTE, g_gt.pipe);
+    rec_CmdPushConstants(up, g_gt.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    rec_CmdDispatch(up, nrec < 65535 ? nrec : 65535, (nrec + 65534) / 65535, 1);
+    /* the draws' programs read the blocks' words */
+    const VkMemoryBarrier2 after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                    .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                                    .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                                    .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                                    .dstAccessMask = VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                                                     VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_MEMORY_READ_BIT};
+    const VkDependencyInfo da = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &after};
+    rec_CmdPipelineBarrier2(up, &da);
 }
 void vk_gmmu_log(double presents) {
     if (g_gt.on <= 0) return;
