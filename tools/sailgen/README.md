@@ -15,7 +15,8 @@ sailgen --generate ROOTS --backend bits.h --backend FILE... [--profile PROFILE] 
 
 `--extract` copies the definitions of sail-arm's files that the roots reach (`extract.c`). `--generate` writes one C
 function per decode function the roots name, which emits that instruction as a machine's code, and a dispatcher that picks one
-by the decode clauses' fixed bits in their order (`gen.c`): `sg_decode` for every clause, or, for each `decoder NAME
+by the decode clauses' fixed bits in their order (`gen.c`; of 32-bit words, only the clauses the word's top byte
+allows are tried): `sg_decode` for every clause, or, for each `decoder NAME
 FAMILY...` line of the roots, NAME for the clauses of those scattered decode functions alone (AArch32's
 `sg_decode_t16`, the `__DecodeT16` clauses of a T16 halfword's 16 bits, apart from A32's and T32's words). A clause
 whose decode function throws `Error_See` hands the word on to the next clause that matches it, as Sail's decode does
