@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 /* The C++ library's mutexes, condition variable, clocks and sleep the game's SDK exports (hooks.hook's sync family for
-   the clocks and the sleep, and its cond_var family for the mutexes and the condition variable, which native_cond_var=0
-   leaves to the game).
+   the clocks and the sleep, and its cond_var family for the mutexes and the condition variable, libc++'s and the C
+   library's own pthread functions on them, which native_cond_var=0 leaves to the game).
 
    The cond_var family keeps a std::mutex, std::recursive_mutex or std::condition_variable of the game's in place, as
    the SDK's C library does, which libc++ makes them of (pthread_mutex_lock, _trylock, _unlock, pthread_cond_wait,
@@ -58,23 +58,20 @@ static int run_own(CPU* c) {
     return (int)c->x[0];
 }
 
-/* std::mutex::lock and std::recursive_mutex::lock, pthread_mutex_lock's success: the lock taken (or held again, a
-   recursive one), its holder's count one more */
-void sync_mutex_lock(CPU* c, u64 m) {
+/* pthread_mutex_lock: 0 with the lock taken (or held again, a recursive one), its holder's count one more; else the
+   function's own code's answer */
+static int mutex_lock(CPU* c, u64 m) {
     u32 type = type_of(c, m);
-    if (type > PT_ERRORCHECK) {
-        run_own(c); /* EINVAL, which the caller throws */
-        return;
-    }
+    if (type > PT_ERRORCHECK) return run_own(c); /* EINVAL, which std::mutex's caller throws */
     if (os_cs_mine(c, m + PT_WORD)) {
-        if (type != PT_RECURSIVE || count_of(c, m) == PT_COUNT_MAX) {
-            run_own(c); /* the SDK's abort, EDEADLK or EAGAIN */
-            return;
-        }
+        if (type != PT_RECURSIVE || count_of(c, m) == PT_COUNT_MAX) return run_own(c); /* abort, EDEADLK or EAGAIN */
     } else
         os_cs_enter(c, m + PT_WORD);
     count_set(c, m, count_of(c, m) + 1);
+    return 0;
 }
+/* std::mutex::lock and std::recursive_mutex::lock */
+void sync_mutex_lock(CPU* c, u64 m) { (void)mutex_lock(c, m); }
 /* their try_lock: pthread_mutex_trylock's 0, or its EBUSY or EAGAIN */
 int sync_mutex_try_lock(CPU* c, u64 m) {
     u32 type = type_of(c, m);
@@ -88,32 +85,58 @@ int sync_mutex_try_lock(CPU* c, u64 m) {
     if (got) count_set(c, m, count_of(c, m) + 1);
     return got;
 }
-/* their unlock, by the holder: the count one less, the lock let go at 0 */
-void sync_mutex_unlock(CPU* c, u64 m) {
+/* pthread_mutex_unlock, by the holder: 0 with the count one less, the lock let go at 0; else the function's own code's
+   answer (EINVAL, EPERM, or the SDK's abort for a lock its thread doesn't hold) */
+static int mutex_unlock(CPU* c, u64 m) {
     u32 n = count_of(c, m);
-    if (type_of(c, m) > PT_ERRORCHECK || !n || !os_cs_mine(c, m + PT_WORD)) {
-        run_own(c); /* EINVAL, EPERM, or the SDK's abort for a lock its thread doesn't hold */
-        return;
-    }
+    if (type_of(c, m) > PT_ERRORCHECK || !n || !os_cs_mine(c, m + PT_WORD)) return run_own(c);
     count_set(c, m, n - 1);
     if (n == 1) os_cs_leave(c, m + PT_WORD);
+    return 0;
 }
+/* their unlock */
+void sync_mutex_unlock(CPU* c, u64 m) { (void)mutex_unlock(c, m); }
 
 /* std::condition_variable: notify_one and notify_all are pthread_cond_signal and _broadcast */
 void sync_cond_notify_one(CPU* c, u64 cv) { os_cv_signal(c, cv + PT_WORD); }
 void sync_cond_notify_all(CPU* c, u64 cv) { os_cv_broadcast(c, cv + PT_WORD); }
-/* wait(unique_lock<mutex>&), a unique_lock being the mutex's address and then whether it owns it: pthread_cond_wait,
-   whose mutex is held once, its count 0 while the wait has let it go */
-void sync_cond_wait(CPU* c, u64 cv, u64 lk) {
-    const u8* l = hook_host(c, lk);
-    u64 m = snx_ld_le64(l);
-    if (!l[8] || !m || count_of(c, m) != 1 || !os_cs_mine(c, m + PT_WORD)) {
-        run_own(c); /* the throw for a lock it doesn't own, EPERM, or the SDK's abort */
-        return;
-    }
+/* pthread_cond_wait, whose mutex is held once: 0 after the wait, the mutex's count 0 while the wait has let it go; else
+   the function's own code's answer (EPERM, or the SDK's abort) */
+static int cond_wait(CPU* c, u64 cv, u64 m) {
+    if (!m || count_of(c, m) != 1 || !os_cs_mine(c, m + PT_WORD)) return run_own(c);
     count_set(c, m, 0);
     os_sdk_cv_wait(c, cv + PT_WORD, m + PT_WORD);
     count_set(c, m, count_of(c, m) + 1);
+    return 0;
+}
+/* wait(unique_lock<mutex>&), a unique_lock being the mutex's address and then whether it owns it (one that doesn't:
+   the function's own code, which throws) */
+void sync_cond_wait(CPU* c, u64 cv, u64 lk) {
+    const u8* l = hook_host(c, lk);
+    if (!l[8]) {
+        run_own(c);
+        return;
+    }
+    (void)cond_wait(c, cv, snx_ld_le64(l));
+}
+
+/* the C library's own functions on the same words, for code that calls them itself rather than through libc++ (a
+   game's, or a library's): what each returns */
+i32 sync_pthread_mutex_lock(CPU* c, u64 m) { return mutex_lock(c, m); }
+/* 0 with the lock taken; busy, or a type the C library lacks: the function's own code's EBUSY, EAGAIN or EINVAL */
+i32 sync_pthread_mutex_trylock(CPU* c, u64 m) {
+    if (type_of(c, m) <= PT_ERRORCHECK && sync_mutex_try_lock(c, m)) return 0;
+    return run_own(c);
+}
+i32 sync_pthread_mutex_unlock(CPU* c, u64 m) { return mutex_unlock(c, m); }
+i32 sync_pthread_cond_wait(CPU* c, u64 cv, u64 m) { return cond_wait(c, cv, m); }
+i32 sync_pthread_cond_signal(CPU* c, u64 cv) {
+    sync_cond_notify_one(c, cv);
+    return 0;
+}
+i32 sync_pthread_cond_broadcast(CPU* c, u64 cv) {
+    sync_cond_notify_all(c, cv);
+    return 0;
 }
 
 /* ---- the clocks: system_clock's microseconds since 1970, steady_clock's nanoseconds of the game's clock */

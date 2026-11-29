@@ -7,8 +7,9 @@
    how often it holds it; a normal mutex, a recursive one held again, try_lock busy and free, unlock to 0; a
    condition variable's wait letting the mutex go (count 0, the word another thread's) until notified, and holding it
    again; and each call the SDK answers with an error, a throw or an abort running the function's own code, the
-   object untouched. Host threads stand for the game's, each with its own thread record, through os_sync.c's
-   handlers */
+   object untouched. The C library's own pthread_mutex_lock, _trylock, _unlock, pthread_cond_wait, _signal and
+   _broadcast on the same words, for code that calls them itself: 0 for what they do, the function's own code's answer
+   for the rest. Host threads stand for the game's, each with its own thread record, through os_sync.c's handlers */
 #include "nx/nn/hook.h"
 #include "nn/hooks.hook.h"
 #include "common/platform/thread.h"
@@ -22,6 +23,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 /* the kernel's side of a wait, which these calls never make in the kernel */
 Hle g_hle;
@@ -94,6 +96,17 @@ static void lock_holds(u64 m, int owns) {
 }
 /* what the other thread saw of the mutex once it held it during the wait: its count and word */
 static u32 g_seen_count, g_seen_word;
+/* the same, through the C library's own functions */
+static void pthread_notifier(void* arg) {
+    CPU* c = arg;
+    t_self = &g_thread[1];
+    plat_sleep_ns(20000000);
+    assert(sync_pthread_mutex_lock(c, MUTEX) == 0);
+    g_seen_count = count_at(MUTEX);
+    g_seen_word = word_at(MUTEX);
+    assert(sync_pthread_cond_signal(c, CV) == 0);
+    assert(sync_pthread_mutex_unlock(c, MUTEX) == 0);
+}
 static void notifier(void* arg) {
     CPU* c = arg;
     t_self = &g_thread[1];
@@ -175,6 +188,46 @@ static void test_in_place(void) {
     plat_sleep_ns(20000000); /* the notifier lets go of the mutex */
 }
 
+/* pthread_mutex_t and pthread_cond_t a game's code locks and waits on itself, as a static PTHREAD_MUTEX_INITIALIZER
+   leaves them (all zero): the C library's answers */
+static void test_pthread(void) {
+    CPU c = {.mem = g_guest}, other = {.mem = g_guest};
+    int own = g_original;
+    memset(g_guest + MUTEX, 0, 8), memset(g_guest + RMUTEX, 0, 8), memset(g_guest + CV, 0, 8);
+    t_self = &g_thread[0];
+    assert(sync_pthread_mutex_lock(&c, MUTEX) == 0 && word_at(MUTEX) == ME && count_at(MUTEX) == 1);
+    t_self = &g_thread[1];
+    assert(sync_pthread_mutex_trylock(&other, MUTEX) == OWN_RESULT); /* busy: the function's own EBUSY */
+    assert(sync_pthread_mutex_unlock(&other, MUTEX) == OWN_RESULT);  /* not its holder: EPERM */
+    t_self = &g_thread[0];
+    assert(sync_pthread_mutex_lock(&c, MUTEX) == OWN_RESULT); /* a normal mutex locked again by its holder */
+    assert(g_original == own + 3 && word_at(MUTEX) == ME && count_at(MUTEX) == 1);
+    assert(sync_pthread_mutex_unlock(&c, MUTEX) == 0 && word_at(MUTEX) == 0 && count_at(MUTEX) == 0);
+    assert(sync_pthread_mutex_trylock(&c, MUTEX) == 0 && word_at(MUTEX) == ME && count_at(MUTEX) == 1);
+    assert(sync_pthread_mutex_unlock(&c, MUTEX) == 0 && word_at(MUTEX) == 0);
+    /* a recursive one: held again, let go at 0; a type the C library lacks: its own code */
+    g_guest[RMUTEX + 1] = 1;
+    assert(sync_pthread_mutex_lock(&c, RMUTEX) == 0 && sync_pthread_mutex_trylock(&c, RMUTEX) == 0);
+    assert(count_at(RMUTEX) == 2 && sync_pthread_mutex_unlock(&c, RMUTEX) == 0 && word_at(RMUTEX) == ME);
+    assert(sync_pthread_mutex_unlock(&c, RMUTEX) == 0 && word_at(RMUTEX) == 0 && count_at(RMUTEX) == 0);
+    g_guest[RMUTEX + 1] = 3;
+    assert(sync_pthread_mutex_lock(&c, RMUTEX) == OWN_RESULT && sync_pthread_mutex_trylock(&c, RMUTEX) == OWN_RESULT);
+    assert(g_original == own + 5 && word_at(RMUTEX) == 0);
+    /* signal and broadcast with no waiter: 0, the word as it was */
+    assert(sync_pthread_cond_signal(&c, CV) == 0 && sync_pthread_cond_broadcast(&c, CV) == 0);
+    assert(snx_ld_le32(g_guest + CV + 4) == 0);
+    /* a wait: the mutex let go until signalled, then held again once; a wait without the mutex: its own code */
+    assert(sync_pthread_mutex_lock(&c, MUTEX) == 0);
+    g_seen_count = g_seen_word = 0;
+    assert(plat_thread(pthread_notifier, &other, 0) == 0);
+    assert(sync_pthread_cond_wait(&c, CV, MUTEX) == 0);
+    assert(g_seen_count == 1 && g_seen_word == OTHER);
+    assert(word_at(MUTEX) == ME && count_at(MUTEX) == 1 && g_original == own + 5);
+    assert(sync_pthread_mutex_unlock(&c, MUTEX) == 0);
+    assert(sync_pthread_cond_wait(&c, CV, MUTEX) == OWN_RESULT && g_original == own + 6);
+    plat_sleep_ns(20000000); /* the notifier lets go of the mutex */
+}
+
 int main(void) {
     CPU c = {0};
     clock_start();
@@ -197,7 +250,10 @@ int main(void) {
     i64 unix_us = plat_unix_ns() / 1000, now_us = sync_system_now(&c);
     assert(now_us >= unix_us && now_us - unix_us < 1000000);
     test_in_place();
-    puts("PASS sync.c's clocks: steady_clock the game's (stopped by a pause, set by a state's load), system_clock the "
-         "host's; std::mutex, recursive_mutex and condition_variable on the SDK's own words, its errors its own code");
+    test_pthread();
+    puts(
+        "PASS sync.c's clocks: steady_clock the game's (stopped by a pause, set by a state's load), system_clock the "
+        "host's; std::mutex, recursive_mutex and condition_variable, and the C library's pthread_mutex and pthread_cond "
+        "functions, on the SDK's own words, their errors their own code");
     return 0;
 }

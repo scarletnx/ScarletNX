@@ -343,6 +343,12 @@ void sync_mutex_unlock(CPU* c, u64 m) { (void)c, (void)m; }
 void sync_cond_notify_one(CPU* c, u64 cv) { (void)c, (void)cv; }
 void sync_cond_notify_all(CPU* c, u64 cv) { (void)c, (void)cv; }
 void sync_cond_wait(CPU* c, u64 cv, u64 lk) { (void)c, (void)cv, (void)lk; }
+i32 sync_pthread_mutex_lock(CPU* c, u64 m) { return (void)c, (void)m, 0; }
+i32 sync_pthread_mutex_trylock(CPU* c, u64 m) { return (void)c, (void)m, 0; }
+i32 sync_pthread_mutex_unlock(CPU* c, u64 m) { return (void)c, (void)m, 0; }
+i32 sync_pthread_cond_wait(CPU* c, u64 cv, u64 m) { return (void)c, (void)cv, (void)m, 0; }
+i32 sync_pthread_cond_signal(CPU* c, u64 cv) { return (void)c, (void)cv, 0; }
+i32 sync_pthread_cond_broadcast(CPU* c, u64 cv) { return (void)c, (void)cv, 0; }
 i64 sync_system_now(CPU* c) { (void)c; return 0; }
 i64 sync_steady_now(CPU* c) { (void)c; return 0; }
 void sync_sleep_for(CPU* c, u64 d) { (void)c, (void)d; }

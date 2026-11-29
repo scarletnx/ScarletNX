@@ -266,6 +266,20 @@ hook _ZNSt3__118condition_variable10notify_oneEv(addr cv) = sync_cond_notify_one
 hook _ZNSt3__118condition_variable10notify_allEv(addr cv) = sync_cond_notify_all
 @version(>= 14.3.0, <= 20.5.17)
 hook _ZNSt3__118condition_variable4waitERNS_11unique_lockINS_5mutexEEE(addr cv, addr lock) = sync_cond_wait
+# the C library's own functions on the same words, for code that calls them rather than libc++ (a game's own, or a
+# library's): its timed waits stay its own code, as libc++'s do
+@version(>= 14.3.0, <= 20.5.17)
+hook pthread_mutex_lock(addr m) -> i32 = sync_pthread_mutex_lock
+@version(>= 14.3.0, <= 20.5.17)
+hook pthread_mutex_trylock(addr m) -> i32 = sync_pthread_mutex_trylock
+@version(>= 14.3.0, <= 20.5.17)
+hook pthread_mutex_unlock(addr m) -> i32 = sync_pthread_mutex_unlock
+@version(>= 14.3.0, <= 20.5.17)
+hook pthread_cond_wait(addr cv, addr m) -> i32 = sync_pthread_cond_wait
+@version(>= 14.3.0, <= 20.5.17)
+hook pthread_cond_signal(addr cv) -> i32 = sync_pthread_cond_signal
+@version(>= 14.3.0, <= 20.5.17)
+hook pthread_cond_broadcast(addr cv) -> i32 = sync_pthread_cond_broadcast
 
 # nn::os's sleeps, yields, locks and condition variables (os_sync.c): no SVC, and a lock's waiters wait on its word with
 # the host's futex. The SDK's own lock and condition variable types, and the InternalCriticalSection and
