@@ -2009,8 +2009,9 @@ static bool choose_device(SnxVkChoice* c, void* user) {
        pending, with slots that hold nothing yet. vk_pipeline_init decides with the limits and the other caps */
     /* SM86 programs' global memory by device address (ShCaps.gbuf_address, with the texture table): the buffers its
        bindings come from and their memory get device addresses. vk_pipeline_init decides with the other caps */
-    g_vk.has_gbuf_address = (g_shader_sm86 || g_settings.constant_banks_by_address) && q12.bufferDeviceAddress &&
-                            g_vk.feat.shaderInt64; /* and Maxwell programs' constant banks (cb_address) */
+    g_vk.has_gbuf_address = (g_shader_sm86 || g_settings.constant_banks_by_address || g_settings.maxwell_vertex_fetch) &&
+                            q12.bufferDeviceAddress && g_vk.feat.shaderInt64; /* and Maxwell programs' constant banks
+                                                                               (cb_address) and vertex fetch */
     g_vk.has_table_features = (g_shader_sm86 || g_settings.maxwell_texture_table) &&
                               q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
                               q12.descriptorBindingUpdateUnusedWhilePending &&
