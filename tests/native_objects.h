@@ -22,6 +22,10 @@ int nobj_definitions(unsigned machine, int coff, unsigned char** out, size_t* si
 /* AArch64 ELF: reach() = callee(), a BL (CALL26) at its first word, then bytes of code, all zero: an object whose own
    island of veneers, after its code, the call does not reach where bytes pass what a BL does */
 int nobj_a64_reach(const char* callee, size_t bytes, unsigned char** out, size_t* size, char* error, size_t error_size);
+/* AArch64 ELF: twice() = callee(), then callee + addend: two BLs (CALL26) at its first words, a RET and the word
+   mark, by which a test finds them in the module */
+int nobj_a64_twice(const char* callee, long long addend, unsigned mark, unsigned char** out, size_t* size, char* error,
+                   size_t error_size);
 /* bytes of code, all zero, which make a load or a module as large as they say */
 int nobj_filler(unsigned machine, int coff, size_t bytes, unsigned char** out, size_t* size, char* error,
                 size_t error_size);

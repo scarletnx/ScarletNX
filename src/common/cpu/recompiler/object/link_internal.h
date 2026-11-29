@@ -19,9 +19,10 @@ static inline int snx_link_fail(char* error, size_t error_size, const char* form
 
 /* a GOT slot's key: its definition's "object:symbol" */
 static inline void snx_link_got_key(char* key, size_t object, size_t index) { sprintf(key, "%zu:%zu", object, index); }
-/* a veneer's key: its caller's object and its target's definition */
-static inline void snx_link_veneer_key(char* key, size_t caller, size_t object, size_t index) {
-    sprintf(key, "%zu:%zu:%zu", caller, object, index);
+/* a veneer's key: its caller's object, its target's definition and how far past it the call goes (its addend: a
+   call past a function's entry check and one at its symbol are two veneers) */
+static inline void snx_link_veneer_key(char* key, size_t caller, size_t object, size_t index, int64_t addend) {
+    sprintf(key, "%zu:%zu:%zu:%lld", caller, object, index, (long long)addend);
 }
 
 /* ---- AArch64 instruction fields. Everything in uint64_t: a negative displacement is its two's complement, which

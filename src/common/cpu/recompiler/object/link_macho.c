@@ -590,12 +590,12 @@ static int elf_relocations(Link* l, size_t object, unsigned char* image, Rebases
             if (snx_elf_got_relocation(EM_AARCH64, type) &&
                 !(got = got_slot(l, image, def_object, def_index, weak, spelled(l, o, (uint32_t)index))) && image)
                 return fail(l, "%s: GOT slot missing%s", o->input->name, "");
-            snx_link_veneer_key(key, object, def_object, def_index);
+            snx_link_veneer_key(key, object, def_object, def_index, r[k].r_addend);
             if (!image) {
                 if (call && weak) /* the module imports nothing: there is no address to call */
                     return fail(l, "%s: a call to the undefined weak symbol %s", o->input->name,
                                 spelled(l, o, (uint32_t)index));
-                if (call && l->far && def_object != object && !r[k].r_addend) {
+                if (call && l->far && def_object != object) {
                     if (!snx_link_find(&l->veneer, key, &slot)) snx_link_insert(&l->veneer, key, o->veneers++);
                 } else if (snx_elf_absolute_relocation(EM_AARCH64, type) && !weak && !absolute && s->kind != K_DATA) {
                     return fail(l, "%s: absolute address in read-only section %s", o->input->name, s->name);
@@ -607,9 +607,9 @@ static int elf_relocations(Link* l, size_t object, unsigned char* image, Rebases
                           : snx_elf_relocate(EM_AARCH64, image + P, (size_t)(s->size - r[k].r_offset), type, S,
                                              r[k].r_addend, P, 0, got);
             /* the caller's veneer, which it reaches, jumps there */
-            if (written == SNX_LINK_RANGE && call && !r[k].r_addend && snx_link_find(&l->veneer, key, &slot)) {
+            if (written == SNX_LINK_RANGE && call && snx_link_find(&l->veneer, key, &slot)) {
                 uint64_t veneer = l->kind_address[K_TEXT] + o->island + VENEER * (uint64_t)slot;
-                written = snx_elf_branch_veneer(image + P, P, image + veneer, veneer, S, 0);
+                written = snx_elf_branch_veneer(image + P, P, image + veneer, veneer, S + (uint64_t)r[k].r_addend, 0);
             }
             if (written == SNX_LINK_OUTSIDE)
                 return fail(l, "%s: relocation outside section %s", o->input->name, s->name);
@@ -710,7 +710,7 @@ static int relocations(Link* l, unsigned char* image, Rebases* rebases) {
                         return fail(l, "%s: a call to the undefined weak symbol %s", o->input->name,
                                     symbol_name(o, symbol(o, number)));
                     if (type == R_BRANCH26 && l->far && def_object != i && !weak) {
-                        snx_link_veneer_key(key, i, def_object, def_index);
+                        snx_link_veneer_key(key, i, def_object, def_index, 0);
                         if (!snx_link_find(&l->veneer, key, &slot)) snx_link_insert(&l->veneer, key, o->veneers++);
                     } else if (type == R_UNSIGNED && length == 3 && !weak && !absolute && s->kind != K_DATA) {
                         return fail(l, "%s: absolute address in read-only section %s", o->input->name, s->name);
@@ -749,7 +749,7 @@ static int relocations(Link* l, unsigned char* image, Rebases* rebases) {
                         if (!fits(relative, 28)) {
                             /* the caller's veneer, which it reaches, jumps there: ADRP x16, ADD x16, BR x16 */
                             uint64_t target = S + (uint64_t)A;
-                            snx_link_veneer_key(key, i, def_object, def_index);
+                            snx_link_veneer_key(key, i, def_object, def_index, 0);
                             if (!snx_link_find(&l->veneer, key, &slot)) goto range;
                             uint64_t at_veneer = l->kind_address[K_TEXT] + o->island + VENEER * slot;
                             unsigned char* v = image + at_veneer;

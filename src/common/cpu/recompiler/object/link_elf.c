@@ -257,7 +257,7 @@ static int scan_relocations(Link* l) {
                     if (!snx_link_find(&l->page_keys, key, &slot)) snx_link_insert(&l->page_keys, key, l->got_first++);
                 } else if (far && snx_elf_call_relocation(l->machine, type) && !weak &&
                            (def_object != i || l->machine == EM_PPC64) && def_object != (size_t)-1) {
-                    snx_link_veneer_key(key, i, def_object, def_index);
+                    snx_link_veneer_key(key, i, def_object, def_index, r[k].r_addend);
                     if (!snx_link_find(&l->veneer, key, &slot)) snx_link_insert(&l->veneer, key, o->veneers++);
                 } else if (snx_elf_absolute_relocation(l->machine, type) && !weak) {
                     if (o->kind[s->sh_info] != SNX_ELF_DATA)
@@ -729,7 +729,7 @@ static int link_elf(const SnxLinkInput* inputs, size_t count, const char* const*
                     if (written == SNX_LINK_RANGE && snx_elf_call_relocation(l.machine, type) && !weak) {
                         /* the caller's veneer, which it reaches, jumps there: PowerPC64's to the global entry, as
                            through a pointer */
-                        snx_link_veneer_key(key, i, def_object, def_index);
+                        snx_link_veneer_key(key, i, def_object, def_index, r[k].r_addend);
                         if (snx_link_find(&l.veneer, key, &found)) {
                             if (l.machine == EM_PPC64) {
                                 uint64_t at = isle_at + SNX_ELF_PPC_VENEER_SIZE * (uint64_t)found;
