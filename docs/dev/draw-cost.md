@@ -235,6 +235,66 @@ and the epoch moves at each submission and wait. So no event is not no write unt
 That is a wait for the scanner in the frame, or the intake that each check does now, which is most of what is left of
 `tex_memo_unwritten` and `quiet_own`.
 
+A probe of 2026-11-29 timed each part of `tex_resolve` on the renderer thread, on the title-screen race with
+`draw_batches=0` (about 47 fps, 6,500 draws a present). Each present had about 10,100 resolves:
+
+| Outcome | A present | ns each | ms a present |
+| --- | --- | --- | --- |
+| The recent slot (`g_tex_recent`) | 8,070 | 19 | 0.15 |
+| A memo hit | 1,900 | 490 | 0.93 |
+| The full path | 114 | 830 | 0.09 |
+
+A memo hit spends about 200 ns in its checks: the way search 34, the headers 59, the pending results 47, the GPU
+writes 12, the surface table 8, the images 7, and the recent slot's test before it 28. It spends about 290 ns after
+them, in `vk_tex_recheck` (`tex_check` with `quiet_own`, and the take of drawn targets). The memo hits are the
+textures that the recent slot refuses because a counter moved (a GPU write anywhere, a result added, an epoch).
+
+So the valid bits are worth about 0.24 ms a present if they take out only the memo's checks, and about 0.9 ms if a
+set bit also stands for the texels and takes out the recheck. The bit must then cover all of what `quiet_own` asks:
+the GPU-side writes on the texture's granules, and the CPU's writes on its pages for the epoch. The second is the
+intake problem above. Step 4 is worth more than step 2: the texture part of the two stage sets of a draw is about
+144 ns each, about 1.9 ms a present, and the kept fragment keys are about 0.3 ms.
+
+The pool map on the same branch, with a warm cache (`pool_map=1 writer_barriers=1`), still loses: 45.6 fps against
+47.4. Its versioned pages are in (about 171 pages and 1.4 MB a present, 45 versions), so the November cost of encoding
+every page is gone. What is left is that a mapped slot still does each step of today's slot: `tex_resolve`, the view,
+the sampler and then `vk_pool_gpu_take`. The texture part of a stage set rose from 138 to 181 ns, because the memo's
+slot entries (`slot_entries`) are off for a mapped program, and `tex_bind_view` and `tex_bind_sampler` went from 7 and
+6 ns to 32 and 33 ns. About 1,900 slots a present took their own words for a view of another surface or layout.
+
+So the GPU route is the map with step 2 in front of it: a valid record skips every step of the slot on the CPU, and
+the GPU reads the map. A slot then costs its handle read and a bit test, about 30 ns, where it costs 181 now. At two
+stage sets a draw and 6,500 draws a present, that is about 1.9 ms a present, and the map's barriers at the writers
+stay as they are. The records and the events of `pool_map_shadow` (headers, surfaces, drawn targets, scale, image
+swaps, views) are most of what step 2 needs. Two are missing:
+
+- **The texels.** A skipped slot runs no `vk_tex_recheck`, so nothing loads a texture that the CPU wrote. The event
+  source is the mirror's sync at each submit (`vk_mirror_submit_sync`), which already names the CPU's writes since
+  the last sync over the pages that draws hold (`vk_written_since`, `vk_written_runs`). The pages of each valid
+  record's texture get a watch of their own in the same walk, with no copy into the mirror. A written run clears the
+  records of the textures over it, through the index of 64 KiB buckets. The next draw that names one resolves it,
+  and its recheck loads the texels. The GPU side's writes come through `ADDR_GENS_WRITE`, as step 1 found.
+- **Results pending over a texture.** A result added over a valid record's texture clears it (`tex_memo_unpended`'s
+  event).
+
+This gives a CPU write the same guarantee as the buffers that the mirror serves with `gpu_mirror_sync=3`: it reaches
+the draws of the next submission. Today's recheck takes in the scans of its own range at the draw (`vk_ww_take`),
+which can see a write earlier. A guest that writes a texture and submits a draw that reads it submits after the
+write, so the sync of that submission sees it.
+
+The steps on this route:
+
+1. Shadow: each mapped slot computes the skip it would make (a valid record, a matching class, no event since) and
+   still runs today's slot. It counts a skip that today's slot contradicts (another view, sampler or word, or a
+   recheck that loaded the texture), and names the first ones with `draw_state_check=1`. The gate is 0 wrong skips
+   over the race and a Maxwell game.
+2. The skip on, behind a setting. The map gives the GPU a slot of the texture table, and the table is there in each
+   descriptor model: one update-after-bind set with descriptor sets (the model of the runs above), its own buffer
+   with descriptor buffers, and a run of each heap with descriptor heaps. A skip changes no binding, so it works the
+   same in the three. Where the map is not there (no device addresses, no unified layouts, no memory for the map),
+   the draw takes today's slot, as it does now.
+3. The fragment key's texture bits from the records' flags, so `fs_key` also skips the resolve of a kept slot.
+
 **8. Render targets published only when memory needs them.** A profile of 2026-11-23 of an Ounce game's race, on a
 discrete GPU whose driver imports guest memory as dma-bufs (udmabuf), found `vk_surf_publish` at 21.5% of the GPU
 thread, its largest phase. 18.1% came from one path: the import branch of `rt_watch` publishes every target drawn
