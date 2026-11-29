@@ -155,7 +155,11 @@ static void w32(u8* p, u32 v) { snx_st_le32(p, v); }
 /* the global condition at the end of the block: initialized and valid, so the SDK's GetNpadJoyHoldType answers
    instead of failing with 0x58CCA before any Npad has a state */
 static void hid_write_condition(void) {
-    u8* c = shm_ptr(g_hle.hid.shm) + HO_HidSharedMemory_npad_condition;
+    /* a load can come before the game maps its shared memory: there is nothing to write yet, and the next update with
+       a view writes it */
+    u8* c = shm_ptr(g_hle.hid.shm);
+    if (!c) return;
+    c += HO_HidSharedMemory_npad_condition;
     w32(c + HO_HidNpadCondition_is_initialized, 1);
     w32(c + HO_HidNpadCondition_hold_type, (u32)g_hle.hid.hold);
     w32(c + HO_HidNpadCondition_is_valid, 1);
@@ -246,6 +250,9 @@ static void hid_layout(void) {
     int e;
     u32 style;
     int rehold = g_hle.hid.hold != g_hle.hid.header_hold;
+    /* a load can come before the game maps its shared memory, and until it does there is no header to write. The
+       styles and the hold type stay as they were, so the first layout with a view writes them all */
+    if (!shm_ptr(g_hle.hid.shm)) return;
     hid_validate();
     hid_sources(src);
     g_hle.hid.header_hold = g_hle.hid.hold;
