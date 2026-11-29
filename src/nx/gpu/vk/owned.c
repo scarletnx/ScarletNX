@@ -1399,6 +1399,7 @@ static VkDeviceAddress res_addr(VkOwnRes* r) {
     }
     return r->addr;
 }
+u64 vk_own_address(void* res, u64 res_off) { return res_addr(res) + res_off; }
 
 /* A dispatch's read of results in place (vk_guest_read_inplace): the runs noted, from base in the buffer read, and
    whether the barrier before the dispatch's reads of them is recorded. Copied into staging and read from there, a
