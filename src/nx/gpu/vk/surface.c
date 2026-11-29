@@ -4093,9 +4093,13 @@ void vk_rt_copy_free(Surf* x) {
    (predraw) */
 static u64 rt_copies_let_go(Surf* s, u32 before, u64 want) {
     u64 freed = 0;
+    const u8 thread = (u8)vk_render_slot();
     for (Surf** pp = &s->crop; *pp && freed < want;) {
         Surf* x = *pp;
-        if (x->predraw || (i32)((u32)x->last_used - before) >= 0) {
+        /* in a split, another draw thread's copy stays (rt_copy's rule): its texture memo can hold the copy and reads it
+           with no lock. A trim reached it from a draw thread's upload or new target in 2 of 950 trims under a 3 GB
+           budget; a later trim takes it */
+        if (x->predraw || (i32)((u32)x->last_used - before) >= 0 || (vk_share_on() && x->crop_thread != thread)) {
             pp = &x->next;
             continue;
         }
