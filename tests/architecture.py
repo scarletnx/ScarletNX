@@ -273,6 +273,32 @@ def check_detached_threads(repo):
     return errors
 
 
+RECORD_INPUT = re.compile(r'(?:->|\.)in\[[^\]]*\]\s*(?:[-+|&^]?=)(?!=)\s*([^;,]+)')
+
+
+def check_record_inputs(repo):
+    """a back end record's input (SgXIns' in[k]) is written by sgx_in, which marks it in the record's inset: the
+    passes and the assembler read the inputs inset names alone, so one written past it is none to them. A 0 (an input
+    made none) is written as it is"""
+    errors = []
+    roots = [repo / 'tools/sailgen', repo / 'src/common/cpu/recompiler']
+    for path in sorted(p for root in roots if root.is_dir() for p in root.rglob('*')):
+        if path.suffix not in {'.h', '.inc'} and not (path.suffix == '.c' and 'recompiler' in path.parts):
+            continue
+        source = without_comments(path.read_text(encoding='utf-8', errors='replace'), literals=False)
+        shown = path.relative_to(repo).as_posix()
+        for match in RECORD_INPUT.finditer(source):
+            body = source.rfind('static inline void sgx_in(', 0, match.start())
+            if match.group(1).strip() == '0' or (body >= 0 and source.find('}', body) > match.start()):
+                continue
+            line = source.count('\n', 0, match.start()) + 1
+            errors.append(
+                f"{shown}:{line}: a record's input written without sgx_in: its inset does not name it, and the passes "
+                'and the assembler read the inputs inset names alone'
+            )
+    return errors
+
+
 THREAD32_STUB = re.compile(
     r'(?<![A-Za-z0-9_])(arm_cpu|hook_a32_cpu)\s*\(\s*(?:CPU|SnxArmCPU)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\{([^}]*)\}'
 )
@@ -1514,6 +1540,7 @@ def main():
         + check_test_threads(args.repo.resolve())
         + check_window_pixels(args.repo.resolve())
         + check_detached_threads(args.repo.resolve())
+        + check_record_inputs(args.repo.resolve())
         + check_state_fns(args.repo.resolve())
         + check_dynamic_descriptors(args.repo.resolve())
         + check_packages(args.repo.resolve())

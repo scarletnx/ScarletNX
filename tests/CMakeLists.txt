@@ -3753,6 +3753,8 @@ if(SNX_X64)
     snx_test_target(snx-test-sail-x64 gnu23)
     target_include_directories(snx-test-sail-x64 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(snx-test-sail-x64 PRIVATE snx_driver ${CMAKE_DL_LIBS})
+    # its records checked as it makes them (mach.h): a short one's other part unread, every input in its inset
+    target_compile_definitions(snx-test-sail-x64 PRIVATE SGX_CHECK_RECORDS=1)
     snx_decodetree_a64(snx-test-sail-x64)
     snx_sailgen_a64_x64(snx-test-sail-x64)
     if(SNX_QEMU_REF)

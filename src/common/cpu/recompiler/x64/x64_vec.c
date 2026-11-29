@@ -899,7 +899,7 @@ static void mg_qc(Unit* u) {
     int r = sgx_reg(x, &fpsr);
     SgXIns* st = sgx_append(x, SGX_K_STORE);
     st->w = 32;
-    st->in[0] = r;
+    sgx_in(st, 0, r);
     st->disp = (int)offsetof(CPU, fpsr);
 }
 /* the signed (or unsigned) limits of 8 << size bits */

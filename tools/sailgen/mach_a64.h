@@ -109,14 +109,14 @@ static inline void sg_GPR_write(SgCtx* g, long long n, SgD v) {
     if (g->pinned && g->pin[n] >= 0) {
         i = sgx_append(x, SGX_K_PSET);
         i->imm = g->pin[n];
-        i->in[0] = r;
+        sgx_in(i, 0, r);
         i->side = 1;
         g->gpr[n] = r;
         return;
     }
     i = sgx_append(x, SGX_K_STORE);
     i->w = 64;
-    i->in[0] = r;
+    sgx_in(i, 0, r);
     i->disp = (int)(offsetof(CPU, x) + 8 * (size_t)n);
     g->gpr[n] = r;
 }
@@ -170,7 +170,7 @@ static inline void sg_PSTATE_write(SgCtx* g, long long first, long long count, S
             r = sgx_reg(x, &bit);
             st = sgx_append(x, SGX_K_STORE);
             st->w = 32;
-            st->in[0] = r;
+            sgx_in(st, 0, r);
             st->disp = sgx_flag_offset(f);
         }
         g->origin = -1;
@@ -191,7 +191,7 @@ static inline void sg_PSTATE_write(SgCtx* g, long long first, long long count, S
                 int r = sgx_reg(x, &k);
                 st = sgx_append(x, SGX_K_STORE);
                 st->w = 32;
-                st->in[0] = r;
+                sgx_in(st, 0, r);
                 st->disp = sgx_flag_offset(f);
                 continue;
             }
@@ -209,7 +209,7 @@ static inline void sg_PSTATE_write(SgCtx* g, long long first, long long count, S
         int r = sgx_reg(x, &bit);
         st = sgx_append(x, SGX_K_STORE);
         st->w = 32;
-        st->in[0] = r;
+        sgx_in(st, 0, r);
         st->disp = sgx_flag_offset(first + f);
     }
     g->origin = -1;
@@ -284,7 +284,7 @@ static inline SgD sgx_call(SgCtx* g, const char* sym, int rt_offset, int state, 
     i->w = (unsigned char)state;
     i->calls = 1;
     for (k = 0; k < nargs; ++k) {
-        i->in[k] = regs[k];
+        sgx_in(i, k, regs[k]);
         i->fixed[k] = SGX_ARG_REG(x, k + (state ? 1 : 0));
     }
     if (result_w) i->def = sgx_vreg(x, x->n - 1, 64);
@@ -323,7 +323,7 @@ static inline void sgx_vpset(SgCtx* g, long long n, int r) {
     SgX* x = sgx(g);
     SgXIns* i = sgx_append(x, SGX_K_PSET);
     i->imm = SGX_XPIN + g->vpin[n];
-    i->in[0] = r;
+    sgx_in(i, 0, r);
     i->side = 1;
     g->vx[n] = r;
     g->vd[n][0] = g->vd[n][1] = 0;
@@ -358,7 +358,7 @@ static inline void sgx_vd_write(SgCtx* g, long long n, int k, SgD v) {
     }
     SgXIns* i = sgx_append(x, SGX_K_STORE);
     i->w = 64;
-    i->in[0] = r;
+    sgx_in(i, 0, r);
     i->disp = sgx_vd_offset(n, k);
     if (g->vx[n]) {
         /* the other doubleword from the vector value, which is no longer the register's */
@@ -407,7 +407,7 @@ static inline void sgx_qc(SgCtx* g) {
     r = sgx_reg(x, &bit);
     i = sgx_append(x, SGX_K_STORE);
     i->w = 32;
-    i->in[0] = r;
+    sgx_in(i, 0, r);
     i->disp = (int)offsetof(CPU, fpsr);
 }
 
@@ -648,7 +648,7 @@ static inline SgD sgx_mach(SgCtx* g, int op, SgD* in, const signed char* fix, in
     i->imm = imm;
     i->mclobber = (unsigned short)clobber;
     for (k = 0; k < n; ++k) {
-        i->in[k] = regs[k];
+        sgx_in(i, k, regs[k]);
         i->fixed[k] = fix[k];
     }
     if (results) i->def = sgx_vreg(x, x->n - 1, 64);
@@ -747,8 +747,8 @@ static inline SgD sgx_load(SgCtx* g, SgD address, int bytes, int disp) {
     i->fsel = s;
     i->w = (unsigned char)(bytes == 8 ? 64 : 32);
     i->mplace = s->in[0];
-    i->in[5] = m;
-    i->in[6] = a;
+    sgx_in(i, 5, m);
+    sgx_in(i, 6, a);
     i->mdisp = disp;
     i->def = sgx_vreg(x, x->n - 1, (unsigned)(8 * bytes));
     return sgx_val((unsigned)(8 * bytes), i->def);
@@ -766,9 +766,9 @@ static inline void sgx_store(SgCtx* g, SgD address, int bytes, int disp, SgD val
     i->fsel = s;
     i->w = (unsigned char)(bytes == 8 ? 64 : 32);
     i->mplace = s->out;
-    i->in[0] = v;
-    i->in[5] = m;
-    i->in[6] = a;
+    sgx_in(i, 0, v);
+    sgx_in(i, 5, m);
+    sgx_in(i, 6, a);
     i->mdisp = disp;
     i->side = 1; /* a store: kept though nothing reads a result */
 }
@@ -809,7 +809,7 @@ static inline void sgx_state_store(SgCtx* g, int disp, unsigned w, SgD v) {
     int r = sgx_reg(x, &v);
     SgXIns* st = sgx_append(x, SGX_K_STORE);
     st->w = (unsigned char)w;
-    st->in[0] = r;
+    sgx_in(st, 0, r);
     st->disp = disp;
 }
 /* LDXR, LDAXR, LDXP: cpu.h's ldx and ldxp inline (an acquire's ordering the Sail's GuestMemRead gives): the value, and the monitor armed at
@@ -852,7 +852,7 @@ static inline void sg_ClearExclusiveLocal(SgCtx* g) {
     int r = sgx_reg(x, &z);
     SgXIns* st = sgx_append(x, SGX_K_STORE);
     st->w = 32;
-    st->in[0] = r;
+    sgx_in(st, 0, r);
     st->disp = (int)offsetof(CPU, excl_on);
 }
 static inline void sg_BTypeCompatible_write(SgCtx* g, SgB v) {
@@ -917,7 +917,7 @@ static size_t sg_x64_block(SgCtx* g, const SnxU32* words, size_t* count, SnxU64 
         SgD next = g->taken ? sg_d_select(g, g->taken, g->target, sgx_const(64, pc + 4)) : g->target;
         int v = sgx_reg(&g->x, &next);
         r = sgx_append(&g->x, SGX_K_RET);
-        r->in[0] = v;
+        sgx_in(r, 0, v);
         r->fixed[0] = SGX_RET;
     } else {
         r = sgx_append(&g->x, SGX_K_RET);

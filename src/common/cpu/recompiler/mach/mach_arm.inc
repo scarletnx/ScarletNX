@@ -599,7 +599,7 @@ static void exclusive(SgCtx* g) {
         in[2] = sgx_val(64, sgx_a32_mem(g));
         for (int k = 0; k < 3; ++k) regs[k] = sgx_reg(x, &in[k]);
         SgXIns* i = sgx_a32_machine(g, SGX_A32_STREX, 1);
-        for (int k = 0; k < 3; ++k) i->in[k] = regs[k], i->fixed[k] = fix[k];
+        for (int k = 0; k < 3; ++k) sgx_in(i, k, regs[k]), i->fixed[k] = fix[k];
         i->imm = bytes;
         i->mclobber = SGX_A32_STREX_CLOBBER;
         i->side = 1;
@@ -928,7 +928,7 @@ static void vset(SgCtx* g, unsigned off, unsigned width, SgD v) {
         int r = sgx_reg(x, &v);
         SgXIns* i = sgx_append(x, SGX_K_STORE);
         i->w = (unsigned char)(width == 64 ? 64 : 32);
-        i->in[0] = r;
+        sgx_in(i, 0, r);
         i->disp = voff_w(off, width);
     }
 }
@@ -1992,7 +1992,7 @@ static void count_back(MG_ARM* c, SgD back, int known, SnxU32 pc) {
 static SgD host_field(SgCtx* g, int p, int disp, unsigned w) {
     SgX* x = sgx(g);
     SgXIns* i = sgx_a32_machine(g, SGX_A32_FIELD, 0);
-    i->in[0] = p;
+    sgx_in(i, 0, p);
     i->disp = disp;
     i->w = (unsigned char)w;
     i->def = sgx_vreg(x, x->n - 1, w);
@@ -2023,7 +2023,7 @@ static void look_up(MG_ARM* c, SgD target, SgD t, SnxU32 block) {
     sgx_a32_on(g, SGX_A32_JCC, sg_d_is_zero(g, to))->disp = g->ret;
     SgB back = sg_b_not(g, sgx_d_ult(g, sgx_const(32, block), target)); /* the target at or before it */
     count_back(c, sg_d_zext(g, sgx_bool_bits(x, back), 32), 0, 0);
-    sgx_a32_machine(g, SGX_A32_TAIL, 0)->in[0] = to.v;
+    sgx_in(sgx_a32_machine(g, SGX_A32_TAIL, 0), 0, to.v);
 }
 /* the end with R15 key's address in key's state (mg_go_on's): a chained block counts its step back down, and takes a
    target that is none of its successors through the table */

@@ -108,6 +108,8 @@ typedef struct {
 typedef struct {
     unsigned char kind, cc, w, dead;
     unsigned char op; /* SGX_K_MACHINE's kind of instruction */
+    unsigned char inset; /* the inputs it may have: bit k for in[k], which sgx_in sets with the value. A loop over the
+                            inputs reads these alone, the lowest first; one written past it is not an input to them */
     const SgXSel* sel;
     int def;
     int def2;  /* a call's second result, in RDX */
@@ -163,6 +165,11 @@ typedef struct {
     int fb[4][2];
     int src; /* the guest word it was made for: the region's SgX.src then (-1: none of the function's words) */
 } SgXIns;
+/* in[k] of i is v: the one way an input that is a value is written (one made none is written 0 as it is) */
+static inline void sgx_in(SgXIns* i, int k, int v) {
+    i->in[k] = v;
+    i->inset |= (unsigned char)((v != 0) << k);
+}
 
 typedef struct {
     unsigned char cls;  /* 0 a general-purpose register's, 1 an XMM register's (128 bits) */
@@ -470,15 +477,15 @@ static inline int sgx_vins(SgX* x, const SgXVForm* f, int out, int tied, const i
     i->vzero = (unsigned char)(tied < 0);
     if (tied < 0) i->vtied = 0;
     i->imm = imm;
-    for (k = 0; k < f->nops && k < 4; ++k) i->in[k] = in ? in[k] : 0;
+    for (k = 0; k < f->nops && k < 4; ++k) sgx_in(i, k, in ? in[k] : 0);
     if (out >= 0 && !i->vtied) i->in[out] = 0;
     if (mode != SGX_VM_NONE) {
         i->mplace = (signed char)memk;
         i->in[memk] = 0;
         i->mdisp = disp;
         if (mode == SGX_VM_GUEST) {
-            i->in[5] = base;
-            i->in[6] = index;
+            sgx_in(i, 5, base);
+            sgx_in(i, 6, index);
         } else if (mode == SGX_VM_STATE)
             i->mstate = 1;
         else {
@@ -610,8 +617,8 @@ static inline int sgx_emit(SgX* x, const SgXSel* s, SgD* in, int nin, unsigned w
     i->w = (unsigned char)w;
     i->flags_from = flags_from;
     i->fsel = s;
-    for (k = 0; k < nin; ++k) i->in[k] = regs[k];
-    i->in[4] = zero;
+    for (k = 0; k < nin; ++k) sgx_in(i, k, regs[k]);
+    sgx_in(i, 4, zero);
     if (s->out >= 0) i->def = sgx_vreg(x, x->n - 1, s->clean_out ? w : 64);
     if (s->flags) x->flags_ins = x->n - 1;
     return i->def;
@@ -630,7 +637,7 @@ static inline void sgx_flags_clobbered(SgX* x) {
             s = sgx_append(x, SGX_K_SETCC);
             s->cc = x->b[i].cc;
             s->flags_from = x->flags_ins;
-            s->in[0] = z;
+            sgx_in(s, 0, z);
             s->def = sgx_vreg(x, x->n - 1, 1);
             x->b[i].kind = SGX_B_REG;
             x->b[i].v = s->def;
@@ -1342,7 +1349,7 @@ static inline SgD sgx_bool_bits(SgX* x, SgB c) {
         SgXIns* s = sgx_append(x, SGX_K_SETCC);
         s->cc = b->cc;
         s->flags_from = b->v;
-        s->in[0] = z;
+        sgx_in(s, 0, z);
         s->def = sgx_vreg(x, x->n - 1, 1);
         b = &x->b[c];
         b->kind = SGX_B_REG;
@@ -1394,8 +1401,8 @@ static inline SgD sgx_cold(SgX* x, SgB c, SgD tied, const char* sym, SgD* args, 
     i->flags_from = from;
     i->sym = sym;
     i->w = (unsigned char)nargs;
-    i->in[0] = t;
-    for (k = 0; k < nargs; ++k) i->in[1 + k] = regs[k];
+    sgx_in(i, 0, t);
+    for (k = 0; k < nargs; ++k) sgx_in(i, 1 + k, regs[k]);
     i->side = 1; /* its call changes FPSR though nothing reads its value */
     i->def = cls ? sgx_xvreg(x, x->n - 1) : sgx_vreg(x, x->n - 1, 64);
     return cls ? sgx_xval(tied.w, i->def) : sgx_val(tied.w, i->def);
@@ -1443,8 +1450,8 @@ static inline SgD sgx_cold_fp(SgX* x, SgB c, SgD tied, const char* sym, SgD* arg
     i->flags_from = from;
     i->sym = sym;
     i->w = (unsigned char)j;
-    i->in[0] = t;
-    for (n = 0; n < j; ++n) i->in[1 + n] = regs[n];
+    sgx_in(i, 0, t);
+    for (n = 0; n < j; ++n) sgx_in(i, 1 + n, regs[n]);
     for (n = 0; n < ntests; ++n) {
         const SgXTest* p = &tests[n];
         int l = 0, seen = 0;
@@ -1455,7 +1462,7 @@ static inline SgD sgx_cold_fp(SgX* x, SgB c, SgD tied, const char* sym, SgD* arg
         if (p->limit)
             for (l = 6; i->in[l] && i->in[l] != p->limit;)
                 if (++l == SGX_INS_IN) sg_fail("a cold path's tests of more than two limits", n, ntests);
-        if (l) i->in[l] = p->limit;
+        if (l) sgx_in(i, l, p->limit);
         i->test[i->ntests].kind = (unsigned char)p->kind;
         i->test[i->ntests].of = (unsigned char)p->of;
         i->test[i->ntests].limit = (unsigned char)l;
@@ -1521,10 +1528,10 @@ static inline int sgx_vcold(SgX* x, SgB c, int tied, const char* sym, int a, int
     i->sym = sym;
     i->vflags = 2;
     i->imm = desc;
-    i->in[0] = tied;
-    i->in[1] = a;
-    i->in[2] = b ? b : a;
-    i->in[3] = d ? d : a;
+    sgx_in(i, 0, tied);
+    sgx_in(i, 1, a);
+    sgx_in(i, 2, b ? b : a);
+    sgx_in(i, 3, d ? d : a);
     i->w = 3;
     i->side = 1;
     i->def = sgx_xvreg(x, x->n - 1);
@@ -1542,7 +1549,7 @@ static inline int sgx_vcold_warm(SgX* x, SgB c, int tied, const char* sym, int a
         i->zacc = (unsigned short)zacc;
         i->disp = fpcr;
         i->mdisp = fpsr;
-        i->in[6] = mask;
+        sgx_in(i, 6, mask);
     }
     return v;
 }
@@ -2278,8 +2285,10 @@ static inline void sgx_fold_loads(SgX* x) {
     for (int i = 0; i < x->n; ++i) {
         const SgXIns* s = &x->ins[i];
         if (s->dead) continue;
-        for (int k = 0; k < SGX_INS_IN; ++k)
+        for (unsigned left = s->inset; left; left &= left - 1) {
+            const int k = __builtin_ctz(left);
             if (s->in[k] > 0 && s->in[k] < x->nv && uses[s->in[k]] < 2) ++uses[s->in[k]];
+        }
     }
     for (int i = 0; i < x->n; ++i) {
         SgXIns* s = &x->ins[i];
@@ -2384,8 +2393,10 @@ static inline void sgx_fold_state(SgX* x) {
     for (int i = 0; i < x->n; ++i) {
         const SgXIns* s = &x->ins[i];
         if (s->dead) continue;
-        for (int k = 0; k < SGX_INS_IN; ++k)
+        for (unsigned left = s->inset; left; left &= left - 1) {
+            const int k = __builtin_ctz(left);
             if (s->in[k] > 0 && s->in[k] < x->nv && uses[s->in[k]] < 2) ++uses[s->in[k]];
+        }
     }
     for (int i = x->n - 1; i >= 0; --i) {
         SgXIns* s = &x->ins[i];
@@ -2463,9 +2474,21 @@ static inline void sgx_fold_state(SgX* x) {
         }
     }
 }
+/* SGX_CHECK_RECORDS (a test's build): every input a record holds is one its inset names, so no loop over the inputs
+   misses it */
+static inline void sgx_check_records(const SgX* x) {
+#ifdef SGX_CHECK_RECORDS
+    for (int i = 0; i < x->n; ++i)
+        for (int k = 0; k < SGX_INS_IN; ++k)
+            if (x->ins[i].in[k] && !(x->ins[i].inset >> k & 1)) sg_fail("a record's input its inset lacks", i, k);
+#else
+    (void)x;
+#endif
+}
 static inline void sgx_optimize(SgX* x) {
     unsigned char *vlive = x->vlive, *flive = x->flive; /* the region's part cleared */
-    int i, k;
+    int i;
+    sgx_check_records(x);
     sgx_fold_loads(x);
     memset(vlive, 0, (size_t)x->nv + 1);
     memset(flive, 0, (size_t)x->n + 1);
@@ -2599,8 +2622,10 @@ static inline void sgx_optimize(SgX* x) {
                 s->alt = NULL;
             }
         }
-        for (k = 0; k < SGX_INS_IN; ++k)
+        for (unsigned left = s->inset; left; left &= left - 1) {
+            const int k = __builtin_ctz(left);
             if (s->in[k]) vlive[s->in[k]] = 1;
+        }
         if (s->flags_from >= 0) flive[s->flags_from] = 1;
     }
     /* constant additions in a row whose flags nothing reads: x + k1 + k2 is x + (k1 + k2) (ADD #1, ADD #2, SUB #3 is
@@ -2626,8 +2651,10 @@ static inline void sgx_optimize(SgX* x) {
                    counted on it) */
                 int j, from = s->def, to = p->in[0];
                 for (j = i + 1; j < x->n; ++j)
-                    for (k = 0; k < SGX_INS_IN; ++k)
-                        if (x->ins[j].in[k] == from) x->ins[j].in[k] = to;
+                    for (unsigned left = x->ins[j].inset; left; left &= left - 1) {
+                        const int k = __builtin_ctz(left);
+                        if (x->ins[j].in[k] == from) sgx_in(&x->ins[j], k, to);
+                    }
                 s->dead = 1;
                 changed = 1;
                 continue;
@@ -2639,7 +2666,7 @@ static inline void sgx_optimize(SgX* x) {
                 s->sel = t;
                 s->fsel = t;
                 s->alt = NULL;
-                s->in[0] = p->in[0];
+                sgx_in(s, 0, p->in[0]);
                 s->imm = sum;
                 s->cadd_k = sum;
                 changed = 1;
@@ -2657,18 +2684,23 @@ static inline void sgx_optimize(SgX* x) {
                     s->dead = 1;
                     continue;
                 }
-                for (k = 0; k < SGX_INS_IN; ++k)
+                for (unsigned left = s->inset; left; left &= left - 1) {
+                    const int k = __builtin_ctz(left);
                     if (s->in[k]) vlive[s->in[k]] = 1;
+                }
             }
         }
     }
     for (i = 0; i < x->nv; ++i) x->v[i].last = -1;
     for (i = 0; i < x->n; ++i) {
         if (x->ins[i].dead) continue;
-        for (k = 0; k < SGX_INS_IN; ++k)
+        for (unsigned left = x->ins[i].inset; left; left &= left - 1) {
+            const int k = __builtin_ctz(left);
             if (x->ins[i].in[k]) x->v[x->ins[i].in[k]].last = i;
+        }
     }
     sgx_fold_state(x);
+    sgx_check_records(x);
 }
 
 /* the assembler of a function: its bytes, its spill slots ([RSP + 8 * k], the frame the prologue makes and the
@@ -2888,9 +2920,10 @@ static inline int sgx_arg_free(SgXAsm* a, unsigned held) {
 static inline unsigned sgx_inputs_in_regs(SgXAsm* a, int at, unsigned avoid) {
     SgXIns* i = &a->x->ins[at];
     unsigned held = 0;
-    int k;
-    for (k = 0; k < SGX_INS_IN; ++k)
+    for (unsigned left = i->inset; left; left &= left - 1) {
+        const int k = __builtin_ctz(left);
         if (i->in[k]) held |= 1u << sgx_in_reg(a, i->in[k], at, avoid | held);
+    }
     return held;
 }
 
@@ -2904,11 +2937,14 @@ static inline int sgx_pin_inplace(SgXAsm* a, int at, int tv, int def) {
     key = x->v[tv].cls ? SGX_XPIN + x->v[tv].reg : x->v[tv].reg;
     for (j = at + 1; j < x->n && j <= at + 8; ++j) {
         SgXIns* s = &x->ins[j];
-        int k, reads = 0;
+        int reads = 0;
         if (s->dead) continue;
         if (s->kind == SGX_K_PSET) return s->imm == key && s->in[0] == cur;
         if (s->kind == SGX_K_PGET || s->kind == SGX_K_MACHINE || s->kind == SGX_K_UNDEF) return 0;
-        for (k = 0; k < SGX_INS_IN; ++k) reads += s->in[k] == cur;
+        for (unsigned left = s->inset; left; left &= left - 1) {
+            const int k = __builtin_ctz(left);
+            reads += s->in[k] == cur;
+        }
         if (!reads) continue;
         if (x->v[cur].last != j || reads != 1) return 0;
         if (s->kind == SGX_K_COLD && s->in[0] == cur) cur = s->def;
@@ -2928,7 +2964,7 @@ static inline int sgx_pin_target(SgXAsm* a, int at, int def, int cls) {
     if (!def) return -1;
     for (j = at + 1; j < x->n && j <= at + 8; ++j) {
         SgXIns* s = &x->ins[j];
-        int k, reads = 0;
+        int reads = 0;
         if (s->dead) continue;
         if (s->kind == SGX_K_PSET) {
             int p = (int)(s->imm >= SGX_XPIN ? s->imm - SGX_XPIN : s->imm), o;
@@ -2938,7 +2974,10 @@ static inline int sgx_pin_target(SgXAsm* a, int at, int def, int cls) {
             return p;
         }
         if (s->kind == SGX_K_PGET || s->kind == SGX_K_MACHINE || s->kind == SGX_K_UNDEF) return -1;
-        for (k = 0; k < SGX_INS_IN; ++k) reads += s->in[k] == cur;
+        for (unsigned left = s->inset; left; left &= left - 1) {
+            const int k = __builtin_ctz(left);
+            reads += s->in[k] == cur;
+        }
         if (!reads) continue;
         if (x->v[cur].last != j || reads != 1) return -1;
         if (s->kind == SGX_K_COLD && s->in[0] == cur) cur = s->def;
@@ -2952,9 +2991,10 @@ static inline int sgx_pin_target(SgXAsm* a, int at, int def, int cls) {
 /* the register an input k of instruction at is in, or -1 */
 static inline int sgx_any_input_in(SgXAsm* a, int at, int reg, int cls, int except) {
     SgXIns* i = &a->x->ins[at];
-    int k;
-    for (k = 0; k < SGX_INS_IN; ++k)
+    for (unsigned left = i->inset; left; left &= left - 1) {
+        const int k = __builtin_ctz(left);
         if (k != except && i->in[k] && a->x->v[i->in[k]].reg == reg && a->x->v[i->in[k]].cls == cls) return 1;
+    }
     return 0;
 }
 static inline void sgx_assemble_sel(SgXAsm* a, int at) {
@@ -3510,7 +3550,7 @@ static inline void sgx_unpack(SgX* x, const unsigned char* c) {
         if (map >> SGX_PK_IN & 1) {
             sgx_un_raw(&c, &which, 1);
             for (k = 0; k < SGX_INS_IN; ++k)
-                if (which >> k & 1) s->in[k] = ref - (int)sgx_un_s(&c);
+                if (which >> k & 1) sgx_in(s, k, ref - (int)sgx_un_s(&c));
         }
         if (map >> SGX_PK_IMM & 1) s->imm = sgx_un_s(&c);
         if (map >> SGX_PK_DISP & 1) s->disp = (int)sgx_un_s(&c);
@@ -3840,7 +3880,7 @@ static inline SgD sgx_nzcv_bits(SgX* x, int ins) {
                 SgXIns* s = sgx_append(x, SGX_K_SETCC);
                 s->cc = (unsigned char)cc;
                 s->flags_from = ins;
-                s->in[0] = z;
+                sgx_in(s, 0, z);
                 s->def = sgx_vreg(x, x->n - 1, 1);
                 bits[f] = s->def;
             }
