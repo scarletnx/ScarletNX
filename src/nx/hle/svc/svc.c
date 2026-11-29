@@ -568,9 +568,39 @@ static u32 svc_begin(KThread* t, SvcRec* in, u32 imm, int flags) {
     svc_enter(t);
     return n;
 }
+/* The threads a run asked to trace (svc_threads): "A-B" or "A", parsed once, off when empty */
+static int svc_trace_range(u32* lo, u32* hi) {
+    static int parsed, on;
+    static u32 a, b;
+    if (!parsed) {
+        const char* s = g_settings.svc_thread_trace;
+        parsed = 1;
+        if (s && *s) {
+            char* end;
+            unsigned long first = strtoul(s, &end, 10), last = first;
+            if (*end == '-' && end[1]) last = strtoul(end + 1, NULL, 10);
+            if (first <= 0xFFFFFFFFul && last <= 0xFFFFFFFFul && first <= last) {
+                a = (u32)first;
+                b = (u32)last;
+                on = 1;
+            }
+        }
+    }
+    *lo = a;
+    *hi = b;
+    return on;
+}
 static u32 svc_begin64(KThread* t, SvcRec* in, u32 imm, const CPU* c, int flags) {
     in->lr = c->x[30];
     memcpy(in->a, c->x, sizeof in->a);
+    /* a traced thread's call, with the registers the handler reads: the pc a parked thread cannot show */
+    u32 lo, hi;
+    if (g_settings.log_level >= 2 && svc_trace_range(&lo, &hi) && t->id >= lo && t->id <= hi) {
+        static u32 traced;
+        if (traced++ < 2000)
+            WARN("svc[%u] %02x x0=%#llx x1=%#llx x2=%#llx lr=%#llx\n", t->id, imm, (unsigned long long)c->x[0],
+                 (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->x[30]);
+    }
     return svc_begin(t, in, imm, flags);
 }
 static u32 svc_begin32(KThread* t, SvcRec* in, u32 imm, const SnxArmCPU* a, int flags) {
