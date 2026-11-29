@@ -106,6 +106,9 @@ void vk_pool_gpu_judge(u32 handle, u32 cls, int num, int shadow, VkImageView vie
 u64 vk_pool_gpu_empty(u32* header);
 void vk_pool_gpu_view_gone(VkImageView v);
 void vk_pool_gpu_count(int why);
+/* a number that moves with each change that can change a take's outcome (vk_pool_gpu_take): a record, a page's dirty
+   mark, the frame's map. 0 while views that went wait to be taken in, where no take holds */
+u64 vk_pool_gpu_gen(void);
 void vk_pool_gpu_counts(VkPoolGpuCounts* c);
 void vk_pool_gpu_forget(void);
 void vk_pool_gpu_log(u64 presents);

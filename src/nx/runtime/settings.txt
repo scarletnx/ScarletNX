@@ -2048,6 +2048,16 @@ setting Kept resolve
     help and inline blocks, its stamps and its fragment textures) takes that draw's resolve, its shaders, targets,
     help textures and pipeline, in place of its own (docs/dev/draw-templates.md, phase 1). With draw_state_check=1
     help each one is compared with the draw's own resolve
+setting Tex part mapped
+    key tex_part_mapped
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = a stage set's textures part, kept from the stage's last set when its inputs are the same, is also kept
+    help for a program that reads the pool map, where no slot of the part learned its record. The pool map's
+    help generation is in the key, and the kept part does again what its takes did. With draw_state_check=1 each
+    help kept part is made again in full and compared
 setting Maxwell texture table
     key maxwell_texture_table
     int 0 1
