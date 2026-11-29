@@ -432,6 +432,13 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
        (45%), but a hit cost 26 ns (7 of them the check of writes in place), and the misses grew. The checks cost 2.4
        ms a present with it. A check is mostly the reads of the granule's state, as a memo lookup is, so only the
        ring with the sync removes it. 32 submissions a present also end each memo 32 times.
+     - Dropped: early copies of the written pages. A range on pages that the CPU or the runtime wrote since the sync
+       was copied into the mirror before the draws of its submission (as `sync_first` copies new pages), where no draw
+       of the submission had been served those pages. Of the 1,338 tries a present, 1,329 failed at that rule and 8
+       were served: the banks share pages, and a write to one bank is on a page that an earlier draw of the submission
+       read another bank from. A mirror with one version of a page can't serve these 1,330 banks a present (777 that
+       the runtime wrote, 552 that the CPU wrote). They need versions on the GPU, as step 8's copies of the constant
+       buffer writes give. The picture was correct in its runs.
 
    The extensions of the test device (an RTX 4090, driver 621.01, Vulkan 1.4 on the driver, 1.3 in the renderer)
    for each sub-step. "In use" are on in the runtime's log, the others are in `vulkaninfo` and not in `src/`:
