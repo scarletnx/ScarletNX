@@ -3096,7 +3096,9 @@ u64 vk_mirror_address(void);
    a change of a mapping (under vk_lock); with gpu_resolve_check, a bank's record of the CPU's answer (the mirror's
    address it served, or its copy's), each submission's resolve and compare of them, and its line in the log */
 void vk_gmmu_table_changed(u64 gva, u64 size);
-void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served);
+void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block);
+/* gpu_resolve: the dispatch that writes the banks' addresses into the draws' blocks, in the upload command buffer up */
+void vk_gmmu_resolve_blocks(VkCommandBuffer up);
 void vk_gmmu_log_write(u64 cpu, u64 n); /* a write of guest memory into the write log, with its bytes now */
 /* mirror.c: fn for each run of held pages that the game's CPU wrote since the sync, or since the last scan of this
    submission */
