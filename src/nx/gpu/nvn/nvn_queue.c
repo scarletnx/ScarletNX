@@ -799,6 +799,7 @@ void nvn_QueuePresentTexture(CPU* c, u64 q, u64 w, i32 index) {
         o->shown_at[index] = period ? slot : 0;
     }
     atomic_fetch_add_explicit(&g_frames, 1, memory_order_relaxed);
+    snx_frame_sample(); /* the one-second windows: an NVN game presents through this path, not present.c's */
     /* the frame on the trace's timeline: a game that presents through the queue (every NVN game) has no other
        frame marked, so the "Frames" set would hold only vi's few */
     SNX_FRAME_MARK();
