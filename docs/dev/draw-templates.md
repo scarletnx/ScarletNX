@@ -183,13 +183,34 @@ every part, so no split showed it. By the calling line, in samples:
 
 | Samples | Caller | What it is | Route |
 | --- | --- | --- | --- |
-| 385 | `own_stage` (`memory/own.c`) | the CPU copy of a bank or range that the mirror does not serve | GPU first: the banks that the resolve composes on the GPU (A3 of 7f in `gpu-draw-path.md`) take no CPU copy |
+| 385 | `own_stage` (`memory/own.c`) | the copies of guest bytes past the GPU's owned parts, from many callers (the table below) | GPU first: the mirror's page sync from imported pages, then the banks that the resolve composes on the GPU (A3 of 7f in `gpu-draw-path.md`) |
 | 211 | `rec_CmdPushConstants` (`record.c`) | the copy of the push words into the record | fewer pushes: a draw that joins a run pushes nothing |
 | 194 | `vertex_input_set` | the compare of the vertex input state, also for programs that fetch (`no_vertices`) | skip for a program that fetches, where the pipeline has the layout static |
 | 189 | `table_words` | the compare of the texture words with the last ones | the stage's texture words kept with the textures part (`TexPart`): the same part gives the same words |
 | 84 | `draw_storage_read` | the clear of the storage's counts and attributes | clear only what the stage reads |
 | 80 | `ds_apply` (`gpu/renderer.c`) | the copy of a state group into the draw state | |
 | about 1,640 | others, each under 60 | | |
+
+The `own_stage` row is the copy of guest bytes past the parts that the GPU owns, and it has many callers. A probe
+counted its calls and bytes by return address (one window of 600 presents in the race, about 47 fps). It copies
+about 8.9 MB a present:
+
+| KB a present | Calls a present | Caller | What it copies |
+| --- | --- | --- | --- |
+| 2,065 | 253 | `sync_stage` (`vk/mirror.c`) | the CPU-written pages into staging, for the GPU mirror's sync (`gpu_mirror_sync=3`) |
+| 1,653 | 24 | `cpu_read` (`vk/owned.c`) | guest ranges into host staging for the buffer cache |
+| 1,445 | 499 | `cb_get_` (`vk/render.c`) | the constant banks that the mirror does not serve |
+| 1,427 | 358 | `vk_guest_peek` (`vk/owned.c`) | the texture checks' hashes (`texture.c`), in pieces past the owned bytes |
+| 848 | 2 | `gmem_read_code_cpu` (`gpu/gpu.c`) | shader code |
+| 762 | 191 | `diff_run` (`vk/mirror.c`) | the CPU-written pages, to compare with the mirror's shadow |
+| 301 | 5 | `guest_read` (`vk/owned.c`) | guest reads with owners between them |
+| 220 | 17 | `sync_first` (`vk/mirror.c`) | the first sync of a page into staging |
+| 206 | 677 | `copy_runs` (`gpu/gpu.c`) | the front end's reads |
+
+The mirror's two passes over the CPU-written pages (`sync_stage` and `diff_run`) are 2.8 MB together. The GPU route
+for them is to import the pages where they are (`VK_EXT_external_memory_host`, on) and copy them on the GPU, with no
+CPU copy into staging. The texture checks' 1.4 MB can come from the write tracking of the pages, or from a hash on the
+GPU.
 
 Already tried and not gained: static buffers for the stack frames of `stage_set_` and `desc_set_cached`, and the
 vertex input compared by a plan serial (2026-11-23, `renderer-micro-opts-no-gain`). So the order is the GPU route for
