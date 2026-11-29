@@ -6106,11 +6106,19 @@ typedef struct {
     u32 surf_epoch; /* g_vk_surf_epoch in the key */
     Surf* bp[2 * SH_MAXTEX]; /* each slot's resolved texture and bound one */
     u32 words[SH_MAXTEX];
+    /* with the pool map (tex_part_mapped): the own bits the part set and cleared in the draw's block, the slots its
+       takes touched, and why each slot took its way (vk_pool_gpu_count) */
+    u64 own_set, own_clr;
+    u32 ntake, nwhy;
+    u32 take[SH_MAXTEX];
+    u8 why[SH_MAXTEX];
 } TexPart;
 static TexPart g_tex_part[RC_SLOTS][DS_GFX_STAGES];
 /* the parts skipped, and made in full where one could be kept, by thread (0 the renderer thread, 1 the worker):
    the renderer thread's log reads each row's growth since its last read */
 static _Atomic u64 g_tex_part_n[2][2];
+/* draw_state_check=1: the kept parts made again in full and compared, and those that came out other (tex_part_mapped) */
+static _Atomic u64 g_tex_part_chk[2];
 static u64 g_tex_part_read[2][2]; /* what the log read of them last */
 /* one more of a thread's count k: only that thread writes its row, so no locked add (one at each stage set) */
 static void tex_part_count(u32 k) {
@@ -7401,7 +7409,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
        fill after the loop. Not with the pool map, which takes the slots another way, nor where a check makes each
        again */
     const int slot_entries = !t_rc && table && !mapped && !g_settings.draw_state_check && !g_settings.pool_map_shadow &&
-                             !g_predraw.phase && !g_capture_draw.images;
+                             !g_predraw[t_rc].phase && !g_capture_draw.images;
     const u64 slot_frame = vk_frame_id() + 1;
     u64 slot_given = 0, slot_fill = 0;
     TexMemo* slot_memo[SH_MAXTEX];
@@ -7419,8 +7427,16 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                 : !res                               ? handles[i]
                                                      : tex_handle(ds, stage, tcb, &s->si, i);
     TexPart* const tp = (u32)stage < DS_GFX_STAGES ? &g_tex_part[t_rc][stage] : NULL;
-    int part_keep = tp && nt && !g_predraw[t_rc].phase && !g_predraw[t_rc].probe && !g_capture_draw.images && !state_check() &&
-                    !gpu_spec() && g_settings.shadows && !g_settings.pool_map_shadow && !mapped;
+    /* with tex_part_mapped, also a program that reads the pool map, while no slot learns, and under draw_state_check a
+       kept part is made again and compared (part_check) */
+    const int part_mapped = g_settings.tex_part_mapped && !g_settings.pool_map_skip;
+    const u64 part_gen = mapped && part_mapped ? vk_pool_gpu_gen() : 0;
+    int part_keep = tp && nt && !g_predraw[t_rc].phase && !g_predraw[t_rc].probe && !g_capture_draw.images &&
+                    (!state_check() || part_mapped) && !gpu_spec() && g_settings.shadows &&
+                    !g_settings.pool_map_shadow && (!mapped || part_gen);
+    int part_check = 0;
+    u64 own_set = 0, own_clr = 0; /* the own bits this part sets and clears, made in full (part_check) */
+    TexPart part_was;
     u64 part_key = 0;
     const u32 part_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed);
     if (part_keep) {
@@ -7433,7 +7449,8 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                           (u64)(uintptr_t)zt,
                           (u64)n << 8 | (u64)images->sampled_general << 2 | (u64)(fb != NULL) << 1 |
                               (u64)(scaled != NULL),
-                          (u64)table << 1 | (u64)(table && recorded && !addressed && !fetch)};
+                          (u64)table << 1 | (u64)(table && recorded && !addressed && !fetch),
+                          (u64)mapped << 2 | (u64)(u32)g_map_draw.state, part_gen};
         part_key = SNX_FNV_BASIS;
         for (u32 k = 0; k < sizeof in / sizeof in[0]; k++) part_key = snx_fnv_step(part_key, in[k]);
         for (u32 j = 0; j < n; j++) part_key = snx_fnv_step(part_key, (u64)(uintptr_t)rt[j]);
@@ -7470,6 +7487,11 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                                 VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
             vk_share_unlock();
         }
+        if (held && state_check()) { /* made again in full, and compared after the loop */
+            part_check = 1;
+            part_was = *tp;
+            held = 0;
+        }
         if (held) {
             if (g_draw_depth == 1)
                 for (u32 k = 0; k < tp->nbp; k++) bp_sampled(tp->bp[k]);
@@ -7492,6 +7514,11 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                 if (recorded && !addressed && !fetch) memset(rec, 0, SH_RECORD_GBUF * sizeof *rec);
                 rec_n = tex_at + (u32)nt;
             }
+            if (mapped) { /* what the slots' takes did: the frame's slots touched, the block's own bits, the counts */
+                for (u32 k = 0; k < tp->ntake; k++) vk_table_touch(tp->take[k]);
+                g_map_draw.own[own_at] = (g_map_draw.own[own_at] & ~tp->own_clr) | tp->own_set;
+                for (u32 k = 0; k < tp->nwhy; k++) vk_pool_gpu_count(tp->why[k]);
+            }
             tex_part_count(0);
             goto tex_part_done;
         }
@@ -7500,6 +7527,8 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         tp->nt = (u32)nt;
         tp->nw = tp->nuse = tp->nbp = 0;
         tp->scaled[0] = tp->scaled[1] = 0;
+        tp->own_set = tp->own_clr = 0;
+        tp->ntake = tp->nwhy = 0;
     }
     for (int i = 0; i < nt; i++) {
         ShTex* st = &s->si.tex[i];
@@ -7738,12 +7767,20 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                 if (took) {
                     vk_table_touch(slot); /* no frame in flight's slot goes back to the free stack */
                     g_map_draw.own[own_at] &= ~(1ull << i);
+                    own_clr |= 1ull << i;
                     tviews[i] = VK_NULL_HANDLE; /* no word: the map gives the slot */
                     vk_pool_gpu_count(VK_POOL_GPU_MAP);
+                    if (part_keep) {
+                        tp->take[tp->ntake++] = slot;
+                        tp->why[tp->nwhy++] = VK_POOL_GPU_MAP;
+                    }
                     continue;
                 }
-                vk_pool_gpu_count(why == VK_POOL_GPU_MAP ? VK_POOL_GPU_MISS : why);
+                const int counted = why == VK_POOL_GPU_MAP ? VK_POOL_GPU_MISS : why;
+                vk_pool_gpu_count(counted);
+                if (part_keep) tp->why[tp->nwhy++] = (u8)counted;
                 g_map_draw.own[own_at] |= 1ull << i;
+                own_set |= 1ull << i;
                 if (why == VK_POOL_GPU_MAP) {
                     learn |= 1ull << i;
                     learn_cls[i] = cls;
@@ -7751,8 +7788,10 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                     learn_t[i] = t;
                     learn_num[i] = num;
                 }
-            } else if (mapped)
+            } else if (mapped) {
                 vk_pool_gpu_count(VK_POOL_GPU_HANDLE);
+                if (part_keep) tp->why[tp->nwhy++] = VK_POOL_GPU_HANDLE;
+            }
             continue;
         }
         u32 b = SNX_VKB_TEX + i;
@@ -7810,8 +7849,32 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         if (part_keep) memcpy(tp->words, words, (size_t)nt * sizeof *words);
     }
     if (part_keep) { /* each slot took the plain path: kept for the stage's next set */
+        tp->own_set = own_set;
+        tp->own_clr = own_clr;
         tp->key = part_key;
         tp->surf_epoch = part_epoch;
+    }
+    if (part_check) { /* the part as it was kept, against the part made in full */
+        int same = part_keep && tp->nw == part_was.nw && tp->nuse == part_was.nuse && tp->ntake == part_was.ntake &&
+                   tp->nwhy == part_was.nwhy && tp->own_set == part_was.own_set && tp->own_clr == part_was.own_clr &&
+                   tp->scaled[0] == part_was.scaled[0] && tp->scaled[1] == part_was.scaled[1] &&
+                   !memcmp(tp->take, part_was.take, tp->ntake * sizeof *tp->take) &&
+                   !memcmp(tp->why, part_was.why, tp->nwhy) && (!table || !memcmp(tp->words, part_was.words, (size_t)nt * sizeof *words));
+        for (u32 k = 0; same && k < tp->nw; k++)
+            same = tp->wbind[k] == part_was.wbind[k] && tp->wii[k].imageView == part_was.wii[k].imageView &&
+                   tp->wii[k].sampler == part_was.wii[k].sampler && tp->wii[k].imageLayout == part_was.wii[k].imageLayout;
+        for (u32 k = 0; same && k < tp->nuse; k++)
+            same = tp->use[k] == part_was.use[k] && tp->use_layout[k] == part_was.use_layout[k];
+        atomic_fetch_add_explicit(&g_tex_part_chk[0], 1, memory_order_relaxed);
+        if (!same) {
+            atomic_fetch_add_explicit(&g_tex_part_chk[1], 1, memory_order_relaxed);
+            LOG_LIMIT(8,
+                      "vulkan: draw_state_check: a kept textures part of stage %d shader %016llx came out other made in "
+                      "full (%s; own bits %llx/%llx against %llx/%llx, %u takes against %u)\n",
+                      stage, (unsigned long long)s->hash, part_keep ? "the same slots' ways" : "a slot that cannot be kept",
+                      (unsigned long long)own_set, (unsigned long long)own_clr, (unsigned long long)part_was.own_set,
+                      (unsigned long long)part_was.own_clr, tp->ntake, part_was.ntake);
+        }
     }
 tex_part_done:
     if (rec_n && !table_words(&d, set, shader_vk_set(s->stage), rec, rec_n)) return VK_NULL_HANDLE;
@@ -10243,6 +10306,11 @@ static void vk_render_prep_log(void) {
                 "the worker %llu kept of %llu\n",
                 (unsigned long long)part[0][0], (unsigned long long)(part[0][0] + part[0][1]),
                 (unsigned long long)part[1][0], (unsigned long long)(part[1][0] + part[1][1]));
+        const u64 chk = atomic_exchange_explicit(&g_tex_part_chk[0], 0, memory_order_relaxed),
+                  chk_bad = atomic_exchange_explicit(&g_tex_part_chk[1], 0, memory_order_relaxed);
+        if (chk)
+            LOG("vulkan: draw_state_check: %llu kept textures parts made again in full, %llu came out other\n",
+                (unsigned long long)chk, (unsigned long long)chk_bad);
         if (tick_ns && kicks)
             LOG("vulkan: draw_prep's thread: %.0f ns from a kick to its take, %.0f ns of work a draw given; %llu joins "
                 "waited for it, %.0f ns each\n",

@@ -88,6 +88,7 @@ static struct {
     u32 zero_tic, zero_tsc; /* the empty pages in this frame's arena, 0 for not written */
     u32 tic_pages, tsc_pages, header;
     int stale;
+    u64 gen; /* moves with each change of a record, a page's dirty mark or the frame's map (vk_pool_gpu_gen) */
     /* the permanent empty map */
     VkBuffer empty_buf;
     DevMem empty_mem;
@@ -168,7 +169,7 @@ static void records_free(void) {
     skip_reset();
     memset(g_pg.tic_dirty, 1, sizeof g_pg.tic_dirty);
     memset(g_pg.tsc_dirty, 1, sizeof g_pg.tsc_dirty);
-    g_pg.stale = 1;
+    g_pg.stale = 1, g_pg.gen++;
 }
 /* the views that went: each record that holds one forgets it */
 static void take_gone(void) {
@@ -197,7 +198,7 @@ static void take_gone(void) {
                 if (page[i].valid >> c & 1) page[i].cleared = POOL_SKIP_EV_VIEW;
                 page[i].valid &= (u8) ~(1u << c);
                 g_pg.tic_dirty[p] = 1;
-                g_pg.stale = 1;
+                g_pg.stale = 1, g_pg.gen++;
                 g_pg.n.forgotten++;
             }
         }
@@ -713,12 +714,12 @@ int vk_pool_gpu_draw(u64 tex_pool, u32 tex_max, u64 smp_pool, u32 smp_max, u64* 
         memset(g_pg.tic_at, 0, sizeof g_pg.tic_at);
         memset(g_pg.tsc_at, 0, sizeof g_pg.tsc_at);
         g_pg.zero_tic = g_pg.zero_tsc = 0;
-        g_pg.stale = 1;
+        g_pg.stale = 1, g_pg.gen++;
     }
     if (g_pg.full_frame == frame + 1) return 0;
     const u32 tic_pages = ((tex_max > 0xFFFFF ? 0xFFFFF : tex_max) >> SH_MAP_PAGE_SHIFT) + 1,
               tsc_pages = ((smp_max > 0xFFF ? 0xFFF : smp_max) >> SH_MAP_PAGE_SHIFT) + 1;
-    if (tic_pages != g_pg.tic_pages || tsc_pages != g_pg.tsc_pages) g_pg.stale = 1;
+    if (tic_pages != g_pg.tic_pages || tsc_pages != g_pg.tsc_pages) g_pg.stale = 1, g_pg.gen++;
     if (!g_pg.stale) {
         *address = g_pg.address[g_pg.slot];
         *header = g_pg.header;
@@ -772,7 +773,7 @@ int vk_pool_gpu_draw(u64 tex_pool, u32 tex_max, u64 smp_pool, u32 smp_max, u64* 
         g_pg.n.full++;
         memset(g_pg.tic_at, 0, sizeof g_pg.tic_at);
         memset(g_pg.tsc_at, 0, sizeof g_pg.tsc_at);
-        g_pg.stale = 1;
+        g_pg.stale = 1, g_pg.gen++;
         return 0;
     }
     g_pg.tic_pages = tic_pages;
@@ -780,6 +781,7 @@ int vk_pool_gpu_draw(u64 tex_pool, u32 tex_max, u64 smp_pool, u32 smp_max, u64* 
     g_pg.header = h;
     g_pg.stale = 0;
     g_pg.n.versions++;
+    g_pg.gen++;
     *address = g_pg.address[g_pg.slot];
     *header = h;
     return 1;
@@ -821,9 +823,12 @@ void vk_pool_gpu_learn(u32 handle, u32 cls, int num, int shadow, VkImageView vie
     r->slot[cls] = (u16)image_slot;
     r->any = 1;
     g_pg.tic_dirty[tic >> SH_MAP_PAGE_SHIFT] = 1;
-    g_pg.stale = 1;
+    g_pg.stale = 1, g_pg.gen++;
     g_pg.n.learned++;
     skip_note(handle, cls, num, shadow, t);
+}
+u64 vk_pool_gpu_gen(void) {
+    return atomic_load_explicit(&g_pg.gone_any, memory_order_acquire) ? 0 : g_pg.gen + 1;
 }
 void vk_pool_gpu_count(int why) {
     if (why >= 0 && why < VK_POOL_GPU_WHY_N) g_pg.n.why[why]++;
