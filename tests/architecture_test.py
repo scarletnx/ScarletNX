@@ -115,6 +115,36 @@ class ArchitectureTests(unittest.TestCase):
         both = 'void o(void) { SDL_CreateWindowAndRenderer("t", 1, 1, 0, &w, &r); }\n'
         self.assertEqual(len(self.window_errors({'src/nx/a.c': both})), 1)
 
+    def record_input_errors(self, files):
+        with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
+            root = Path(temporary)
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding='ascii')
+            return architecture.check_record_inputs(root)
+
+    def test_a_record_input_written_past_sgx_in_is_rejected(self):
+        errors = self.record_input_errors(
+            {
+                'tools/sailgen/mach_a64.h': 'static void f(SgXIns* i, int r) {\n    i->in[0] = r;\n}\n',
+                'src/common/cpu/recompiler/x64/x64_vec.c': 'void g(SgX* x) { x->ins[2].in[5] = 7; }\n',
+                'src/common/cpu/recompiler/mach/mach_codegen.inc': 'void h(SgXIns* j) { j->in[1] |= 4; }\n',
+            }
+        )
+        self.assertEqual(len(errors), 3)
+        self.assertIn("tools/sailgen/mach_a64.h:2: a record's input written without sgx_in", errors[-1])
+
+    def test_sgx_in_a_zero_a_read_and_a_comment_pass(self):
+        files = {
+            'tools/sailgen/mach.h': (
+                'static inline void sgx_in(SgXIns* i, int k, int v) {\n    i->in[k] = v;\n    i->inset |= 1;\n}\n'
+                'static void z(SgXIns* s) {\n    s->in[2] = 0; /* not s->in[2] = v */\n'
+                '    if (s->in[0] == 3) sgx_in(s, 1, 4);\n}\n'
+            ),
+            'tools/sailgen/isel.c': 'void t(void) { r.in[k] = e.cell[k]; }\n',
+        }
+        self.assertEqual(self.record_input_errors(files), [])
+
     def detach_errors(self, files):
         with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
             root = Path(temporary)

@@ -141,7 +141,7 @@ static void flags_into_host(SgCtx* g) {
     sgx_flags_clobbered(x);
     i = sgx_append(x, SGX_K_MACHINE);
     i->op = SGX_M_SETNZCV;
-    i->in[0] = r;
+    sgx_in(i, 0, r);
     i->fsel = &sgx_sel_cmp_64[0];
     x->flags_ins = x->n - 1;
     g->origin = x->n - 1;
