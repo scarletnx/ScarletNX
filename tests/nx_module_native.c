@@ -252,15 +252,18 @@ static void units(const char* folder) {
           g_nx_module_native.said);
     asked.ssa = NULL;
     const int counted = !strcmp(snx_native_name(), "x86-64") || !strcmp(snx_native_name(), "arm64");
+    /* x86-64 assembles its records in place: none stored */
+    const int stored = strcmp(snx_native_name(), "x86-64") != 0;
     SnxU64 kinds = 0; /* every instruction is of one kind; a function's code may be all its regions', none between */
     for (size_t k = 0; k < sizeof split.kinds / sizeof *split.kinds; ++k) kinds += split.kinds[k];
     SnxU64 between = 0; /* the parts of the code between regions are all of it */
     for (size_t k = 0; k < sizeof split.glue / sizeof *split.glue; ++k) between += split.glue[k];
     CHECK(!memcmp(&split, &split_again, sizeof split) && !memcmp(&split, &cut, sizeof split) &&
               (!counted ||
-               (split.instructions >= 8 && split.region_count && split.packed >= 3 * split.instructions &&
-                split.packed < split.bytes && split.bytes % split.instructions == 0 && kinds == split.instructions &&
-                split.regions && split.regions + split.cold + split.pool <= split.code &&
+               (split.instructions >= 8 && split.region_count &&
+                (stored ? split.packed >= 3 * split.instructions && split.packed < split.bytes : !split.packed) &&
+                split.bytes % split.instructions == 0 && kinds == split.instructions && split.regions &&
+                split.regions + split.cold + split.pool <= split.code &&
                 split.after_call + split.one_way + split.more_ways + split.no_way == split.leaders &&
                 between + split.regions + split.cold + split.pool == split.code)),
           "the module's SSA counted the same at each build and with the unit split: %llu, %llu and %llu instructions, "
