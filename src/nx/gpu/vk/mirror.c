@@ -2020,8 +2020,10 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
     }
     return 1;
 }
-/* The memo of served constant banks (mirror_memo). About 79% of the banks that a present's draws read are banks that
-   an earlier draw of the same present read. A bank that the check served keeps its answer while nothing it read
+/* The memo of served constant banks and vertex streams (mirror_memo). About 79% of the banks that a present's draws
+   read are banks that an earlier draw of the same present read. A draw's vertex streams asked the check for each of
+   their two or three ranges, about 180 ns a draw on the race with draw_batches=0, where the vertex memo of the split
+   runs (vin_lookup) is not used. A bank that the check served keeps its answer while nothing it read
    changed: the GPU MMU table (gmmu_changes), the owners (own_adds), the writes in place (vk_uma_writes), the write
    tracking's epoch, and its granule's sync clock and its pages' synced, dirty and pending bits. Only a bank in one word
    of one granule's bits is kept. The renderer thread alone asks (sync_on is off with draw_batches=2) */
@@ -2055,12 +2057,12 @@ static int memo_valid(const BankMemo* m, u32 epoch) {
              m->mask);
 }
 int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
-int vk_mirror_bank(u64 gva, u64 len, u64* cpu) {
+int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
     const int memo = g_settings.mirror_memo;
     if (!memo) {
-        if (!vk_mirror_read(gva, len, 4, 0, 1, cpu)) return 0;
+        if (!vk_mirror_read(gva, len, 4, kind, 1, cpu)) return 0;
         if (!vk_uma_pending(gva, len)) return 1;
-        vk_mirror_read_pending(0);
+        vk_mirror_read_pending(kind);
         return 0;
     }
     if (!sync_on() || !len || len > (64u << 20) || vk_rec_listing()) return 0;
@@ -2074,23 +2076,23 @@ int vk_mirror_bank(u64 gva, u64 len, u64* cpu) {
     if (hit && memo == 1) {
         g_memo.hits++;
         g_sync.st.tracks++;
-        g_sync.st.serve[0].asked++;
-        g_sync.st.serve[0].served++;
+        g_sync.st.serve[kind].asked++;
+        g_sync.st.serve[kind].served++;
         Gran* r = atomic_load_explicit(&g_mir.gran[m->g], memory_order_relaxed);
         if (r) r->used = g_vk_present;
         *cpu = m->cpu;
         return 1;
     }
-    int ok = vk_mirror_read(gva, len, 4, 0, 1, cpu);
+    int ok = vk_mirror_read(gva, len, 4, kind, 1, cpu);
     if (ok && vk_uma_pending(gva, len)) {
-        vk_mirror_read_pending(0);
+        vk_mirror_read_pending(kind);
         ok = 0;
     }
     if (hit) { /* mirror_memo=2: the memo's answer against the check's */
         if (!ok || *cpu != m->cpu) {
             if (!g_memo.wrong++)
-                WARN("vulkan: mirror memo: bank %llx (%u bytes) kept as served at %llx, the check says %s at %llx\n",
-                     (unsigned long long)gva, m->len, (unsigned long long)m->cpu, ok ? "served" : "not served",
+                WARN("vulkan: mirror memo: range %llx of kind %d (%u bytes) kept as served at %llx, the check says %s at %llx\n",
+                     (unsigned long long)gva, kind, m->len, (unsigned long long)m->cpu, ok ? "served" : "not served",
                      (unsigned long long)*cpu);
         } else
             g_memo.hits++;
@@ -2121,6 +2123,7 @@ int vk_mirror_bank(u64 gva, u64 len, u64* cpu) {
     g_memo.kept++;
     return 1;
 }
+int vk_mirror_bank(u64 gva, u64 len, u64* cpu) { return vk_mirror_served(gva, len, 0, cpu); }
 int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu) {
     if (!sync_on() || !len || len > (64u << 20) || vk_rec_listing()) return 0;
     g_sync.st.tracks++;
