@@ -1286,8 +1286,12 @@ int state_save(const char* path, char* why, size_t whysize) {
     header_make(&h);
     h.thumb_w = SNX_UI_IMAGE_W;
     h.thumb_h = SNX_UI_IMAGE_H;
-    /* the random generator's state, which a load continues from: a test instrument, off by default */
-    if (g_settings.state_carries_the_random_state) io_put64(&rio, snx_rng_state());
+    /* the random generator's position, which a load continues from: a test instrument, and no section at all for a run
+       that has not drawn yet, because a state of 0 is not a generator */
+    if (g_settings.state_carries_the_random_state) {
+        u64 pos = snx_rng_state();
+        if (pos) io_put64(&rio, pos);
+    }
     {
         SNX_ZONE(z_gather, "state gather");
         SNX_ZONE_VALUE(z_gather, 0); /* 0 gathered, 1 refused */
@@ -1310,7 +1314,7 @@ int state_save(const char* path, char* why, size_t whysize) {
         section_write(w, "HEAP", 1, &heap) || section_write(w, "GPU", 1, &gpu) ||
         section_write(w, "VIDEO", 1, &video) || (has_nvn && section_write(w, "NVN", nvn_schema(), &nvn)) ||
         (surf.n && section_write(w, "SURF", 1, &surf)) ||
-        (g_settings.state_carries_the_random_state && section_write(w, "RVAR", 1, &rng)) ||
+        (g_settings.state_carries_the_random_state && rng.n && section_write(w, "RVAR", 1, &rng)) ||
         section_write(w, "TEMP", 1, &temp) ||
         (t_memory = plat_ns(), save_memory(w, why, whysize))) {
         sw_abort(w); /* waits for the workers: outside any zone */
@@ -1392,13 +1396,18 @@ int state_load(const char* path, char* why, size_t whysize) {
         free(surf.p);
         memset(&surf, 0, sizeof surf);
     }
-    /* the random generator's state, when the state carries it and this build wants it: read here, applied with the rest
-       of the install, because a load refused after this point must leave the running sequence alone */
+    /* the random generator's position, when the state carries it and this build wants it: read here, applied with the
+       rest of the install, because a load refused after this point must leave the running sequence alone */
     u64 rng_pos = 0;
     int has_rng_pos = 0;
-    if (g_settings.state_carries_the_random_state && !section_read(r, "RVAR", NULL, &rng) && rng.n >= 8) {
-        rng_pos = snx_ld_le64(rng.p);
-        has_rng_pos = 1;
+    if (g_settings.state_carries_the_random_state) {
+        u64 rv_schema = 0;
+        /* the section's own schema and its one word. A state of 0 is a run that had not drawn, and its sequence came
+           from the host's entropy as the saving run's would have, so nothing is put back */
+        if (!section_read(r, "RVAR", &rv_schema, &rng) && rv_schema == 1 && rng.n == 8) {
+            rng_pos = snx_ld_le64(rng.p);
+            has_rng_pos = rng_pos != 0;
+        }
     }
     free(rng.p);
     /* the game's temporary storage, which a state from before states held it doesn't have */
