@@ -906,14 +906,19 @@ void vk_pipeline_init(void) {
         LOG("vulkan: SM86 global memory %s%s\n", no ? "through storage buffer descriptors, as " : "by device address",
             no ? no : "");
     }
-    /* SM86 programs' plain textures through the pool map (pool_map_gpu.c), by device address, with the barriers at the
-       writer that unified image layouts let a draw rely on */
+    /* plain textures through the pool map (pool_map_gpu.c), by device address, with the barriers at the writer that
+       unified image layouts let a draw rely on. An SM86 program reads the map as its global memory, a Maxwell program
+       as its constant banks, from the per-draw block (cb_address) */
     g_spirv_translate.pool_map = 0;
-    if (g_shader_sm86 && g_settings.pool_map) {
+    if (g_settings.pool_map) {
         u32 header;
-        const char* no = !g_spirv_translate.gbuf_address ? "global memory is not read by device address"
-                         : !g_vk.has_unified_layouts     ? "the device has no unified image layouts"
-                                                         : NULL;
+        const int mx = !g_shader_sm86;
+        const char* no = !mx && !g_spirv_translate.gbuf_address ? "global memory is not read by device address"
+                         : mx && !g_spirv_translate.tex_table   ? "no texture table"
+                         : mx && !g_spirv_translate.cb_address  ? "constant banks are not read by device address"
+                         : mx && g_vk.mem_model == VK_MEM_UMA   ? "the device shares the system's memory"
+                         : !g_vk.has_unified_layouts            ? "the device has no unified image layouts"
+                                                                : NULL;
         if (!no) {
             g_spirv_translate.pool_map = 1; /* before the empty map is made: the view hook keeps its records */
             vk_table_reserve_null();
@@ -922,7 +927,7 @@ void vk_pipeline_init(void) {
                 no = "no memory for the map";
             }
         }
-        LOG("vulkan: SM86 plain textures %s%s\n", no ? "through the draws' texture words, not the pool map, as " :
+        LOG("vulkan: %s plain textures %s%s\n", mx ? "Maxwell" : "SM86", no ? "through the draws' texture words, not the pool map, as " :
             "through the pool map, with the barriers at the writer", no ? no : "");
     }
     /* SM86 vertex programs fetch their own attributes by device address, from the words of their records: with global

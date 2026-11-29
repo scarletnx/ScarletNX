@@ -5829,8 +5829,10 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     const int mapped = table && (s->si.tex_table & SH_TEX_TABLE_MAP) && (s->stage == ST_VS || s->stage == ST_FS) &&
                        g_draw_block[t_rc].data;
     const int own_at = s->stage == ST_VS ? 0 : 1;
+    /* a Maxwell program reads its bound slots' handles in SH_MAP_BOUND_BANK: a draw of another bank takes no map */
     if (mapped && !g_map_draw.state)
-        g_map_draw.state = vk_pool_gpu_draw(ds->bind.tex_pool, ds->bind.tex_max, ds->bind.smp_pool, ds->bind.smp_max,
+        g_map_draw.state = (g_shader_sm86 || ds->bind.tex_bank == SH_MAP_BOUND_BANK) &&
+                                         vk_pool_gpu_draw(ds->bind.tex_pool, ds->bind.tex_max, ds->bind.smp_pool, ds->bind.smp_max,
                                             &g_map_draw.address, &g_map_draw.header)
                                ? 1
                                : -1;
@@ -6178,12 +6180,9 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         if (table) {
             tviews[i] = view, tlayouts[i] = layout, tsamplers[i] = smp; /* their words after the loop */
             const ShTex* orig = &s->si.tex[i];
-            if (mapped && !(orig->flags & (SNX_TEX_INDEXED | SNX_TEX_MEMORY)) && !orig->bl2) {
+            if (mapped && shader_map_plain(orig)) {
                 /* a plain slot, which the program reads through the map unless its bit says otherwise */
-                const u32 cls = (orig->flags & 2) ? (orig->array ? SH_MAP_CLASS_MS_ARRAY : SH_MAP_CLASS_MS)
-                                : orig->type == 2 ? SH_MAP_CLASS_3D
-                                : orig->type == 3 ? (orig->array ? SH_MAP_CLASS_CUBE_ARRAY : SH_MAP_CLASS_CUBE)
-                                                  : (orig->array ? SH_MAP_CLASS_2D_ARRAY : SH_MAP_CLASS_2D);
+                const u32 cls = shader_map_class(orig);
                 const int why = g_map_draw.state != 1 ? VK_POOL_GPU_NONE
                                 : (handle & 0xFFFFFu) > ds->bind.tex_max || ((handle >> 20) & 0xFFFu) > ds->bind.smp_max
                                     ? VK_POOL_GPU_PAST

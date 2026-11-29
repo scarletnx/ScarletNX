@@ -71,6 +71,9 @@ typedef struct {
     /* the word of the draw's words where the texture words start: past a fetching vertex program's record
        (SH_RECORD_FETCH_TEX), else 0 */
     u32 tbl_word0;
+    /* with pool_map: 1 where the plain slots read the draw's pool map by device address (shader_map_plain), as
+       sm86_translate.c's map_slots, but where the draw's own bits (SH_DRAW_MAP_WORDS_VS or _FS) give their words */
+    u32 tbl_map;
     /* the last stage before rasterization takes its position's x and y from pixels (SNX_SH_WINDOW_XY), and gives
        it a viewport swizzle (the key's SNX_SH_SWIZZLE and its fields, else 0), in shader_vertex_position_fix */
     int window_xy;
@@ -157,6 +160,7 @@ static inline u32 shader_spec(DirectCtx* c, u32 id, u32 value) {
 }
 u32 shader_block_at(DirectCtx* c);
 u32 shader_draw_word(DirectCtx* c, u32 k);
+u32 shader_draw_address(DirectCtx* c, u32 k);
 u32 shader_push_read(DirectCtx* c, u32 push, u32 member, u32 component, u32 type);
 
 /* Fragment fetches from a scaled render target (resolution=): texel p is from pixel p * scale on (shader_scaled_fetch),
@@ -352,7 +356,7 @@ void shader_texture_write(DirectCtx* c, u32 r, u32 sampled, u32 scalar_type, u32
 int shader_dc_color_func(const ShaderInfo* si, int slot);
 u32 shader_dc_compare(DirectCtx* c, int func, u32 reference, u32 texel);
 u32 shader_indexed_is_depth(DirectCtx* c, int slot);
-void shader_direct_table_element(DirectCtx* c, int slot);
+void shader_direct_table_element(DirectCtx* c, const ShTex* t, int slot);
 void shader_direct_element(DirectCtx* c, const ShTex* textures, int slot);
 u32 shader_dc_compare_indexed(DirectCtx* c, int slot, u32 reference, u32 texel);
 int shader_minmax_of(const ShaderInfo* si, int slot);
