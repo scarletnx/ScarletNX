@@ -248,6 +248,27 @@ resolve of the textures, and the setup loses the memos that the full resolve war
 So the resolve is not the cost to cut. With the setting off, the setup to the binds is 1,270 ns of a draw's 2,260
 ns, and the resolve is 672. A cut must remove the setup of a draw, as 3a and 3b do, not make its lookups cheaper.
 
+#### The setup of a kept draw, by part
+
+One run (probe, not committed) put the timers of `draw_timing=1` on the kept draws alone, with
+`draw_kept_resolve=1` (phase 1). 1.32 million kept draws in 600 presents, a cold driver cache:
+
+| Part | ns a draw | What it is |
+| --- | --- | --- |
+| Vertex streams | 179 | the stream lookups and the mirror's check of each range |
+| Storage | 79 | the global buffers' addresses from the bank words |
+| Constants, 2 stage sets | 272 | 6.5 banks a draw: the mirror's lookup 127 ns, the GPU MMU records 35 ns, and 1.8 banks a draw that the mirror does not serve, which `cb_get` copies |
+| Storage words, 2 stage sets | 42 | the records' global buffer words |
+| Textures, 2 stage sets | 292 | the slot loop under the pool map |
+| Images and the sets | 88 | |
+| Indices and the pass | 109 | |
+| Binds and record | 275 | pipeline and sets 78, vertex input and dynamic state 82, push 34, the draw 19, the commits 62 |
+
+What a GPU expansion (3b) can take from this: the records and the words of the banks, the storage and the fetch
+records, about 150 to 250 ns. The mirror's checks of the banks, streams and indices (about 250 ns) stay on the CPU
+until the GPU can tell which pages it serves (7f C in `gpu-draw-path.md`). The textures (292 ns) are the largest
+part, and a kept draw has the handles of the draw before it (`kr_handles_hold`): its texture words are that draw's.
+
 ## The gain
 
 From the costs above, on the renderer thread, a present:
