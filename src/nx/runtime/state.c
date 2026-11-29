@@ -343,6 +343,9 @@ typedef struct {
     u64 off[KSHMEM_MAX];
     u8 made[KSHMEM_MAX]; /* made for the load: the running process had none */
     u64 addr[KSHMEM_MAX]; /* copying: the guest address its pages were written at, the host view then */
+    u8* cur[KSHMEM_MAX]; /* the running process's view of the slot, and its size, which a copy keeps */
+    u64 cur_size[KSHMEM_MAX];
+    u8 keep[KSHMEM_MAX]; /* the load kept the running view: a copy's shared memory has no other */
 } ShmPlan;
 static void shm_plan_undo(ShmPlan* plan, const u64* size) {
     u32 i;
@@ -356,8 +359,7 @@ static int load_memory(StateReader* r, ShmPlan* plan, char* why, size_t whysize)
     u8* buf = (u8*)malloc(GROUP * PAGE);
     int r_ = -1, begun = 0;
     SNX_ZONE_CS(z_load_mem, "state memory load", 0);
-    memset(plan, 0, sizeof *plan);
-    memset(shm_size, 0, sizeof shm_size);
+    memset(shm_size, 0, sizeof shm_size); /* plan comes zeroed from its caller, which filled cur before this */
     if (!buf || sr_begin(r, "MEMORY", NULL) || sr_get(r, hdr, sizeof hdr) || sr_get(r, &nblk, 4) ||
         sr_get(r, &nspan, 4) || nblk > (1u << 24) || nspan > (1u << 24))
         goto bad;
@@ -1123,7 +1125,7 @@ bad:
 }
 /* The staged copy put in place of g_hle, the running game gone: the host's fields as the running process has them,
    the shared memories where the plan put their pages */
-static void install_hle(Hle* ld, const ShmPlan* plan) {
+static void install_hle(Hle* ld, ShmPlan* plan) {
     u32 i;
     memcpy(ld->thread.host_cpu, g_hle.thread.host_cpu, sizeof ld->thread.host_cpu);
     ld->thread.host_ncpu = g_hle.thread.host_ncpu;
@@ -1167,11 +1169,15 @@ static void install_hle(Hle* ld, const ShmPlan* plan) {
     for (i = 0; i < KSHMEM_MAX; i++)
         if (ld->svcmem.shmems[i].o.type == KO_SHMEM) {
             KShmem* s = &ld->svcmem.shmems[i];
-            /* Without the alias pool the state's pages live at the shared memory's own guest address, so that
-               address is its host view: a reader of it (HID's controllers among them) dereferences it, and a
-               NULL view there is the crash this avoids. With the pool the plan names the view instead */
-            s->host = plan->host[i] ? plan->host[i] : (plan->addr[i] ? GP(plan->addr[i]) : NULL);
+            /* A state carries a shared memory's pages, never the view they are read through. With the alias pool
+               the plan names the view. Without one, on a host whose pages are not the guest's, the pages live in the
+               view the running process made, so that view is kept: a reader of it (HID's controllers among them)
+               dereferences it, and a NULL view there is the fault this avoids. A state of another size keeps nothing */
+            u64 whole = (s->size + PAGE - 1) & ~(u64)(PAGE - 1);
+            int keep = !plan->host[i] && !plan->addr[i] && plan->cur[i] && plan->cur_size[i] >= whole;
+            s->host = plan->host[i] ? plan->host[i] : (plan->addr[i] ? GP(plan->addr[i]) : keep ? plan->cur[i] : NULL);
             s->pool = mem_pool_active() ? plan->off[i] + 1 : 0;
+            plan->keep[i] = (u8)keep;
         }
     /* the running game's sockets go with it: the state's eventfds are made already, and it holds no other */
     for (i = 0; i < BSD_MAX * BSD_MAX_FD; i++) {
@@ -1348,12 +1354,15 @@ int state_load(const char* path, char* why, size_t whysize) {
     Buf hle = {0}, heap = {0}, gpu = {0}, fs_paths = {0}, surf = {0}, video = {0}, temp = {0}, nvn = {0}, rng = {0};
     StateIo gio = buf_io(&gpu), sio = buf_io(&surf), vio = buf_io(&video), tio = buf_io(&temp), nio = buf_io(&nvn), fio;
     Names names = {0};
-    ShmPlan plan;
+    /* the load's plan: the caller fills the running process's views into cur before load_memory, which fills the rest,
+       so it is zeroed here and nowhere else */
+    ShmPlan plan = {0};
     GpuStaged* gs = NULL;
     NvnStaged* ns = NULL;
     FsStaged* fss = NULL;
     VideoStaged vs;
     u8* cur_host[KSHMEM_MAX];
+    u8 cur_pooled[KSHMEM_MAX];
     u64 cur_off[KSHMEM_MAX], cur_size[KSHMEM_MAX], schema = 0, t0 = plat_ns(), t_checked;
     u32 i;
     int staged = 0, has_temp, has_nvn;
@@ -1443,10 +1452,12 @@ int state_load(const char* path, char* why, size_t whysize) {
     if (kernel_retire(3000)) fatal("The game's threads didn't stop for the save state to be loaded");
     for (i = 0; i < KSHMEM_MAX; i++) {
         const KShmem* s = &g_hle.svcmem.shmems[i];
-        int live = s->o.type == KO_SHMEM && s->pool;
-        cur_host[i] = live ? s->host : NULL;
-        cur_off[i] = live ? s->pool - 1 : 0;
-        cur_size[i] = live ? (s->size + PAGE - 1) & ~(PAGE - 1) : 0;
+        int has = s->o.type == KO_SHMEM;
+        /* a shared memory's view: pages of the pool, or the pages the services made for it where there is no pool */
+        cur_host[i] = plan.cur[i] = has ? s->host : NULL;
+        cur_pooled[i] = (u8)(has && s->pool != 0);
+        cur_off[i] = cur_pooled[i] ? s->pool - 1 : 0;
+        cur_size[i] = plan.cur_size[i] = has ? (s->size + PAGE - 1) & ~(PAGE - 1) : 0;
     }
     drop_host();
     if (load_memory(r, &plan, why, whysize)) fatal("The save state's guest memory couldn't be loaded: %s", why);
@@ -1454,7 +1465,10 @@ int state_load(const char* path, char* why, size_t whysize) {
     native_video_state_loaded(); /* after install_hle: it reads the codecs the state restored, not the ones it replaces */
     kernel_waiters_rebuild(); /* from the threads' waits: the state holds those, not the mask */
     for (i = 0; i < KSHMEM_MAX; i++) /* the running game's shared memories the state has no use for */
-        if (cur_host[i] && cur_host[i] != plan.host[i]) mem_pool_host_free(cur_host[i], cur_off[i], cur_size[i]);
+        if (cur_host[i] && cur_host[i] != plan.host[i] && !plan.keep[i]) {
+            if (cur_pooled[i]) mem_pool_host_free(cur_host[i], cur_off[i], cur_size[i]);
+            else free(cur_host[i]); /* the pages the services made for it, on a host with no pool */
+        }
     fs_state_install(fss);
     audio_state_rebuild();
     am_state_loaded();
