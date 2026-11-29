@@ -120,4 +120,4 @@ answer, and say when the specification is ambiguous.
 
 Use WebFetch and WebSearch for these pages, and Context7 for the documentation of a library at its version. A blog, a
 forum post or a model's memory is not a source. An API of a host that is not a standard is not your scope. Hand that
-question to the expert of that host, as the Hand-offs section says.
+question to the expert of that host.

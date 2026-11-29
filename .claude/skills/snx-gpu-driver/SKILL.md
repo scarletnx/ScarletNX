@@ -5,9 +5,11 @@ description: "Cover the boundary between the runtime and a GPU driver. It gives 
 
 # Work at the driver boundary
 
-The runtime writes Vulkan calls. A driver of the host implements them. Most hosts have more than one driver. The host
-has its own, the runtime can carry one, a player can add a package, and a test can use a software driver. This skill
-covers the choice between them and the layer that owns a fault.
+The runtime writes Vulkan calls. A driver of the host implements them. The drivers are not in this repository. The one
+exception is KosmicKrisp, which the project keeps in a Mesa fork (`scarletnx/mesa`).
+
+Most hosts have more than one driver. The host has its own, the runtime can carry one, a player can add a package, and
+a test can use a software driver. This skill covers the choice between them and the layer that owns a fault.
 
 This skill does not cover the runtime's own Vulkan code. A defect there is a question for `snx-vulkan-expert`. On
 Apple hardware the host API is Metal, which is the subject of `snx-metal-expert`.

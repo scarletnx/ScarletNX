@@ -10,8 +10,8 @@ or later. It is the driver that the project intends to run everywhere on Apple h
 hosts and is the interim driver. Mesa has no iOS support for KosmicKrisp today, and its driver page says that its
 design considered iOS. When that support arrives, this skill covers it too.
 
-The driver is a Mesa checkout outside this repository. Below, `<mesa>` is that checkout. Ask for its path when the
-task needs the source, and do not assume one.
+The driver belongs to a host. The project keeps a fork of Mesa at `scarletnx/mesa`, and `<mesa>` below is a checkout of
+it. Ask for the path of the checkout when the task needs the source, and do not assume one.
 
 ## Where the pieces are
 
