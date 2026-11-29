@@ -1096,10 +1096,10 @@ uvec4 Encode() {
         const bool dual = j >= shapes;
         uint mode, part = 0u, rot = 0u, isb = 0u, steps;
         if (!dual) {
-            /* the job's mode and partition: opaque 1, 1, 3, 3, 2; else 7, 7; the first, second, first, second,
-               third */
+            /* the job's mode, a nibble a job of the constant opaque picks (6, 1, 1, 3, 3, 2; else 6, 7, 7), and
+               partition: none, then the first, second, first, second, third */
             const uint i = j - 1u;
-            mode = j == 0u ? 6u : opaque ? (0x23311u >> (i * 4u)) & 15u : 7u;
+            mode = ((opaque ? 0x233116u : 0x777776u) >> (j << 2u)) & 15u;
             part = j == 0u ? 0u : i == 4u ? third : (i & 1u) == 0u ? first : second;
             steps = mode == 6u ? 1u : mode == 2u ? 3u : 2u;
             SetShape(steps, part);
