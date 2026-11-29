@@ -4,6 +4,7 @@
    fingers on them press, edit mode, the .ini keys, the draw, and controls=2's Auto by the device's touch screen and
    gamepads */
 #include "common/utilities/vpad_showcase.h"
+#include "support/comma_locale.h"
 #include <assert.h>
 #include <stdarg.h>
 #include <math.h>
@@ -310,6 +311,16 @@ int main(void) {
     vpad_ini("controls_scale", "50");
     vpad_store_control(SNX_VPAD_B);
     assert(!strcmp(stored_key, "controls_b") && !strcmp(stored_value, "1.000 0.000 200"));
+    /* under a decimal comma the process took from a library, a place read and written with a point */
+    if (test_comma_locale()) {
+        assert(vpad_ini("controls_b", "0.25 0.75 120") && vpad_config()->at[SNX_VPAD_B].x == 0.25f &&
+               vpad_config()->at[SNX_VPAD_B].y == 0.75f);
+        vpad_store_control(SNX_VPAD_B);
+        assert(!strcmp(stored_value, "0.250 0.750 120"));
+        setlocale(LC_ALL, "C");
+        assert(vpad_ini("controls_b", "1 0 200"));
+    } else
+        test_comma_locale_skip("vpad");
     /* shown in a key of its own; an older version's fourth number of the place still read */
     assert(vpad_ini("controls_b", "0.5 0.5 100") && g_settings.control_shown[SNX_VPAD_B]);
     assert(vpad_ini("controls_b_shown", "0") && !g_settings.control_shown[SNX_VPAD_B]);

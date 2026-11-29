@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "common/utilities/vpad.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/game_ini.h"
 #include "common/utilities/ini_lines.h"
 #include "common/utilities/ui_colors.h"
@@ -229,7 +230,7 @@ void vpad_place_set(const IniOpt* o, const char* v) {
     double f[4];
     char* end;
     for (i = 0; i < 4; ++i, v = end) {
-        f[i] = strtod(v, &end);
+        f[i] = snx_strtod(v, &end);
         if (end == v && i == 3) break;
         if (end == v || f[i] != f[i]) return; /* not three numbers, or one NaN: the place stays */
     }
@@ -279,7 +280,7 @@ void vpad_store_control(int control) {
     if (control < 0 || control >= SNX_VPAD_COUNT) return;
     p = &g_vpad.at[control];
     g_moved |= 1u << control;
-    snprintf(v, sizeof v, "%.3f %.3f %d", p->x, p->y, p->size);
+    snx_snprintf_c(v, sizeof v, "%.3f %.3f %d", (double)p->x, (double)p->y, p->size);
     if (g_store) g_store(g_vpad_ini[FIRST_PLACE + control].key, v);
 }
 void vpad_store_shown(int control) {

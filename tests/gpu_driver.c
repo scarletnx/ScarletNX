@@ -7,6 +7,7 @@
    Freedreno's variables */
 #include "common/utilities/gpu_driver.h"
 #include "common/utilities/common.h"
+#include "support/comma_locale.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,13 @@ int main(void) {
                    "\"libraryName\": \"vulkan.adreno.so\", \"packageVersion\": 2}",
                    &m, why));
     assert(!strcmp(m.package_version, "2") && !m.description[0] && m.min_api == 35); /* a number as its text */
+    if (test_comma_locale()) { /* as JSON writes it whatever the process's locale: a decimal comma a library set */
+        assert(
+            meta_of("{\"name\": \"A\", \"libraryName\": \"a.so\", \"minApi\": 28, \"packageVersion\": 2.5}", &m, why) &&
+            !strcmp(m.package_version, "2.5"));
+        setlocale(LC_ALL, "C");
+    } else
+        test_comma_locale_skip("gpu_driver");
     /* RADV for an Xclipse GPU, as its releases write it (radv-xclipse's android/package.py) */
     assert(meta_of("{\n  \"schemaVersion\": 1,\n  \"name\": \"RADV Xclipse (Mesa 27.0.0-devel-269238e)\",\n"
                    "  \"description\": \"RADV for Samsung Xclipse GPUs, based on Mesa 27.0.0-devel.\",\n"

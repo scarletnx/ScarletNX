@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "common/utilities/pace.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/key_said.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,7 +24,7 @@ bool snx_pace_parse(const char* text, int* pace, char* line, size_t line_size) {
         *pace = SNX_PACE_CONSOLE;
         return true;
     }
-    double d = strtod(v, &end);
+    double d = snx_strtod(v, &end);
     if (end == v || d != d) {
         snx_pace_text(*pace, taken, sizeof taken);
         snprintf(line, line_size, "fps_limit=%s is not game or a number of frames a second: it keeps %s", text, taken);
