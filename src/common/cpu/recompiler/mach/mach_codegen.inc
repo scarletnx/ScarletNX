@@ -13,8 +13,8 @@
    (MG_VPIN(k), the k-th, MG_NVPINS) and the vector registers no value may take (MG_XRESERVED: the callee's).
    MG_FAR_JUMPS where its jumps have a longer form (Unit.far), MG_POOL_REACH how far the code goes past the first LDR of
    a literal before the literals are put in it (mg_pool_island), MG_DIRECT_ENTRY where a function's entry checks its
-   target before the frame, so that a call of its start comes in past the check (mg_direct): how far back a call reaches
-   one so with no relocation's help.
+   target before the frame, so that a call of its start, from its unit or another, comes in past the check (mg_direct,
+   mg_entry_at).
 
    Each basic block's instructions are sailgen's emitters', appended to one SSA region (registers read once, flags
    reused, constants folded) and assembled when the block ends. The guest's registers are in the CPU structure at
@@ -108,8 +108,7 @@ typedef struct {
     int dispatch, d_label, mismatch_label;
     int start_label; /* the function's first word, its entry for any target */
 #ifdef MG_DIRECT_ENTRY
-    size_t first;   /* the unit's first function in the codegen */
-    size_t* sym_of; /* each function of the unit's made already: its symbol's index + 1, 0 where none */
+    size_t first, last; /* the unit's functions in the codegen: first up to last */
 #endif
     int nstubs, cap_stubs;
     /* the function's BRs through a recovered jump table (MG_JTAB): each one's table, its label, the guest address of its
@@ -208,8 +207,13 @@ static void mg_entry(Unit* u, size_t index, SnxU64 start);
 /* the unit's functions check their target before the frame (mg_check), and a call of one's start comes in past it,
    with no target in SGX_FN_TARGET: 1, 0 where the entry is mg_entry's */
 static int mg_direct(const Unit* u);
-/* if (e != start) goto label, before the prologue */
+/* if (e != start) goto label, before the prologue: mg_entry_at(u, start) bytes, whatever the function is */
 static void mg_check(Unit* u, SnxU64 start, int label);
+/* how far past its symbol the function at start is entered by a call of its start: a value of start alone, so that
+   a call from another unit comes in there too (its relocation's addend) */
+static size_t mg_entry_at(const Unit* u, SnxU64 start);
+/* call_sym of a function entered past its check: no target in SGX_FN_TARGET, the relocation that far past sym */
+static void call_past(Unit* u, const char* sym, SnxU64 start, int tail);
 /* after the prologue: if (snx_stale[index]) { c->pc = given ? e : start; return; }, where options->stale */
 static void mg_stale(Unit* u, size_t index, int given, SnxU64 start);
 #endif
@@ -308,6 +312,7 @@ static void glue_out(Unit* u) {
 #define calldyn(u, tail)              (glue_in((u), GLUE_CALL), calldyn((u), (tail)), glue_out(u))
 #define set_target(u, target)         (glue_in((u), GLUE_CALL), set_target((u), (target)), glue_out(u))
 #define call_sym(u, sym, tail)        (glue_in((u), GLUE_CALL), call_sym((u), (sym), (tail)), glue_out(u))
+#define call_past(u, sym, start, t)   (glue_in((u), GLUE_CALL), call_past((u), (sym), (start), (t)), glue_out(u))
 #define check_return(u, next)         region_glue((u), SGX_FN_CHECK_RETURN, (long long)(next), 0, 0)
 #define poll_then(u, resume)          region_glue((u), SGX_FN_POLL_THEN, (long long)(resume), 0, 0)
 #define poll_jz(u, label)             region_glue((u), SGX_FN_POLL_JZ, 0, (label), 0)
@@ -392,20 +397,13 @@ static void fname(char* out, size_t size, const char* prefix, SnxU64 address) {
 }
 
 #ifdef MG_DIRECT_ENTRY
-/* a call of callee's start comes in past its check, no target given, where callee is this function or one the unit
-   made before it, within MG_DIRECT_ENTRY of here: the call is resolved in the unit then. One made later may be
-   another back end's yet, whose entry reads the target */
+/* a call of callee's start comes in past its check, no target given: every function of the codegen is made by this
+   back end with its check before the frame (mg_direct), so the entry is where mg_entry_at says, in this unit or in
+   another (the relocation's addend). Not out of a JIT unit, whose symbols are its own */
 static int past_check(const Unit* u, const SnxFunction* callee) {
     size_t i = (size_t)(callee - u->codegen->functions);
-    const Sym* s;
     if (!mg_direct(u)) return 0;
-    if (i == u->index)
-        s = &u->syms[u->nsyms - 1];
-    else if (i >= u->first && i < u->index && u->sym_of[i - u->first])
-        s = &u->syms[u->sym_of[i - u->first] - 1];
-    else
-        return 0;
-    return u->b.n - (s->at + s->entry) < MG_DIRECT_ENTRY;
+    return !u->options->jit || (i >= u->first && i < u->last);
 }
 #endif
 /* call(): F_target directly where the target is one of the codegen's functions (not routed through its slot),
@@ -419,7 +417,7 @@ static void call_target(Unit* u, SnxU64 target, int tail) {
 #ifdef MG_DIRECT_ENTRY
     if (callee && past_check(u, callee)) {
         fname(sym, sizeof sym, "F_", target);
-        call_sym(u, sym, tail);
+        call_past(u, sym, target, tail);
         return;
     }
 #endif
@@ -2896,8 +2894,8 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     if (mg_direct(u)) {
         other = new_label(u);
         mg_check(u, f->start, other);
-        flush(u); /* the check's bytes, for where the entry past it is */
-        u->syms[sym0].entry = u->b.n - u->syms[sym0].at;
+        flush(u); /* the check's bytes, before the frame's */
+        u->syms[sym0].entry = mg_entry_at(u, f->start);
     }
     pin_sel = u->pin_sel, vpin_sel = u->vpin_sel;
 #endif
@@ -3325,14 +3323,7 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
     u.codegen = codegen;
     u.options = options;
 #ifdef MG_DIRECT_ENTRY
-    u.first = first;
-    u.sym_of = (size_t*)calloc(last - first + 1, sizeof *u.sym_of);
-    if (!u.sym_of) {
-        free(u.g);
-        free(u.b.p);
-        snprintf(error, error_size, "out of memory");
-        return -1;
-    }
+    u.first = first, u.last = last;
 #endif
     u.a.b = &u.b;
     u.a.machine = &u;
@@ -3397,9 +3388,6 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
         }
         u.nnone = 0;
         count += made[i - first];
-#ifdef MG_DIRECT_ENTRY
-        if (made[i - first]) u.sym_of[i - first] = u.nsyms;
-#endif
         if (options->jit && !made[i - first]) break;
     }
     if (options->jit && count != last - first) count = 0;
@@ -3421,9 +3409,6 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
     free(u.none);
     free(u.live_buf), free(u.exits_buf), free(u.vlive_buf), free(u.dsync), free(u.vdsync);
     free(u.jtabs), free(u.jslots);
-#ifdef MG_DIRECT_ENTRY
-    free(u.sym_of);
-#endif
     free(u.a.cold.p), free(u.a.pool), free(u.a.rips), free(u.a.cjumps), free(u.a.ccalls);
     if (options->ssa) {
         const struct SgXSeen* seen = &u.g->x.seen;
@@ -3459,6 +3444,7 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
 #undef calldyn
 #undef set_target
 #undef call_sym
+#undef call_past
 #undef check_return
 #undef poll_then
 #undef poll_jz
