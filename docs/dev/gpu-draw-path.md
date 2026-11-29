@@ -488,6 +488,23 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
        bank. It still stages the inline banks and writes their addresses. A bank under a GPU result or a range that
        the GPU owns keeps the CPU's path: the CPU knows them from the pending pages and the owners without a lookup
        for each bank only where none is pending, so the gate counts those banks first.
+
+       Measured first, and changed by it. In the race scene of the title-screen demo the game waits for a syncpoint
+       once a present (12.9 ms), and the renderer thread's records end that wait (17 ms a present, 95% of it on a
+       CPU). So time off the renderer thread is time off the frame. But all of the banks' address step is 1.57 ms a
+       present there: 34,300 served banks at 36 ns each, 1,500 copied ones at 137 ns, the inline ones 0.13 ms. A
+       flag in the table still needs the translation of each bank on the CPU and its holds, so it saves about 0.75
+       ms. The composed written banks save the 0.2 ms of copies, less the log of whole CPU-written pages.
+
+       79% of a present's banks are banks that an earlier draw of the same present read. So the first part of B is a
+       memo of served banks (`mirror_memo=1`, `vk_mirror_bank` in `vk/mirror.c`). A served bank keeps its answer
+       while nothing that the check reads changed: the GPU MMU table (`gmmu_changes`), the owners (`own_adds`), the
+       writes in place (`vk_uma_writes`), the write tracking's epoch, and its granule's sync clock and its pages'
+       synced, dirty and pending bits. In the race scene it serves 25,800 of 35,500 banks a present, and
+       `mirror_memo=2`, which runs the check as well, found 0 answers that differ. It cut the renderer thread by 0.27
+       to 0.40 ms a present (1.4% to 1.7% a record), about 1 fps, in one run a side. That is less than the per-bank
+       cycle counts gave (0.9 ms): their timers over-stated the check. The flag in the table would now cover only the
+       9,800 banks that the memo misses, about 0.1 ms.
      - **The streams and the storage (C)** the same way, after B shows its gain. The vertex streams under a result
        (about 1,400 a present) need the result's buffer, which the resolve can't find: they keep the CPU's path.
 
