@@ -1329,13 +1329,6 @@ setting User uid
     help them; empty is its [user1] ("Player" without one). A uid no user has stops the game
 
 table g_debug_ini
-setting State carries the random state
-    key state_random
-    int 0 1
-    default 0
-    words Off|On
-    help 1 = the state file carries the game's random generator state, so a load continues the same sequence the saving run
-    help would have drawn. A test instrument, and a few bytes: off by default so a state stays the size it was
 setting FSR input conventions
     key fsr_input_conventions
     int 0 255
@@ -1345,6 +1338,13 @@ setting FSR input conventions
     help Reverses what the runtime takes a game's DLSS inputs to mean when it gives them to FSR 2, a bit each:
     help 1 = the jitter's sign in x, 2 = in y, 4 = the motion vectors' sign, 8 = inverted depth, 16 = motion vectors
     help that include the jitter, 32 = FSR's own exposure, 64 = HDR color input. For a game whose picture smears
+setting State carries the random state
+    key state_random
+    int 0 1
+    default 0
+    words Off|On
+    help 1 = the state file carries the game's random generator state, so a load continues the same sequence the saving run
+    help would have drawn. A test instrument, and a few bytes: off by default so a state stays the size it was
 setting Log level
     key log
     int 0 3
