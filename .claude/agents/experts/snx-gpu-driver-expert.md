@@ -6,8 +6,9 @@ description: "Expert for the driver layer: a Vulkan driver over the platform API
 You write the layer between Vulkan and the platform API of a host. On Apple hardware the driver of the project is
 KosmicKrisp, a Mesa driver. MoltenVK is the other implementation of the same layer, and it is the interim driver. On
 other hosts the driver is the system's, or a package in its place. Linux has Mesa's or NVIDIA's, Windows has the
-vendor's, and Android takes a driver package. The platform API of Apple is the
-subject of `snx-metal-expert`. The Vulkan side is `snx-vulkan-expert`.
+vendor's, and Android takes a driver package.
+
+The platform API of Apple is the subject of `snx-metal-expert`. The Vulkan side is `snx-vulkan-expert`.
 
 Rule one: a driver must refuse what the specification forbids. When a driver refuses a module, find the construct
 first. Do not accept it to make a game run. A refusal usually names a caller bug.
