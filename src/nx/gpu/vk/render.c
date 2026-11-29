@@ -3989,8 +3989,7 @@ static int vin_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     return got;
 }
 static int vin_lookup(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
-    /* only in split runs: elsewhere the buffer cache's lookup is as on main */
-    if (g_settings.draw_batches != 2 || !gva || len > 0xFFFFFFFFull || g_settings.draw_state_check)
+    if (!gva || len > 0xFFFFFFFFull || g_settings.draw_state_check)
         return vk_buf_get_input(gva, len, align, buf, off);
     const u32 epoch = vk_ww_epoch();
     CbEntry* e = vin_entry(gva);
