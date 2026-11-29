@@ -1599,6 +1599,16 @@ void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 nchans) { call
 void gpu_call_renderer(void (*fn)(void*), void* arg, const u32* chans, u32 nchans) {
     call_queue(fn, arg, chans, nchans, 1);
 }
+/* The runtime's own cooperative calls, whose arguments the GPU layer cannot name: a state recreates them, so the save
+   skips an entry whose argument lies in this range. gpu_set_coop_range names it (the NVN jobs) */
+static const void* g_coop_lo;
+static const void* g_coop_hi;
+void gpu_set_coop_range(const void* lo, const void* hi) {
+    g_coop_lo = lo;
+    g_coop_hi = hi;
+}
+static int coop_range_has(const void* p) { return g_coop_lo && p >= g_coop_lo && p < g_coop_hi; }
+
 void gpu_call_poll(int (*fn)(void*), void* arg, u32 lane) {
     if (lane >= 64 || !fn) fatal("gpu: invalid cooperative call lane %u\n", lane);
     GpuItem* it = calloc(1, sizeof *it);
@@ -1892,10 +1902,12 @@ int gpu_state_save(StateIo* io) {
         if (ch->inline_indices) r |= io_put(io, ch->inline_indices, (u64)ch->inline_n * 4);
     }
     r |= io_put32(io, 0);
-    for (it = g_qhead; it; it = it->next) n++;
+    for (it = g_qhead; it; it = it->next) /* only the entries this state carries: the skipped ones are recreated */
+        if (!(it->poll && coop_range_has(it->arg))) n++;
     r |= io_put32(io, n);
     for (it = g_qhead; it && !r; it = it->next) {
         if (it->poll) {
+            if (coop_range_has(it->arg)) continue; /* the load queues it again from the state's own table */
             WARN("gpu: a cooperative call is still pending and cannot be saved\n");
             r = -1;
             break;
