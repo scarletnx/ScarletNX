@@ -2714,7 +2714,11 @@ static struct {
     /* why the generations told nothing: no host run, too many granules, a change taken in, no CPU gens, a first check */
     u64 why[5], why_was[5];
 } g_tex_ev;
-static void tex_events_gva(u64 gva, u64 n) { addr_gens_bump(ADDR_GENS_WRITE, gva, n); }
+/* the watch on GPU-side writes by GPU address, for tex_events_shadow and pool_map_skip */
+void vk_tex_events_gva(u64 gva, u64 n) {
+    addr_gens_bump(ADDR_GENS_WRITE, gva, n); /* the texture slots and entries read them too (tex_events_watch) */
+    vk_pool_gpu_event(gva, n, POOL_SKIP_EV_GPU);
+}
 /* the sum of the generations of t's memory: the GPU side's writes, draws and surfaces there (ADDR_GENS_WRITE), the
    results pending (ADDR_GENS_GPU) and the CPU's writes taken in (ADDR_GENS_CPU). 0 where they tell nothing (memory in
    more than one run, more granules than a read adds up, or the write tracking can't say) */
@@ -2749,7 +2753,7 @@ static void tex_events_watch(void) {
     if (atomic_load_explicit(&watching, memory_order_relaxed) ||
         atomic_exchange_explicit(&watching, 1, memory_order_relaxed))
         return;
-    gpu_set_gva_watch(tex_events_gva);
+    gpu_set_gva_watch(vk_tex_events_gva);
 }
 /* Item 7b's events (tex_events): what a kept texture's checks ask, within a present and a write tracking epoch, moves
    only with an event over its headers or its memory, and every such event bumps ADDR_GENS_TEX there: a GPU-side
@@ -7381,6 +7385,8 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                                : -1;
     u64 learn = 0;
     u32 learn_cls[SH_MAXTEX], learn_handle[SH_MAXTEX];
+    const Surf* learn_t[SH_MAXTEX];
+    int learn_num[SH_MAXTEX];
     /* the slots whose memo's entry gave their view, sampler and word (TexMemo.slot), and those whose entry the words
        fill after the loop. Not with the pool map, which takes the slots another way, nor where a check makes each
        again */
@@ -7716,7 +7722,10 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                                 : !own_view || predrawn || layout != VK_IMAGE_LAYOUT_GENERAL ? VK_POOL_GPU_VIEW
                                                                                             : VK_POOL_GPU_MAP;
                 u32 slot = 0;
-                if (why == VK_POOL_GPU_MAP && vk_pool_gpu_take(handle, cls, orig->shadow != 0, view, smp, &slot)) {
+                const int took =
+                    why == VK_POOL_GPU_MAP && vk_pool_gpu_take(handle, cls, orig->shadow != 0, view, smp, &slot);
+                if (why == VK_POOL_GPU_MAP) vk_pool_gpu_judge(handle, cls, num, orig->shadow != 0, view, smp, took, t);
+                if (took) {
                     vk_table_touch(slot); /* no frame in flight's slot goes back to the free stack */
                     g_map_draw.own[own_at] &= ~(1ull << i);
                     tviews[i] = VK_NULL_HANDLE; /* no word: the map gives the slot */
@@ -7729,6 +7738,8 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                     learn |= 1ull << i;
                     learn_cls[i] = cls;
                     learn_handle[i] = handle;
+                    learn_t[i] = t;
+                    learn_num[i] = num;
                 }
             } else if (mapped)
                 vk_pool_gpu_count(VK_POOL_GPU_HANDLE);
@@ -7779,8 +7790,9 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         /* the slots whose records did not hold their view and sampler: the records hold them for the draws after */
         for (u64 m = learn; m; m &= m - 1) {
             const int i = (int)snx_ctz64(m);
-            vk_pool_gpu_learn(learn_handle[i], learn_cls[i], s->si.tex[i].shadow != 0, tviews[i], tsamplers[i],
-                              words[i] & (SNX_TABLE_IMAGES - 1), words[i] >> SNX_TABLE_SAMPLER_SHIFT);
+            vk_pool_gpu_learn(learn_handle[i], learn_cls[i], learn_num[i], s->si.tex[i].shadow != 0, tviews[i],
+                              tsamplers[i], words[i] & (SNX_TABLE_IMAGES - 1), words[i] >> SNX_TABLE_SAMPLER_SHIFT,
+                              learn_t[i]);
         }
         if (recorded && !addressed && !fetch) memset(rec, 0, SH_RECORD_GBUF * sizeof *rec);
         rec_n = tex_at + (u32)nt;
