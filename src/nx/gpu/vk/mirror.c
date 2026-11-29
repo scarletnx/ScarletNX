@@ -1551,6 +1551,8 @@ typedef struct {
     u64 clean[MIR_PAGES / 64];
     u32 clean_epoch, clean_clock;
     int listed;
+    u32 scan_clock; /* gpu_resolve_check: the write tracking's clock before the last scan of submission scan_sub */
+    u64 scan_sub;
 } SyncG;
 #define SYNC_SLOTS 4096u
 typedef struct {
@@ -1839,6 +1841,7 @@ static void sync_stage(void) {
 void vk_mirror_runtime_wrote(u64 cpu, u64 n) {
     SyncG* _Atomic* leaf = atomic_load_explicit(&g_sync_pub, memory_order_acquire);
     if (!leaf || !n || cpu + n > AS_SIZE) return;
+    if (g_settings.gpu_resolve_check) vk_gmmu_log_write(cpu, n);
     for (u64 pg = cpu >> 12, pe = (cpu + n - 1) >> 12; pg <= pe;) {
         const u64 g = pg / MIR_PAGES, gend = (g + 1) * MIR_PAGES;
         SyncG* s = atomic_load_explicit(&leaf[g], memory_order_acquire);
@@ -1853,6 +1856,83 @@ void vk_mirror_runtime_wrote(u64 cpu, u64 n) {
                 atomic_fetch_add_explicit(&g_sync_wrote, 1, memory_order_relaxed);
             }
         }
+    }
+}
+/* the held pages of a written run of a span, to the scan's fn */
+typedef struct {
+    SyncG* s;
+    u64 base; /* the span's guest address */
+    u64 first; /* its first page in the granule */
+    void (*fn)(u64 cpu, u64 n);
+} SyncScan;
+static void scan_run(void* user, u64 at, u64 n) {
+    SyncScan* r = user;
+    for (u64 p = r->first + (at >> 12), e = r->first + ((at + n + 4095) >> 12); p < e && p < MIR_PAGES;) {
+        if (!(atomic_load_explicit(&r->s->held[p / 64], memory_order_relaxed) >> (p % 64) & 1)) {
+            p++;
+            continue;
+        }
+        u64 q = p;
+        while (q < e && q < MIR_PAGES && atomic_load_explicit(&r->s->held[q / 64], memory_order_relaxed) >> (q % 64) & 1)
+            q++;
+        r->fn(r->base + (p - r->first) * 4096, (q - p) * 4096);
+        p = q;
+    }
+}
+void vk_mirror_scan_range(u64 cpu, u64 len, void (*fn)(u64 cpu, u64 n)) {
+    if (g_sync.on <= 0 || !len || cpu + len > AS_SIZE) return;
+    const u64 sub = vk_submit_number();
+    for (u64 a = cpu & ~4095ull, end = (cpu + len + 4095) & ~4095ull; a < end;) {
+        const u64 g = a / MIR_G, gend = (g + 1) * MIR_G, n = (end < gend ? end : gend) - a;
+        SyncG* s = atomic_load_explicit(&g_sync.leaf[g], memory_order_relaxed);
+        if (s && atomic_load_explicit(&g_mir.gran[g], memory_order_relaxed)) {
+            const u32 since = s->scan_sub == sub ? s->scan_clock : s->clock;
+            SyncScan r = {s, a, (a - g * MIR_G) >> 12, fn};
+            const int written = vk_written_since(GP(a), n, since);
+            if (written > 0)
+                vk_written_runs(GP(a), n, since, scan_run, &r);
+            else if (written < 0)
+                scan_run(&r, 0, n);
+        }
+        a += n;
+    }
+}
+int vk_mirror_synced(u64 cpu, u64 len) {
+    if (g_sync.on <= 0 || !len || cpu + len > AS_SIZE) return 0;
+    for (u64 pg = cpu >> 12, pe = (cpu + len - 1) >> 12; pg <= pe; pg++) {
+        const u64 p = pg % MIR_PAGES;
+        const SyncG* s = atomic_load_explicit(&g_sync.leaf[pg / MIR_PAGES], memory_order_relaxed);
+        if (!s || !(s->synced[p / 64] >> (p % 64) & 1)) return 0;
+    }
+    return 1;
+}
+void vk_mirror_scan_written(void (*fn)(u64 cpu, u64 n)) {
+    if (g_sync.on <= 0) return;
+    const u64 sub = vk_submit_number();
+    const u32 now = vk_ww_now();
+    for (u32 i = 0; i < g_sync.nlist; i++) {
+        const u64 g = g_sync.list[i];
+        SyncG* s = atomic_load_explicit(&g_sync.leaf[g], memory_order_relaxed);
+        if (!s || !atomic_load_explicit(&g_mir.gran[g], memory_order_relaxed)) continue;
+        const u32 since = s->scan_sub == sub ? s->scan_clock : s->clock;
+        for (u32 w = 0; w < MIR_PAGES / 64;) {
+            if (!atomic_load_explicit(&s->held[w], memory_order_relaxed)) {
+                w++;
+                continue;
+            }
+            u32 we = w;
+            while (we < MIR_PAGES / 64 && atomic_load_explicit(&s->held[we], memory_order_relaxed)) we++;
+            const u64 a = g * MIR_G + (u64)w * 64 * 4096, n = (u64)(we - w) * 64 * 4096;
+            SyncScan r = {s, a, (u64)w * 64, fn};
+            const int written = vk_written_since(GP(a), n, since);
+            if (written > 0)
+                vk_written_runs(GP(a), n, since, scan_run, &r);
+            else if (written < 0)
+                scan_run(&r, 0, n);
+            w = we;
+        }
+        s->scan_clock = now;
+        s->scan_sub = sub;
     }
 }
 /* the write tracking's runs of a span of held words: their held pages dirty */

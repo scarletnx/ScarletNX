@@ -5070,13 +5070,13 @@ static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_siz
     u64 cpu = 0, at;
     if (g_settings.gpu_mirror_sync == 3 && a && mirror_read(a, sz, 4, 0, &cpu)) {
         at = vk_mirror_address() + cpu;
-        if (g_settings.gpu_resolve_check) vk_gmmu_rec(a, sz, at);
+        if (g_settings.gpu_resolve_check) vk_gmmu_rec(a, sz < guest_size ? sz : guest_size, at, 1); /* what it reads */
     } else {
         VkBuffer b;
         u64 o;
         if (!cb_get(ds, stage, i, sz, 0, &b, &o)) return 0;
         at = cb_buffer_address(b) + o;
-        if (g_settings.gpu_resolve_check && a) vk_gmmu_rec(a, sz, 0);
+        if (g_settings.gpu_resolve_check && a) vk_gmmu_rec(a, sz < guest_size ? sz : guest_size, at, 0);
     }
     g_cb_base[t_rc][vs_fs][i] = at;
     g_cb_base_mask[t_rc][vs_fs] |= 1u << i;
