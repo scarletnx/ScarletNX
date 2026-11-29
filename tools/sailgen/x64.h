@@ -29,10 +29,12 @@ static inline unsigned sgx_rex_x(const SgXBuf* b, int rm) { return rm >= 16 && b
    10 of 32; a SIB for an index, or for RSP and R12 as the base (Vol. 2A, 2.1.5, tables 2-2 and 2-3) */
 static inline void sgx_modrm(SgXBuf* b, int reg, int rm) {
     int base, mod, sib;
+    unsigned char m[6]; /* ModRM, SIB, a displacement: written at once */
+    size_t n = 0;
     if (rm == SGX_RIP) {
-        sgx_byte(b, (unsigned char)((reg & 7) << 3 | 5));
-        b->rip_at = b->n;
-        sgx_imm(b, 0, 4);
+        const unsigned char rip[5] = {(unsigned char)((reg & 7) << 3 | 5), 0, 0, 0, 0};
+        b->rip_at = b->n + 1;
+        sgx_put(b, rip, 5);
         return;
     }
     if (rm < 16) {
@@ -42,11 +44,13 @@ static inline void sgx_modrm(SgXBuf* b, int reg, int rm) {
     base = rm - 16;
     mod = b->disp == 0 && (base & 7) != 5 ? 0 : b->disp >= -128 && b->disp < 128 ? 1 : 2;
     sib = b->index >= 0 || (base & 7) == 4;
-    sgx_byte(b, (unsigned char)(mod << 6 | (reg & 7) << 3 | (sib ? 4 : (base & 7))));
-    if (sib) sgx_byte(b, (unsigned char)((b->index >= 0 ? (b->index & 7) : 4) << 3 | (base & 7)));
-    if (mod == 1) sgx_byte(b, (unsigned char)b->disp);
+    m[n++] = (unsigned char)(mod << 6 | (reg & 7) << 3 | (sib ? 4 : (base & 7)));
+    if (sib) m[n++] = (unsigned char)((b->index >= 0 ? (b->index & 7) : 4) << 3 | (base & 7));
+    if (mod == 1)
+        m[n++] = (unsigned char)b->disp;
     else if (mod == 2)
-        sgx_imm(b, b->disp, 4);
+        for (int k = 0; k < 4; ++k) m[n++] = (unsigned char)((unsigned)b->disp >> (8 * k));
+    sgx_put(b, m, n);
 }
 
 /* the host's features a candidate may need (CPUID's), SgX.features */

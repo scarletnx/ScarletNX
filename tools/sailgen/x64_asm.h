@@ -805,7 +805,7 @@ static inline void sgx_assemble_cold(SgXAsm* a, int at) {
 static inline void sgx_cold_emit(SgXAsm* a) {
     SgXBuf* b = a->b;
     size_t base = b->n, k;
-    for (k = 0; k < a->cold.n; ++k) sgx_byte(b, a->cold.p[k]);
+    sgx_put(b, a->cold.p, a->cold.n);
     for (k = 0; k < (size_t)a->ncjumps; ++k) {
         size_t at = a->cjumps[k].in_cold ? base + a->cjumps[k].at : a->cjumps[k].at;
         size_t to = a->cjumps[k].in_cold ? a->cjumps[k].to : base + a->cjumps[k].to;
