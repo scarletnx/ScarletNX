@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include <SDL3/SDL.h>
+#include "common/utilities/c_locale.h"
 #include "common/utilities/sdl_desktop.h"
 #include "common/utilities/ini_lines.h"
 #include "common/utilities/key_text.h"
@@ -13502,8 +13503,8 @@ static void bt_setting_step(App* app, int r, int step) {
     if (r == GUI_BT_ROW_ON)
         snprintf(value, sizeof value, "%d", !atoi(now ? now : def));
     else {
-        double scale = SDL_clamp(strtod(now ? now : def, NULL) + (step < 0 ? -0.1 : 0.1), 0.1, 10.0);
-        snprintf(value, sizeof value, "%.1f", scale);
+        double scale = SDL_clamp(snx_strtod(now ? now : def, NULL) + (step < 0 ? -0.1 : 0.1), 0.1, 10.0);
+        snx_snprintf_c(value, sizeof value, "%.1f", scale);
     }
     if (!gui_settings_set(&app->settings, key, value)) {
         snprintf(app->editor.note, sizeof app->editor.note, snx_tr("Not taken: %s=%s"), key, value);
@@ -14247,7 +14248,7 @@ static void resolution_check(App* app, int row) {
     int whole;
     if (!setting || strcmp(setting, "resolution")) return;
     chosen = gui_settings_value(screen_settings(app), "resolution");
-    value = chosen ? strtod(chosen, NULL) : 0;
+    value = chosen ? snx_strtod(chosen, NULL) : 0;
     whole = value == (double)(long long)value;
     if (value > 4.0)
         resolution_warn(app, 0, !whole);

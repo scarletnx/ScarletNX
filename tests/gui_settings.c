@@ -8,6 +8,7 @@
 #include "gui/editor.h"
 #include "gui/settings.h"
 #include "snx_settings.h"
+#include "support/comma_locale.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -389,6 +390,15 @@ int main(int argc, char** argv) {
             assert(!strcmp(gui_settings_value(&s, "resolution"), "1") && !form.note[0]);
         }
     }
+    if (test_comma_locale()) { /* under a decimal comma a library set, "0.0" typed is nought too */
+        gui_editor_key(&form, GUI_SELECT);
+        while (form.text[0]) gui_editor_erase(&form);
+        gui_editor_type(&form, "0.0");
+        gui_editor_key(&form, GUI_SELECT);
+        assert(!strcmp(gui_settings_value(&s, "resolution"), "1") && !form.note[0]);
+        setlocale(LC_ALL, "C");
+    } else
+        test_comma_locale_skip("gui_settings's editor");
     gui_editor_key(&form, GUI_SELECT); /* three digits at most, the point not counted */
     while (form.text[0]) gui_editor_erase(&form);
     gui_editor_type(&form, "123456789");
@@ -1377,6 +1387,16 @@ int main(int argc, char** argv) {
         assert(gui_settings_step_number(&s, c, -1) && !strcmp(gui_settings_value(&s, "count"), "4"));
         assert(gui_settings_options(&s, 0, NULL, options) == 4 && !strcmp(options[0], "--resolution=16"));
         assert(!gui_settings_step_number(&s, at(&s, "name"), 1)); /* a text is no number */
+        if (test_comma_locale()) { /* under a decimal comma a library set: the range, a value and a step, a point */
+            GuiSettings c_s = {0};
+            assert(!gui_settings_read(&c_s, numbers) && key(&c_s, "resolution")->lo == 0.25);
+            res(&c_s, "1.60", "1.6");
+            assert(gui_settings_set(&c_s, "resolution", "1.25") && gui_settings_step_number(&c_s, r, 1) &&
+                   !strcmp(gui_settings_value(&c_s, "resolution"), "1.5"));
+            gui_settings_free(&c_s);
+            setlocale(LC_ALL, "C");
+        } else
+            test_comma_locale_skip("gui_settings");
         gui_settings_free(&s);
     }
     /* an open row's words with more the launcher found itself (the recording devices): after its own, none twice, in
