@@ -732,6 +732,11 @@ static u32 svc_MapSharedMemory(u32 shmem_handle, u64 address, u64 size, u32 map_
 static u32 svc_UnmapSharedMemory(u32 shmem_handle, u64 address, u64 size) {
     return svc_unmap_shm(shmem_handle, address, size);
 }
+static u32 svc_CreateSharedMemory(u32* out_handle, u64 size, u32 owner_perm, u32 remote_perm) {
+    KShmem* s = NULL;
+    R_TRY(svc_shm_new(size, owner_perm, remote_perm, &s));
+    return give_handle(&s->o, out_handle);
+}
 static u32 svc_CreateTransferMemory(u32* out_handle, u64 address, u64 size, u32 map_perm) {
     KTmem* m = NULL;
     R_TRY(svc_tmem_new(address, size, map_perm, &m));

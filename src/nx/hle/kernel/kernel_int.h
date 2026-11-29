@@ -126,6 +126,7 @@ u32 svc_map_process_code_memory(u32 process, u64 dst, u64 src, u64 size);
 u32 svc_unmap_process_code_memory(u32 process, u64 dst, u64 src, u64 size);
 u32 svc_unmap_memory(u64 dst, u64 src, u64 size);
 u32 svc_map_shm(u32 h, u64 addr, u64 size, u32 perm);
+u32 svc_shm_new(u64 size, u32 owner_perm, u32 remote_perm, KShmem** out);
 u32 svc_unmap_shm(u32 h, u64 addr, u64 size);
 void tmem_destroy(KObj* o);
 u64 mem_total(void);
