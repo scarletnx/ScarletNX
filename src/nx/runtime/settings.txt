@@ -2117,6 +2117,26 @@ setting Kept entry resolves
     help other state between them, where the groups whose generations moved have the same bytes and the stamps, the
     help bindings and the fragment textures hold (docs/dev/draw-templates.md). It needs draw_kept_resolve=1. With
     help draw_state_check=1 each one is compared with the draw's own resolve
+setting Continuation inputs
+    key draw_cont_inputs
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = a continuation draw (draw_cont=1) can also change its vertex buffers, indices, vertex format, dynamic
+    help state and viewports. It binds them again, and sets the dynamic state again. Where the vertex format moved, the
+    help draw's entry must have the draw before's pipeline and shaders. With draw_state_check=1 each such draw takes the
+    help full setup, which is compared with the short setup's results
+setting Continuation textures
+    key draw_cont_textures
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = a continuation draw (draw_cont=1) can also read other fragment textures than the draw before. It resolves
+    help them again, and makes the fragment set again, where they key the same fragment program and no target of the
+    help draw is among them. With draw_state_check=1 each such draw takes the full setup, which is compared with the
+    help short setup's results
 setting Draw continuations
     key draw_cont
     int 0 1
