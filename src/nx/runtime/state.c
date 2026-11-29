@@ -1187,6 +1187,69 @@ static void install_hle(Hle* ld, ShmPlan* plan) {
     memcpy(&g_hle, ld, sizeof g_hle);
 }
 
+/* The services' shared memories on a host with no pool. Their pages are host buffers outside the guest's address
+   space, which the memory section's spans do not reach, so the state carries one that can be loaded on such a host: a
+   record of each object that has one, slot by slot. A host with the pool keeps them in its spans and writes nothing
+   here. Called by a save only, never by a load */
+static int shm_save(StateWriter* w, char* why, size_t whysize) {
+    u32 i, n = 0;
+    for (i = 0; i < KSHMEM_MAX; i++) {
+        const KShmem* s = &g_hle.svcmem.shmems[i];
+        if (s->o.type == KO_SHMEM && !s->pool && s->host) n++;
+    }
+    if (sw_begin(w, "SHM", 1) || sw_put(w, &n, 4)) goto bad;
+    for (i = 0; i < KSHMEM_MAX; i++) {
+        const KShmem* s = &g_hle.svcmem.shmems[i];
+        u64 whole = (s->size + PAGE - 1) & ~(u64)(PAGE - 1);
+        u32 rec[2];
+        if (s->o.type != KO_SHMEM || s->pool || !s->host) continue;
+        rec[0] = i + 1;
+        rec[1] = (u32)whole;
+        if (sw_put(w, rec, sizeof rec) || put_pages(w, s->host, whole)) goto bad;
+    }
+    return sw_end(w);
+bad:
+    snprintf(why, whysize, "a shared memory's pages couldn't be written");
+    return -1;
+}
+/* The same records, into the views the running process has for those slots, before install_hle takes the state's
+   objects. A slot the running process has no view for keeps nothing: the service makes it again, and the game maps it
+   again. Pages the state leaves out are zeroed, as the memory section's are */
+static int shm_restore(Buf* b) {
+    StateIo io = buf_io(b);
+    u8* tmp;
+    u32 n, k;
+    if (io_get(&io, &n, 4) || n > KSHMEM_MAX) return -1;
+    if (!(tmp = (u8*)malloc(GROUP * PAGE))) return -1;
+    for (k = 0; k < n; k++) {
+        u32 rec[2], at;
+        KShmem* s;
+        int usable;
+        if (io_get(&io, rec, sizeof rec) || !rec[0] || rec[0] > KSHMEM_MAX) goto bad;
+        s = &g_hle.svcmem.shmems[rec[0] - 1];
+        usable = s->o.type == KO_SHMEM && !s->pool && s->host &&
+                 (u32)((s->size + PAGE - 1) & ~(u64)(PAGE - 1)) == rec[1];
+        for (at = 0; at < rec[1]; at += GROUP * PAGE) {
+            u32 m = (rec[1] - at < GROUP * PAGE ? rec[1] - at : GROUP * PAGE) / PAGE;
+            u64 bits;
+            u32 j;
+            if (io_get(&io, &bits, 8)) goto bad;
+            for (j = 0; j < m; j++) {
+                if ((bits >> j) & 1) {
+                    if (io_get(&io, tmp + (u64)j * PAGE, PAGE)) goto bad;
+                } else
+                    memset(tmp + (u64)j * PAGE, 0, PAGE);
+            }
+            if (usable) memcpy(s->host + at, tmp, (u64)m * PAGE);
+        }
+    }
+    free(tmp);
+    return 0;
+bad:
+    free(tmp);
+    return -1;
+}
+
 /* ============================================================ save and load */
 /* what the GPU owns of guest memory lands, range by range: own_acquire over the whole address space would let go of
    the traps on all of it, page by page, at each landing. The renderer's lock is held (g_gpu_mapping_begin) */
@@ -1316,7 +1379,8 @@ int state_save(const char* path, char* why, size_t whysize) {
         (surf.n && section_write(w, "SURF", 1, &surf)) ||
         (g_settings.state_carries_the_random_state && rng.n && section_write(w, "RVAR", 1, &rng)) ||
         section_write(w, "TEMP", 1, &temp) ||
-        (t_memory = plat_ns(), save_memory(w, why, whysize))) {
+        (t_memory = plat_ns(), save_memory(w, why, whysize)) ||
+        (!mem_pool_active() && shm_save(w, why, whysize))) {
         sw_abort(w); /* waits for the workers: outside any zone */
         SNX_ZONE_T(z_nowrite, "state write refused", "%s", why[0] ? why : "a section failed");
         if (!why[0]) snprintf(why, whysize, "the file couldn't be written");
@@ -1357,6 +1421,7 @@ int state_load(const char* path, char* why, size_t whysize) {
     SnxStateHeader h;
     StateReader* r;
     Buf hle = {0}, heap = {0}, gpu = {0}, fs_paths = {0}, surf = {0}, video = {0}, temp = {0}, nvn = {0}, rng = {0};
+    Buf shm = {0};
     StateIo gio = buf_io(&gpu), sio = buf_io(&surf), vio = buf_io(&video), tio = buf_io(&temp), nio = buf_io(&nvn), fio;
     Names names = {0};
     /* the load's plan: the caller fills the running process's views into cur before load_memory, which fills the rest,
@@ -1450,6 +1515,16 @@ int state_load(const char* path, char* why, size_t whysize) {
         !(fss = fs_state_resolve(fs_paths.n ? &fio : NULL, has_temp ? &tio : NULL, &((Hle*)hle.p)->fs, why, whysize)))
         goto refuse;
     if (check_memory(r, why, whysize)) goto refuse;
+    /* the services' shared memories' pages, when this host has no pool to hold them: a state from before this section
+       has none, and keeps the running process's, which is what it did before */
+    if (!mem_pool_active() && section_read(r, "SHM", NULL, &shm)) {
+        Buf* b = &shm;
+        memset(b, 0, sizeof *b);
+        if (!sr_begin(r, "SHM", NULL)) { /* there, and damaged */
+            snprintf(why, whysize, "its shared memories' pages are damaged");
+            goto refuse;
+        }
+    }
     t_checked = plat_ns();
     SNX_PLOT("rt state load bytes", (double)(hle.n + heap.n + gpu.n + surf.n + video.n + temp.n + nvn.n));
     SNX_PLOT("rt state load check ms", (double)(t_checked - t0) / 1e6);
@@ -1471,6 +1546,11 @@ int state_load(const char* path, char* why, size_t whysize) {
     }
     drop_host();
     if (load_memory(r, &plan, why, whysize)) fatal("The save state's guest memory couldn't be loaded: %s", why);
+    /* into the views the running process has, before install_hle takes the state's objects and their views */
+    if (shm.n && shm_restore(&shm))
+        fatal("The save state's shared memories' pages couldn't be put in place, and the game can't go on");
+    free(shm.p);
+    shm.p = NULL;
     install_hle((Hle*)hle.p, &plan);
     native_video_state_loaded(); /* after install_hle: it reads the codecs the state restored, not the ones it replaces */
     kernel_waiters_rebuild(); /* from the threads' waits: the state holds those, not the mask */
@@ -1507,6 +1587,7 @@ int state_load(const char* path, char* why, size_t whysize) {
     free(video.p);
     free(temp.p);
     free(nvn.p);
+    free(shm.p);
     SNX_PLOT("rt state load ms", (double)(plat_ns() - t0) / 1e6);
     LOG("state: loaded %s (guest time %.3f s) at frame %d in %.0f ms (checked %.0f)\n", path, (double)h.guest_ns / 1e9,
         atomic_load_explicit(&g_frames, memory_order_relaxed), (double)(plat_ns() - t0) / 1e6,
@@ -1529,6 +1610,7 @@ refuse:;
     free(video.p);
     free(temp.p);
     free(nvn.p);
+    free(shm.p);
     WARN("state: %s wasn't loaded: %s\n", path, why);
     return -1;
 }
