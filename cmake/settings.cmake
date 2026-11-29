@@ -8,7 +8,14 @@
 #   snx_settings          g_settings, the launcher's and the recompiler's tables, ini.c: the launcher, the driver;
 #                         and settings_args.c, the settings' names on a command line (settings_arg): every driver
 #   snx_settings_runtime  the game's .ini's tables, a file each, and its sections: the set functions are the runtime's
+#   snx_c_locale          strtod and snprintf in the C locale (src/common/utilities/c_locale.c): ini.c's numbers, and
+#                         every program's that reads numbers back
 include_guard(GLOBAL)
+add_library(snx_c_locale STATIC "${PROJECT_SOURCE_DIR}/src/common/utilities/c_locale.c")
+set_target_properties(snx_c_locale PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+target_compile_options(snx_c_locale PRIVATE -pedantic-errors -Wall -Wextra -Werror=missing-prototypes
+                                            -Werror=missing-variable-declarations)
+target_include_directories(snx_c_locale PUBLIC "${PROJECT_SOURCE_DIR}/src")
 if(CMAKE_CROSSCOMPILING)
     include("${CMAKE_CURRENT_LIST_DIR}/host_cc.cmake")
     include(ExternalProject)
@@ -106,6 +113,7 @@ add_library(snx_settings STATIC "${snx_settings_out}/settings.c" "${snx_settings
 set_target_properties(snx_settings PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON C_EXTENSIONS ON) # ini.c: __atomic
 target_compile_options(snx_settings PRIVATE -Wall -Wextra -Werror=missing-prototypes -Werror=missing-variable-declarations)
 target_include_directories(snx_settings PUBLIC "${snx_settings_out}" "${PROJECT_SOURCE_DIR}/src")
+target_link_libraries(snx_settings PUBLIC snx_c_locale)
 # the tables' rows a needs block gates resolve by the build's own macros (ini.h's INI_NEEDS_): the library that compiles
 # them needs the same definitions the runtime and the launcher take, so the flag is set exactly where the feature is
 # absent. Private: only this library's own compile resolves it, and a consumer that reads the tables' rows (the launcher,

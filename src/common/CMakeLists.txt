@@ -48,6 +48,7 @@ target_link_libraries(scarletnx-common PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 target_link_libraries(scarletnx-common PUBLIC scarletnx-platform) # the host's threads and files, for what links it
 # the A64 decoder, the function discovery, and the allocation, error line, files and folders of common.h
 target_link_libraries(scarletnx-common PUBLIC snx_recompiler_base)
+target_link_libraries(scarletnx-common PUBLIC snx_c_locale) # numbers in the C locale (utilities/c_locale.h)
 target_link_libraries(scarletnx-common PRIVATE snx_yyjson) # the GPU driver packages' meta.json (utilities/gpu_driver.c)
 target_link_libraries(scarletnx-common PRIVATE snx_libdeflate) # a control.nacp's titles in deflate (utilities/common.c)
 target_link_libraries(scarletnx-common PRIVATE snx_cgltf) # a glTF model's Mii parts (utilities/mii_gltf.c)
