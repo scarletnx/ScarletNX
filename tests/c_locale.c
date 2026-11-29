@@ -23,7 +23,8 @@ int main(void) {
         return 0;
     }
     char* end;
-    check(strtod("0.25", &end) == 0.0 && *end == '.', "the host's strtod stops at the point here (the case is real)");
+    if (strtod("0.25", &end) != 0.0 || *end != '.') /* a C library whose strtod reads a point in every locale */
+        printf("c_locale: the host's strtod reads 0.25 whole under %s too\n", name);
     const char* q = "0.25 rest";
     check(snx_strtod(q, &end) == 0.25 && end == q + 4, "snx_strtod reads 0.25 and ends after it");
     check(snx_strtod("1.5e2", NULL) == 150.0, "snx_strtod reads an exponent");
