@@ -921,9 +921,15 @@ add_library(snx_test_common STATIC "${PROJECT_SOURCE_DIR}/src/common/utilities/c
 snx_test_target(snx_test_common c23)
 target_link_libraries(snx_test_common PUBLIC snx_libdeflate) # a control.nacp's titles in deflate
 target_link_libraries(snx_test_common PUBLIC scarletnx-platform) # the clocks (snx_seconds)
+target_link_libraries(snx_test_common PUBLIC snx_c_locale) # snx_parse_seconds's number
 if(WIN32)
     target_link_libraries(snx_test_common PUBLIC advapi32)
 endif()
+# numbers in the C locale (src/common/utilities/c_locale.c) under a process locale with a decimal comma
+add_executable(snx-test-c-locale c_locale.c)
+snx_test_target(snx-test-c-locale gnu23)
+target_link_libraries(snx-test-c-locale PRIVATE snx_test_common)
+add_test(NAME c_locale COMMAND snx-test-c-locale)
 
 # Run Amberlith's card and report (gui/probe.c)
 add_executable(snx-test-gui-probe gui_probe.c "${PROJECT_SOURCE_DIR}/src/gui/probe.c")

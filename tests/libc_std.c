@@ -8,8 +8,8 @@
    a comma */
 #include "nx/nn/hook.h"
 #include "nn/hooks.hook.h"
+#include "support/comma_locale.h"
 #include <assert.h>
-#include <locale.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -61,24 +61,13 @@ static u64 put(u64 at, const char* s) {
     return at;
 }
 
-/* the process in a locale whose decimal point is a comma, as a library that calls setlocale(LC_ALL, "") leaves a
-   user's: its name, NULL where none of these is installed */
-static const char* comma_locale(void) {
-    static const char* const names[] = {"de_DE.UTF-8", "pt_BR.UTF-8", "fr_FR.UTF-8", "es_ES.UTF-8", "it_IT.UTF-8",
-                                        "ru_RU.UTF-8", "nl_NL.UTF-8", "de_DE.utf8",  "pt_BR.utf8",  "de_DE"};
-    for (size_t i = 0; i < sizeof names / sizeof *names; i++)
-        if (setlocale(LC_ALL, names[i]) && !strcmp(localeconv()->decimal_point, ",")) return names[i];
-    setlocale(LC_ALL, "C");
-    return NULL;
-}
 /* the handlers' numbers are the C locale's, the SDK's C library's only one, whatever the process's: "0.25" is a
    quarter (a host strtof under a decimal comma reads 0, and a game's projection with that near plane has no inverse),
    and printf writes a point. The process's locale is as it was after them */
 static void numbers_in_c(CPU* c) {
-    const char* name = comma_locale();
+    const char* name = test_comma_locale();
     if (!name) {
-        puts("SKIP the numbers under a decimal comma: no de_DE, pt_BR, fr_FR, es_ES, it_IT, ru_RU or nl_NL locale "
-             "is installed");
+        test_comma_locale_skip("libc_std");
         return;
     }
     u64 q = put(0xC000, "0.25");

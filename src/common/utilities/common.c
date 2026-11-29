@@ -13,6 +13,7 @@
 #endif
 #include "common/utilities/common.h"
 #include "common/platform/thread.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/ascii.h"
 #include "common/utilities/bits.h"
 #include "common/utilities/endian.h"
@@ -239,7 +240,7 @@ char* snx_game_folder(const char* repo, const char* outdir, const char* argv0, c
 }
 int snx_parse_seconds(const char* text, double* seconds) {
     char* end = NULL;
-    return text && (*seconds = strtod(text, &end)) > 0 && !*end && *seconds <= 1e9;
+    return text && (*seconds = snx_strtod(text, &end)) > 0 && !*end && *seconds <= 1e9;
 }
 char* snx_executable(const char* argv0) {
 #ifdef _WIN32
