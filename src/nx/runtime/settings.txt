@@ -133,6 +133,12 @@ setting Freedreno variables
     help Mesa's Freedreno and Turnip variables, set as the game starts: NAME=value, a ; between two (TU_DEBUG=sysmem).
     help Names start TU_, FD_ or IR3_ (docs.mesa3d.org/drivers/freedreno.html). The launcher's Freedreno Settings
     help write it; left out, the launcher passes its own for every game
+setting SVC address watch
+    key svc_watch
+    text 24
+    default ""
+    help One guest address to log every WaitForAddress and SignalToAddress for, as hex (41074c1604). Empty: none. It names
+    help the thread and the caller, which a dump of parked threads cannot, and it costs one comparison per call
 setting Save state slots
     key state_slots
     int 1 32

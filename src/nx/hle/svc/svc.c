@@ -828,14 +828,39 @@ static u32 svc_SetThreadActivity(u32 thread_handle, u32 thread_activity) {
 static u32 svc_GetThreadContext3(u64 out_context, u32 thread_handle) {
     return get_thread_context(kthread_cur(), out_context, thread_handle);
 }
+/* The address a run asked to watch (svc_watch), parsed once: ~0 when none, which no guest address equals. The sentinel
+   matters: with no watch set, an answer of 0 would log every WaitForAddress on address 0 */
+static u64 svc_watch_addr(void) {
+    static u64 a;
+    static int parsed;
+    if (!parsed) {
+        a = g_settings.svc_address_watch[0] ? strtoull(g_settings.svc_address_watch, NULL, 16) : ~0ull;
+        parsed = 1;
+    }
+    return a;
+}
+
 /* The console's kernel takes value as 64 bits: WaitIfEqual64 (type 3) compares all of X2. The declaration the dispatch
    follows (Eden's) has 32, so a 64-bit game's value comes from X2 itself; a 32-bit game's is R2 */
 static u32 svc_WaitForAddress(u64 address, u32 arb_type, i32 value, i64 timeout_ns) {
     KThread* t = kthread_cur();
     i64 v = g_arm_mod ? (i64)value : (i64)t->cpu.x[2];
-    return svc_wait_addr(t, address, arb_type, v, timeout_ns);
+    u32 r;
+    if (address == svc_watch_addr())
+        LOG("svc: WaitForAddress %#llx type %u value %lld thread %llu '%s' lr=%#llx\n", (unsigned long long)address,
+            arb_type, (long long)v, (unsigned long long)t->id, t->name, (unsigned long long)t->cpu.x[30]);
+    r = svc_wait_addr(t, address, arb_type, v, timeout_ns);
+    return r;
 }
 static u32 svc_SignalToAddress(u64 address, u32 signal_type, i32 value, i32 count) {
+    /* Who changes an address a thread waits on: the signal, with the thread that sent it and the pc it came from. A log of
+       these names the writer of any wait, which a dump of parked threads cannot */
+    if (address == svc_watch_addr()) {
+        KThread* t = kthread_cur();
+        LOG("svc: SignalToAddress %#llx type %u value %d count %d from thread %llu '%s' lr=%#llx\n",
+            (unsigned long long)address, signal_type, value, count, (unsigned long long)t->id, t->name,
+            (unsigned long long)t->cpu.x[30]);
+    }
     return svc_signal_addr(address, signal_type, value, count);
 }
 static void svc_SynchronizePreemptionState(void) { core_synchronize(kthread_cur()); }
