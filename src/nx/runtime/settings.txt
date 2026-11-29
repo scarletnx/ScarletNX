@@ -2097,6 +2097,16 @@ setting Merge draws
     help (docs/dev/gpu-draw-path.md, step 5). A vertex program finds its block by DrawIndex, and passes the block's
     help place to the fragment program. For SM86 and Maxwell programs with cb_address=1, and a device with
     help shaderDrawParameters and multiDrawIndirect
+setting Kept resolve
+    key draw_kept_resolve
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = a draw of the same state as the draw before it (its groups but the bindings, vertex buffers, indices
+    help and inline blocks, its stamps and its fragment textures) takes that draw's resolve, its shaders, targets,
+    help textures and pipeline, in place of its own (docs/dev/draw-templates.md, phase 1). With draw_state_check=1
+    help each one is compared with the draw's own resolve
 setting Maxwell texture table
     key maxwell_texture_table
     int 0 1
