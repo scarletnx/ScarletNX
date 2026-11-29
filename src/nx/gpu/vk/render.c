@@ -2412,6 +2412,20 @@ typedef struct {
         u32 how;
         VkSampler smp;
     } smp;
+    /* A plain slot of a texture table program as one entry, kept in the frame as view and smp are: the view, the
+       sampler and the table's word of the two in layout (vk_table_words). A slot made again whose memo the resolve
+       kept takes them with one check, where tex_bind_view and tex_bind_sampler each found the memo again (with a
+       compare of both headers) and the table looked up its near entries. The table keeps the word's slots for the
+       frames that use them (vk_table_touch) */
+    struct {
+        u64 frame;
+        const Surf* t;
+        VkImage img;
+        u32 floor, how, word;
+        VkImageLayout layout;
+        VkImageView view;
+        VkSampler smp;
+    } slot;
 } TexMemo;
 /* by the handle, in sets of TEX_MEMO_WAYS ways. With one way in 4096 slots, a handle that shared its slot with another
    one the draws used too put it out each time: 9% of an Ounce game's lookups in a race and 22% of a Switch game's in
@@ -2777,7 +2791,7 @@ static int tex_resolve_memo(const DsState* ds, u32 handle, TexRes* x) {
         memcpy(m->tsc, x->tsc, sizeof m->tsc);
         m->t = x->t;
         m->img_adds = 0;
-        m->view.frame = m->smp.frame = 0;
+        m->view.frame = m->smp.frame = m->slot.frame = 0;
         m->over = over;
         m->over_wgen = over ? over->wgen : 0;
         m->over_epoch = epoch;
@@ -5754,6 +5768,16 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                                : -1;
     u64 learn = 0;
     u32 learn_cls[SH_MAXTEX], learn_handle[SH_MAXTEX];
+    /* the slots whose memo's entry gave their view, sampler and word (TexMemo.slot), and those whose entry the words
+       fill after the loop. Not with the pool map, which takes the slots another way, nor where a check makes each
+       again */
+    const int slot_entries = !t_rc && table && !mapped && !g_settings.draw_state_check && !g_settings.pool_map_shadow &&
+                             !g_predraw.phase && !g_capture_draw.images;
+    const u64 slot_frame = vk_frame_id() + 1;
+    u64 slot_given = 0, slot_fill = 0;
+    TexMemo* slot_memo[SH_MAXTEX];
+    const Surf* slot_t[SH_MAXTEX];
+    u32 slot_how[SH_MAXTEX];
     VkImageView tviews[SH_MAXTEX];
     VkImageLayout tlayouts[SH_MAXTEX];
     VkSampler tsamplers[SH_MAXTEX];
@@ -5971,7 +5995,20 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
             } else
                 LOG_LIMIT(1, "vulkan: a draw samples a target it renders to (read as empty)\n");
         } else {
-            view = tex_bind_view(x, t, want, num);
+            TexMemo* m = slot_entries && t && !predrawn ? tex_memo_of(x) : NULL;
+            const u32 how = (u32)want | (u32)num << 8 | (u32)(st->shadow != 0) << 16 |
+                            (u32)(s->si.tex_minmax_mask >> i & 1) << 17;
+            if (m && m->slot.frame == slot_frame && m->slot.t == t && m->slot.img == t->img &&
+                m->slot.floor == t->lod_floor && m->slot.how == how && m->slot.layout == layout) {
+                view = m->slot.view;
+                slot_given |= 1ull << i;
+            } else {
+                view = tex_bind_view(x, t, want, num);
+                if (m) slot_fill |= 1ull << i;
+            }
+            slot_memo[i] = m;
+            slot_t[i] = t;
+            slot_how[i] = how;
             own_view = t == x->t; /* the resolve's own texture, nothing put in its place */
             plain_path = 1;
         }
@@ -6043,7 +6080,9 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         }
         if (!view) return VK_NULL_HANDLE;
         if (g_settings.pool_map_shadow && !predrawn) pool_shadow(ds, handle, x, own_view ? view : VK_NULL_HANDLE, want, num);
-        VkSampler smp = tex_bind_sampler(x, st, num, sampled, want, (int)(s->si.tex_minmax_mask >> i & 1));
+        VkSampler smp = slot_given >> i & 1
+                            ? slot_memo[i]->slot.smp
+                            : tex_bind_sampler(x, st, num, sampled, want, (int)(s->si.tex_minmax_mask >> i & 1));
         if (!smp) return VK_NULL_HANDLE;
         if (table) {
             tviews[i] = view, tlayouts[i] = layout, tsamplers[i] = smp; /* their words after the loop */
@@ -6095,10 +6134,32 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     if (table && nt) {
         for (int i = 0; i < nt; i++)
             if (s->si.tex[i].flags & SNX_TEX_INDEXED) tviews[i] = VK_NULL_HANDLE; /* in the stage's set: word 0 */
+        /* the words the entries gave stay out of the lookup, and their slots stay the table's for this frame */
+        for (u64 m = slot_given; m; m &= m - 1) tviews[snx_ctz64(m)] = VK_NULL_HANDLE;
         /* the near entries first, with no share lock (vk_table_words_near) */
         if (!vk_table_words_near(tviews, tlayouts, tsamplers, (u32)nt, words) &&
             !vk_table_words(tviews, tlayouts, tsamplers, (u32)nt, words))
             return VK_NULL_HANDLE;
+        for (u64 m = slot_given; m; m &= m - 1) {
+            const int i = (int)snx_ctz64(m);
+            words[i] = slot_memo[i]->slot.word;
+            tviews[i] = slot_memo[i]->slot.view;
+            vk_table_touch(words[i] & (SNX_TABLE_IMAGES - 1));
+        }
+        for (u64 m = slot_fill; m; m &= m - 1) {
+            const int i = (int)snx_ctz64(m);
+            TexMemo* e = slot_memo[i];
+            const Surf* t = slot_t[i];
+            e->slot.frame = slot_frame;
+            e->slot.t = t;
+            e->slot.img = t->img;
+            e->slot.floor = t->lod_floor;
+            e->slot.how = slot_how[i];
+            e->slot.layout = tlayouts[i];
+            e->slot.view = tviews[i];
+            e->slot.smp = tsamplers[i];
+            e->slot.word = words[i];
+        }
         /* the slots whose records did not hold their view and sampler: the records hold them for the draws after */
         for (u64 m = learn; m; m &= m - 1) {
             const int i = (int)snx_ctz64(m);
@@ -6661,7 +6722,8 @@ void vk_render_draws_forget(void) {
     for (u32 slot = 0; slot < RC_SLOTS; slot++)
         for (u32 i = 0; i < 1u << TEX_MEMO_SET_BITS; i++)
             for (u32 w = 0; w < TEX_MEMO_WAYS; w++)
-                g_tex_memo[slot].set[i][w].view.frame = g_tex_memo[slot].set[i][w].smp.frame = 0;
+                g_tex_memo[slot].set[i][w].view.frame = g_tex_memo[slot].set[i][w].smp.frame =
+                    g_tex_memo[slot].set[i][w].slot.frame = 0;
     /* and the caches in front of them, which keep Surfs, buffers and words by those addresses too */
     memset(g_tex_recent, 0, sizeof g_tex_recent); /* TEX_RECENT_NONE */
     for (u32 slot = 0; slot < RC_SLOTS; slot++) g_fs_last[slot].valid = 0;
