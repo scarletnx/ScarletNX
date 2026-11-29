@@ -153,7 +153,11 @@ void svc_service_retry(KThread* t) {
 static u32 create_thread(u64 entry, u64 arg, u64 stack_top, i32 prio, i32 core, u32* out) {
     KThread* t;
     if (core == -2) core = g_hle.thread.default_core;
-    R_UNLESS(core >= 0 && core < NCORES && ((g_hle.svcmem.core_mask >> core) & 1), SNX_RC_SVC_INVALID_CORE_ID);
+    if (!(core >= 0 && core < NCORES && ((g_hle.svcmem.core_mask >> core) & 1))) {
+        WARN_LIMIT(20, "svcCreateThread: core %d is not in the process core mask %#x, the game gets InvalidCoreId\n",
+                   core, g_hle.svcmem.core_mask);
+        return SNX_RC_SVC_INVALID_CORE_ID;
+    }
     R_UNLESS(valid_prio(prio), SNX_RC_SVC_INVALID_PRIORITY);
     u32 rc = kthread_create(entry, arg, stack_top, prio, core, &t);
     if (rc == SNX_RC_SVC_LIMIT_REACHED)
@@ -169,6 +173,9 @@ static u32 create_thread(u64 entry, u64 arg, u64 stack_top, i32 prio, i32 core, 
     R_TRY(rc);
     rc = give_handle(&t->o, out);
     if (!rc) kthread_set_own_handle(t, *out);
+    /* a handle of 0 makes a null holder in the game's ThreadManager, so name the creation that produced one */
+    if (!rc && !*out)
+        WARN("svcCreateThread: entry %#llx prio %d core %d got handle 0\n", entry, prio, core);
     return rc;
 }
 static u32 start_thread(u32 h) {
@@ -370,8 +377,12 @@ static u32 cancel_sync(u32 h) {
     pm_lock(&g_host.kernel.klock);
     if (t->wait_kind == 1 && !t->woken)
         wake(t, SNX_RC_SVC_CANCELLED);
-    else
+    else {
+        /* the thread is not in the wait this cancel names: the cancel latches on the wait it makes next */
+        WARN_LIMIT(20, "kernel: svcCancelSynchronization on thread %u, from caller %p\n", t->id,
+                   __builtin_return_address(0));
         t->cancel = 1;
+    }
     klock_unlock();
     thread_put(t);
     R_SUCCEED();
@@ -741,6 +752,9 @@ static u32 svc_CloseHandle(u32 handle) { return (u32)h_close(handle); }
 static u32 svc_ResetSignal(u32 handle) { return clear_event(handle, 1); }
 static u32 svc_WaitSynchronization(i32* out_index, u64 handles, i32 num_handles, i64 timeout_ns) {
     u32 idx = ~0u, r = svc_wait_sync(kthread_cur(), handles, (u32)num_handles, timeout_ns, &idx);
+    if (num_handles == 1 && g_settings.log_level >= 2)
+        WARN_LIMIT(40, "kernel: svc 18 n=%d rc=%#x idx=%#x timeout=%lld thread %u\n",
+                   num_handles, r, idx, (long long)timeout_ns, kthread_cur()->id);
     *out_index = (i32)idx;
     return r;
 }
