@@ -26,6 +26,10 @@ Implemented: Clang/CMake, Linux/Windows CI, SDL3/Vulkan, shader caches, componen
 - **Updates and DLC:** checked with synthetic dumps and a homebrew game laid out as an update with DLCs, not yet with
   a real game's update or DLC: an update's Patch RomFS read at run time, and a game's own aoc:u calls.
 - **Host:** vsync during Win32 window drags, native Windows/gamepad coverage.
+- **Apple:** KosmicKrisp, Mesa's Vulkan driver on Metal, is the driver that the project intends to run on every Apple
+  machine. Mesa has no iOS support for it yet, though its driver page says iOS was considered in the design, so the iOS
+  app keeps MoltenVK until that support arrives and then moves to KosmicKrisp ([macOS and iOS](../hosts/apple.md#kosmickrisp-experimental)).
+  The mesh-stage work for KosmicKrisp lives in the Mesa fork (ScarletNX/mesa) and is not tracked in this roadmap.
 - **Performance:** runtime/guest profiling, Vulkan measurements, broader title coverage. The CPU cost of each draw
   on the GPU thread sets the frame rate now: [the plan](draw-cost.md).
 
