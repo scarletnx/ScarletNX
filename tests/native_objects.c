@@ -101,6 +101,18 @@ int nobj_a64_reach(const char* callee, size_t bytes, unsigned char** out, size_t
     return end(o, "reach", out, size, error, error_size);
 }
 
+int nobj_a64_twice(const char* callee, long long addend, unsigned mark, unsigned char** out, size_t* size, char* error,
+                   size_t error_size) {
+    const uint32_t code[] = {0x94000000u, 0x94000000u, 0xd65f03c0u, mark}; /* bl callee; bl callee + addend; ret */
+    SnxXElf* o = begin(EM_A64, 0, error, error_size);
+    if (!o) return -1;
+    const size_t at = put_words(o, code, sizeof code / sizeof *code, 0);
+    snx_xelf_symbol(o, "twice", SNX_ELF_TEXT, at, sizeof code, SNX_ELF_GLOBAL | SNX_ELF_FUNC);
+    snx_xelf_reloc(o, SNX_ELF_TEXT, at, callee, A64_CALL26, 0);
+    snx_xelf_reloc(o, SNX_ELF_TEXT, at + 4, callee, A64_CALL26, addend);
+    return end(o, "twice", out, size, error, error_size);
+}
+
 int nobj_filler(unsigned machine, int coff, size_t bytes, unsigned char** out, size_t* size, char* error,
                 size_t error_size) {
     SnxXElf* o = begin(machine, coff, error, error_size);
