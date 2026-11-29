@@ -5561,7 +5561,11 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
        gbuf_address takes its slots' addresses there, at any offset, where a descriptor was bound. A vertex program
        that fetches its own attributes has the words of those it reads after the global buffers' (SH_RECORD_ATTR,
        fetch_records), and its texture words after those */
-    const int recorded = g_spirv_translate.gbuf_address && shader_vk_set(s->stage) < 2;
+    /* a Maxwell program has a record only where its vertex program fetches (maxwell_vertex_fetch), and its other
+       stages' texture words start at 0 */
+    const int recorded = (g_spirv_translate.gbuf_address ||
+                          (g_spirv_translate.vertex_fetch && s->si.vertex_fetch && s->stage == ST_VS)) &&
+                         shader_vk_set(s->stage) < 2;
     const int addressed = recorded && s->si.gbuf_address;
     const int fetch = recorded && s->si.vertex_fetch && s->stage == ST_VS;
     const u32 tex_at = fetch      ? SH_RECORD_FETCH_TEX(snx_popcount64(s->si.fetch_attrs))

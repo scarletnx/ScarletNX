@@ -937,6 +937,19 @@ void vk_pipeline_init(void) {
         LOG("vulkan: SM86 vertex attributes %s%s\n", no ? "through vertex input, as " : "fetched by the vertex program",
             no ? no : "");
     }
+    /* and Maxwell vertex programs' where the setting asks: their record has only the scratch words and the attributes'
+       words, before their texture words. A program the translator can't give it keeps vertex input */
+    if (!g_shader_sm86 && g_settings.maxwell_vertex_fetch) {
+        const char* no = !g_spirv_translate.tex_table           ? "no texture table"
+                         : !g_vk.has_gbuf_address               ? "the device has no buffer device address or 64-bit integers"
+                         : g_vk.mem_model == VK_MEM_UMA         ? "the device shares the system's memory"
+                         : !g_spirv_translate.draw_parameters   ? "the device has no draw parameters"
+                         : !vk_table_scratch_init()             ? "no scratch memory"
+                                                                : NULL;
+        g_spirv_translate.vertex_fetch = !no;
+        LOG("vulkan: Maxwell vertex attributes %s%s\n", no ? "through vertex input, as " : "fetched by the vertex program",
+            no ? no : "");
+    }
     for (int s = 0; s < 5; s++) {
         VkDescriptorSetLayoutBinding b[SNX_VKB_END];
         u32 count = 0;

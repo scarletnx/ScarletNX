@@ -8,6 +8,7 @@
 #include "nx/gpu/shader/capture_tiles_spirv.h"
 #include "nx/gpu/shader/depth_stencil_spirv.h"
 #include "nx/gpu/shader/write_log.h"
+#include "nx/gpu/shader/vertex_fetch.h"
 #include "nx/runtime/platform/tracy.h"
 #include "common/platform/time.h"
 
@@ -398,6 +399,131 @@ static int direct_memh_slot(const ShFlow* flow, ShaderInfo* si, u32 memh_at[SH_M
 }
 
 /* to_spirv's translation, once flow holds the program's words and what dataflow.c's searches ask of them */
+/* ---- a vertex program's own attribute fetch (ShCaps.vertex_fetch, docs/dev/gpu-draw-path.md step 8) ---- */
+
+/* word k of the vertex stage's record in the draw's words: the window offset in x of SH_PUSH_TEX_WORDS (16-byte
+   units), plus k */
+static u32 fetch_word(DirectCtx* c, u32 k) {
+    const u32 at = shader_push_read(c, c->cbw_push, c->words_member, 0, c->u32_type);
+    return spv_emit_uniform_component(&c->emit, c->tbl_words_ptr, c->tbl_words, c->zero,
+                                      spv_emit_iadd_u32(&c->emit, c->u32_type, at, shader_u32(c, k / 4)),
+                                      shader_u32(c, k & 3), c->u32_type);
+}
+static u32 fetch_pair64(DirectCtx* c, u32 t64, u32 low, u32 high) {
+    return SPV(
+        &c->emit, SPV_OP_BITWISE_OR, t64, SPV(&c->emit, SPV_OP_U_CONVERT, t64, low),
+        SPV(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, t64, SPV(&c->emit, SPV_OP_U_CONVERT, t64, high),
+                        spv_emit_constant64(&c->emit, t64, 32)));
+}
+static u32 fetch_bits(DirectCtx* c, u32 v, u32 offset, u32 count) {
+    return spv_emit_ternary(&c->emit, SPV_OP_BIT_FIELD_U_EXTRACT, c->u32_type, v, shader_u32(c, offset),
+                            shader_u32(c, count));
+}
+static u32 fetch_select(DirectCtx* c, u32 cond, u32 a, u32 b) {
+    return spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, cond, a, b);
+}
+static u32 fetch_flag(DirectCtx* c, u32 info, u32 bit) {
+    return SPV(&c->emit, SPV_OP_I_NOT_EQUAL, c->bool_type,
+                           SPV(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, info, shader_u32(c, bit)),
+                           c->zero);
+}
+/* The fetch of each generic attribute in mask, in the function's first block before its code, into the attribute's
+   private vec4 (inputs[i], of input_vec_type[i]), which every read of the attribute reads: as sm86_translate.c's
+   vertex_fetch_prologue, whose decode it shares (vertex_fetch.h). The element is the vertex's (VertexIndex holds
+   the draw's first vertex and vertex offset), or for an attribute stepped per instance firstInstance +
+   (InstanceIndex - firstInstance) / divisor, BaseInstance being firstInstance. u32_ptr: the Function pointer type to a
+   u32 */
+static void maxwell_fetch_prologue(DirectCtx* c, const ShaderInfo* si, const VfTypes* vt, u32 mask, const u32* inputs,
+                                   const u32* input_vec_type, u32 vertex_index, u32 instance_index,
+                                   u32 base_instance, u32 u32_ptr) {
+    u32 raw[4], width[4];
+    for (u32 k = 0; k < 4; k++) {
+        raw[k] = spv_emit_function_variable_init(&c->emit, u32_ptr, c->zero);
+        width[k] = spv_emit_function_variable_init(&c->emit, u32_ptr, c->zero);
+    }
+    const u32 t64 = vt->t_u64;
+    const u32 scratch = fetch_pair64(c, t64, fetch_word(c, SH_RECORD_SCRATCH), fetch_word(c, SH_RECORD_SCRATCH + 1));
+    const u32 vertex = spv_emit_load(&c->emit, c->u32_type, vertex_index);
+    const u32 first = spv_emit_load(&c->emit, c->u32_type, base_instance);
+    const u32 since = SPV(&c->emit, SPV_OP_I_SUB, c->u32_type,
+                                      spv_emit_load(&c->emit, c->u32_type, instance_index), first);
+    for (u32 i = 0; i < 32; i++) {
+        if (!(mask >> i & 1)) continue;
+        const u32 rec = SH_RECORD_FETCH_TEX(snx_popcount64(mask & ((1u << i) - 1)));
+        const u32 addr = fetch_pair64(c, t64, fetch_word(c, rec), fetch_word(c, rec + 1));
+        const u32 lim = SPV(&c->emit, SPV_OP_I_ADD, t64, addr,
+                                        SPV(&c->emit, SPV_OP_U_CONVERT, t64, fetch_word(c, rec + 2)));
+        const u32 info = fetch_word(c, rec + 3);
+        const u32 stride =
+            SPV(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, info, shader_u32(c, SH_ATTR_STRIDE_MASK));
+        const u32 size = fetch_bits(c, info, SH_ATTR_SIZE_SHIFT, 6), type = fetch_bits(c, info, SH_ATTR_TYPE_SHIFT, 3);
+        const u32 instanced = fetch_flag(c, info, SH_ATTR_INSTANCED), constant = fetch_flag(c, info, SH_ATTR_CONSTANT),
+                  bgra = fetch_flag(c, info, SH_ATTR_BGRA);
+        u32 divisor = fetch_word(c, rec + 4);
+        divisor = fetch_select(c, SPV(&c->emit, SPV_OP_I_EQUAL, c->bool_type, divisor, c->zero),
+                               shader_u32(c, 1), divisor);
+        const u32 element =
+            fetch_select(c, instanced,
+                         spv_emit_iadd_u32(&c->emit, c->u32_type, first,
+                                           SPV(&c->emit, SPV_OP_U_DIV, c->u32_type, since, divisor)),
+                         vertex);
+        const u32 at = SPV(&c->emit, SPV_OP_I_ADD, t64, addr,
+                                       SPV(&c->emit, SPV_OP_I_MUL, t64,
+                                                       SPV(&c->emit, SPV_OP_U_CONVERT, t64, element),
+                                                       SPV(&c->emit, SPV_OP_U_CONVERT, t64, stride)));
+        const u32 al =
+            SPV(&c->emit, SPV_OP_BITWISE_AND, t64, at, spv_emit_constant64(&c->emit, t64, ~(u64)3));
+        const u32 sh = SPV(
+            &c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, c->u32_type,
+            SPV(&c->emit, SPV_OP_BITWISE_AND, c->u32_type,
+                            SPV(&c->emit, SPV_OP_U_CONVERT, c->u32_type, at), shader_u32(c, 3)),
+            shader_u32(c, 3));
+        for (u32 k = 0; k < 4; k++) spv_emit_store(&c->emit, width[k], c->zero);
+        u32 merge = spv_emit_id(&c->emit), literals[VF_SIZES], labels[VF_SIZES];
+        for (u32 f = 0; f < VF_SIZES; f++) {
+            literals[f] = g_vf_sizes[f].code;
+            labels[f] = spv_emit_id(&c->emit);
+        }
+        /* an attribute marked constant takes the default, where no case writes a component */
+        const u32 selector = fetch_select(c, constant, c->zero, size);
+        spv_emit_selection_merge(&c->emit, merge);
+        spv_emit_switch_u32(&c->emit, selector, merge, literals, labels, VF_SIZES);
+        for (u32 f = 0; f < VF_SIZES; f++) {
+            const u32 bytes = g_vf_sizes[f].bytes;
+            const u32 n = (bytes + 6) / 4, m = (bytes + 3) / 4; /* the words that hold the bytes at any sh */
+            u32 w[5], aw[4];
+            spv_emit_label(&c->emit, labels[f]);
+            vf_words(vt, al, lim, scratch, n, w);
+            vf_align(vt, w, n, sh, m, aw);
+            for (u32 k = 0; k < g_vf_sizes[f].n; k++) {
+                u32 r, wd;
+                vf_component(vt, f, aw, k, &r, &wd);
+                spv_emit_store(&c->emit, raw[k], r);
+                spv_emit_store(&c->emit, width[k], shader_u32(c, wd));
+            }
+            spv_emit_branch(&c->emit, merge);
+        }
+        spv_emit_label(&c->emit, merge);
+        u32 r[4], wd[4];
+        for (u32 k = 0; k < 4; k++) {
+            r[k] = spv_emit_load(&c->emit, c->u32_type, raw[k]);
+            wd[k] = spv_emit_load(&c->emit, c->u32_type, width[k]);
+        }
+        /* BGRA8: the first and third components swap */
+        const u32 x = r[0];
+        r[0] = fetch_select(c, bgra, r[2], x);
+        r[2] = fetch_select(c, bgra, x, r[2]);
+        const int integer = si->attr_int_mask >> i & 1;
+        /* the private vec4 of the attribute's Input type: a float's bits as a float, an integer's as they are */
+        const u32 comp_type = integer ? ((si->attr_sint_mask >> i & 1) ? vt->t_i32 : c->u32_type) : c->f32_type;
+        u32 value[4];
+        for (u32 k = 0; k < 4; k++) {
+            value[k] = vf_decode(vt, r[k], wd[k], type, k, integer);
+            if (comp_type != c->u32_type) value[k] = spv_emit_unary(&c->emit, SPV_OP_BITCAST, comp_type, value[k]);
+        }
+        spv_emit_store(&c->emit, inputs[i], spv_emit_vec4_construct(&c->emit, input_vec_type[i], value));
+    }
+}
 static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage, ShaderInfo* si, size_t* word_count,
                       int can_flush, int can_preserve, int can_preserve_f64, int can_subgroup, u32 legacy_fs,
                       const ShFlow* flow, u64* phase) {
@@ -2158,8 +2284,18 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         if (!(textures[i].flags & SNX_TEX_INDEXED) &&
             ((textures[i].flags & 1) || (si->tex_int_mask >> i & 1) || textures[i].type > 3))
             table_prog = 0;
+    /* vertex_fetch (docs/dev/gpu-draw-path.md step 8): a vertex program fetches the generic attributes it reads by
+       device address, from the words of its record, as an SM86 program does (vertex_fetch.h), where the draw bound
+       vertex buffers and set a vertex input state before. The attributes are private vec4s that the prologue fills
+       (maxwell_fetch_prologue), which the reads of the Input variables read in their place */
+    u32 fetch_mask = 0;
+    if (g_spirv_translate.vertex_fetch && g_spirv_translate.draw_parameters && g_spirv_translate.cb_windows &&
+        stage == ST_VS)
+        for (u32 i = 0; i < 32; i++)
+            if (inputs_used[i]) fetch_mask |= 1u << i;
+    if (fetch_mask) needs_i64 = needs_glsl = 1;
     if (needs_i64) spv_emit_capability(&c->emit, SPV_CAPABILITY_INT64);
-    if ((needs_instance || needs_draw_params) && g_spirv_translate.draw_parameters && stage == ST_VS)
+    if ((needs_instance || needs_draw_params || fetch_mask) && g_spirv_translate.draw_parameters && stage == ST_VS)
         spv_emit_draw_parameters_capability(&c->emit);
     if (needs_subgroup || converge) spv_emit_subgroup_capabilities(&c->emit);
     if (needs_quad) spv_emit_subgroup_quad_capability(&c->emit);
@@ -2502,9 +2638,10 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         input_component_type[i] = component_type;
         int arrays = between || ((pv_mask >> i & 1) && !pv_flat);
         if ((pv_mask >> i & 1) && pv_flat) interpolation = 1; /* the first vertex's value, flat */
-        inputs[i] = arrays ? spv_emit_interface_variable(&c->emit, SPV_STORAGE_INPUT, vector_type, c->u32_type,
-                                                         between ? in_vertices : 3, SPV_NOT_BUILTIN, i, 0)
-                           : spv_emit_input_vec4(&c->emit, vector_type, i, interpolation);
+        inputs[i] = fetch_mask ? spv_emit_private_variable(&c->emit, vector_type)
+                    : arrays   ? spv_emit_interface_variable(&c->emit, SPV_STORAGE_INPUT, vector_type, c->u32_type,
+                                                             between ? in_vertices : 3, SPV_NOT_BUILTIN, i, 0)
+                               : spv_emit_input_vec4(&c->emit, vector_type, i, interpolation);
         if (arrays && !between) spv_emit_decorate(&c->emit, inputs[i], SPV_DECORATION_PER_VERTEX_KHR, NULL, 0);
         interfaces[count++] = inputs[i];
     }
@@ -2558,12 +2695,12 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         if (stage == ST_FS) spv_emit_flat(&c->emit, c->subgroup_lane_input);
         interfaces[count++] = c->subgroup_lane_input;
     }
-    if (needs_instance || xfb_stores) { /* the stores' vertex places (xfb_write) */
+    if (needs_instance || xfb_stores || fetch_mask) { /* the stores' vertex places (xfb_write), the fetch's elements */
         instance_index = spv_emit_builtin_input_u32(&c->emit, c->u32_type, SPV_BUILT_IN_INSTANCE_INDEX);
         vertex_index = spv_emit_builtin_input_u32(&c->emit, c->u32_type, SPV_BUILT_IN_VERTEX_INDEX);
         interfaces[count++] = instance_index;
         interfaces[count++] = vertex_index;
-        if (needs_instance && g_spirv_translate.draw_parameters && stage == ST_VS) {
+        if ((needs_instance || fetch_mask) && g_spirv_translate.draw_parameters && stage == ST_VS) {
             base_instance = spv_emit_builtin_input_u32(&c->emit, c->u32_type, SPV_BUILT_IN_BASE_INSTANCE);
             interfaces[count++] = base_instance;
         }
@@ -2661,6 +2798,14 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         interfaces[count++] = c->tbl_words;
         c->cba_fs = stage == ST_FS; /* the words' offset is y of SH_PUSH_TEX_WORDS */
         si->tex_table = 1;
+    }
+    if (fetch_mask) { /* the record is in the draw's words, and the texture words come after its attributes */
+        if (!c->tbl_words) {
+            c->tbl_words = spv_emit_uniform_vec4_array(&c->emit, vec4_u32, c->u32_type, c->u32_type,
+                                                       shader_vk_set(stage), SNX_VKB_TEXWORDS, 4096, &c->tbl_words_ptr);
+            interfaces[count++] = c->tbl_words;
+        }
+        c->tbl_word0 = SH_RECORD_FETCH_TEX(snx_popcount64(fetch_mask));
     }
     for (int i = 0; i < texture_count; i++) {
         u32 scalar = (textures[i].flags & 1)            ? c->u32_type
@@ -2841,7 +2986,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     const int own_push = (stage == ST_FS && ((target & 15) || capture_output || needs_point_coord || needs_texel_scale || needs_frag_y ||
                             needs_frag_ndc || predraw)) ||
         position_fix || needs_instance || base_vertex || (point_size && !point_size_used);
-    if (own_push || cb_window || cba_banks || table_prog || dx) {
+    if (own_push || cb_window || cba_banks || table_prog || dx || fetch_mask) {
         u32 members[9], offsets[9], n = 0;
         if (!own_push) {
         } else if (stage == ST_FS && (needs_frag_ndc || capture_output || needs_texel_scale || predraw)) {
@@ -2864,7 +3009,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         for (u32 k = 0; cb_window && k < 3; k++)
             members[n] = vec4_u32, offsets[n++] = (stage == ST_FS ? SH_PUSH_CB_WINDOW_FS : SH_PUSH_CB_WINDOW) + 16 * k;
         const u32 words_member = n;
-        if (cba_banks || table_prog || dx) members[n] = vec4_u32, offsets[n++] = SH_PUSH_TEX_WORDS;
+        if (cba_banks || table_prog || dx || fetch_mask) members[n] = vec4_u32, offsets[n++] = SH_PUSH_TEX_WORDS;
         for (u32 k = 0; k < n; k++) c->push_off[k] = offsets[k];
         u32 structure = spv_emit_type_struct(&c->emit, members, offsets, n);
         spv_emit_decorate(&c->emit, structure, SPV_DECORATION_BLOCK, NULL, 0);
@@ -2877,7 +3022,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             c->cbw_banks = (1u << (g_spirv_translate.uniform_cbufs < 18 ? g_spirv_translate.uniform_cbufs : 18)) - 1u;
             si->cb_window = 1;
         }
-        if (cba_banks || table_prog || dx) {
+        if (cba_banks || table_prog || dx || fetch_mask) {
             c->cbw_push = push;
             c->cbw_pointer = spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, c->u32_type);
             c->words_member = words_member;
@@ -3038,6 +3183,12 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     c->discarded = (has_flow && stage == ST_FS) || advanced_blend || si->late_depth
                        ? spv_emit_function_variable_init(&c->emit, pred_ptr, c->false_value)
                        : 0;
+    if (fetch_mask) {
+        const VfTypes vt = {&c->emit, c->bool_type, c->u32_type, i32_type, c->f32_type, vec2, u64_type, c->glsl,
+                            c->zero};
+        maxwell_fetch_prologue(c, si, &vt, fetch_mask, inputs, input_vec_type, vertex_index, instance_index,
+                               base_instance, reg_ptr);
+    }
     if (capture_output) {
         /* Attachment writes occur only after the guest's discard, alpha and native depth/stencil tests. An
            independent marker is required: source alpha zero is still a valid input to advanced equations. */
@@ -3200,6 +3351,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         .vec3_i32 = vec3_i32,
         .zero_f = zero_f,
         .inputs = inputs,
+        .input_storage = fetch_mask ? SPV_STORAGE_PRIVATE : SPV_STORAGE_INPUT,
         .outputs = outputs,
         .input_component_type = input_component_type,
         .input_vec_type = input_vec_type,
@@ -3448,6 +3600,8 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     next.cb_window = si->cb_window; /* told as the push block was made: the renderer places the windows by it */
     next.cb_sizes = si->cb_sizes;   /* 2: the uniform banks by device address (ShCaps.cb_address) */
     next.tex_table = si->tex_table; /* 1: the plain slots through the texture table, told as they were declared */
+    next.vertex_fetch = fetch_mask != 0; /* and the attributes the record holds, in their order (fetch_attrs) */
+    next.fetch_attrs = fetch_mask;
     next.advanced_blend = si->advanced_blend;
     next.advanced_blend_mask = si->advanced_blend_mask;
     next.coverage_to_color = si->coverage_to_color;
