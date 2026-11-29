@@ -870,28 +870,11 @@ static int walk_ends(u32 w, u64 a, u64 end, int b, u64* furthest) {
         return 0; /* not ret, retaa, retab, br or its authenticated forms */
     return a >= *furthest;
 }
-/* whether the function at addr (size bytes, 0 when unknown) calls through an object's table */
-int alloc_object_call(u64 addr, u64 size) {
-    u32 table = 0, entry = 0, object = 0; /* registers that hold an object's table, an entry of it, the object */
-    u64 end = addr + (size && size < ALLOC_SCAN * 4 ? size : ALLOC_SCAN * 4), furthest = addr;
-    for (u64 a = addr; a < end && in_module(a, 4); a += 4) {
-        u32 w = snx_ld_le32(GP(a)), n = 0, imm = 0, gone = written(w);
-        int b = branch_reg(w), t = load64(w, &n, &imm);
-        if (b >= 0 && (entry >> b & 1) && (object & 1)) return 1;
-        u32 was_table = t >= 0 && (table >> n & 1);
-        u32 copy = (w & 0xFFE0FFE0u) == 0xAA0003E0u && (object >> (w >> 16 & 31) & 1);
-        table &= ~gone, entry &= ~gone, object &= ~gone;
-        if (copy) object |= 1u << (w & 31); /* mov xd, xm of the object */
-        if (t >= 0 && t != 31) {
-            if (was_table)
-                entry |= 1u << t;
-            else if (!imm && (u32)t != n)
-                table = 1u << t, entry = 0, object = n != 31 ? 1u << n : 0;
-        }
-        if (walk_ends(w, a, end, b, &furthest)) break;
-    }
-    return 0;
-}
+/* whether the function at addr (size bytes, 0 when unknown) calls through an object's table, directly or through a
+   tail call (up to ALLOC_TAIL_DEPTH hops) */
+#define ALLOC_TAIL_DEPTH 2u
+static int object_call(u64 addr, u64 size, int by_block, u32 depth);
+int alloc_object_call(u64 addr, u64 size) { return object_call(addr, size, 0, ALLOC_TAIL_DEPTH); }
 /* ============================================================ a heap that finds its blocks by address */
 /* A game's operator new may take its block from the current heap of a heap manager, an allocator object's virtual
    alloc, and its operator delete ask which heap contains the block, a function given the block's address whose result's
@@ -921,9 +904,10 @@ typedef struct {
     u32 made;                /* the values made, from 1 */
 } Values;
 static u16 make(Values* v) { return v->made < WALK_VALUES ? (u16)v->made++ : 0; }
-/* whether the function at addr (size bytes, 0 when unknown) makes a virtual call (above); by_block: only to an object
-   that is the result of a call given the function's first argument */
-static int object_call(u64 addr, u64 size, int by_block) {
+/* whether the function at addr (size bytes, 0 when unknown) makes a virtual call (above), directly or through a tail
+   call (up to depth hops); by_block: only to an object that is the result of a call given the function's first
+   argument */
+static int object_call(u64 addr, u64 size, int by_block, u32 depth) {
     Values v = {.made = 32}; /* x0 to x30's own at the entry are 1 to 31: the block is 1 */
     u64 end = addr + (size && size < ALLOC_SCAN * 4 ? size : ALLOC_SCAN * 4), furthest = addr;
     for (u16 k = 0; k < 31; k++) v.reg[k] = (u16)(k + 1);
@@ -933,6 +917,12 @@ static int object_call(u64 addr, u64 size, int by_block) {
         if (b >= 0 && v.table[v.reg[b]]) {
             u32 object = v.object[v.table[v.reg[b]]];
             if (object && v.reg[0] == object && (!by_block || v.asked[object])) return 1;
+        }
+        if ((w & 0xFC000000u) == 0x14000000u) { /* b: follow a tail call outside this function */
+            u64 to = a + (u64)(i64)((i32)(w << 6) >> 4);
+            if ((to < addr || to >= end) && depth && (!by_block || v.reg[0] == 1) && in_module(to, 4) &&
+                object_call(to, 0, by_block, depth - 1))
+                return 1;
         }
         if ((w & 0xFC000000u) == 0x94000000u || (b >= 0 && (w >> 21 & 1))) { /* bl, blr: the result is in x0 */
             u8 given = 0;
@@ -966,10 +956,10 @@ static int heap_by_block(const SnxModInfo* mi, const char** fresh, u64* fresh_at
     for (u32 i = 0; kernel_symbol(i, &a, &name) && !(*fresh && *by_block); i++) {
         if (!name || a < mi->base || a - mi->base >= mi->size) continue;
         if (!*fresh && !strncmp(name, "_Zn", 3) && listed(name, k_family, sizeof k_family / sizeof *k_family) &&
-            object_call(a, kernel_symbol_size(i), 0))
+            object_call(a, kernel_symbol_size(i), 0, ALLOC_TAIL_DEPTH))
             *fresh = name, *fresh_at = a;
         if (!*by_block && listed(name, k_deletes, sizeof k_deletes / sizeof *k_deletes) &&
-            object_call(a, kernel_symbol_size(i), 1))
+            object_call(a, kernel_symbol_size(i), 1, ALLOC_TAIL_DEPTH))
             *by_block = a;
     }
     return *fresh && *by_block;
