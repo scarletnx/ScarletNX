@@ -106,46 +106,55 @@ typedef struct {
     unsigned w;
 } SgXTest;
 typedef struct {
+    /* ---- every kind's: what its writer makes (sgx_append), and all the passes read. A selected form, a field's load
+       and store, a flag's instructions and a pin's have nothing past it (sgx_kind_short) ---- */
     unsigned char kind, cc, w, dead;
     unsigned char op; /* SGX_K_MACHINE's kind of instruction */
     unsigned char inset; /* the inputs it may have: bit k for in[k], which sgx_in sets with the value. A loop over the
                             inputs reads these alone, the lowest first; one written past it is not an input to them */
-    const SgXSel* sel;
+    signed char mplace;  /* the form's operand that is the memory [in[5] + in[6] + mdisp], -1 for none */
+    unsigned char side;  /* a selected form that changes memory (a guest store): kept though nothing reads it */
+    unsigned char calls; /* the machine's: it calls out (the caller-saved registers are spilled around it) */
+    unsigned char cadd;  /* an addition of the constant cadd_k to in[0] (its flags or not): what sgx_optimize folds
+                            into the next such addition where nothing reads the flags of either */
+    unsigned char mstate; /* the memory operand (mplace) is the state's [base + mdisp], a vector form's or a selected
+                             one's (sgx_fold_state) */
     int def;
     int def2;  /* a call's second result, in RDX */
     int in[SGX_INS_IN]; /* the primitive's inputs (0-3), the zeroed value (4), a memory operand's base and index (5, 6);
                            a cold path's: the value tied (0), the call's arguments (1-5), its tests' limits (6, 7) */
-    long long imm;
-    int disp;
-    signed char mplace; /* the form's operand that is the memory [in[5] + in[6] + mdisp], -1 for none */
-    int mdisp;
-    const char* sym;    /* SGX_K_MACHINE's call of a helper: its name */
-    int flags_from; /* the instruction whose flags a SETCC, STORE_FLAG or cc form reads */
+    const SgXSel* sel;
     const SgXSel* fsel; /* whose map of Arm's flags its flags follow (sel's, or the ANDS candidate of its AND) */
     const SgXSel* alt;  /* the same flags without the result (CMP for SUBS), for a result nothing reads */
-    signed char fixed[SGX_MACHINE_IN]; /* the machine's instructions: the host register in[k] must be in, -1 any */
-    unsigned char side;   /* a selected form that changes memory (a guest store): kept though nothing reads it */
-    unsigned char calls;  /* the machine's: it calls out (the caller-saved registers are spilled around it) */
-    unsigned char cadd; /* an addition of the constant cadd_k to in[0] (its flags or not): what sgx_optimize folds
-                           into the next such addition where nothing reads the flags of either */
+    long long imm;
     long long cadd_k;
+    int disp;
+    int mdisp;
+    int flags_from; /* the instruction whose flags a SETCC, STORE_FLAG or cc form reads */
+    int src;        /* the guest word it was made for: the region's SgX.src then (-1: none of the function's words) */
+    const char* sym; /* SGX_K_MACHINE's call of a helper: its name */
+    /* ---- the machine's, a vector form's, a cold path's and the end's: nothing reads these of another kind, whose
+       writer leaves them as they were where no stored form is made (SGX_STORED_FORM) ---- */
+    signed char fixed[SGX_MACHINE_IN]; /* the machine's instructions: the host register in[k] must be in, -1 any */
     /* SGX_K_VEC: the form; its result's operand (-1 none: a store, a compare), which reads in[vout] first when vtied;
        vzero: the result is made 0 first (PXOR of itself), no input; the memory operand (mplace) is the state's
        [base + mdisp] (mstate), the constant pool's kv (mrip), or guest memory [in[5] + in[6] + mdisp]; vflags: it
        writes the flags (UCOMISS, PTEST); vfold: an AVX twin, whose operand 2 may be memory (sgx_fold_loads) */
-    unsigned mclobber; /* SGX_K_MACHINE's: the host registers it changes besides its results' (SGX_RET, SGX_RET2) */
-    const SgXVForm* vf;
     signed char vout;
-    unsigned char vtied, vzero, mstate, mrip, vflags, vfold;
-    SnxU64 kv[2];
+    unsigned char vtied, vzero, mrip, vflags, vfold;
+    unsigned char jdead; /* SGX_K_MACHINE: a jump, kv[1] and kv[0] what is dead where it goes (sgx_dead_words') */
+    unsigned char mpins; /* SGX_K_MACHINE: a piece with its pins (kv[1], psel, pvdirty, pvsel) */
     /* SGX_K_COLD of sgx_cold_fp: its call reads and writes the state's 32-bit fields at disp (FPCR) and mdisp (FPSR)
        alone (cstate); argument cfpcr - 1 is the field at disp, ckat - 1 the constant imm, both loaded on the cold path
        alone; cw32: the arguments (bits 0-4) and the result (7) of 32 bits in XMM registers; zacc: sgx_cold_fp's (and
        sgx_vcold_warm's, nine bits) */
     unsigned char cstate, cfpcr, ckat, cw32;
-    unsigned short zacc;
     /* and its tests: what kind of, the float in[of], the limit in[limit] (6 or 7, 0 for none), the width */
     unsigned char ntests;
+    unsigned short zacc;
+    unsigned mclobber; /* SGX_K_MACHINE's: the host registers it changes besides its results' (SGX_RET, SGX_RET2) */
+    const SgXVForm* vf;
+    SnxU64 kv[2];
     union {
         struct {
             unsigned char kind, of, limit, w;
@@ -158,13 +167,18 @@ typedef struct {
             SnxU32 pvdirty, pvsel;
         };
     };
-    unsigned char jdead; /* SGX_K_MACHINE: a jump, kv[1] and kv[0] what is dead where it goes (sgx_dead_words') */
-    unsigned char mpins; /* SGX_K_MACHINE: a piece with its pins (kv[1], psel, pvdirty, pvsel) */
     /* a compare whose flags are no fsel's (sgx_cold_cmp's): Arm's flag f (0 N ... 3 V) the AND of the bools (SgB)
        fb[f][0] and fb[f][1] (0: none), condition codes on its flags until those change (then SETcc's registers) */
     int fb[4][2];
-    int src; /* the guest word it was made for: the region's SgX.src then (-1: none of the function's words) */
 } SgXIns;
+/* where the part of the kinds that have one starts */
+#define SGX_INS_SHORT offsetof(SgXIns, fixed)
+/* a kind that is its first part alone: the others' end (RET, UNDEF) and the machine's read fixed[], a vector form
+   and a cold path their own */
+static inline int sgx_kind_short(int kind) {
+    return kind == SGX_K_SEL || kind == SGX_K_LOAD || kind == SGX_K_STORE || kind == SGX_K_STORE_FLAG ||
+           kind == SGX_K_SETCC || kind == SGX_K_PGET || kind == SGX_K_PSET;
+}
 /* in[k] of i is v: the one way an input that is a value is written (one made none is written 0 as it is) */
 static inline void sgx_in(SgXIns* i, int k, int v) {
     i->in[k] = v;
@@ -347,11 +361,18 @@ static inline SgXIns* sgx_append(SgX* x, int kind) {
     SgXIns* i;
     if (x->n == SGX_MAXI) sg_fail("a block of too many x86 instructions", x->n, SGX_MAXI);
     i = &x->ins[x->n++];
-    memset(i, 0, sizeof *i);
+    if (!SGX_STORED_FORM && sgx_kind_short(kind)) {
+        memset(i, 0, SGX_INS_SHORT);
+#ifdef SGX_CHECK_RECORDS
+        memset((unsigned char*)i + SGX_INS_SHORT, 0xA5, sizeof *i - SGX_INS_SHORT);
+#endif
+    } else {
+        memset(i, 0, sizeof *i);
+        memset(i->fixed, -1, sizeof i->fixed);
+    }
     i->kind = (unsigned char)kind;
     i->flags_from = -1;
     i->mplace = -1;
-    memset(i->fixed, -1, sizeof i->fixed);
     i->src = x->src;
     return i;
 }
@@ -2475,7 +2496,8 @@ static inline void sgx_fold_state(SgX* x) {
     }
 }
 /* SGX_CHECK_RECORDS (a test's build): every input a record holds is one its inset names, so no loop over the inputs
-   misses it */
+   misses it. With it a short record's other part is filled with 0xA5 where it is made (sgx_append), so that a read
+   of it changes what the test compares */
 static inline void sgx_check_records(const SgX* x) {
 #ifdef SGX_CHECK_RECORDS
     for (int i = 0; i < x->n; ++i)
