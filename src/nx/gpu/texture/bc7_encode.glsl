@@ -908,7 +908,7 @@ uvec4 Pack() {
    is set, that set's ends swap (the colour's or the alpha's alone) and its weights turn round */
 uvec4 PackDual() {
     const uint mode = best_mode;
-    const uint cb = mode == 4u ? 5u : 7u, ab = mode == 4u ? 6u : 8u;
+    const uint cb = mode + mode - 3u, ab = cb + 1u; /* 5 and 6 bits for mode 4, 7 and 8 for mode 5 */
     const uint ctop = mode == 4u && best_isb != 0u ? 7u : 3u, atop = mode == 4u && best_isb == 0u ? 7u : 3u;
     uint e0 = best_s0[0], e1 = best_s1[0], clo = best_lo, chi = best_hi, alo = best_lo2, ahi = best_hi2;
     if ((clo & 15u) > ctop / 2u) {
