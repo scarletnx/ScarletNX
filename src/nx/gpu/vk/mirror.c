@@ -1073,11 +1073,13 @@ static void own_entries(const u32* out, u32 n) {
    memory with the mirror as its owner, written by the submission holding those copies, made first. The CPU's first
    touch lands a page whole, which is exact: none of its bytes can change in between. Publishing can write a render
    target back, which can land again: the queue is taken first, and a publishing inside takes none */
+static int g_mir_publishing; /* in vk_mirror_publish: a result over its pages lands after it (vk_buf_land_deferred) */
+int vk_mirror_publishing(void) { return g_mir_publishing; }
 void vk_mirror_publish(void) {
-    static int busy;
+    int busy = g_mir_publishing;
     if (g_mir.on <= 0 || !g_mir_nq || busy || vk_rec_unsafe()) return;
     mir_order(); /* a draw's writes in place before the copies into the mirror */
-    busy = 1;
+    g_mir_publishing = 1;
     u32* q = g_mir_q;
     u32 n = g_mir_nq;
     g_mir_q = NULL;
@@ -1184,7 +1186,8 @@ void vk_mirror_publish(void) {
     vk_own_res_unref(res);
     g_mir_stats.owned_pages += n;
     free(pages);
-    busy = 0;
+    g_mir_publishing = 0;
+    vk_buf_land_deferred();
 }
 /* guest memory [cpu, cpu + size) landed from an owner, the mirror or another: its pages' shadow is let go of, and the
    next binding brings them up to date from guest memory whole, which holds what landed */
