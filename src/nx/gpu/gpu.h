@@ -517,6 +517,9 @@ void gpu_set_write_watch(void (*fn)(u64 cpu, u64 n));
    its guest memory), once the write's generation is published: gpu_mem_dirty_since sees it before fn is called */
 void gpu_set_gva_watch(void (*fn)(u64 gva, u64 n));
 u64 gpu_mem_generation(void);   /* the last generation fully published */
+/* the last generation published by a write other than a constant buffer upload (gpu_mem_written_cb): at or below a
+   generation g, every write since g was an upload, and gpu_mem_dirty_since(g, ...) tells the ranges they touched */
+u64 gpu_mem_generation_other(void);
 /* [gva, gva + size) watched from now: a GPU-side write on a page of its 2 MiB granules moves
    gpu_mem_granules_generation. 0 where it can't be (gpu_page_check=1, or past the GPU's addresses) */
 int gpu_mem_watch(u64 gva, u64 size);
