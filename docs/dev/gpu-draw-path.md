@@ -335,6 +335,27 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    Not usable here: `VK_EXT_mesh_shader` (banned on this driver, `extension_bans.txt`). Each extension needs a check
    that the driver gives its commands, as the ban of `VK_EXT_depth_clamp_control` shows.
 
+   Each step keeps a path for each descriptor model, as the texture table does now (`vk_table_init`: its own runs in
+   the heaps, a buffer of its own with descriptor buffers, a set of its own with sets). The order is heaps, then
+   descriptor buffers, then sets (`vk_descriptors_mode`), and a device without the extension of a step keeps the step
+   before it:
+   - 7c and 7d: the addresses go in the draw block, the same in each model. Without `bufferDeviceAddress`, the
+     current lookups stay.
+   - 7e and no sets: the table is in each model already. A draw whose stages read everything by address or through
+     the table binds no set of its own: with heaps it writes no table, with descriptor buffers it binds no offset,
+     and with sets it binds only the table's set, once a command buffer.
+   - 7f: device generated commands, then `vkCmdDrawIndexedIndirectCount` (core), then `VK_EXT_multi_draw`, then a
+     draw call for each draw, all from the same records. The set or buffer of the table binds once a run in each.
+
+   A run with heaps on (`vk_descriptors_mode=2`, one run of 150 s against one with sets) gave a setup of 1,194 ns a
+   draw against 1,211, binds and record 295 against 318, and 49.4 frames a second against 47.3, with no validation
+   errors. The textures part stayed at 139 ns a stage set and `desc_set_cached` at 43 ns a draw: the heap path still
+   resolves each texture on the CPU and keeps each stage's table. So heaps alone save about 40 ns a draw, and the
+   SM86 draws read their textures through the table in each model already. 7e is then the CPU's resolve of each
+   texture word to its slot in the table (`tex_resolve`, `tex_bind_view`, `tex_bind_sampler`, about 50 ns a stage
+   set), not the table. Measure the heaps again with two runs a side before the default changes: a7dbfa99a8 made
+   the default sets on a discrete GPU, as heaps made the present 1.2 to 1.6 ms later in another world.
+
    Expected in that world: 300 to 600 ns a draw, 2.2 to 4.4 ms of the renderer thread's 19 ms a present, about 53
    to 60 frames a second from 47.6, if the renderer thread stays the limit. The estimates of steps 1 to 4 came in
    high (770 ns a draw expected), so each sub-step measures its own share.
