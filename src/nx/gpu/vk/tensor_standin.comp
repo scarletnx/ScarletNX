@@ -1,0 +1,45 @@
+#version 450
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright 2026 the ScarletNX contributors */
+/* A network's pass stood in for (vk/tensor.c, setting tensor_standin): the largest picture it sampled, upscaled into
+   the image the pass would save at that image's size. The filter is Catmull-Rom, a cubic with negative lobes, which
+   keeps an edge's step where a bilinear filter smears it: the network's input is a quarter of its output's size in the
+   case this is here for, and a bilinear four times up made the picture soft. Each axis reads four texels, so sixteen a
+   pixel, at the texels' own centres; a whole-size pass reads each texel once and comes out as it went in.
+   The write takes the destination's format, 8 bits to 10 among them, which a blit cannot convert between. One
+   invocation a pixel of the destination, an 8x8 group a workgroup. */
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+/* the picture the network sampled, and the image it saved (written only: its format is the view's, the 10 bit ones
+   the networks save a picture in among them, which a format qualifier would fix to one VkFormat) */
+layout(set = 0, binding = 0) uniform sampler2D src;
+layout(set = 0, binding = 1) writeonly uniform image2D dst;
+
+vec2 texel(vec2 v, ivec2 size) { return (v + 0.5) / vec2(size); }
+
+void main() {
+    ivec2 d = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(dst);
+    if (d.x >= size.x || d.y >= size.y) return;
+    ivec2 ssize = textureSize(src, 0);
+    /* the output pixel's centre in the input's texel coordinates: texel i's centre is i (textureLod reads a centre),
+       so the pixel at d covers (d + 0.5) * ssize / size - 0.5 */
+    vec2 s = (vec2(d) + 0.5) * vec2(ssize) / vec2(size) - 0.5;
+    vec2 base = floor(s);
+    float tx = s.x - base.x, ty = s.y - base.y;
+    /* Catmull-Rom's weights at t for the texels base - 1, base, base + 1, base + 2 */
+    float tx2 = tx * tx, tx3 = tx2 * tx, ty2 = ty * ty, ty3 = ty2 * ty;
+    vec4 wx = vec4(-0.5 * tx3 + tx2 - 0.5 * tx, 1.5 * tx3 - 2.5 * tx2 + 1.0, -1.5 * tx3 + 2.0 * tx2 + 0.5 * tx,
+                   0.5 * tx3 - 0.5 * tx2);
+    vec4 wy = vec4(-0.5 * ty3 + ty2 - 0.5 * ty, 1.5 * ty3 - 2.5 * ty2 + 1.0, -1.5 * ty3 + 2.0 * ty2 + 0.5 * ty,
+                   0.5 * ty3 - 0.5 * ty2);
+    vec4 acc = vec4(0.0);
+    for (int j = 0; j < 4; j++) {
+        int y = clamp(int(base.y) + j - 1, 0, ssize.y - 1);
+        for (int i = 0; i < 4; i++) {
+            int x = clamp(int(base.x) + i - 1, 0, ssize.x - 1);
+            acc += textureLod(src, texel(vec2(x, y), ssize), 0.0) * (wx[i] * wy[j]);
+        }
+    }
+    imageStore(dst, d, acc);
+}
