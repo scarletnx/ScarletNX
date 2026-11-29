@@ -469,6 +469,47 @@ The extensions: `bufferDeviceAddress` (in use) for steps 3 and 5, `VK_KHR_draw_i
 the runs of step 5, and `VK_EXT_device_generated_commands` (not used) for step 6. `VK_EXT_multi_draw` (not used) is
 no help, because each draw of a run has its own block.
 
+##### Steps 2 and 3, built: `draw_cont=1` (2026-11-29)
+
+The setting `draw_cont` (with `draw_kept_resolve=1` and `cb_address=1`) builds steps 2 and 3 as one short path,
+`cont_draw` in `render.c`, which `render_draw` takes in place of `render_draw_main`. The mark of step 1 is on the
+renderer's side: `ds_run` sets `gpu_ds_adjacent()` when the running record is the next one after a draw record of the
+same slot (`gq_seq`) and is not fresh.
+
+The full path keeps a continuation (`cont_keep`) at its indexed draw of a run (`run_draw` with `run_can`), where the
+draw has a kept resolve, the plain index path (whose choice does not depend on the count), streams that bind whole
+(`vb_fixed`), vertex and fragment programs only, every bank by address, no global buffer that it writes, no root
+tables, images, feedback, capture, save draw or predicate. Its block is written into a CPU copy first, and copied
+whole to the write-combined staging.
+
+A draw takes the short path where its record is next, only its bank and inline groups moved, its draw fields but the
+numbers are the same (`kr_call`), and the draw before's draw is still the last of the open run in the same pass and
+command buffer. Nothing was recorded after it. Then the kept resolve's checks run as on the full path (`draw_find`,
+`kr_holds`), and the pool map's words and the global buffers' places (`cont_storage_same`) must be the draw
+before's. The short path does the kept resolve's notes, takes a block in the same window, gets each bank's address
+(`cb_address`) and the indices (`vin_get`), writes the block from the copy with its own first instance and bank
+words, and records the draw into the run, then `draw_commit`. A check that fails takes the full path.
+
+The runs (one race demo, the test copy, the flags of the other steps):
+
+| | Full setup | Short path |
+| --- | --- | --- |
+| A continuation draw | 1,481 ns | 482 to 543 ns |
+| Draws a window of 600 presents | | about 1.9 million |
+| Renderer thread a present, the same window of about 5,000 records | 12.79 ms | 11.50 ms |
+
+With `draw_state_check=1` each draw that would take the short path took the full setup, which was compared with the
+short path's block, push, index type, targets and run. Over about 537,000 compares, none differed. About 1 in 500
+showed another pass at a scene's load: the check resolves each kept draw in full, and those uploads end the pass,
+which the kept resolve does not do. The stage sets of the full-resolve draws cost the same on both sides in the same
+window (constants 189 against 188 ns, storage 48, textures 251 against 254).
+
+Not measured yet: the frame rate in the race, because each run of these was stopped by hand at 35 to 55 s with one or
+two race windows a side. The draws that keep no continuation are mostly those without a kept resolve (about 400,000
+a window), stages with banks that are not by address or other parts (about 360,000), and streams that the draw's
+vertices size (about 300,000). Next: a block shared by the draws of a run whose bank addresses are also the draw
+before's (no count yet), and step 4.
+
 #### The draws resolved in full, by part
 
 The draws that phase 1 does not keep are the larger part of the renderer thread: about 3,070 a present at about 3.1
