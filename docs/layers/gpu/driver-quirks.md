@@ -47,7 +47,8 @@ Two halves of one thing:
 
 An extension whose driver lists it without one of the commands it requires needs neither: once the device is made,
 each command of each extension it is made with is asked of the driver, and one that gives none takes its extension
-out as an `off` line would, the device made again without it ([Driver bans](../../dev/development.md#driver-bans)). A
+out as an `off` line would, the device made again without it ([Driver bans](../../dev/development.md#driver-bans)), but
+for a command the renderer tests before each call (`vkGetQueueCheckpointData2NV`), which leaves it on, said. A
 ban line on such a driver, as NVIDIA's on `VK_EXT_depth_clamp_control`, still says what broke and where.
 
 A source is the case where it broke (a game, a test suite, a measure, an issue), a driver bug, or another project's

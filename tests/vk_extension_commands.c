@@ -7,8 +7,9 @@
    device's check: a command its driver gives no pointer for, one the hide list names, a command under a depends that
    holds only with another extension or a version, an extension the table has not refused, and more than fit counted;
    a device just made, as each renderer checks it: made again without an extension it can go without, failing for one
-   it can't or for a second device that lacks one; and the hide list checked, a name of no device command refused with
-   the nearest */
+   it can't or for a second device that lacks one; a command the renderer goes without (NVIDIA's
+   VK_NV_device_diagnostic_checkpoints with no vkGetQueueCheckpointData2NV) leaving its extension on, said; and the
+   hide list checked, a name of no device command refused with the nearest */
 #include "common/gpu/vk/extension_commands.h"
 #include "nx/runtime/ini.h"
 #include "snx_settings.h"
@@ -76,6 +77,13 @@ static void check_table(void) {
     CHECK(none && !none->count, "an extension with no command is in the table, with none");
     CHECK(!snx_vk_extension_entry("VK_EXT_no_such_extension") && !snx_vk_extension_entry(""),
           "a name the registry has not is none");
+    /* a misspelt name there would leave the extension to fall for the command again */
+    char err[512] = "";
+    for (uint32_t i = 0; i < snx_vk_optional_command_count; i++) {
+        const SnxVkOptionalCommand* o = &snx_vk_optional_commands[i];
+        CHECK(snx_vk_hide_check(o->name, err, sizeof err), err);
+        CHECK(o->unload && o->without && o->without[0], o->name);
+    }
 }
 
 /* "A", "B"... hold as the bits of ctx: A bit 0 */
@@ -161,6 +169,21 @@ static void check_device(void) {
     CHECK(lacking(unknown, 2, VK_API_VERSION_1_3, NULL, out, 4, err) == -1 &&
               strstr(err, "VK_EXT_no_such_extension, which the command table"),
           "an enabled extension the table has not is refused, named");
+    /* a command the renderer tests for NULL before each call (snx_vk_optional_commands) is no lack: the registry has
+       vkGetQueueCheckpointData2NV under VK_VERSION_1_3 or VK_KHR_synchronization2, so a 1.3 device requires it */
+    static const char* const checkpoints[] = {"VK_NV_device_diagnostic_checkpoints"};
+    memset(g_test.missing, 0, sizeof g_test.missing);
+    g_test.missing[0] = "vkGetQueueCheckpointData2NV";
+    CHECK(lacking(checkpoints, 1, VK_API_VERSION_1_3, NULL, out, 4, err) == 0,
+          "NVIDIA's VK_NV_device_diagnostic_checkpoints without vkGetQueueCheckpointData2NV on a 1.3 device: the "
+          "extension stays");
+    g_test.missing[0] = NULL;
+    CHECK(lacking(checkpoints, 1, VK_API_VERSION_1_3, "vkGetQueueCheckpointData2NV", out, 4, err) == 0,
+          "and so where the hide list names it");
+    g_test.missing[0] = "vkGetQueueCheckpointDataNV";
+    CHECK(lacking(checkpoints, 1, VK_API_VERSION_1_3, NULL, out, 4, err) == 1 && out[0].extension == checkpoints[0] &&
+              !strcmp(out[0].command, "vkGetQueueCheckpointDataNV"),
+          "a command of the same extension the renderer calls untested still takes it out");
 }
 
 static char g_said[8][1024];
@@ -172,6 +195,87 @@ static int said(const char* text) {
     for (unsigned i = 0; i < g_nsaid; i++)
         if (strstr(g_said[i], text)) return 1;
     return 0;
+}
+
+/* a command the renderer goes without, on a device just made: the device stands with its extension, said with what
+   goes without, on a device made again for another extension once, and from Vulkan 1.3 alone; the hide list takes it
+   from volk too, as the driver that lacks it leaves it */
+static VKAPI_ATTR void VKAPI_CALL data2(VkQueue queue, uint32_t* n, VkCheckpointData2NV* data) {
+    (void)queue, (void)data;
+    *n = 0;
+}
+static void check_device_optional(const VkExtensionNeed* need) {
+    static const char* const ck[] = {"VK_KHR_swapchain", "VK_NV_device_diagnostic_checkpoints"};
+    static const char* const ck_clamp[] = {"VK_KHR_swapchain", "VK_NV_device_diagnostic_checkpoints",
+                                           "VK_EXT_depth_clamp_control"};
+    static const char line[] = "warn: vulkan: Stand-in GPU's driver lists VK_NV_device_diagnostic_checkpoints without "
+                               "vkGetQueueCheckpointData2NV, which it requires but the renderer can go without: the "
+                               "extension stays on, and a lost device's checkpoints are read with "
+                               "vkGetQueueCheckpointDataNV alone";
+    const VkExtensionNeed need_ck[] = {{"VK_NV_device_diagnostic_checkpoints", "the stand-in can't go without it"}};
+    char err[512] = "";
+    CHECK(vk_bans_load(snx_vk_extension_bans_text, err, sizeof err), err);
+    VkBanDevice device = {"Stand-in GPU", "stand-in", "1.0", 0, 0, 0, 0};
+    vk_bans_device(&device);
+    memset(g_test.missing, 0, sizeof g_test.missing);
+    g_test.missing[0] = "vkGetQueueCheckpointData2NV";
+    g_nsaid = 0;
+    CHECK(snx_vk_device_commands(VK_NULL_HANDLE, "Stand-in GPU", VK_API_VERSION_1_3, ck, 2, need, 1, NULL, 0, say, err,
+                                 sizeof err) == 0 &&
+              g_nsaid == 1 && said(line),
+          "NVIDIA's VK_NV_device_diagnostic_checkpoints without vkGetQueueCheckpointData2NV: the device stands, said "
+          "with what goes without");
+    VkExtensionProperties list[2];
+    SnxVkExtensions e = {list, 2};
+    snprintf(list[0].extensionName, sizeof list[0].extensionName, "%s", ck[0]);
+    snprintf(list[1].extensionName, sizeof list[1].extensionName, "%s", ck[1]);
+    CHECK(vk_bans_filter(&e, NULL) == 0 && e.count == 2 && !strcmp(list[1].extensionName, ck[1]),
+          "and the filter leaves the extension on");
+    g_nsaid = 0;
+    CHECK(snx_vk_device_commands(VK_NULL_HANDLE, "Stand-in GPU", VK_API_VERSION_1_3, ck, 2, need, 1, NULL, 1, say, err,
+                                 sizeof err) == 0 &&
+              g_nsaid == 1 && said(line),
+          "a device made again stands too");
+    g_nsaid = 0;
+    CHECK(snx_vk_device_commands(VK_NULL_HANDLE, "Stand-in GPU", VK_API_VERSION_1_3, ck, 2, need_ck, 1, NULL, 0, say,
+                                 err, sizeof err) == 0 &&
+              g_nsaid == 1 && said(line),
+          "and one that can't go without the extension");
+    g_nsaid = 0;
+    CHECK(snx_vk_device_commands(VK_NULL_HANDLE, "Stand-in GPU", VK_API_VERSION_1_2, ck, 2, need, 1, NULL, 0, say, err,
+                                 sizeof err) == 0 &&
+              g_nsaid == 0,
+          "a 1.2 device without VK_KHR_synchronization2 requires none: unsaid");
+    /* made again for another extension: said on the device that stands, not on the one it replaces */
+    g_test.missing[1] = "vkCmdSetDepthClampRangeEXT";
+    g_nsaid = 0;
+    CHECK(snx_vk_device_commands(VK_NULL_HANDLE, "Stand-in GPU", VK_API_VERSION_1_3, ck_clamp, 3, need, 1, NULL, 0, say,
+                                 err, sizeof err) == 1 &&
+              g_nsaid == 1 && !said("vkGetQueueCheckpointData2NV"),
+          "a device made again for another extension says only that one");
+    g_nsaid = 0;
+    CHECK(snx_vk_device_commands(VK_NULL_HANDLE, "Stand-in GPU", VK_API_VERSION_1_3, ck, 2, need, 1, NULL, 1, say, err,
+                                 sizeof err) == 0 &&
+              g_nsaid == 1 && said(line),
+          "and the device made again says the command it goes without, once");
+    /* hidden: taken from volk, so the renderer goes without the driver's */
+    memset(g_test.missing, 0, sizeof g_test.missing);
+    vkGetQueueCheckpointData2NV = data2;
+    g_nsaid = 0;
+    CHECK(snx_vk_device_commands(VK_NULL_HANDLE, "Stand-in GPU", VK_API_VERSION_1_3, ck, 2, need, 1,
+                                 "vkGetQueueCheckpointData2NV", 0, say, err, sizeof err) == 0 &&
+              said("vulkan: vk_debug_hide_commands=vkGetQueueCheckpointData2NV hides 1 command of the extensions "
+                   "Stand-in GPU is made with") &&
+              said("vkGetQueueCheckpointData2NV, which it requires but the renderer can go without "
+                   "(vk_debug_hide_commands hides it from the check and from the renderer): the extension stays on") &&
+              !vkGetQueueCheckpointData2NV,
+          "the hide list: counted, said as hidden, and volk's pointer unloaded");
+    vkGetQueueCheckpointData2NV = data2;
+    g_nsaid = 0;
+    CHECK(snx_vk_device_commands(VK_NULL_HANDLE, "Stand-in GPU", VK_API_VERSION_1_3, ck, 2, need, 1, NULL, 0, say, err,
+                                 sizeof err) == 0 &&
+              g_nsaid == 0 && vkGetQueueCheckpointData2NV == data2,
+          "a driver that gives it: unsaid, volk's pointer left");
 }
 
 /* a device just made, as each renderer checks it (snx_vk_device_commands, through volk's vkGetDeviceProcAddr): an
@@ -223,6 +327,7 @@ static void check_device_commands(void) {
                    "Stand-in GPU is made with") &&
               said("(vk_debug_hide_commands hides it from the check)"),
           "the hide list: how many it hides, and each said as hidden");
+    check_device_optional(need);
 }
 
 static void check_hide(void) {
