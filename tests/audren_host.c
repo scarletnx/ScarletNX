@@ -8,6 +8,7 @@
 #include <stdarg.h>
 
 #include "nx/hle/services/audren.c"
+#include "nx/hle/services/audio_host.c"
 #include "nx/hle/hle.c"
 
 u8* g_mem;

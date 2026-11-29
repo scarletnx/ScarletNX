@@ -10,6 +10,7 @@
 
 #include "nx/hle/services/audio.c"
 #include "nx/hle/services/audren.c"
+#include "nx/hle/services/audio_host.c"
 #include "nx/hle/hle.c"
 #include "kobj_ids.h" /* the kernel objects the stubs make, as ids */
 
