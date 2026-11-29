@@ -271,10 +271,6 @@ uint AnchorOf(uint s) {
     return s == 0u ? 0u : s == 1u ? sh_anchor1 : sh_anchor2;
 }
 
-bool IsAnchor(uint k) {
-    return k == 0u || k == sh_anchor1 || k == sh_anchor2;
-}
-
 /* the weight of index i: BC7's 2, 3 and 4-bit tables (0 21 43 64; 0 9 18 27 37 46 55 64; 0 4 9 13 ... 60 64). They
    are (i * 64 + top / 2) / top for top = 2^bits - 1, and equal (i * K + 32) >> 6 with K = 4095 / top (1365, 585, 273;
    4095 = 3^2 5 7 13 is a multiple of each top): one multiply where the encoder calls this, for every texel of every
@@ -895,9 +891,11 @@ uvec4 Pack() {
             Put(pos, best_s0[s] & 1u, 1u);
             pos++;
         }
-    /* the weights, texel by texel, an anchor's a bit shorter */
+    /* the weights, texel by texel, an anchor's a bit shorter: the anchors are bits of a word (texel 0 and those of
+       subsets 1 and 2; 16, no texel, lands past them), so a texel's is a shift (ucas: equal to its three compares) */
+    const uint anchors = 1u | (1u << sh_anchor1) | (1u << sh_anchor2);
     for (uint k = 0u; k < 16u; k++) {
-        const uint bits = IsAnchor(k) ? ib - 1u : ib;
+        const uint bits = ib - ((anchors >> k) & 1u);
         Put(pos, Index(lo, hi, k), bits);
         pos += bits;
     }
