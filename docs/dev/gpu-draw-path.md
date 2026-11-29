@@ -344,6 +344,22 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      texture's handle and indexes the table on the GPU, and the draw writes no texture descriptors. About 150 of the
      280 ns a draw of the textures parts.
 
+     Measured. SM86 programs already read their plain textures through the table, one word a slot. The GPU's resolve
+     of the handles (`pool_map`) is in and off, as it was slower (`draw-cost.md`). What costs is the CPU's resolve of
+     each slot into its word. A probe of the textures part of a stage set (150 ns a set, about 4.45 clock ticks a ns)
+     in the world found:
+     - Half of the sets have textures. Of those, the part of the stage's last set (`TexPart`) was kept for 58%, at
+       about 4 ns, and made again for 42%, at about 328 ns each: about 46% of the textures part.
+     - The key and the check that a kept part still holds: about 65 ns a set with textures, 21%.
+     - The table words (`table_words`), in each set: about 29 ns, 19%.
+
+     A second probe found why the key missed: another program than the stage's last (25% of the misses), other
+     handles (40%), other targets (about 28%), and all the stamps together under 7%. Tried and dropped: 16 parts a
+     stage, chosen by the key. It kept 65% in place of 58%, but the key's own time rose from about 24 to 40 ns, and
+     the textures part stayed at 152 ns. A part lives only within its submission and frame (the key holds both), and
+     the sets that come back in one submission are few. A part valid past them needs the texture table that the
+     writes keep valid (`draw-cost.md`, its step 2), about 0.4 ms a present.
+
    - **7f. GPU-driven draws.** After 7c to 7e, an SM86 draw that the mirror can serve is a record of guest state
      and a draw command. The CPU then writes only the record into a ring: the guest GPU addresses and sizes of the
      banks, the streams, the indices and the read-only storage, the texture handles, and the draw's arguments. It
