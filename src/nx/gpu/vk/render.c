@@ -8758,7 +8758,8 @@ static struct {
     /* draw_cont_textures=1: the draw before's attachment feedback (stage_set's fb), and the continuation draws that
        took other fragment textures. draw_state_check=1: the draw compared took them */
     u32 fb;
-    u64 retexed;
+    u64 retexed, retex_ticks, set_ticks; /* the draws that took other fragment textures, their ticks, and those of
+                                            their fragment sets made again (cont_textures) */
     int shadow_tex;
     /* draw_state_check=1: the record that the short setup would write, to compare with the full setup's */
     int shadow_words;
@@ -8832,7 +8833,8 @@ static void vk_render_prep_log(void) {
                 "setup, %llu differed; the full setup for %llu none kept, %llu not next, %llu other groups, %llu other "
                 "draw fields, %llu another pass or submission, %llu indices cut, %llu resolve, %llu pool map, %llu "
                 "block window, %llu bank, %llu storage, %llu vertex buffers, %llu a varying pass, %llu "
-                "attributes fetched, %llu fragment textures; %llu took other fragment textures\n",
+                "attributes fetched, %llu fragment textures; %llu took other fragment textures, %.0f ns each, the sets made "
+                "again %.0f ns a draw that took them\n",
                 (unsigned long long)g_cont.taken,
                 g_cont.taken ? (double)g_cont.ticks * tick_ns / (double)g_cont.taken : 0.0,
                 (unsigned long long)g_cont.checked, (unsigned long long)g_cont.differs,
@@ -8842,8 +8844,11 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)w[CONT_POOL], (unsigned long long)w[CONT_BLOCK], (unsigned long long)w[CONT_BANK],
                 (unsigned long long)w[CONT_STORAGE], (unsigned long long)w[CONT_VERTEX],
                 (unsigned long long)w[CONT_VARYING], (unsigned long long)w[CONT_FETCH],
-                (unsigned long long)w[CONT_TEXTURES], (unsigned long long)g_cont.retexed);
+                (unsigned long long)w[CONT_TEXTURES], (unsigned long long)g_cont.retexed,
+                g_cont.retexed ? (double)g_cont.retex_ticks * tick_ns / (double)g_cont.retexed : 0.0,
+                g_cont.retexed ? (double)g_cont.set_ticks * tick_ns / (double)g_cont.retexed : 0.0);
             g_cont.taken = g_cont.ticks = g_cont.checked = g_cont.differs = g_cont.retexed = 0;
+            g_cont.retex_ticks = g_cont.set_ticks = 0;
             memset(g_cont.why, 0, sizeof g_cont.why);
         }
         if (tick_ns && g_ph.nparts)
@@ -12160,7 +12165,12 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
        banks' words that the GPU writes go into this draw's block, cb_address) */
     VkDescriptorSet fset = VK_NULL_HANDLE;
     u64 scaled[2] = {0};
-    if (retex && !cont_textures(ds, cb, &fset, scaled)) return cont_no(CONT_TEXTURES);
+    if (retex) {
+        const u64 s0 = __builtin_readcyclecounter();
+        const int made = cont_textures(ds, cb, &fset, scaled);
+        g_cont.set_ticks += __builtin_readcyclecounter() - s0;
+        if (!made) return cont_no(CONT_TEXTURES);
+    }
     /* the banks by address, as stage_set_ takes them: the fragment set made again took its own */
     const VkSh* const st[2] = {g_cont.vs, g_cont.fs};
     const int stage_of[2] = {g_cont.vs_bind, 4};
@@ -12249,7 +12259,9 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     g_cont.retexed += retex;
     g_cont.submit = vk_submit_number();
     g_cont.taken++;
-    g_cont.ticks += __builtin_readcyclecounter() - t0;
+    const u64 took = __builtin_readcyclecounter() - t0;
+    g_cont.ticks += took;
+    if (retex) g_cont.retex_ticks += took;
     return 1;
 }
 
