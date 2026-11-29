@@ -108,11 +108,13 @@ int main(int argc, char** argv) {
         g_spirv_translate.cb_address = (unsigned)cb_address;
         g_spirv_translate.draw_index = (unsigned)draw_index;
     }
-    /* a Maxwell program has no pool map and no global memory by address: its texture table only where --tex-table
-       asks (maxwell_texture_table), and its banks by address need only the windows (vk/pipeline.c) */
+    /* a Maxwell program has no global memory by address: its texture table only where --tex-table asks
+       (maxwell_texture_table), its banks by address need only the windows, and its pool map the table and the banks by
+       address (vk/pipeline.c) */
     if (!g_shader_sm86 && (tex_table || cb_address)) {
-        g_spirv_translate.pool_map = g_spirv_translate.gbuf_address = 0;
+        g_spirv_translate.gbuf_address = 0;
         g_spirv_translate.tex_table = (unsigned)table_asked;
+        g_spirv_translate.pool_map = (unsigned)(pool_map && table_asked && cb_address);
         g_spirv_translate.cb_windows = 1;
         g_spirv_translate.cb_address = (unsigned)cb_address;
     }
