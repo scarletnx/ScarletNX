@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* docs/dev/gpu-draw-path.md step 7f, A1 and A2: a copy of the GPU MMU's table that the GPU reads, and the compare of
+/* docs/dev/gpu-draw-path.md step 7f, A1 to A3: a copy of the GPU MMU's table that the GPU reads, and the compare of
    its answers with the CPU's.
 
    The table has two levels, as nvdrv.c's does: 65,536 first-level words, each the block of the second level that
@@ -10,12 +10,22 @@
    guest memory under a mapping was freed.
 
    With gpu_resolve_check=1, each bank that a draw reads by address (render.c's cb_address) is a record: its guest GPU
-   range and the CPU's answer, the mirror's address that the draw took, or 0 for a copy. At each submit one dispatch
-   resolves each record through the table, and counts the answers that are the CPU's and those that are not. Nothing
-   the draws read changes. The table is read while the submission runs, so a change of a mapping during it can show as
-   a difference */
+   range, the CPU's answer (the mirror's address that the draw took, or its copy's), and the count of the write log's
+   entries before it. The log has the submission's writes over guest memory, each with its bytes:
+   - the runtime's (vk_mirror_runtime_wrote);
+   - the held pages that the game's CPU wrote since the last sync or the last scan, whole: at the first record of each
+     epoch of the write tracking (vk_mirror_scan_written), and over a copied bank's pages at its record
+     (vk_mirror_scan_range);
+   - the parts of a write or of a copied bank that a GPU owner holds, from the owner's resource (own.c).
+   The copy path keeps some banks (REC_*), and the resolve does not compare them. At each submit one dispatch
+   resolves each record through the table and the log, and counts the answers that are the CPU's and those that are
+   not. Nothing the draws read changes. The table is read while the submission runs, so a change of a mapping during
+   it can show as a difference */
 #include <stdlib.h>
 #include <string.h>
+#include "common/platform/thread.h"
+#include "nx/memory/mem.h"
+#include "nx/memory/own.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/descriptors.h"
 #include "nx/gpu/vk/devmem.h"
@@ -28,16 +38,35 @@
 enum { GT_BLOCKS = 2048, GT_PAGES = GMMU_L2_ENTRIES };
 #define GT_NONE 0xFFFFFFFFu
 
+/* GtRec.flags (gmmu_resolve.comp): the copy path keeps the bank */
+enum {
+    REC_OWNED_MANY = 4, /* more parts that a GPU owner holds than the log takes */
+    REC_NO_GUEST = 8,   /* a GPU page with no guest page: the mirror holds none of its pages, as vk_mirror_read stops
+                           at gmmu_run, and the game's CPU writes them in the submission */
+    REC_NO_COPY = 16,   /* a page that the mirror has no copy of yet: its first copy is at the submission's end, after
+                           the resolve */
+};
 typedef struct {
     u64 gva, expect;
-    u32 size, pad;
+    u32 size, log, served, flags;
 } GtRec;
+/* GtEnt.pad0 */
+enum {
+    ENT_SCANNED = 1, /* pages that the game's CPU wrote */
+    ENT_OWNED = 2,   /* parts that a GPU owner holds follow it, and its own bytes there are not filled */
+    ENT_DEVICE = 4,  /* src is a device address (an owner's resource), not an offset in the log's bytes */
+};
+/* a write of the log: its guest range, and its bytes at src (an offset in the log's bytes, or ENT_DEVICE) */
 typedef struct {
-    u32 same, differ, run, no_run, last_lo, last_hi, got_lo, got_hi;
+    u64 cpu, src;
+    u32 size, pad0;
+    u64 pad1;
+} GtEnt;
+typedef struct {
+    u32 same, differ, covered, cov_diff, comp_same, comp_diff, unaligned, kept, walked, diff_words, last_lo, last_hi;
 } GtCounts;
 typedef struct {
-    u64 l1, pool, recs, counts, mirror;
-    u32 n, pad;
+    u64 l1, pool, recs, log, counts, mirror;
 } GtParams;
 
 static struct {
@@ -52,10 +81,18 @@ static struct {
     u64 full; /* the first-level entries that found no block left */
     GtRec* rec;
     u32 nrec, caprec;
+    /* the write log, under lk: any thread writes guest memory */
+    PMutex lk;
+    GtEnt* ent;
+    u32 nent, capent;
+    u8* bytes;
+    u64 nbytes, capbytes;
+    u32 epoch;           /* the write tracking's epoch of the last scan, + 1 (0: none) */
+    u64 logged, scanned; /* entries and bytes a present, for the log */
     VkPipelineLayout layout;
     VkPipeline pipe;
     GtCounts seen; /* the counts at the last log */
-} g_gt;
+} g_gt = {.lk = PMUTEX_INIT};
 
 /* first-level entry i's block again, from the CPU's table: made where the CPU has one and this none */
 static void fill_block(u32 i) {
@@ -116,11 +153,67 @@ static int make(void) {
 }
 void vk_gmmu_table_changed(u64 gva, u64 size) {
     if (g_gt.on <= 0 || !size) return;
-    const u64 first = gva >> (GMMU_L2_BITS + GMMU_PAGE_BITS), last = (gva + size - 1) >> (GMMU_L2_BITS + GMMU_PAGE_BITS);
+    const u64 first = gva >> (GMMU_L2_BITS + GMMU_PAGE_BITS),
+              last = (gva + size - 1) >> (GMMU_L2_BITS + GMMU_PAGE_BITS);
     for (u64 i = first; i <= last && i < NV_GMMU_L1; i++) fill_block((u32)i);
 }
-void vk_gmmu_rec(u64 gva, u32 size, u64 expect) {
+/* guest bytes [cpu, cpu + n) into the log, as they are now */
+static void log_add(u64 cpu, u64 n, u32 scanned) {
+    if (!n || n > (64u << 20) || mem_mapped_run(cpu, n) != n) return;
+    pm_lock(&g_gt.lk);
+    if (g_gt.nent == g_gt.capent) {
+        const u32 c = g_gt.capent ? g_gt.capent * 2 : 1024;
+        GtEnt* grown = realloc(g_gt.ent, (size_t)c * sizeof *grown);
+        if (!grown) fatal("Out of memory for the GPU MMU table's write log");
+        g_gt.ent = grown;
+        g_gt.capent = c;
+    }
+    if (g_gt.nbytes + n > g_gt.capbytes) {
+        u64 c = g_gt.capbytes ? g_gt.capbytes * 2 : 1u << 20;
+        while (c < g_gt.nbytes + n) c *= 2;
+        u8* grown = realloc(g_gt.bytes, c);
+        if (!grown) fatal("Out of memory for the GPU MMU table's write log");
+        g_gt.bytes = grown;
+        g_gt.capbytes = c;
+    }
+    OwnRange o[16]; /* the bytes the GPU owns through the owner's copy (own_stage): a plain read of them traps */
+    const u32 owned = own_stage(cpu, n, g_gt.bytes + g_gt.nbytes, o, 16);
+    if (owned > 16) {
+        pm_unlock(&g_gt.lk);
+        return;
+    }
+    if (g_gt.nent + 1 + owned > g_gt.capent) {
+        const u32 c = g_gt.capent * 2 + 32;
+        GtEnt* grown = realloc(g_gt.ent, (size_t)c * sizeof *grown);
+        if (!grown) fatal("Out of memory for the GPU MMU table's write log");
+        g_gt.ent = grown;
+        g_gt.capent = c;
+    }
+    g_gt.ent[g_gt.nent++] = (GtEnt){
+        .cpu = cpu, .src = g_gt.nbytes, .size = (u32)n, .pad0 = (scanned ? ENT_SCANNED : 0) | (owned ? ENT_OWNED : 0)};
+    /* the owned parts after it, from their producers' resources on the GPU */
+    for (u32 k = 0; k < owned; k++)
+        g_gt.ent[g_gt.nent++] = (GtEnt){.cpu = o[k].addr,
+                                        .src = vk_own_address(o[k].res, o[k].res_off),
+                                        .size = (u32)o[k].size,
+                                        .pad0 = ENT_DEVICE};
+    g_gt.nbytes += (n + 15) & ~15ull;
+    g_gt.logged++;
+    pm_unlock(&g_gt.lk);
+}
+void vk_gmmu_log_write(u64 cpu, u64 n) {
+    if (g_gt.on > 0) log_add(cpu, n, 0);
+}
+static void log_scanned(u64 cpu, u64 n) {
+    g_gt.scanned += n / 4096;
+    log_add(cpu, n, 1);
+}
+void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served) {
     if (!g_settings.gpu_resolve_check || !make()) return;
+    if (g_gt.epoch != vk_ww_epoch() + 1) { /* the CPU's writes that this epoch's checks know of */
+        g_gt.epoch = vk_ww_epoch() + 1;
+        vk_mirror_scan_written(log_scanned);
+    }
     if (g_gt.nrec == g_gt.caprec) {
         const u32 c = g_gt.caprec ? g_gt.caprec * 2 : 4096;
         GtRec* grown = realloc(g_gt.rec, (size_t)c * sizeof *grown);
@@ -128,48 +221,99 @@ void vk_gmmu_rec(u64 gva, u32 size, u64 expect) {
         g_gt.rec = grown;
         g_gt.caprec = c;
     }
-    g_gt.rec[g_gt.nrec++] = (GtRec){.gva = gva, .expect = expect, .size = size};
+    /* a copied bank: its pages that the game's CPU wrote since the scan of this epoch (the tracking can know of them
+       now), and its bytes that a GPU owner holds (the copy took them from the owner's resource, so the log takes them
+       from there too, newest) */
+    const u64 cpu = served ? 0 : gmmu_translate(gva);
+    if (cpu && gmmu_run(gva, size, &(u64){0}) == size) vk_mirror_scan_range(cpu, size, log_scanned);
+    OwnRange o[16];
+    const u32 owned = cpu ? own_lookup(cpu, size, o, 16) : 0;
+    pm_lock(&g_gt.lk);
+    if (owned <= 16 && g_gt.nent + owned > g_gt.capent) {
+        const u32 c = g_gt.capent * 2 + 32;
+        GtEnt* grown = realloc(g_gt.ent, (size_t)c * sizeof *grown);
+        if (!grown) fatal("Out of memory for the GPU MMU table's write log");
+        g_gt.ent = grown;
+        g_gt.capent = c;
+    }
+    for (u32 k = 0; owned <= 16 && k < owned; k++)
+        g_gt.ent[g_gt.nent++] = (GtEnt){.cpu = o[k].addr,
+                                        .src = vk_own_address(o[k].res, o[k].res_off),
+                                        .size = (u32)o[k].size,
+                                        .pad0 = ENT_DEVICE};
+    const u32 log = g_gt.nent;
+    pm_unlock(&g_gt.lk);
+    u32 flags = owned > 16 ? REC_OWNED_MANY : 0;
+    for (u64 pg = gva >> 12, pe = (gva + (size ? size : 1) - 1) >> 12; !served && !flags && pg <= pe; pg++)
+        if (!gmmu_translate(pg << 12)) flags |= REC_NO_GUEST;
+    if (!served && !(flags & REC_NO_GUEST) && !vk_mirror_synced(cpu, size)) flags |= REC_NO_COPY;
+    g_gt.rec[g_gt.nrec++] =
+        (GtRec){.gva = gva, .expect = expect, .size = size, .log = log, .served = served != 0, .flags = flags};
 }
 void vk_gmmu_resolve_submit(void) {
-    if (g_gt.on <= 0 || !g_gt.nrec) return;
-    VkBuffer sb;
-    u64 so;
+    if (g_gt.on <= 0) return;
+    pm_lock(&g_gt.lk);
+    const u32 nent = g_gt.nent;
+    const u64 nbytes = g_gt.nbytes;
+    VkBuffer sb, eb = VK_NULL_HANDLE, bb = VK_NULL_HANDLE;
+    u64 so, eo = 0, bo = 0;
     const u64 bytes = (u64)g_gt.nrec * sizeof *g_gt.rec;
-    u8* p = vk_stage(bytes, 16, &sb, &so);
-    if (!p) {
-        g_gt.nrec = 0;
-        return;
+    u8* p = g_gt.nrec ? vk_stage(bytes, 16, &sb, &so) : NULL;
+    u8* ep = p && nent ? vk_stage((u64)nent * sizeof *g_gt.ent, 16, &eb, &eo) : NULL;
+    u8* bp = ep ? vk_stage(nbytes, 16, &bb, &bo) : NULL;
+    if (p && (!nent || (ep && bp))) {
+        memcpy(p, g_gt.rec, bytes);
+        if (nent) {
+            memcpy(bp, g_gt.bytes, nbytes);
+            const u64 at = vk_buffer_address(bb) + bo;
+            GtEnt* e = (GtEnt*)ep;
+            for (u32 i = 0; i < nent; i++) {
+                e[i] = g_gt.ent[i];
+                if (!(e[i].pad0 & ENT_DEVICE)) e[i].src += at;
+            }
+        }
+    } else {
+        p = NULL;
     }
-    memcpy(p, g_gt.rec, bytes);
+    g_gt.nent = 0;
+    g_gt.nbytes = 0;
+    pm_unlock(&g_gt.lk);
+    const u32 nrec = g_gt.nrec;
+    g_gt.nrec = 0;
+    if (!p) return;
     const GtParams pc = {.l1 = g_gt.addr[0],
                          .pool = g_gt.addr[1],
                          .recs = vk_buffer_address(sb) + so,
+                         .log = ep ? vk_buffer_address(eb) + eo : 0,
                          .counts = g_gt.addr[2],
-                         .mirror = vk_mirror_address(),
-                         .n = g_gt.nrec};
+                         .mirror = vk_mirror_address()};
     VkCommandBuffer cb = vk_cmd();
     rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_gt.pipe);
     rec_CmdPushConstants(cb, g_gt.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-    rec_CmdDispatch(cb, (g_gt.nrec + 63) / 64, 1, 1);
+    rec_CmdDispatch(cb, nrec < 65535 ? nrec : 65535, 1, 1);
     const VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                                 .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                                 .srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                                 .dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT,
                                 .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
-    const VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
+    const VkDependencyInfo d = {
+        .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
     rec_CmdPipelineBarrier2(cb, &d);
-    g_gt.nrec = 0;
 }
 void vk_gmmu_log(double presents) {
     if (g_gt.on <= 0) return;
     vk_devmem_invalidate(g_gt.mem[2], 0, VK_WHOLE_SIZE);
     const GtCounts c = *g_gt.counts, s = g_gt.seen;
     g_gt.seen = c;
-    LOG("vulkan: gpu_resolve_check: a present: banks the mirror served %.0f, the resolve's address the same %.0f, "
-        "another %.0f (the last at GPU 0x%llx, resolved 0x%llx); banks refused %.0f, one run %.0f; %u table blocks, "
-        "%llu entries found none left\n",
-        (double)(c.same - s.same + c.differ - s.differ) / presents, (double)(c.same - s.same) / presents,
-        (double)(c.differ - s.differ) / presents, (unsigned long long)c.last_hi << 32 | c.last_lo,
-        (unsigned long long)c.got_hi << 32 | c.got_lo, (double)(c.run - s.run + c.no_run - s.no_run) / presents,
-        (double)(c.run - s.run) / presents, g_gt.nblocks, (unsigned long long)g_gt.full);
+#define D(f) ((double)(c.f - s.f) / presents)
+    LOG("vulkan: gpu_resolve_check: a present: banks the mirror served: the same address %.0f, another %.0f, under a "
+        "write of the log %.0f (of them composed with another word %.0f); banks copied: composed the same %.0f, "
+        "differing %.0f (%.0f words), kept on the copy path %.0f, not compared %.0f, through the whole log %.0f (the "
+        "last that differed at GPU 0x%llx); the log %.0f writes, %.0f pages the CPU wrote; %u table blocks, %llu "
+        "entries found none left\n",
+        D(same), D(differ), D(covered), D(cov_diff), D(comp_same), D(comp_diff), D(diff_words), D(kept), D(unaligned),
+        D(walked), (unsigned long long)c.last_hi << 32 | c.last_lo, (double)g_gt.logged / presents,
+        (double)g_gt.scanned / presents, g_gt.nblocks, (unsigned long long)g_gt.full);
+#undef D
+    g_gt.logged = g_gt.scanned = 0;
 }
