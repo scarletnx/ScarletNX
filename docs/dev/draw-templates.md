@@ -702,6 +702,33 @@ So the gain is about 107 draws a present at about 2.2 us each, about 0.2 ms. A k
 needs a check of each read it made, in place of the stamps, and that is the full resolve's memos again. This change is
 not built.
 
+#### Built: `draw_kept_entries=1` (2026-11-29)
+
+The entry's resolve is now built behind `draw_kept_entries` (off by default). Each entry keeps its last resolve in one
+of 128 slots, with the bytes of its groups, the targets memo and the fragment key memo. A draw whose draw before's
+resolve doesn't hold tries its entry's. It compares by bytes each group whose generation moved, and puts the two memos
+back when it takes the resolve. A probe of what differed showed that the bytes the resolve doesn't read made most of
+the failures: of 545,000 draws that failed on their groups, 274,000 had another vertex stage depth word alone, 72,000
+other scissors, and 124,000 other attributes of the vertex format. Only the setup after the resolve reads the depth
+word and the scissors, and the resolve reads the vertex format only through the entry, which `draw_find` checks with
+`vertex_format_holds` on each draw. So the compare leaves those out (`g_kr_read`).
+
+With `draw_state_check=1`, 457,000 kept resolves were compared with the full resolve, 157,000 of them an entry's, and
+none differed. In the race with `draw_batches=0`, one run a side (last window of 600 presents):
+
+| | Off | On |
+| --- | --- | --- |
+| Draws on the kept path | 353,000 | 693,000 (395,000 their entry's) |
+| Draws resolved in full | 1,850,000 | 1,470,000 |
+| A full draw: resolve, setup, binds (ns) | 1,037, 2,190, 448 | 1,264, 2,511, 457 |
+| The resolve, all draws | 1.98 s | 1.99 s |
+| The setup, all draws | 4.49 s | 4.47 s |
+| The renderer thread | 16.72 ms a present (7,788 records) | 16.62 ms (7,691 records) |
+
+So it gains nothing. The draws it moves had full resolves of about 200 ns, because their memos hit. The full
+resolve's average of about 1,040 ns comes from the few draws that miss their memos. The next step is to time each
+full resolve, and to split the slow ones by the memo that misses.
+
 ### Phase 2 as built before
 
 Step 2 of item 7b in `draw-cost.md` is phase 2 on the CPU side: with `pool_map_skip=2`, a plain slot whose pool map
