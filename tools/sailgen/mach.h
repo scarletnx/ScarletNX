@@ -2614,11 +2614,13 @@ static inline void sgx_optimize(SgX* x) {
     /* what is read, backward: a value's readers so far in vlive (2 for more than one, which sgx_fold_state reads), the
        first of them met its last reader; and whether a load sgx_fold_state could fold is left */
     for (i = 0; i < x->nv; ++i) x->v[i].last = -1;
+    x->next_call[x->n] = x->n;
     for (i = x->n - 1; i >= 0; --i) {
         SgXIns* s = &x->ins[i];
         int root = s->kind == SGX_K_STORE || s->kind == SGX_K_STORE_FLAG || s->kind == SGX_K_RET || s->kind == SGX_K_UNDEF ||
                    s->kind == SGX_K_MACHINE || s->side;
         int live = !s->dead && (root || (s->def && vlive[s->def]) || flive[i]);
+        x->next_call[i] = live && (s->calls || s->kind == SGX_K_MACHINE) ? i : x->next_call[i + 1];
         if (!live) {
             s->dead = 1;
             continue;
@@ -2707,11 +2709,13 @@ static inline void sgx_optimize(SgX* x) {
                 SgXIns* s = &x->ins[i];
                 int root = s->kind == SGX_K_STORE || s->kind == SGX_K_STORE_FLAG || s->kind == SGX_K_RET ||
                            s->kind == SGX_K_UNDEF || s->kind == SGX_K_MACHINE || s->side;
+                x->next_call[i] = x->next_call[i + 1];
                 if (s->dead) continue;
                 if (!(root || (s->def && vlive[s->def]) || flive[i])) {
                     s->dead = 1;
                     continue;
                 }
+                if (s->calls || s->kind == SGX_K_MACHINE) x->next_call[i] = i;
                 for (unsigned left = s->inset; left; left &= left - 1) {
                     const int k = __builtin_ctz(left), v = s->in[k];
                     if (!v) continue;
@@ -3678,10 +3682,13 @@ static inline void sgx_assemble_region(SgXAsm* a, SgX* x) {
         }
     }
     const size_t region_at = b->n;
-    a->next_call = x->next_call;
-    a->next_call[x->n] = x->n;
-    for (i = x->n - 1; i >= 0; --i)
-        a->next_call[i] = !x->ins[i].dead && (x->ins[i].calls || x->ins[i].kind == SGX_K_MACHINE) ? i : a->next_call[i + 1];
+    a->next_call = x->next_call; /* sgx_optimize's liveness made it; a region made again from its stored form here */
+    if (SGX_STORED_FORM) {
+        a->next_call[x->n] = x->n;
+        for (i = x->n - 1; i >= 0; --i)
+            a->next_call[i] =
+                !x->ins[i].dead && (x->ins[i].calls || x->ins[i].kind == SGX_K_MACHINE) ? i : a->next_call[i + 1];
+    }
     for (i = 0; i < x->n; ++i) {
         SgXIns* s = &x->ins[i];
         unsigned char r[SGX_MACHINE_IN] = {0};
@@ -3767,6 +3774,7 @@ static inline void sgx_assemble_region(SgXAsm* a, SgX* x) {
             /* the machine's: its inputs in their fixed registers (imm's mask: in[k] wants host register fixed[k]),
                the caller-saved ones spilled first where it calls out */
             unsigned held = 0;
+            const unsigned regs = SGX_NREG < 32 ? (1u << SGX_NREG) - 1 : ~0u; /* the registers the masks below name */
             if (s->calls) {
                 /* a call: everything in a register spilled to its home (the call changes the caller-saved ones, and
                    its arguments' registers may hold one another's values), then each argument loaded from its home
@@ -3831,22 +3839,24 @@ static inline void sgx_assemble_region(SgXAsm* a, SgX* x) {
             {
                 unsigned clob = s->mclobber | (s->def ? 1u << SGX_RET : 0) | (s->def2 ? 1u << SGX_RET2 : 0);
                 sgx_fixed_writes(a, i, clob, 0);
-                for (k = 0; k < SGX_NREG; ++k)
-                    if (((clob >> k) & 1) && a->owner[k] > 0) {
-                        /* read after: copied elsewhere (an input there is still there for the instruction to read) */
-                        if (x->v[a->owner[k]].last > i) sgx_evict(a, k, i, held | clob);
-                        else if (!((held >> k) & 1)) {
-                            x->v[a->owner[k]].reg = -1;
-                            a->owner[k] = 0;
-                        }
+                for (unsigned m = clob & regs; m; m &= m - 1) {
+                    k = __builtin_ctz(m);
+                    if (a->owner[k] <= 0) continue;
+                    /* read after: copied elsewhere (an input there is still there for the instruction to read) */
+                    if (x->v[a->owner[k]].last > i)
+                        sgx_evict(a, k, i, held | clob);
+                    else if (!((held >> k) & 1)) {
+                        x->v[a->owner[k]].reg = -1;
+                        a->owner[k] = 0;
                     }
+                }
             }
             sgx_machine_ins(a, i, r);
-            for (k = 0; k < SGX_NREG; ++k)
-                if ((s->mclobber >> k) & 1) {
-                    if (a->owner[k] > 0) x->v[a->owner[k]].reg = -1;
-                    a->owner[k] = 0;
-                }
+            for (unsigned m = s->mclobber & regs; m; m &= m - 1) {
+                k = __builtin_ctz(m);
+                if (a->owner[k] > 0) x->v[a->owner[k]].reg = -1;
+                a->owner[k] = 0;
+            }
             for (k = 0; k < SGX_NREG; ++k)
                 if (a->owner[k] == -1 || (s->calls && (SGX_CALLER_SAVED & (1u << k)))) {
                     if (a->owner[k] > 0) x->v[a->owner[k]].reg = -1;
