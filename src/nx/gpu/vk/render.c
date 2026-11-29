@@ -3931,6 +3931,7 @@ static int vin_kept(u64 gva, u64 len) {
    result over it waits to land, and the mirror has its bytes (vk_mirror_serve) */
 static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu) {
     if (!g_settings.gpu_mirror_sync || g_draw_depth != 1 || !gva) return 0;
+    if (align == 4) return vk_mirror_served(gva, len, kind, cpu); /* the memo's answer where it holds */
     if (!vk_mirror_read(gva, len, align, kind, 1, cpu)) return 0;
     /* vk_mirror_read refuses the pages of the results that g_pend_blk counts (graphics, compute, storage images,
        releases, the mirror's own writes) by bits that the pending pages' watch and each sync set, with no lookup
