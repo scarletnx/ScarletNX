@@ -1202,7 +1202,7 @@ static int clear_masked(u32 slot, u32 mask, const float* cc, VkRect2D rect, u32 
     u32 pc[8] = {0};
     pc[0] = layer;
     memcpy(&pc[4], cc, 16); /* the register bits, read as the shader's vec4, uvec4 or ivec4 */
-    rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, 32, pc);
+    rec_CmdPushConstants(cb, vk_pipeline_layout(p, 0), VK_PUSH_STAGES, 0, 32, pc);
     vk_query_pass_end(cb); /* a clear passes no samples on the console: its draw here isn't counted */
     pred_begin(cb, pred);
     rec_CmdDraw(cb, 3, 1, 0, 0);
@@ -1241,7 +1241,7 @@ static int clear_stencil_masked(u32 mask, u32 value, VkRect2D rect, u32 layer, u
     rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_AND_BACK, mask & 0xff);
     u32 pc[8] = {0};
     pc[0] = layer;
-    rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof pc, pc);
+    rec_CmdPushConstants(cb, vk_pipeline_layout(pipeline, 0), VK_PUSH_STAGES, 0, sizeof pc, pc);
     vk_query_pass_end(cb);
     pred_begin(cb, pred);
     rec_CmdDraw(cb, 3, 1, 0, 0);
@@ -10594,7 +10594,7 @@ resolved:
                     snx_st_le32(block + 4 * ((st ? SH_DRAW_CB_SIZES_FS : SH_DRAW_CB_SIZES) + w),
                                 (u32)g_cb_sizes[t_rc][st][2 * w] | (u32)g_cb_sizes[t_rc][st][2 * w + 1] << 16);
         const u32 at[4] = {block_at, 0, 0, 0};
-        rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof at, at);
+        rec_CmdPushConstants(cb, layout, VK_PUSH_STAGES, 0, sizeof at, at);
     } else if (vk_heaps()) {
         /* around the stage sets' address slots, which the block leaves free (vk_descriptor_heap_push_at) */
         const u32 n = vk_push_bytes();
@@ -10603,11 +10603,11 @@ resolved:
                                  {vk_descriptor_heap_push_at(1) + 8, vk_descriptor_heap_push_at(2)}};
         for (u32 i = 0; i < 3 && piece[i][0] < n; i++) {
             const u32 end = piece[i][1] < n ? piece[i][1] : n;
-            rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, piece[i][0], end - piece[i][0],
+            rec_CmdPushConstants(cb, layout, VK_PUSH_STAGES, piece[i][0], end - piece[i][0],
                                  (const u8*)pc + piece[i][0]);
         }
     } else
-        rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, vk_push_bytes(), pc);
+        rec_CmdPushConstants(cb, layout, VK_PUSH_STAGES, 0, vk_push_bytes(), pc);
 
     if (capture && !vk_heaps())
         rec_CmdPushConstants(cb, layout, VK_PUSH_STAGES, 112, sizeof g_capture_draw.primitive, &g_capture_draw.primitive);
