@@ -302,6 +302,9 @@ int gpu_ds_peek_draw(const DsState** ds, DrawCall* dc, const void** record);
 const DsState* gpu_ds_canonical(const DsState* ds);
 int gpu_ds_ahead_same(const DsState* ds);
 const void* gpu_ds_running(void);
+/* whether the running draw record came right after a draw record of the same slot, with no record between them, and
+   is not a fresh one (draw_cont) */
+int gpu_ds_adjacent(void);
 /* batches of draws for a worker: the draw records after the running one (up to max, their count), each one's state
    in the worker's copy (0 where the render enable skips it), and the count of them the worker drew */
 u32 gpu_ds_batch(const void** recs, u8* defer, u32 max);
