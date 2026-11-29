@@ -2034,6 +2034,7 @@ void vk_mirror_compare(u64 cpu, u64 len, VkBuffer b, u64 o, int kind) {
 }
 void vk_mirror_submit_sync(void) {
     if (g_sync.on <= 0) return;
+    vk_gmmu_resolve_submit();
     const u64 t0 = plat_ns();
     const u32 now = vk_ww_now(); /* before the copies read a byte */
     g_sync.st.syncs++;
@@ -2156,6 +2157,7 @@ void vk_mirror_sync_log(void) {
             (double)t->syncs / P,
             (double)t->sync_ns / 1e6 / P, (double)t->copies / P, (double)t->bytes / 1048576.0 / P,
             (double)t->cpu_pages / P, (double)t->owned / P, (double)t->unmapped / P, g_sync.nlist, (double)held * 4096.0 / 1048576.0);
+        vk_gmmu_log(P);
         static const char* const kinds[3] = {"constant banks", "vertices or indices", "read-only storage"};
         for (int k = 0; k < 3; k++) {
             const SyncServe* v = &t->serve[k];
