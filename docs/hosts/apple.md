@@ -206,7 +206,8 @@ The app is signed without the hardened runtime, so `MAP_JIT` needs no entitlemen
 
 ### Running a game on iOS
 
-The iPhone prepares the game itself: it extracts the dump and recompiles it with its own arm64 back end.
+The iPhone prepares the game itself: it extracts the dump and recompiles it, the arm64 back end making the code. How
+long that takes there is not measured.
 
 You do not need to put files in the right folders. The app copies the `prod.keys` you pick into `keys/` and a dump you
 pick into `dumps/`, then makes the game in `recompiled/`. Pick them from wherever they are (Files, Downloads, iCloud).
