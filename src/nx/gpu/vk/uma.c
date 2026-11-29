@@ -706,11 +706,11 @@ static int stamp_piece(void* ctx, u32 rid, u64 at, u64 n) {
     if (rid)
         rg_stamp(&g_uma.rg[rid], q->k, at, n, q->v);
     else {
-        /* the split's slots stamp from their own threads: a load then a store could put a smaller stamp over a
-           larger one */
-        u64 cur = atomic_load_explicit(&g_uma.old_max[q->k], memory_order_relaxed);
-        while (cur < q->v && !atomic_compare_exchange_weak_explicit(&g_uma.old_max[q->k], &cur, q->v,
-                                                                    memory_order_relaxed, memory_order_relaxed)) {
+        /* raised, never lowered: two draw threads stamp at once (draw_batches=2), and a smaller stamp stored over a
+           larger one would answer a later question with no walk */
+        u64 m = atomic_load_explicit(&g_uma.old_max[q->k], memory_order_relaxed);
+        while (m < q->v && !atomic_compare_exchange_weak_explicit(&g_uma.old_max[q->k], &m, q->v,
+                                                                   memory_order_relaxed, memory_order_relaxed)) {
         }
         old_stamp(q->k, at, n, q->v);
     }

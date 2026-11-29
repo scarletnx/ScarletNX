@@ -78,6 +78,7 @@ ShCaps g_spirv_translate;
 VkState g_vk;
 u64 g_vk_dispatches;
 u64 vk_drawn(void) { return 0; }
+u64 vk_work_id(void) { return g_vk_dispatches << 2; } /* render.c's: one number, as no draw is recorded here */
 u32 g_vk_present;
 VkResourceStats g_vk_resource_stats;
 u8* gmem_host(u64 gva, u64 size) { abort(); }
