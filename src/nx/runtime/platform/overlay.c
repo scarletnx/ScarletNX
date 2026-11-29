@@ -20,6 +20,7 @@
 #include "gui/icons.h"
 #include "common/utilities/pad_screen.h"
 #include "common/utilities/users.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/common.h"
 #include "common/utilities/bits.h"
 #include <SDL3/SDL_keycode.h>
@@ -498,7 +499,7 @@ static void row_now(const IniOpt* o, char* out, size_t n) {
     if (o->type == INI_INT)
         snprintf(out, n, "%d", atomic_load_explicit((_Atomic const int*)o->var, memory_order_relaxed));
     else if (o->type == INI_FLOAT)
-        snprintf(out, n, "%g", (double)*(const float*)o->var);
+        snx_snprintf_c(out, n, "%g", (double)*(const float*)o->var);
     else
         snprintf(out, n, "%s", (const char*)o->var);
 }
@@ -512,7 +513,7 @@ static int section_step(const IniOpt* o, int step) {
     if (o->type == INI_INT)
         snprintf(to, sizeof to, "%d", ini_step(o, atoi(now), step));
     else if (o->type == INI_FLOAT)
-        snprintf(to, sizeof to, "%g", ini_float_step(strtod(now, NULL), o->lo, o->hi, step));
+        snx_snprintf_c(to, sizeof to, "%g", ini_float_step(snx_strtod(now, NULL), o->lo, o->hi, step));
     else if (!text_step(o, now, step, to, sizeof to))
         return OVERLAY_NONE;
     ini_set_apply(o->key, to);

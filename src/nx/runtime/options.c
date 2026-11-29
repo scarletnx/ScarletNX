@@ -4,6 +4,7 @@
    controls' and the gamepads' from their modules), the command line's overrides over it, its reload while the game
    runs, and the values the game's menu changes, written back */
 #include "nx/runtime/options.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/common.h"
 #include "common/utilities/config_file.h"
 #include "common/utilities/game_ini.h"
@@ -150,7 +151,7 @@ void options_fps_set(const IniOpt* o, const char* v) {
         atomic_store_explicit(&g_opt_fps, SNX_FPS_GAME, memory_order_relaxed);
         return;
     }
-    d = strtod(v, &end);
+    d = snx_strtod(v, &end);
     if (end == v || d != d) return;
     if (d < 0 || (d >= 1 && d < 2))
         fps = SNX_FPS_GAME;
@@ -229,7 +230,7 @@ void options_room_set(const IniOpt* o, const char* v) {
 /* MB: below 1 no cap but the heap region's own, which also caps a larger one */
 void options_heap_max_set(const IniOpt* o, const char* v) {
     char* end;
-    double mb = strtod(v, &end);
+    double mb = snx_strtod(v, &end);
     (void)o;
     if (end == v || mb != mb) return;
     if (mb < 1)
@@ -534,7 +535,7 @@ static struct {
 /* v, a value of o's, as its word ("Off"): v itself where o's words do not name it */
 static void word_of(const IniOpt* o, const char* v, char* out, size_t n) {
     if (o->type == INI_INT && o->words)
-        ini_word(o, (int)strtod(v, NULL), out, n);
+        ini_word(o, (int)snx_strtod(v, NULL), out, n);
     else
         snprintf(out, n, "%s", v);
 }
@@ -571,8 +572,8 @@ int options_kind_value(const char* key, const char* value, const char* kind) {
              key, kind, key, value, key, now);
         return -1;
     }
-    v = (int)strtod(value, NULL);
-    def = (int)strtod(o->def, NULL);
+    v = (int)snx_strtod(value, NULL);
+    def = (int)snx_strtod(o->def, NULL);
     value_said(o, value, kind_said, sizeof kind_said);
     value_said(o, o->def, def_said, sizeof def_said);
     if (v < lo || v > hi || v == def) {
@@ -586,7 +587,7 @@ int options_kind_value(const char* key, const char* value, const char* kind) {
     if (!ini_at_default(o)) {
         by = given_by(key);
         value_said(o, now, now_said, sizeof now_said);
-        if (strtod(now, NULL) != (double)v)
+        if (snx_strtod(now, NULL) != (double)v)
             LOG("settings: %s=%s, %s, over the %s its %s gives %s\n", key, now_said, by ? by : "", kind_said, def_word,
                 kind);
         else
@@ -595,7 +596,7 @@ int options_kind_value(const char* key, const char* value, const char* kind) {
     }
     /* the default given by a layer as itself, not a value it could not read (ini_read said that one) */
     by = given_by(key);
-    if (!by || strtod(value_of(o), NULL) != (double)def) by = "its default";
+    if (!by || snx_strtod(value_of(o), NULL) != (double)def) by = "its default";
     snprintf(other, sizeof other, "%d", other_v);
     value_said(o, other, other_said, sizeof other_said);
     ini_option(option, sizeof option, key, other);
@@ -1512,7 +1513,7 @@ int options_settings(char* out, size_t n) {
 static int layer_differs(const IniOpt* o, const char* v) {
     if (!o->def) return v[0] != 0;
     if (o->type == INI_TEXT) return strcmp(v, o->def) != 0;
-    return strtod(v, NULL) != strtod(o->def, NULL);
+    return snx_strtod(v, NULL) != snx_strtod(o->def, NULL);
 }
 /* key appended to out at *at, after ", " but for the first */
 static void key_put(char* out, size_t n, size_t* at, const char* key) {
