@@ -296,6 +296,17 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
        pending): 600 finishes in 600 presents, 585 ms, about 1 ms a present.
      - `ZwGetWriteWatch` of the write scan (`plat_ww_scan`) takes about 2% of the thread.
      - `fetch_records` clears all 32 records of the block for each draw, also for a draw with 2 attributes (0.5%).
+
+     The finish a present comes from a draw's writable storage binding (`copy_writable`, `buffer.c`) over a range
+     that a program of the mirror wrote earlier in the same submission. The binding takes the range's original bytes
+     on the CPU (`gmem_need`), so the program's writes must land first, and they are in the commands still being
+     recorded: a finish. `vk_mirror_write_in_place`, which writes such a range in the mirror, runs only with
+     `draw_batches=2`. With that gate lifted (a run of 150 s), the finishes stayed at 600 a present: of 1,024 bindings
+     the check of a CPU read back (`vk_own_cpu_read`, 1,200 presents) refused 1,017, and 6 went in place. The game's
+     CPU reads these buffers back each frame, the case where in-place writes drew squares of wrong lighting
+     (0cacb9a51a). So the gate is not the cause. To remove the finish, the binding must take its original bytes with
+     no landing: on the GPU from the mirror, as an earlier result's bytes are copied over guest memory's
+     (`pending == 2`, `out_rebase`), with the landing of the draw's bytes after the harvest of the program's.
    - **7d. Read-only storage the same way**, through the address record (`gbuf_address`): about 100 of its 200 ns a
      draw.
    - **7e. The SM86 texture table**, as the Maxwell plain textures have (`2c189f52b`): the program reads the
