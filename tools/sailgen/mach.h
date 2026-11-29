@@ -2302,6 +2302,9 @@ static inline int sgx_state_kept(const SgX* x, int d, int i, int disp) {
    address, the SSE ones only a 16-byte aligned one, which nothing makes the state's V registers */
 static inline void sgx_fold_loads(SgX* x) {
     unsigned char* uses = x->vlive; /* each value's readers, 2 for more than one; sgx_optimize clears it after */
+    int twin = 0;
+    for (int i = 0; i < x->n && !twin; ++i) twin = x->ins[i].kind == SGX_K_VEC && x->ins[i].vfold;
+    if (!twin) return; /* most regions: no reader to count */
     memset(uses, 0, (size_t)x->nv + 1);
     for (int i = 0; i < x->n; ++i) {
         const SgXIns* s = &x->ins[i];
@@ -2408,17 +2411,8 @@ static inline int sgx_state_still(const SgX* x, int a, int b, int disp, unsigned
    still read is left as it was. Backward, so that the flags read after each instruction are known at it */
 static inline void sgx_fold_state(SgX* x) {
     if (!SGX_STATE_RM) return;
-    unsigned char* uses = x->vlive; /* each value's readers, 2 for more than one */
-    int from = x->n;                /* the earliest instruction whose flags one after the current reads */
-    memset(uses, 0, (size_t)x->nv + 1);
-    for (int i = 0; i < x->n; ++i) {
-        const SgXIns* s = &x->ins[i];
-        if (s->dead) continue;
-        for (unsigned left = s->inset; left; left &= left - 1) {
-            const int k = __builtin_ctz(left);
-            if (s->in[k] > 0 && s->in[k] < x->nv && uses[s->in[k]] < 2) ++uses[s->in[k]];
-        }
-    }
+    const unsigned char* uses = x->vlive; /* each value's readers, 2 for more than one: sgx_optimize's count */
+    int from = x->n;                      /* the earliest instruction whose flags one after the current reads */
     for (int i = x->n - 1; i >= 0; --i) {
         SgXIns* s = &x->ins[i];
         if (s->dead) continue;
@@ -2428,9 +2422,8 @@ static inline void sgx_fold_state(SgX* x) {
             continue;
         const SgXSel* c = s->sel;
         unsigned count = 0;
-        int lea = 0; /* the table is an addition's, for c its LEA */
-        const SgXSel* table = sgx_siblings(c, &count, !busy, &lea);
-        if (!table) table = c, count = 1; /* c alone */
+        int lea = 0;                /* the table is an addition's, for c its LEA */
+        const SgXSel* table = NULL; /* looked for at the first operand that is a load: most forms have none */
         /* the store of its result, the result's one reader */
         SgXIns* st = NULL;
         if (s->def && uses[s->def] == 1 && s->w == 64) {
@@ -2448,6 +2441,10 @@ static inline void sgx_fold_state(SgX* x) {
             if (d < 0 || d >= i) continue;
             SgXIns* l = &x->ins[d];
             if (l->dead || l->kind != SGX_K_LOAD || l->def != v || l->w != 64) continue;
+            if (!table) {
+                table = sgx_siblings(c, &count, !busy, &lea);
+                if (!table) table = c, count = 1; /* c alone */
+            }
             for (int j = 0; j < 4; ++j)
                 if (j != k && s->in[j]) other = s->in[j];
             /* changed where it is: tied to it, r/m the result's place too, stored back to where it was loaded from */
@@ -2509,7 +2506,7 @@ static inline void sgx_check_records(const SgX* x) {
 }
 static inline void sgx_optimize(SgX* x) {
     unsigned char *vlive = x->vlive, *flive = x->flive; /* the region's part cleared */
-    int i;
+    int i, cadds = 0, loads = 0;
     sgx_check_records(x);
     sgx_fold_loads(x);
     memset(vlive, 0, (size_t)x->nv + 1);
@@ -2614,6 +2611,9 @@ static inline void sgx_optimize(SgX* x) {
         }
         x->now = now;
     }
+    /* what is read, backward: a value's readers so far in vlive (2 for more than one, which sgx_fold_state reads), the
+       first of them met its last reader; and whether a load sgx_fold_state could fold is left */
+    for (i = 0; i < x->nv; ++i) x->v[i].last = -1;
     for (i = x->n - 1; i >= 0; --i) {
         SgXIns* s = &x->ins[i];
         int root = s->kind == SGX_K_STORE || s->kind == SGX_K_STORE_FLAG || s->kind == SGX_K_RET || s->kind == SGX_K_UNDEF ||
@@ -2645,15 +2645,19 @@ static inline void sgx_optimize(SgX* x) {
             }
         }
         for (unsigned left = s->inset; left; left &= left - 1) {
-            const int k = __builtin_ctz(left);
-            if (s->in[k]) vlive[s->in[k]] = 1;
+            const int k = __builtin_ctz(left), v = s->in[k];
+            if (!v) continue;
+            if (!vlive[v]) x->v[v].last = i;
+            if (vlive[v] < 2) ++vlive[v];
         }
         if (s->flags_from >= 0) flive[s->flags_from] = 1;
+        cadds += s->cadd != 0;
+        loads += s->kind == SGX_K_LOAD && s->w == 64;
     }
     /* constant additions in a row whose flags nothing reads: x + k1 + k2 is x + (k1 + k2) (ADD #1, ADD #2, SUB #3 is
        one ADD), the first dropped where nothing else reads it. Only here, where what reads the flags is known: an ADDS
        of the sum would set them from the last addition alone */
-    {
+    if (cadds > 1) { /* one folds into another: with fewer than two there is none */
         int changed = 0;
         for (i = 0; i < x->n; ++i) {
             SgXIns* s = &x->ins[i];
@@ -2697,6 +2701,8 @@ static inline void sgx_optimize(SgX* x) {
         if (changed) {
             /* what the folds left unread: liveness again */
             memset(vlive, 0, (size_t)x->nv + 1);
+            for (i = 0; i < x->nv; ++i) x->v[i].last = -1;
+            loads = 0;
             for (i = x->n - 1; i >= 0; --i) {
                 SgXIns* s = &x->ins[i];
                 int root = s->kind == SGX_K_STORE || s->kind == SGX_K_STORE_FLAG || s->kind == SGX_K_RET ||
@@ -2707,21 +2713,16 @@ static inline void sgx_optimize(SgX* x) {
                     continue;
                 }
                 for (unsigned left = s->inset; left; left &= left - 1) {
-                    const int k = __builtin_ctz(left);
-                    if (s->in[k]) vlive[s->in[k]] = 1;
+                    const int k = __builtin_ctz(left), v = s->in[k];
+                    if (!v) continue;
+                    if (!vlive[v]) x->v[v].last = i;
+                    if (vlive[v] < 2) ++vlive[v];
                 }
+                loads += s->kind == SGX_K_LOAD && s->w == 64;
             }
         }
     }
-    for (i = 0; i < x->nv; ++i) x->v[i].last = -1;
-    for (i = 0; i < x->n; ++i) {
-        if (x->ins[i].dead) continue;
-        for (unsigned left = x->ins[i].inset; left; left &= left - 1) {
-            const int k = __builtin_ctz(left);
-            if (x->ins[i].in[k]) x->v[x->ins[i].in[k]].last = i;
-        }
-    }
-    sgx_fold_state(x);
+    if (loads) sgx_fold_state(x);
     sgx_check_records(x);
 }
 
