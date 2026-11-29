@@ -9,7 +9,8 @@ The runtime writes Vulkan calls. A driver of the host implements them. Most host
 has its own, the runtime can carry one, a player can add a package, and a test can use a software driver. This skill
 covers the choice between them and the layer that owns a fault.
 
-This skill does not cover the runtime's own Vulkan code. A defect there is a question for the Vulkan expert.
+This skill does not cover the runtime's own Vulkan code. A defect there is a question for `snx-vulkan-expert`. On
+Apple hardware the host API is Metal, which is the subject of `snx-metal-expert`.
 
 ## The drivers of each host
 
