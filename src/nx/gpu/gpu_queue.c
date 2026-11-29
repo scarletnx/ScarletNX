@@ -58,6 +58,9 @@ static struct {
     int on;         /* it takes the records, where the front end doesn't run them itself: the front end's alone */
     u64 queued;     /* the fence of the last record put in: the front end's alone */
     u64 written[1u << GQ_SLOT_BITS];
+    /* lost[]: for each slot of pages, the highest fence of a write over one of them that fell out of the list of
+       recent writes (gq_recent_add). Shared slots make it higher, never lower */
+    u64 lost[1u << GQ_SLOT_BITS];
     /* the front end's side */
     _Alignas(64) _Atomic u64 head; /* bytes put in, from the start: modulo GQ_RING in the ring */
     _Atomic u32 work;              /* moves with each publish: the renderer thread sleeps on it */
@@ -90,10 +93,27 @@ typedef struct {
 } GqRecent;
 static GqRecent g_gq_recent[GQ_RECENT];
 static u32 g_gq_recent_n;
-static u64 g_gq_lost; /* the fence of the last write that fell out of the list */
+static u32 gq_slot(u64 page);
+/* the slots of the pages of [gva, gva + size), all of them past 1 << GQ_SLOT_BITS pages: first and last */
+static void gq_pages(u64 gva, u64 size, u64* first, u64* last) {
+    *first = gva >> 12;
+    *last = (gva + size - 1) >> 12;
+    if (*last - *first >= (1u << GQ_SLOT_BITS)) *last = *first + (1u << GQ_SLOT_BITS) - 1; /* every slot already */
+}
+/* The list lost a write: only the reads over its pages wait for it (gq_read). One fence for the whole list made each
+   read wait for every queued write over its pages once any write fell out. In one Switch 1 world about 11,400
+   constant buffer writes a present filled the list while the renderer thread was more than a present behind, and
+   each compute launch's read of its description waited about 22 ms */
+static void gq_recent_lose(const GqRecent* e) {
+    if (!e->size) return;
+    u64 first, last;
+    gq_pages(e->gva, e->size, &first, &last);
+    for (u64 p = first; p <= last; p++)
+        if (g_gq.lost[gq_slot(p)] < e->fence) g_gq.lost[gq_slot(p)] = e->fence;
+}
 static void gq_recent_add(u64 gva, u64 size, u64 fence, u64 at, u32 fwd) {
     GqRecent* e = &g_gq_recent[g_gq_recent_n % GQ_RECENT];
-    if (g_gq_recent_n >= GQ_RECENT) g_gq_lost = e->fence;
+    if (g_gq_recent_n >= GQ_RECENT) gq_recent_lose(e);
     g_gq_recent_n++;
     *e = (GqRecent){gva, size, fence, at, fwd, 0};
 }
@@ -103,8 +123,8 @@ static _Thread_local int t_gq_direct; /* this thread holds the renderer's lock (
 static u32 gq_slot(u64 page) { return (u32)((page * 0x9E3779B97F4A7C15ull) >> (64 - GQ_SLOT_BITS)); }
 static void gq_mark(u64 gva, u64 size, u64 fence) {
     if (!size) return;
-    u64 first = gva >> 12, last = (gva + size - 1) >> 12;
-    if (last - first >= (1u << GQ_SLOT_BITS)) last = first + (1u << GQ_SLOT_BITS) - 1; /* every slot already */
+    u64 first, last;
+    gq_pages(gva, size, &first, &last);
     for (u64 p = first; p <= last; p++) g_gq.written[gq_slot(p)] = fence;
 }
 /* The records' time by kind (a probe): a record's kind, for a call its function and the first word of its payload
@@ -666,11 +686,15 @@ void gq_i2m_block(const GpuI2m* t, u64 at, u64 size) {
     gq_commit(r);
 }
 /* the highest fence of a queued write over a page of [gva, gva + size), or higher where pages share a slot */
-static u64 gq_written(u64 gva, u64 size) {
-    u64 first = gva >> 12, last = (gva + size - 1) >> 12, need = 0;
-    if (last - first >= (1u << GQ_SLOT_BITS)) last = first + (1u << GQ_SLOT_BITS) - 1;
-    for (u64 p = first; p <= last; p++)
-        if (g_gq.written[gq_slot(p)] > need) need = g_gq.written[gq_slot(p)];
+static u64 gq_written(u64 gva, u64 size, u64* lost) {
+    u64 first, last, need = 0;
+    gq_pages(gva, size, &first, &last);
+    *lost = 0;
+    for (u64 p = first; p <= last; p++) {
+        const u32 k = gq_slot(p);
+        if (g_gq.written[k] > need) need = g_gq.written[k];
+        if (g_gq.lost[k] > *lost) *lost = g_gq.lost[k];
+    }
     return need;
 }
 /* the front end's read of [gva, gva + size): 1 when dst took its bytes from a queued write, else after the waits it
@@ -683,9 +707,10 @@ static int gq_read(u64 gva, void* dst, u64 size) {
        over these bytes, so the scans below start at the newest write of fence need or lower. Each read scanned
        every write not run before (thousands while the renderer thread is behind), and that was about half of the
        front end's time in one game */
-    u64 need = gq_written(gva, size);
+    u64 lost;
+    u64 need = gq_written(gva, size, &lost);
     if (need <= done) return 0;
-    if (g_gq_lost <= done) { /* the list holds every write not run yet: the newest over these bytes decides */
+    if (lost <= done) { /* the list holds every write over these pages not run yet: the newest over the bytes decides */
         u32 n = g_gq_recent_n < GQ_RECENT ? g_gq_recent_n : GQ_RECENT, skip = 0, hi = n;
         /* the fences in the list grow with its order: skip, the count of the newest entries above need */
         while (skip < hi) {
