@@ -295,4 +295,5 @@ _Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
 _Atomic int g_vk_share_on;
 void vk_shared_note(u32 which) { (void)which; }
 void vk_share_lock(void) {}
+u32 vk_share_serial(void) { return 0; } /* no split runs here */
 u32 vk_uma_prep_mark(void) { return 0; }
