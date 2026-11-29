@@ -1101,14 +1101,14 @@ static int vload(SgCtx* g, SgD address, int bytes) {
     SgX* x = sgx(g);
     const SgXVForm* f = v_form(bytes, 0);
     int disp = 0, base, index;
-    base = sgx_base(g, &address, &disp), index = sgx_reg(x, &address);
+    base = sgx_base(g, &address, &disp), index = sgx_index(x, &address);
     return sgx_vins(x, f, f->reg, 0, NULL, 0, f->rm, SGX_VM_GUEST, base, index, disp, 0, 0);
 }
 static void vstore(SgCtx* g, SgD address, int r, int bytes) {
     SgX* x = sgx(g);
     const SgXVForm* f = v_form(bytes, 1);
     int disp = 0, base, index, in[4] = {0, 0, 0, 0};
-    base = sgx_base(g, &address, &disp), index = sgx_reg(x, &address);
+    base = sgx_base(g, &address, &disp), index = sgx_index(x, &address);
     in[(int)f->reg] = r;
     sgx_vins(x, f, f->rm, 0, in, 0, f->rm, SGX_VM_GUEST, base, index, disp, 0, 0);
 }
