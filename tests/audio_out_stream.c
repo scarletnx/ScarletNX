@@ -63,7 +63,7 @@ KEvent* hook_attach_event(CPU* c, u64 event, const char* name) {
 /* the microphone and its noise reduction, which an output stream never opens */
 PMic* plat_mic_open(u32 rate, const char* device) {
     (void)rate, (void)device;
-    CHECK(!"an output stream opens no microphone");
+    test_fail("an output stream opened a microphone", __LINE__);
     return NULL;
 }
 void plat_mic_close(PMic* m) { CHECK(m == NULL); }
