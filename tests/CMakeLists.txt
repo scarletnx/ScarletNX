@@ -215,6 +215,24 @@ add_executable(snx-test-nx-rng nx_rng.c ${PROJECT_SOURCE_DIR}/src/nx/hle/rng.c)
 snx_test_target(snx-test-nx-rng c23)
 add_test(NAME nx_rng COMMAND snx-test-nx-rng)
 
+# A state a run writes is a state a later run loads back, end to end (tests/nx_state_resume.py): a synthetic NRO counts in
+# its heap, a state is saved while it counts, and the load has to go on past the half instead of starting over. It also
+# reads back a page the state holds as zero, which a host with no pool keeps from the loading run unless it is zeroed.
+# alias_pool=0 puts a 4 KiB host on that copy path, the only one a host with larger pages has, which nothing else covers.
+# The NRO needs the project's own clang as an aarch64 assembler; the object's bytes are read in the script
+if(Python3_Interpreter_FOUND AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_program(SNX_TEST_CLANG clang)
+    if(SNX_TEST_CLANG)
+        add_test(NAME nx_state_resume
+                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/nx_state_resume.py"
+                         --runtime $<TARGET_FILE:scarletnx> --clang "${SNX_TEST_CLANG}"
+                         --save-arg alias_pool=0 --load-arg alias_pool=0)
+        set_tests_properties(nx_state_resume PROPERTIES TIMEOUT 900)
+    else()
+        message(STATUS "nx_state_resume: left out, no clang to assemble the test's NRO")
+    endif()
+endif()
+
 # the tests' reference values, recorded where the build had LLVM (scarletnx/test-references, pinned in cpmfile.json): an
 # input of the tests, which the configure stops without. A local copy comes in by -DCPM_test-references_SOURCE=<folder>
 AddJsonPackage(NAME test-references DOWNLOAD_ONLY FORCE_BUNDLED_PACKAGE ON)
