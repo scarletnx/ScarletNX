@@ -295,6 +295,32 @@ The steps on this route:
    the draw takes today's slot, as it does now.
 3. The fragment key's texture bits from the records' flags, so `fs_key` also skips the resolve of a kept slot.
 
+Step 1 is in (`pool_map_skip=1`, in `pool_map_gpu.c`). A record that a slot took through the map, or learned, is
+valid for its view class. Its claim also needs the same number kind and the same TSC index, because a view is made
+from both headers (`vk_tex_bind_view`), and a clean page, because a page that the draw changed is not in the draw's
+map. The events come from the GPU address watch, `vk_surf_wrote`, `vk_rt_drawn`, `surf_changed`, the storage images,
+the pending results (`pend_set_watch`), views destroyed, image swaps (`vk_pool_map_swapped`, at once, as a swap can
+come in the draw's own resolve) and changes of the GPU's page tables. The CPU's writes are asked of the write tracking
+for each valid record at each new write epoch of the renderer thread, as `quiet_own` and `tex_memo_unwritten` ask
+them.
+
+The runs on the race found four causes of wrong claims, now in the model: another number kind, another sampler header
+(same texture and texture header, another view), a page changed in the draw, and an image swap under the same Surf.
+After them, a run of 200 s gave 0 wrong claims and no warnings, at about 19,400 right claims a present in the race
+(8,400 in the part before it). About 2,700 slots a present were never valid, and about 850 were cleared by a CPU
+write.
+
+What the shadow costs, and what the skip will keep of it:
+
+- The judge and the note of each slot, about 170 ns a slot over the map alone (350 ns against 181 for the texture
+  part of a stage set). The skip has neither for a valid slot.
+- The intake of the events, 0.15 to 0.45 ms a present. A repeated event is queued once until a record is made valid
+  again, and a bitmap of the 64 KiB buckets with records lets most events return at once. Without these, a target
+  drawn again at each draw sent about 22,600 events a present, which cost 10.9 ms.
+- The walk of the CPU's writes, 0.8 to 1.4 ms a present, about 1.4 µs for each valid record. This is most of what the
+  skip would save, so it is the next cut: one question for each texture range, the quick answer first
+  (`vk_written_quick`), or the runs that the mirror's sync takes at each submit.
+
 **8. Render targets published only when memory needs them.** A profile of 2026-11-23 of an Ounce game's race, on a
 discrete GPU whose driver imports guest memory as dma-bufs (udmabuf), found `vk_surf_publish` at 21.5% of the GPU
 thread, its largest phase. 18.1% came from one path: the import branch of `rt_watch` publishes every target drawn
