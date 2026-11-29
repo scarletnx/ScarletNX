@@ -2019,6 +2019,107 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
     }
     return 1;
 }
+/* The memo of served constant banks (mirror_memo). About 79% of the banks that a present's draws read are banks that
+   an earlier draw of the same present read. A bank that the check served keeps its answer while nothing it read
+   changed: the GPU MMU table (gmmu_changes), the owners (own_adds), the writes in place (vk_uma_writes), the write
+   tracking's epoch, and its granule's sync clock and its pages' synced, dirty and pending bits. Only a bank in one word
+   of one granule's bits is kept. The renderer thread alone asks (sync_on is off with draw_batches=2) */
+#define MEMO_BITS 14
+typedef struct {
+    u64 gva, cpu, mask;
+    u32 len, gen, epoch, clock;
+    u32 g, w;
+} BankMemo;
+static struct {
+    BankMemo e[1u << MEMO_BITS];
+    u64 gmmu, own, uma;
+    u32 gen;
+    u64 hits, misses, stale, wrong, kept, wide;
+} g_memo;
+static u32 memo_gen(void) {
+    const u64 a = gmmu_changes(), b = own_adds(), c = vk_uma_writes();
+    if (a != g_memo.gmmu || b != g_memo.own || c != g_memo.uma || !g_memo.gen) {
+        g_memo.gmmu = a;
+        g_memo.own = b;
+        g_memo.uma = c;
+        if (!++g_memo.gen) g_memo.gen = 1; /* 0 is an empty entry's */
+    }
+    return g_memo.gen;
+}
+static int memo_valid(const BankMemo* m, u32 epoch) {
+    const SyncG* s = atomic_load_explicit(&g_sync.leaf[m->g], memory_order_relaxed);
+    return s && m->epoch == epoch && s->clock == m->clock && (s->synced[m->w] & m->mask) == m->mask &&
+           !((atomic_load_explicit(&s->dirty[m->w], memory_order_relaxed) |
+              atomic_load_explicit(&s->pend[m->w], memory_order_relaxed)) &
+             m->mask);
+}
+int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
+int vk_mirror_bank(u64 gva, u64 len, u64* cpu) {
+    const int memo = g_settings.mirror_memo;
+    if (!memo) {
+        if (!vk_mirror_read(gva, len, 4, 0, 1, cpu)) return 0;
+        if (!vk_uma_pending(gva, len)) return 1;
+        vk_mirror_read_pending(0);
+        return 0;
+    }
+    if (!sync_on() || !len || len > (64u << 20) || vk_rec_listing()) return 0;
+    const u32 gen = memo_gen(), epoch = vk_ww_epoch();
+    BankMemo* m = &g_memo.e[(u32)(((gva ^ (u64)len << 44) * 0x9E3779B97F4A7C15ull) >> (64 - MEMO_BITS))];
+    int hit = 0;
+    if (m->gva == gva && m->len == len && m->gen == gen) {
+        hit = memo_valid(m, epoch);
+        if (!hit) g_memo.stale++;
+    }
+    if (hit && memo == 1) {
+        g_memo.hits++;
+        g_sync.st.tracks++;
+        g_sync.st.serve[0].asked++;
+        g_sync.st.serve[0].served++;
+        Gran* r = atomic_load_explicit(&g_mir.gran[m->g], memory_order_relaxed);
+        if (r) r->used = g_vk_present;
+        *cpu = m->cpu;
+        return 1;
+    }
+    int ok = vk_mirror_read(gva, len, 4, 0, 1, cpu);
+    if (ok && vk_uma_pending(gva, len)) {
+        vk_mirror_read_pending(0);
+        ok = 0;
+    }
+    if (hit) { /* mirror_memo=2: the memo's answer against the check's */
+        if (!ok || *cpu != m->cpu) {
+            if (!g_memo.wrong++)
+                WARN("vulkan: mirror memo: bank %llx (%u bytes) kept as served at %llx, the check says %s at %llx\n",
+                     (unsigned long long)gva, m->len, (unsigned long long)m->cpu, ok ? "served" : "not served",
+                     (unsigned long long)*cpu);
+        } else
+            g_memo.hits++;
+    } else
+        g_memo.misses++;
+    if (!ok) {
+        if (hit) m->gen = 0;
+        return 0;
+    }
+    if (hit) return 1;
+    const u64 g = *cpu / MIR_G, p0 = *cpu % MIR_G >> 12, p1 = (*cpu + len - 1) % MIR_G >> 12;
+    if ((*cpu + len - 1) / MIR_G != g || p0 / 64 != p1 / 64) {
+        g_memo.wide++;
+        return 1;
+    }
+    const SyncG* s = atomic_load_explicit(&g_sync.leaf[g], memory_order_relaxed);
+    if (!s) return 1;
+    const u64 hi = p1 % 64 == 63 ? ~0ull : (1ull << (p1 % 64 + 1)) - 1;
+    *m = (BankMemo){.gva = gva,
+                    .cpu = *cpu,
+                    .mask = hi & ~((1ull << (p0 % 64)) - 1),
+                    .len = (u32)len,
+                    .gen = gen,
+                    .epoch = epoch,
+                    .clock = s->clock,
+                    .g = (u32)g,
+                    .w = (u32)(p0 / 64)};
+    g_memo.kept++;
+    return 1;
+}
 int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu) {
     if (!sync_on() || !len || len > (64u << 20) || vk_rec_listing()) return 0;
     g_sync.st.tracks++;
@@ -2239,6 +2340,13 @@ void vk_mirror_sync_log(void) {
             (double)t->sync_ns / 1e6 / P, (double)t->copies / P, (double)t->bytes / 1048576.0 / P,
             (double)t->cpu_pages / P, (double)t->owned / P, (double)t->unmapped / P, g_sync.nlist, (double)held * 4096.0 / 1048576.0);
         vk_gmmu_log(P);
+        if (g_settings.mirror_memo) {
+            LOG("vulkan: mirror memo: a present: %.0f banks from the memo, %.0f checked (%.0f kept, %.0f past one word "
+                "of bits, %.0f changed since), %.0f the check served otherwise\n",
+                (double)g_memo.hits / P, (double)g_memo.misses / P, (double)g_memo.kept / P, (double)g_memo.wide / P,
+                (double)g_memo.stale / P, (double)g_memo.wrong / P);
+            g_memo.hits = g_memo.misses = g_memo.stale = g_memo.wrong = g_memo.kept = g_memo.wide = 0;
+        }
         static const char* const kinds[3] = {"constant banks", "vertices or indices", "read-only storage"};
         for (int k = 0; k < 3; k++) {
             const SyncServe* v = &t->serve[k];
