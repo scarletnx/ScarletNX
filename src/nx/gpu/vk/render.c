@@ -8817,7 +8817,7 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)w[CONT_STORAGE], (unsigned long long)w[CONT_VERTEX],
                 (unsigned long long)w[CONT_VARYING], (unsigned long long)w[CONT_FETCH],
                 (unsigned long long)w[CONT_TEXTURES], (unsigned long long)g_cont.retexed);
-            g_cont.taken = g_cont.ticks = g_cont.checked = g_cont.differs = 0;
+            g_cont.taken = g_cont.ticks = g_cont.checked = g_cont.differs = g_cont.retexed = 0;
             memset(g_cont.why, 0, sizeof g_cont.why);
         }
         if (tick_ns && g_ph.nparts)
