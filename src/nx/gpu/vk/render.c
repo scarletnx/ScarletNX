@@ -2123,7 +2123,8 @@ void vk_render_stats_log(void) {
             (unsigned long long)(n->cb_window[VK_CBW_ALONE] - w->cb_window[VK_CBW_ALONE]),
             (unsigned long long)(n->cb_window[VK_CBW_SEARCHED] - w->cb_window[VK_CBW_SEARCHED]));
     LOG("vulkan: lookups in the last %llu presents: constant buffers %llu inline kept, %llu inline staged, %llu kept, "
-        "%llu kept after the pending check, %llu copied from the CPU, %llu from the buffer cache, %llu pending, %llu of "
+        "%llu kept after the pending check, %llu copied from the CPU, %llu read in place first, %llu from the buffer "
+        "cache, %llu pending, %llu of "
         "the kept ones past their submission; textures %llu kept, %llu resolved again, %llu past the pools, %llu views "
         "and %llu samplers kept, %llu lookups through the memo; descriptor sets %llu written, %llu reused, %llu of "
         "those a stage's last; %llu draws kept the last one's targets\n",
@@ -2132,6 +2133,7 @@ void vk_render_stats_log(void) {
         (unsigned long long)(n->cb[VK_CB_KEPT] - w->cb[VK_CB_KEPT]),
         (unsigned long long)(n->cb[VK_CB_KEPT_CHECKED] - w->cb[VK_CB_KEPT_CHECKED]),
         (unsigned long long)(n->cb[VK_CB_COPIED] - w->cb[VK_CB_COPIED]),
+        (unsigned long long)(n->cb[VK_CB_IN_PLACE] - w->cb[VK_CB_IN_PLACE]),
         (unsigned long long)(n->cb[VK_CB_CACHE] - w->cb[VK_CB_CACHE]),
         (unsigned long long)(n->cb[VK_CB_PENDING] - w->cb[VK_CB_PENDING]),
         (unsigned long long)(n->cb[VK_CB_PAST_SUBMIT] - w->cb[VK_CB_PAST_SUBMIT]),
@@ -3859,6 +3861,25 @@ static int cb_get_(const DsState* ds, int stage, int i, u32 sz, int windowed, Vk
     /* the checks below under one take of the share lock (draw_batches=2), not one take each. The GPU page table is
        read before it (its entries are atomics), and a copy's staging after it, from this thread's part of the ring
        (vk_stage_upload_own): under the lock they were 60 of a copy's 90 ns there, and each copy took the lock */
+    /* Read in place first: uma.c's fast path binds guest memory itself where no page of the range has newer bytes
+       elsewhere (a pending result of any kind, a storage image, a queued release, the mirror's writes: its blk bit),
+       as buf_get_'s first step does. The checks below found the same before it: three pending lookups and the range's
+       results, about 5,000 a present in one game's open world, for a binding that comes out the same. A range one of
+       them covers fails the fast path, and takes them as before. Not with draw_state_check (cb_check) or the split
+       (draw_batches=2), whose entries are made under the share lock */
+    if (a && !check && g_settings.draw_batches != 2 && vk_uma() && !vk_uma_imports_dear()) {
+        const u64 adds_in = cb_adds(), gw_in = gpu_mem_generation();
+        CbEntry rg_in = {.a = a, .sz = sz};
+        cb_rgen_take(&rg_in);
+        if (vk_uma_read(a, sz, align, buf, off)) {
+            *e = (CbEntry){.a = a, .adds = adds_in, .gw = gw_in, .sz = sz, .epoch = epoch, .rgen = rg_in.rgen,
+                           .rgen_ok = rg_in.rgen_ok, .buf = *buf, .off = *off};
+            cb_life(e, CB_SUBMIT); /* guest memory in place: noted for this submission's reads */
+            *x = *e;
+            g_stats.n.cb[VK_CB_IN_PLACE]++;
+            return 1;
+        }
+    }
     u64 cpu = 0;
     const int whole = a && gmmu_run(a, sz, &cpu) == sz;
     const int grouped = a != 0;
