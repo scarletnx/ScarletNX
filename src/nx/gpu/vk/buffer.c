@@ -4822,7 +4822,20 @@ static int buf_get_(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 a
     /* walked only where the mirror is made and owns pages: vk_mirror_on() would make it (a sparse buffer as big as
        the guest's address space) at a game's first lookup, also where no program logs its writes */
     u64 cpu = 0;
-    const int mirror_pending = vk_mirror_pending(gva, len);
+    int mirror_pending = vk_mirror_pending(gva, len);
+    /* but a draw's result pending over them first: one that took the mirror's bytes on the GPU (copy_writable's
+       from_mirror) holds them and the draw's writes, and the mirror has only its programs'. Read in the mirror, a
+       later draw took the bytes from before that draw's writes: one game's shadows came out in squares. A result that
+       covers the range only in part lands first, and the mirror takes its bytes at the slice below */
+    if (mirror_pending && vk_buf_pending(gva, len)) {
+        pending = gfx_gpu_src(gva, len, buf, off, 0, align, 1);
+        if (pending == 1) {
+            g_buf_kind = 4;
+            return 1;
+        }
+        vk_buf_mem_need(gva, len);
+        mirror_pending = vk_mirror_pending(gva, len);
+    }
     const int run = (mirror_pending || vk_mirror_owns_any()) && gmmu_run(gva, len, &cpu) == len;
     if (mirror_pending || (run && vk_mirror_holds_at(cpu, len))) {
         u64 a = (inplace & IN_WINDOW) ? 16 : align ? align : 1;
