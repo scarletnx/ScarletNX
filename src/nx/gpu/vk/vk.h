@@ -3086,6 +3086,13 @@ void vk_mirror_track(u64 gva, u64 len);
    the GPU with the bytes its lookup bound (b at o), at its place in the stream */
 int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
 u64 vk_mirror_address(void);
+/* gmmu_table.c (docs/dev/gpu-draw-path.md step 7f, A1 and A2): the GPU's copy of the GPU MMU's table, made again over
+   a change of a mapping (under vk_lock); with gpu_resolve_check, a bank's record of the CPU's answer (the mirror's
+   address, 0 for a copy), each submission's resolve and compare of them, and its line in the log */
+void vk_gmmu_table_changed(u64 gva, u64 size);
+void vk_gmmu_rec(u64 gva, u32 size, u64 expect);
+void vk_gmmu_resolve_submit(void);
+void vk_gmmu_log(double presents);
 void vk_mirror_read_pending(int kind);
 u64 vk_mirror_sync_wrote(void);
 void vk_mirror_compare(u64 cpu, u64 len, VkBuffer b, u64 o, int kind);

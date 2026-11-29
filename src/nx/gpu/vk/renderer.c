@@ -232,6 +232,7 @@ static void vkr_mapping_end(void) {
     if (g_mapping_size) {
         vk_surf_mapping_changed(g_mapping_gva, g_mapping_size);
         vk_rt_remap_end();
+        vk_gmmu_table_changed(g_mapping_gva, g_mapping_size);
     }
     pend_remap(g_mapping_gva, g_mapping_size);
     g_mapping_size = 0;
