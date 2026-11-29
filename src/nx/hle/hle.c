@@ -57,6 +57,7 @@ void hle_init(void) {
     g_hle.thread.tls_used = 8;
     /* an application's cores and priorities, until the npdm says (main.c) */
     g_hle.svcmem.core_mask = 0xF;
+    LOG("kernel: process core mask %#llx (default)\n", (unsigned long long)g_hle.svcmem.core_mask);
     g_hle.svcmem.prio_mask = 0xFFFFFFFFFFFFFFF0ull;
     /* the services' defaults */
     g_hle.misc.apm_config[0] = g_hle.misc.apm_config[1] = APM_CONFIGURATION;
