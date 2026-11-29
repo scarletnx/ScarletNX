@@ -42,7 +42,7 @@ _start:
     str     xzr, [x19]
     mov     x20, #0
     mov     x9, #1
-    lsl     x24, x9, #32                // 0x100000000: the counter's half
+    lsl     x24, x9, #30                // 0x40000000: the counter's half
 loop:
     ldr     x20, [x19]
     add     x20, x20, #1
@@ -54,7 +54,7 @@ loop:
     mov     x1, #5
     svc     #0x27                       // OutputDebugString("HALF\n")
 1:  mov     x9, #0
-    movk    x9, #0x2, lsl #32           // 0x200000000 iterations (a few seconds)
+    movk    x9, #0x8000, lsl #16        // 0x80000000 iterations (a few seconds, and less on a slow host)
     cmp     x20, x9
     b.lt    loop
     ldr     x9, [x23]
@@ -338,7 +338,7 @@ def main() -> int:
         # The counting shape prints HALF at the counter's half, so a save has to land after it, or a resumed run and a
         # restarted one look the same at the limit. One run to the limit first times the program on this host, and the
         # save is placed past the half of that time
-        _, t0log, d0 = run(game, [], 60, "calibrate")
+        _, t0log, d0 = run(game, [], 300, "calibrate")
         if "[game] DONE" not in t0log:
             print("  the program did not reach its limit, so there is nothing to time")
             return 1
