@@ -95,6 +95,15 @@ u32 shader_draw_word(DirectCtx* c, u32 k) {
                                       spv_emit_iadd_u32(&c->emit, c->u32_type, at, shader_u32(c, k / 4)),
                                       shader_u32(c, k & 3), c->u32_type);
 }
+/* the 64-bit device address in the per-draw block's words k (low) and k + 1 (high) */
+u32 shader_draw_address(DirectCtx* c, u32 k) {
+    const u32 t64 = c->cba_u64;
+    const u32 low = spv_emit_int_convert(&c->emit, t64, shader_draw_word(c, k), 0);
+    const u32 high = spv_emit_int_convert(&c->emit, t64, shader_draw_word(c, k + 1), 0);
+    return spv_emit_binary(&c->emit, SPV_OP_BITWISE_OR, t64, low,
+                           spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, t64, high,
+                                           spv_emit_constant64(&c->emit, t64, 32)));
+}
 /* the word component of element of a bank read by device address: a load from the bank's base in the per-draw block
    (SH_DRAW_CB_BASE). A word at the bank's size in the block (SH_DRAW_CB_SIZES) or past it reads 0, as the console
    reads 0 past a bank's size. Its load reads the base's word, which the renderer keeps at a valid word */
@@ -108,12 +117,8 @@ static u32 cbuf_address_load(DirectCtx* c, u32 bank, u32 element, u32 component)
         &c->emit, c->u32_type,
         spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, c->u32_type, element, shader_u32(c, 2)), component);
     const u32 inside = spv_emit_binary(&c->emit, SPV_OP_U_LESS_THAN, c->bool_type, word, size);
-    const u32 k = (fs ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2 * bank, t64 = c->cba_u64;
-    const u32 low = spv_emit_int_convert(&c->emit, t64, shader_draw_word(c, k), 0);
-    const u32 high = spv_emit_int_convert(&c->emit, t64, shader_draw_word(c, k + 1), 0);
-    const u32 base = spv_emit_binary(
-        &c->emit, SPV_OP_BITWISE_OR, t64, low,
-        spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, t64, high, spv_emit_constant64(&c->emit, t64, 32)));
+    const u32 t64 = c->cba_u64;
+    const u32 base = shader_draw_address(c, (fs ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2 * bank);
     const u32 safe = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, inside, word, c->zero);
     const u32 offset =
         spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, t64, spv_emit_int_convert(&c->emit, t64, safe, 0),
