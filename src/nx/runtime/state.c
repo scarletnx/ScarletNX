@@ -412,6 +412,8 @@ static int load_memory(StateReader* r, ShmPlan* plan, char* why, size_t whysize)
         for (at = 0; at < span_size[i]; at += GROUP * PAGE) {
             u32 n = (u32)((span_size[i] - at < GROUP * PAGE ? span_size[i] - at : GROUP * PAGE) / PAGE), k;
             u64 bits;
+            /* a copy writes over the running game's pages, which must read zero where the state has nothing */
+            if (!mem_pool_active() && !host) memset(GP(new_off[i] + at), 0, (size_t)n * PAGE);
             if (get_group(r, buf, n, host, &bits)) goto fatal;
             for (k = 0; k < n; k++)
                 if ((host || ((bits >> k) & 1)) &&
@@ -436,6 +438,10 @@ static int load_memory(StateReader* r, ShmPlan* plan, char* why, size_t whysize)
         for (at = 0; at < blk[i].size; at += GROUP * PAGE) {
             u32 n = (u32)((blk[i].size - at < GROUP * PAGE ? blk[i].size - at : GROUP * PAGE) / PAGE);
             u64 bits;
+            /* the state keeps only the pages that are not zero. A pool hands out pages that read zero, and a copy
+               writes over what the running game left, so it is zeroed first: otherwise a page the state says nothing
+               about keeps the loading run's bytes, and the game reads what the saving run never had */
+            if (!mem_pool_active()) memset(GP(blk[i].addr + at), 0, (size_t)n * PAGE);
             if (get_group(r, GP(blk[i].addr + at), n, 0, &bits)) goto fatal;
         }
     }
