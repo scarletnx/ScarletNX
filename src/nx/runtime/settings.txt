@@ -1411,6 +1411,15 @@ setting GPU mirror sync
     help on the GPU with the bytes their lookup bound, at their place in the stream. The log counts the words that
     help differ every 600 presents. Slow: for checking the mirror. 3 = the draws bind the mirror for those ranges in
     help place of a lookup (step 2). Needs sparse buffers and VK_KHR_copy_memory_indirect
+setting Mirror memo
+    key mirror_memo
+    int 0 2
+    default 1
+    startup
+    words Off|On|Check
+    help 1 = a constant bank that the GPU mirror served keeps that answer while nothing that the check reads changed,
+    help and the draws of the present that read it again take it with no check (docs/dev/gpu-draw-path.md step 7f).
+    help 2 = the check runs too, and the log counts the answers that differ
 setting GPU resolve
     key gpu_resolve
     int 0 1
