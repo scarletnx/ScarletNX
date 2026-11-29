@@ -1,0 +1,21 @@
+# Platform conditionals the GPU layers carry today (tests/architecture.py, check_platform_scope).
+# The GPU layers stay platform neutral: a difference there belongs to a capability check, or to the platform
+# layer. This file is a budget, not a permission: fix a file here and lower its number.
+
+src/common/gpu/vk/extension_bans.c 7
+src/common/gpu/vk/gpu_driver_load.c 8
+src/common/gpu/vk/gpu_pstate.c 11
+src/common/gpu/vk/vk_common.c 3
+src/common/gpu/vk/window.c 4
+src/nx/gpu/gvk/gvk_api.c 1
+src/nx/gpu/vk/bc7_cache.c 0
+src/nx/gpu/vk/buffer.c 1
+src/nx/gpu/vk/cb_dynamic.c 1
+src/nx/gpu/vk/cmd.c 0
+src/nx/gpu/vk/device.c 3
+src/nx/gpu/vk/fsr2/fsr2_compat.h 1
+src/nx/gpu/vk/memory.c 4
+src/nx/gpu/vk/pipeline_file.c 10
+src/nx/gpu/vk/uma.c 7
+src/nx/gpu/vk/upscaler/dlss.cpp 1
+src/nx/gpu/vk/vk.h 2
