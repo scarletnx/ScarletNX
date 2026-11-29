@@ -440,6 +440,38 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
        the runtime wrote, 552 that the CPU wrote). They need versions on the GPU, as step 8's copies of the constant
        buffer writes give. The picture was correct in its runs.
 
+     **The page table with versions (the design of the rest of 7f).** Measured above: a check costs about what any
+     CPU lookup for each bank costs, as both wait on memory, so a version that the CPU must look up for each bank
+     saves nothing. The GPU resolves the addresses instead, once a submission, before its draws:
+     - **The GPU MMU on the GPU (A1).** A copy of the GPU MMU's table in device memory: a first level of 65,536
+       words, each the index of a second-level block of 4,096 guest page numbers, or none. The CPU updates the copy at
+       each change of a mapping (`gmmu_change_end`), in the upload command buffer before the draws. A queued map
+       (`later_run`) is resolved on the CPU as now.
+     - **The bank records and the resolve pass (A2).** For each bank that a draw reads by address, the CPU writes a
+       record (the guest GPU address, the size, the draw's sequence number in the submission, the word of the draw
+       block to fill) in place of the check. One dispatch in the upload command buffer, before the frame's command
+       buffer, reads every record of the submission. It turns each address into the mirror's address where the pages
+       are mapped in one run and no write of the submission comes before the draw, and writes it into the block.
+     - **The write log and the composed banks (A3).** Each write of the runtime over held pages (the game's uniform
+       buffer updates, about 500 a present) goes into a log with its sequence number, its range and its bytes in
+       staging. At each new epoch of the write tracking, the held pages that the game's CPU wrote since the last
+       sync go into the log as whole pages. A bank over a page in the log with a write before its draw, or over pages
+       that are not one run, is composed: the resolve copies its bytes from the mirror into a slot of a scratch
+       buffer, applies the log's writes before the draw in order, and writes the slot's address. The mirror itself
+       changes only at the sync, as now, so the draws before a write read the old bytes.
+     - **The compare (A4).** First the CPU keeps its path, and the resolve writes its addresses beside the CPU's.
+       A compare on the GPU counts the banks whose bytes differ, as `gpu_mirror_sync=2` counts the mirror's. Gate: no
+       difference in the world in 8 runs.
+     - **The banks with no check (B).** The draws then take the resolve's addresses, and the CPU makes no check of a
+       bank. It still stages the inline banks and writes their addresses. A bank under a GPU result or a range that
+       the GPU owns keeps the CPU's path: the CPU knows them from the pending pages and the owners without a lookup
+       for each bank only where none is pending, so the gate counts those banks first.
+     - **The streams and the storage (C)** the same way, after B shows its gain. The vertex streams under a result
+       (about 1,400 a present) need the result's buffer, which the resolve can't find: they keep the CPU's path.
+
+     Gain: at most the checks' 1.9 ms a present (the banks 1.0 ms, the streams 0.9), less the records, the epoch
+     scans and the resolve. Nothing before B removes CPU time.
+
    The extensions of the test device (an RTX 4090, driver 621.01, Vulkan 1.4 on the driver, 1.3 in the renderer)
    for each sub-step. "In use" are on in the runtime's log, the others are in `vulkaninfo` and not in `src/`:
 
