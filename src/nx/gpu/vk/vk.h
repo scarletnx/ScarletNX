@@ -3097,6 +3097,10 @@ int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
 /* vk_mirror_read of a constant bank (align 4, kind 0, asked), with vk_uma_pending's refusal, through the memo of
    served banks when mirror_memo is on */
 int vk_mirror_bank(u64 gva, u64 len, u64* cpu);
+/* whether the mirror serves len bytes at gva for a read of kind (0 a constant bank, 1 vertices or indices, 2 storage)
+   at its CPU address *cpu, a multiple of 4, with no write in place pending over it: the memo's answer where it holds
+   (mirror_memo) */
+int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu);
 u64 vk_mirror_address(void);
 /* gmmu_table.c (docs/dev/gpu-draw-path.md step 7f, A1 and A2): the GPU's copy of the GPU MMU's table, made again over
    a change of a mapping (under vk_lock); with gpu_resolve_check, a bank's record of the CPU's answer (the mirror's
