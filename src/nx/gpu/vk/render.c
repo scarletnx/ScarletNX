@@ -61,8 +61,8 @@
    uses (t_rc). Every thread uses slot 0 today. The workers of parallel batches (docs/dev/parallel-draw-batches.md)
    will each take one, so that their memos stay apart and warm on their own cores */
 #define RC_SLOTS VK_RC_SLOTS
-static _Thread_local u32 t_rc;
-u32 vk_render_slot(void) { return t_rc; }
+_Thread_local u32 g_vk_slot;
+#define t_rc g_vk_slot
 /* The statistics counters that a draw adds to: a worker's draws (t_rc) add to its own copy of each (w_ beside it, on a
    cache line of its own), which the renderer thread folds in at the join (cnt_fold). Both threads adding to one count
    at each draw moved its line between the two cores */
@@ -121,7 +121,8 @@ static void rp_record(void) {
         .shadingRateAttachmentTexelSize = g_vk.vrs_texel};
     if (g_rp[t_rc].rate) ri.pNext = &rate;
     vk_predraw_pass_begin(cb);
-    vk_gpuprof_pass_begin(cb, g_rp[t_rc].n ? g_rp[t_rc].rt[0] : NULL, g_rp[t_rc].zt);
+    /* the renderer thread's passes alone are timed: gpuprof holds one open pass (g_in_pass) */
+    if (!t_rc) vk_gpuprof_pass_begin(cb, g_rp[t_rc].n ? g_rp[t_rc].rt[0] : NULL, g_rp[t_rc].zt);
     rec_CmdBeginRendering(cb, &ri);
     g_rp[t_rc].begun = 1;
     g_vk_passes++;
@@ -182,11 +183,11 @@ void vk_render_end_at(const char* file, int line) {
         return;
     }
     g_rp[t_rc].begun = 0;
-    pass_end_count(file, line);
+    if (!t_rc) pass_end_count(file, line); /* the table of sites is one: the renderer thread's passes */
     VkCommandBuffer cb = vk_cmd();
     vk_query_pass_end(cb); /* a query begun in the pass ends in it */
     rec_CmdEndRendering(cb);
-    vk_gpuprof_pass_end(cb);
+    if (!t_rc) vk_gpuprof_pass_end(cb);
 }
 /* the load op of an attachment s: its contents don't matter when they are undefined (never drawn, or new memory
    over it: surface.c vk_rt_reload) or discarded with nothing written since. undefined: s's layout before the pass */
@@ -396,6 +397,10 @@ static void read_targets(const DsState* ds, Surf** rt, Surf** zt, u32* n) {
         return;
     }
     if (g_draw_depth == 1 && !t_rc) g_bp.miss = 1; /* the batch probe: a lookup of the surface table */
+    /* the table before the lookups, in a split: a change after this read by the other draw thread's lookups
+       (draw_batches=2) may be one to what these found, so the next draw looks again. Outside a split only these
+       lookups change it, and the stamp is the table as they left it: one that made a target is kept the next time */
+    const u32 epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed);
     int found = 1; /* every lookup made found its target */
     u32 lx = ds_msaa_log2_x(tg->msaa), ly = ds_msaa_log2_y(tg->msaa);
     *n = 0;
@@ -432,10 +437,9 @@ static void read_targets(const DsState* ds, Surf** rt, Surf** zt, u32* n) {
             vk_zt_array(z->gva, z->width >> zx, z->height >> zy, z->format, z->mem, layers, z->layer_stride, depth_msaa);
         if (!*zt) found = 0;
     }
-    /* the table as the lookups left it: one that made a target changed it */
     g_targets[t_rc].gen = found ? gen : 0;
     g_targets[t_rc].noted = 0; /* the lookups made their own checks: the next kept draw makes the set's */
-    g_targets[t_rc].epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed);
+    g_targets[t_rc].epoch = vk_share_on() ? epoch : atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed);
     g_targets[t_rc].n = *n;
     memcpy(g_targets[t_rc].rt, rt, sizeof g_targets[t_rc].rt);
     g_targets[t_rc].zt = *zt;
@@ -671,6 +675,7 @@ static struct {
     struct {
         Surf* s;
         u64 draw; /* g_vk_drawing when it wrote: the draw a copy of the target is for (vk_rt_copy_drawn_by) */
+        u32 slot; /* the draw thread that wrote (t_rc): its copies are the ones the write changes */
     } e[JN_MAX];
     u32 n, nt;
     struct {
@@ -685,7 +690,7 @@ static void jn_apply(void) {
         Surf* s = g_jn.e[i].s;
         vk_surf_wrote(s);
         vk_rt_drawn(s);
-        vk_rt_copy_drawn_by(s, g_jn.e[i].draw);
+        vk_rt_copy_drawn_by(s, g_jn.e[i].draw, g_jn.e[i].slot);
     }
     g_jn.entries += g_jn.n;
     g_jn.n = g_jn.nt = 0;
@@ -705,7 +710,7 @@ static void jn_add(Surf* s) {
         k = 0;
     }
     if (k == g_jn.nt) g_jn.t[g_jn.nt++] = (typeof(g_jn.t[0])){s, s->gva, s->gva + vk_rt_bytes(s)};
-    g_jn.e[g_jn.n++] = (typeof(g_jn.e[0])){s, g_vk_drawing};
+    g_jn.e[g_jn.n++] = (typeof(g_jn.e[0])){s, g_vk_drawing, t_rc};
 }
 /* t's bytes meet a target of this thread's journal */
 static int jn_meets(const Surf* t) {
@@ -751,7 +756,7 @@ static int render_begin_empty_area(VkExtent2D ext, u32 layers) {
     async_tell(0); /* no attachment: what its draws keep is only what they store, which no target tells */
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, ext}, .layerCount = layers};
     vk_predraw_pass_begin(vk_cmd());
-    vk_gpuprof_pass_begin(vk_cmd(), NULL, NULL);
+    if (!t_rc) vk_gpuprof_pass_begin(vk_cmd(), NULL, NULL); /* the renderer thread's alone, as above */
     rec_CmdBeginRendering(vk_cmd(), &ri);
     g_rp[t_rc].begun = 1;
     g_rp[t_rc].clears = 0;
@@ -1714,6 +1719,7 @@ typedef struct {
     u32 tic[8], tsc[8];
     Surf* t;
     u32 memo;
+    u32 over; /* the memo keeps t over a render target: a draw into that target moves no stamp of the tables */
 } TexRes;
 /* A capture slice shares the original shader state but writes host-only scratch attachments. */
 static struct {
@@ -2468,7 +2474,10 @@ static int tex_resolve_memo(const DsState* ds, u32 handle, TexRes* x) {
         memcpy(x->tic, m->tic, sizeof x->tic);
         memcpy(x->tsc, m->tsc, sizeof x->tsc);
         x->memo = set_at * TEX_MEMO_WAYS + (u32)(m - set) + 1;
-        if (m->copy) note_read(m->over); /* as tex_from_tic notes a read of the target */
+        if (m->copy) {
+            note_read(m->over); /* as tex_from_tic notes a read of the target */
+            m->t->last_used = g_vk_present; /* in use: rt_copy frees the copies unused for 60 presents */
+        }
         x->t = m->copy ? m->t : tex_recheck_judged(m);
         if (state_check()) { /* resolved again in full, and that one taken */
             u32 tic[8];
@@ -2527,6 +2536,10 @@ static int tex_resolve_memo(const DsState* ds, u32 handle, TexRes* x) {
     g_memo_miss[miss >= 0 ? miss : MEMO_WAY]++;
     vk_gmem_words(tic_at, x->tic, 8);
     vk_gmem_words(tsc_at, x->tsc, 8);
+    /* the surface table before the lookup: in a split, a change after this read by the other draw thread
+       (draw_batches=2) may be one to what the lookup found, so the memo checks it again at its next use. Outside a
+       split only the lookup's own change can come between, and the bucket's epoch already counts it */
+    const u32 table = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed);
     x->t = vk_tex_from_tic(x->tic);
     if (m) m->t = NULL; /* what it held is gone: kept again below if it can be */
     Surf* at = x->t ? vk_rt_find(x->t->gva) : NULL;
@@ -2549,6 +2562,8 @@ static int tex_resolve_memo(const DsState* ds, u32 handle, TexRes* x) {
         m->adds = adds;
         m->t_gva = x->t->gva;
         m->surf_epoch = vk_surf_epoch_at(x->t->gva);
+        if (vk_share_on() && table != atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed))
+            m->surf_epoch--; /* not the bucket's: a miss next time */
         m->ww_epoch = epoch;
         m->wseen = now;
         m->cgen_ok = m->pgen_ok = m->tgen_ok =
@@ -2763,6 +2778,7 @@ static void tex_resolve_(const DsState* ds, u32 handle, TexRes* x) {
     r->kind = TEX_RECENT_NONE;
     /* a way just kept is asked about the storage images pending over its texture at its next lookup only */
     const int memo = tex_resolve_memo(ds, handle, x);
+    x->over = memo >= 3;
     if (!memo || ((memo == 1 || memo == 3) && atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed))) return;
     const TexOver over = memo >= 3 ? tex_over_of(x) : (TexOver){0};
     if (memo >= 3 && !over.rt) return;
@@ -3247,6 +3263,7 @@ static VkComponentMapping tex_map(const Surf* t, const u32* tic) {
             m[k] = m[k] == VK_COMPONENT_SWIZZLE_R   ? VK_COMPONENT_SWIZZLE_B
                    : m[k] == VK_COMPONENT_SWIZZLE_B ? VK_COMPONENT_SWIZZLE_R
                                                     : m[k];
+    const u32 bcn = t->f.conv == VKC_ASTC ? vk_astc_bcn(t->f.vk) : 0; /* 4 BC4, 5 BC5: held for luminance */
     if (t->f.depth && t->f.stencil && vk_tic_reads_stencil(tic)) { /* the stencil view's R where the header names
                                                                         the stencil, its constants, nought for depth */
         u32 sc = vk_tic_stencil_component(tic[0] & 0x7F);
@@ -3257,12 +3274,12 @@ static VkComponentMapping tex_map(const Surf* t, const u32* tic) {
     } else if (t->f.depth) { /* depth in r, g and b, alpha 1 */
         m[0] = m[1] = m[2] = VK_COMPONENT_SWIZZLE_R;
         m[3] = VK_COMPONENT_SWIZZLE_ONE;
-    } else if (t->f.conv == VKC_ASTC && (vk_astc_bcn(t->f.vk) == 4 || vk_astc_bcn(t->f.vk) == 5)) {
+    } else if (t->f.conv == VKC_ASTC && bcn >= 4) {
         /* ASTC held as BC4 (luminance) or BC5 (luminance and alpha, texture.c): the texels R, G and B the game's
            blocks decode to are the image's R, and alpha its G, or 1 */
         for (int k = 0; k < 4; k++)
             m[k] = m[k] == VK_COMPONENT_SWIZZLE_A
-                       ? (vk_astc_bcn(t->f.vk) == 5 ? VK_COMPONENT_SWIZZLE_G : VK_COMPONENT_SWIZZLE_ONE)
+                       ? (bcn == 5 ? VK_COMPONENT_SWIZZLE_G : VK_COMPONENT_SWIZZLE_ONE)
                    : m[k] == VK_COMPONENT_SWIZZLE_G || m[k] == VK_COMPONENT_SWIZZLE_B ? VK_COMPONENT_SWIZZLE_R
                                                                                       : m[k];
     }
@@ -4582,6 +4599,34 @@ typedef struct {
     VkViewport vp;
     u64 slots;
 } ScreenSlots;
+/* A stage set's textures part, kept for the stage's next set on the same thread (stage_set_). In one game's town 72%
+   of the parts had the same inputs as the stage's last one, at about 170 ns each, 0.7 ms a present on the renderer
+   thread, and the same inputs always gave the same output. The key holds what the part reads: the program, the
+   bindings, each slot's handle, the draw's targets, the frame and the submission, and the stamps of the GPU-side
+   writes, the surfaces and the CPU's write epochs that the texture lookups check (tex_resolve). A part is kept only
+   where each slot took the plain path (a view of the texture, not of a target of the draw, a copy or the null
+   view). The views and samplers live past the frame (vk_defer_image), so they hold while the frame does. A skip
+   writes the descriptors and the table's words again and does what the part did to its textures: their layout uses
+   (vk_surf_use), the scaled bits and the breakpoint notes */
+typedef struct {
+    u64 key; /* 0: none */
+    u32 nw, nuse, nbp, nt;
+    u64 scaled[2]; /* the bits the part added to scaled */
+    u32 wbind[SH_MAXTEX];
+    VkDescriptorImageInfo wii[SH_MAXTEX];
+    Surf* use[SH_MAXTEX];
+    VkImageLayout use_layout[SH_MAXTEX];
+    VkImage use_img[SH_MAXTEX]; /* each used texture's image and lowest level as the part saw them */
+    u32 use_lod[SH_MAXTEX];
+    u32 slot[SH_MAXTEX]; /* each used texture's slot */
+    u32 surf_epoch; /* g_vk_surf_epoch in the key */
+    Surf* bp[2 * SH_MAXTEX]; /* each slot's resolved texture and bound one */
+    u32 words[SH_MAXTEX];
+} TexPart;
+static TexPart g_tex_part[RC_SLOTS][DS_GFX_STAGES];
+/* the parts skipped, and made in full where one could be kept, by thread (0 the renderer thread, 1 the worker):
+   the renderer thread's log reads and clears the worker's */
+static _Atomic u64 g_tex_part_n[2][2];
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
                                   const ScreenSlots* screen, const XfbBind* xfb);
@@ -4857,6 +4902,8 @@ static _Thread_local u64 g_mesh_payload_bytes, g_mesh_groups, g_mesh_cap;
 /* make the frame's buffer, once (it holds the most slots any task program's payload takes) */
 static VkBuffer mesh_payload(void) {
     const u32 slot = vk_frame_slot();
+    VkBuffer b;
+    vk_share_lock(); /* a worker's draw and the renderer thread's may both find it not made yet */
     if (!g_mesh_payload_slot[slot]) {
         VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                  .size = SNX_MESH_PAYLOAD_BYTES,
@@ -4865,10 +4912,12 @@ static VkBuffer mesh_payload(void) {
                                  .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
         DevMemWant ai = {.at = DM_DEVICE};
         DevMem mem;
-        if (!VK_OK(vk_buffer_create(&bi, &ai, &g_mesh_payload_slot[slot], &mem, NULL))) return VK_NULL_HANDLE;
-        vk_mem_track(mem, VK_OWN_ENCODER);
+        if (VK_OK(vk_buffer_create(&bi, &ai, &g_mesh_payload_slot[slot], &mem, NULL)))
+            vk_mem_track(mem, VK_OWN_ENCODER);
     }
-    return g_mesh_payload_slot[slot];
+    b = g_mesh_payload_slot[slot];
+    vk_share_unlock();
+    return b;
 }
 /* the compute pipelines of the path's task programs: a program's compute module, in the layout a draw's sets bind
    (vk_playout of its arrays), which a pipeline keeps the sample of while a program is drawn */
@@ -4879,7 +4928,15 @@ typedef struct {
 } MeshTaskPipe;
 static MeshTaskPipe g_mesh_task_pipes[64];
 static u32 g_mesh_task_pipe_n;
+static VkPipeline mesh_task_pipe_made(const VkSh* sh, u32 arrays);
+/* under the share lock: a worker's draw and the renderer thread's may make or look the list up at once */
 static VkPipeline mesh_task_pipe(const VkSh* sh, u32 arrays) {
+    vk_share_lock();
+    VkPipeline p = mesh_task_pipe_made(sh, arrays);
+    vk_share_unlock();
+    return p;
+}
+static VkPipeline mesh_task_pipe_made(const VkSh* sh, u32 arrays) {
     for (u32 i = 0; i < g_mesh_task_pipe_n; i++)
         if (g_mesh_task_pipes[i].sh == sh && g_mesh_task_pipes[i].arrays == arrays) return g_mesh_task_pipes[i].pipe;
     if (!sh || !sh->spv || g_mesh_task_pipe_n == sizeof g_mesh_task_pipes / sizeof g_mesh_task_pipes[0]) {
@@ -5253,6 +5310,95 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     VkImageLayout tlayouts[SH_MAXTEX];
     VkSampler tsamplers[SH_MAXTEX];
     if (!res && nt) tex_handles(ds, stage, tcb, &s->si, nt, handles);
+    /* each plain slot's handle, as the loop below takes it, and the key of the textures part (TexPart) */
+    u32 hs[SH_MAXTEX];
+    for (int i = 0; i < nt; i++)
+        hs[i] = s->si.tex[i].flags & SNX_TEX_INDEXED ? 0
+                : res && res[i].have                 ? res[i].handle
+                : !res                               ? handles[i]
+                                                     : tex_handle(ds, stage, tcb, &s->si, i);
+    TexPart* const tp = (u32)stage < DS_GFX_STAGES ? &g_tex_part[t_rc][stage] : NULL;
+    int part_keep = tp && nt && !g_predraw[t_rc].phase && !g_predraw[t_rc].probe && !g_capture_draw.images && !state_check() &&
+                    !gpu_spec() && g_settings.shadows && !g_settings.pool_map_shadow && !mapped;
+    u64 part_key = 0;
+    const u32 part_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed);
+    if (part_keep) {
+        const u64 in[] = {(u64)(uintptr_t)s, (u64)stage, (u64)(uintptr_t)gpu_ds_canonical(ds), ds->bind.tex_pool,
+                          ds->bind.smp_pool, (u64)ds->bind.tex_max << 32 | ds->bind.smp_max,
+                          (u64)ds->bind.tex_bank << 8 | ds->bind.smp_mode, gpu_mem_generation(),
+                          atomic_load_explicit(&g_pend_any.adds, memory_order_relaxed) + vk_uma_writes(),
+                          vk_gfx_image_adds(), part_epoch,
+                          vk_ww_epoch(), vk_rt_take_gen(), g_vk_present, vk_frame_id(), vk_submit_number(),
+                          (u64)(uintptr_t)zt,
+                          (u64)n << 8 | (u64)images->sampled_general << 2 | (u64)(fb != NULL) << 1 | (u64)(scaled != NULL),
+                          (u64)table << 1 | (u64)(table && recorded && !addressed && !fetch)};
+        part_key = SNX_FNV_BASIS;
+        for (u32 k = 0; k < sizeof in / sizeof in[0]; k++) part_key = snx_fnv_step(part_key, in[k]);
+        for (u32 j = 0; j < n; j++) part_key = snx_fnv_step(part_key, (u64)(uintptr_t)rt[j]);
+        for (int i = 0; i < nt; i++) part_key = snx_fnv_step(part_key, hs[i]);
+        part_key |= 1; /* never 0, which marks none */
+        /* the part holds while each of its textures needs no check of its own (tex_resolve's tex_quiet_now, a target's
+           layout) and keeps its image and lowest level (a shed of device memory, vk_tex_coarser, changes them and
+           moves no stamp of the key) */
+        int held = tp->key == part_key && tp->nt == (u32)nt;
+        if (held) {
+            vk_share_lock(); /* one take for the part's textures (draw_batches=2), not one for each */
+            /* the surface table as the key read it before the lock: no Surf of the part made or freed since */
+            held = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed) == tp->surf_epoch;
+            /* a target's read check, as its lookup makes it (tex_resolve), before the checks that it can change */
+            for (u32 k = 0; k < tp->nbp && held; k++)
+                if (tp->bp[k] && tp->bp[k]->is_rt) note_read(tp->bp[k]); /* with its memo, as tex_resolve */
+            const u32 ww = vk_ww_epoch();
+            for (u32 k = 0; k < tp->nbp && held; k++) {
+                const Surf* b = tp->bp[k];
+                held = !b || (b->is_rt ? vk_surf_layout(b) != VK_IMAGE_LAYOUT_UNDEFINED : tex_quiet_now(b, ww));
+            }
+            for (u32 k = 0; k < tp->nuse && held; k++)
+                held = tp->use[k]->img == tp->use_img[k] && tp->use[k]->lod_floor == tp->use_lod[k];
+            /* the fragment stage's slots take what fs_key resolved for this draw: the same textures, and none kept
+               over a target */
+            for (u32 k = 0; res && k < tp->nuse && held; k++) {
+                const TexRes* r = &res[tp->slot[k]];
+                held = r->have && r->handle == hs[tp->slot[k]] && r->t == tp->bp[2 * k] && !(r->t && r->t->is_rt) &&
+                       !r->over;
+            }
+            for (u32 k = 0; k < tp->nuse && held; k++)
+                if (!g_spirv_translate.pool_map || !vk_surf_read_covered(tp->use[k]))
+                    vk_surf_use(vk_cmd(), tp->use[k], tp->use_layout[k], VK_SAMPLED_STAGES,
+                                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            vk_share_unlock();
+        }
+        if (held) {
+            if (g_draw_depth == 1)
+                for (u32 k = 0; k < tp->nbp; k++) bp_sampled(tp->bp[k]);
+            if (scaled) {
+                scaled[0] |= tp->scaled[0];
+                scaled[1] |= tp->scaled[1];
+            }
+            for (u32 k = 0; k < tp->nw; k++) {
+                const u32 b = tp->wbind[k];
+                d.ii[b] = tp->wii[k];
+                d.w[d.n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                                    .dstSet = set,
+                                                    .dstBinding = b,
+                                                    .descriptorCount = 1,
+                                                    .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                                                    .pImageInfo = &d.ii[b]};
+            }
+            if (table) {
+                memcpy(words, tp->words, (size_t)nt * sizeof *words);
+                if (recorded && !addressed && !fetch) memset(rec, 0, SH_RECORD_GBUF * sizeof *rec);
+                rec_n = tex_at + (u32)nt;
+            }
+            atomic_fetch_add_explicit(&g_tex_part_n[t_rc != 0][0], 1, memory_order_relaxed);
+            goto tex_part_done;
+        }
+        atomic_fetch_add_explicit(&g_tex_part_n[t_rc != 0][1], 1, memory_order_relaxed);
+        tp->key = 0; /* made again below: only the counts, as the arrays are written before they are read */
+        tp->nt = (u32)nt;
+        tp->nw = tp->nuse = tp->nbp = 0;
+        tp->scaled[0] = tp->scaled[1] = 0;
+    }
     for (int i = 0; i < nt; i++) {
         ShTex* st = &s->si.tex[i];
         if (st->flags & SNX_TEX_INDEXED) continue;
@@ -5268,9 +5414,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         u32 predraw_k = st->cbuf_off - SNX_PREDRAW_HANDLE;
         int predrawn = g_predraw[t_rc].phase == 1 && stage == ST_FS && predraw_k < g_predraw[t_rc].n;
         u32 handle = predrawn                ? g_predraw[t_rc].tex[predraw_k].handle
-                     : res && res[i].have ? res[i].handle
-                     : !res               ? handles[i]
-                                          : tex_handle(ds, stage, tcb, &s->si, i);
+                                             : hs[i];
         if ((handle & 0xFFFFFu) <= ds->bind.tex_max && g_tic_seen[t_rc][handle & 0xFFFFFu] != tic_stamp()) {
             g_tic_seen[t_rc][handle & 0xFFFFFu] = tic_stamp();
             g_stats.n.slot[VK_SLOT_TICS]++;
@@ -5331,6 +5475,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
            texture reads see what was there before the draw. So a slot whose target the draw writes is read in place
            only through the pre-draw capture (ShaderInfo.predraw_slots), and the others read a copy */
         u32 slots = 0;
+        int plain_path = 0; /* the last path below: a part whose slots all take it is kept (TexPart) */
         if (t && fb && g_vk.has_feedback && vk_surf_layout(t) != VK_IMAGE_LAYOUT_UNDEFINED &&
             ((s->si.tex_own_pixel_mask >> i & 1) ||
              (screen && (screen->slots >> i & 1) && screen_covers(&screen->vp, t)))) {
@@ -5379,16 +5524,26 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         } else {
             view = tex_bind_view(x, t, want, num);
             own_view = t == x->t; /* the resolve's own texture, nothing put in its place */
+            plain_path = 1;
         }
+        if (!plain_path || !view || guest || (st->flags & 1) || depth_ro || x->over || !x->memo) part_keep = 0;
         const Surf* sampled = view ? t : NULL; /* the texture whose own view is bound, for the sampler */
         if (g_draw_depth == 1) {
             bp_sampled(x->t);
             bp_sampled(t);
         }
+        if (part_keep) {
+            tp->bp[tp->nbp++] = x->t;
+            tp->bp[tp->nbp++] = t;
+        }
         if (sampled && st->shadow && !g_settings.shadows) shadow_map_sampled(sampled);
         if (scaled && sampled && (sampled->sw != sampled->w || sampled->sh != sampled->h)) {
             scaled[0] |= 1ull << i;
-            if (own_size(sampled, rt, zt, n)) scaled[1] |= 1ull << i;
+            if (part_keep) tp->scaled[0] |= 1ull << i;
+            if (own_size(sampled, rt, zt, n)) {
+                scaled[1] |= 1ull << i;
+                if (part_keep) tp->scaled[1] |= 1ull << i;
+            }
         }
         if (view && depth_ro) {
             g_stats.n.slot[VK_SLOT_DEPTH_RO]++;
@@ -5401,6 +5556,13 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                (vk_surf_written_flush) */
             if (!g_spirv_translate.pool_map || !vk_surf_read_covered(t))
                 vk_surf_use(vk_cmd(), t, layout, VK_SAMPLED_STAGES, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            if (part_keep) {
+                tp->use[tp->nuse] = t;
+                tp->slot[tp->nuse] = (u32)i;
+                tp->use_img[tp->nuse] = t->img;
+                tp->use_lod[tp->nuse] = t->lod_floor;
+                tp->use_layout[tp->nuse++] = layout;
+            }
         } else {
             const char* why = t ? vk_tex_view_refusal(t, want) : NULL;
             if (why)
@@ -5470,6 +5632,10 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         }
         u32 b = SNX_VKB_TEX + i;
         d.ii[b] = (VkDescriptorImageInfo){smp, view, layout};
+        if (part_keep) {
+            tp->wbind[tp->nw] = b;
+            tp->wii[tp->nw++] = d.ii[b];
+        }
         d.w[d.n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                             .dstSet = set,
                                             .dstBinding = b,
@@ -5489,7 +5655,14 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         }
         if (recorded && !addressed && !fetch) memset(rec, 0, SH_RECORD_GBUF * sizeof *rec);
         rec_n = tex_at + (u32)nt;
+        if (part_keep && learn) part_keep = 0;
+        if (part_keep) memcpy(tp->words, words, (size_t)nt * sizeof *words);
     }
+    if (part_keep) { /* each slot took the plain path: kept for the stage's next set */
+        tp->key = part_key;
+        tp->surf_epoch = part_epoch;
+    }
+tex_part_done:
     if (rec_n && !table_words(&d, set, shader_vk_set(s->stage), rec, rec_n)) return VK_NULL_HANDLE;
     SNX_ZONE_END(ztex);
     g_ph.ss_m[2] = ph_now();
@@ -6205,8 +6378,10 @@ static u32 draw_keep(const DsState* ds, const DrawKey* key, u32 found, u32 epoch
     const VkSh* used[6];
     used_shaders(e, used);
     e->not_top = 0;
+    vk_share_lock(); /* one take for the shaders (draw_batches=2), not one for each */
     for (int i = 0; i < 6; i++)
         if (used[i] && !vk_shader_fold_top(used[i])) e->not_top |= 1u << i;
+    vk_share_unlock();
     e->tf = *tf;
     if (pl != &e->plan) e->plan = *pl;
     if (k != &e->k) e->k = *k;
@@ -7688,6 +7863,15 @@ static void vk_render_prep_log(void) {
                     (double)g_ph.resolve[c] * tick_ns / n, (double)g_ph.setup[c] * tick_ns / n,
                     (double)g_ph.binds[c] * tick_ns / n, (double)g_ph.join[c] * tick_ns / n);
             }
+        u64 part[2][2];
+        for (u32 w = 0; w < 2; w++)
+            for (u32 k = 0; k < 2; k++)
+                part[w][k] = atomic_exchange_explicit(&g_tex_part_n[w][k], 0, memory_order_relaxed);
+        if (part[0][0] + part[0][1] + part[1][0] + part[1][1])
+            LOG("vulkan: stage sets' textures parts over the last 600 presents: the renderer thread %llu kept of %llu, "
+                "the worker %llu kept of %llu\n",
+                (unsigned long long)part[0][0], (unsigned long long)(part[0][0] + part[0][1]),
+                (unsigned long long)part[1][0], (unsigned long long)(part[1][0] + part[1][1]));
         if (tick_ns && kicks)
             LOG("vulkan: draw_prep's thread: %.0f ns from a kick to its take, %.0f ns of work a draw given; %llu joins "
                 "waited for it, %.0f ns each\n",
@@ -7788,6 +7972,7 @@ static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner*
     g_vk_drawing = atomic_fetch_add_explicit(&serial, 1, memory_order_relaxed) + 1;      /* the copies of targets it samples (texture.c copy_read) */
     const int top = !g_draw_depth && !texture;
     if (top) {
+        vk_mirror_draw_begin();
         bp_draw();
         g_ph.at[0] = ph_now();
         g_ph.at[1] = g_ph.at[2] = 0;
@@ -7969,6 +8154,9 @@ static void render_batch(void) {
     if (!g_batch.list && !(g_batch.list = vk_rec_list_new())) return;
     g_batch.n = n;
     g_batch.ok = 0;
+    /* the open pass goes on in the worker's draws, whose passes are not timed: its timer ends here, or its end query
+       would stay unwritten (vk_gpuprof_pass_end does nothing where no pass is timed) */
+    vk_gpuprof_pass_end(vk_cmd());
     if (!vk_prep_kick_work(render_batch_run)) return;
     vk_prep_join_wait();
     cnt_fold();
@@ -7990,9 +8178,10 @@ static void render_batch(void) {
    passes over those draws. Each draw on either thread holds the share lock: the structures both use are not yet safe
    for two threads, so the two take turns. A step to batches in parallel (docs/dev/parallel-draw-batches.md) */
 #define SPLIT_MIN 16
+#define SPLIT_MAX 64 /* records a split run takes at most */
 static struct {
-    const void* recs[BATCH_MAX];
-    u8 defer[BATCH_MAX]; /* a record the worker leaves to the splice (gpu_ds_batch): a reset or a report */
+    const void* recs[SPLIT_MAX];
+    u8 defer[SPLIT_MAX]; /* a record the worker leaves to the splice (gpu_ds_batch): a reset or a report */
     u32 apply, n;
     VkRecList* list;
     int ok, pending;
@@ -8002,6 +8191,8 @@ static struct {
     _Atomic int waiting;
     int serial;
     u64 splits, draws, serials, submitted; /* submitted: the splits the renderer thread's half submitted in */
+    u64 inplace;    /* vk_mirror_inplace_count at the split's start */
+    VkOwnHeld held; /* the worker's held results, which the renderer thread takes at the join (vk_own_held_hand) */
     /* the ticks of render_split's steps and of the join, for the stats line: the batch's peek, the copies, the
        hold and the command buffers, the kick, the join */
     u64 t_peek, t_snap, t_cmd, t_kick, t_join, peeks;
@@ -8126,6 +8317,7 @@ static void render_split_run(void) {
     t_rdep = 0;
     vk_rec_list_parallel(0);
     g_split.ok = vk_rec_list_end();
+    vk_own_held_hand(&g_split.held);
     vk_surf_view_reset();
     t_rc = 0;
     t_in_batch = 0;
@@ -8149,6 +8341,9 @@ void vk_split_go_serial(void) {
 static void render_split_join(void) {
     const u64 tj = ph_now();
     vk_render_end(); /* the first half's pass, before the worker may take the ring: its commands begin their own */
+    /* a draw of the first half that wrote the mirror in place (the worker's never do, vk_mirror_write_in_place): its
+       writes before the worker's commands, also the ones a worker that took the ring records into it from here */
+    if (vk_mirror_inplace_count() != g_split.inplace) vk_mirror_order_join();
     atomic_store_explicit(&g_split.waiting, 1, memory_order_release);
     vk_prep_join_wait();
     atomic_store_explicit(&g_split.waiting, 0, memory_order_relaxed);
@@ -8160,6 +8355,7 @@ static void render_split_join(void) {
     g_split.serial = 0;
     vk_rec_list_splice(g_split.list);
     jn_apply(); /* the worker's target writes, after the renderer thread's half's */
+    vk_own_held_take(&g_split.held); /* its reads are in the ring: released when the split's hold of vk_lock ends */
     vk_vrs_forget(); /* the worker's binds are the command buffer's now */
     /* each stage's last set: the worker's, where it drew the stage, is the one the next draws are like */
     for (u32 st = 0; st < 2 * DS_GFX_STAGES; st++) {
@@ -8189,7 +8385,7 @@ static void render_split_join(void) {
 static void render_split(const DsState* running) {
     if (g_settings.draw_batches != 2 || g_split.pending || g_draw_depth || !gpu_ds_running()) return;
     const u64 t0 = ph_now();
-    const u32 n = gpu_ds_batch(g_split.recs, g_split.defer, BATCH_MAX);
+    const u32 n = gpu_ds_batch(g_split.recs, g_split.defer, SPLIT_MAX);
     const u64 t1 = ph_now();
     g_split.t_peek += t1 - t0;
     g_split.peeks++;
@@ -8217,6 +8413,7 @@ static void render_split(const DsState* running) {
     g_rdep.n = 0; /* the running draw's targets: the renderer thread's half's first (the worker adds the rest) */
     g_rdep.all = 0;
     rdep_add_targets(&running->tgt);
+    g_split.inplace = vk_mirror_inplace_count();
     vk_share_active(1); /* before the worker's first call */
     const u64 t3 = ph_now();
     g_split.t_snap += t2 - t1;
@@ -10174,6 +10371,10 @@ resolved:
 static void draw_commit(const DsState* ds, const DrawOwner* o, const DrawShaders* sh, Surf* const* rt, Surf* zt,
                         u32 n, u32 writes, u32 fb, int zt_ro, int zt_undefined, int capture, u64 programmable_blend,
                         int mesh, DrawImages* images, u32 predraw) {
+    /* one take of the share lock for all of it (draw_batches=2): the writable buffers' commit and each written
+       target took one of their own, about 3.5 a draw, and the two threads of a split run spun on the lock's line
+       between them */
+    vk_share_lock();
     vk_buf_writable_commit();
     draw_images_commit(images);
     feedback_done(fb, writes);
@@ -10187,6 +10388,7 @@ static void draw_commit(const DsState* ds, const DrawOwner* o, const DrawShaders
          (ds->dyn.stencil_test && ((ds->dyn.face[0].wmask & 0xFF) || (ds->dyn.face[1].wmask & 0xFF)))) &&
         zt_written(zt, o->pred, zt_undefined))
         target_written(zt);
+    vk_share_unlock();
     vk_drawn_one();
     if (mesh) CNT(g_vk_mesh_drawn)++;
     if (sh->task_compute) CNT(g_vk_mesh_task_compute)++;

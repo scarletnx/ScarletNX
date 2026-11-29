@@ -395,6 +395,8 @@ int vk_lock_held(void);  /* this thread holds vk_lock */
 void vk_lock_lend(int on);
 /* the share lock of split runs (draw_batches=2, share_wrap.h): on while a run is split, and each call's take */
 void vk_share_active(int on);
+/* the split that turned the share lock on last, counted from 1 (draw_batches=2) */
+u32 vk_share_serial(void);
 /* this thread's record of the shading rate state bound in the command buffer is gone: the next draw binds it */
 void vk_vrs_forget(void);
 /* a run is split now: inline, as each wrapped call of share_wrap.h reads it first and calls straight through while
@@ -459,7 +461,8 @@ void vk_surf_view_reset(void);
 void vk_surf_before_reset(const struct Surf* s);
 /* the slot of the per-draw memos this thread uses (render.c's RC_SLOTS): 0 but on a batch's worker */
 #define VK_RC_SLOTS 4
-u32 vk_render_slot(void);
+extern _Thread_local u32 g_vk_slot; /* render.c's t_rc */
+static inline u32 vk_render_slot(void) { return g_vk_slot; }
 /* a split run's worker (draw_batches=2) that needs the recording ring itself: back when the renderer thread's half is
    in the ring and it waits in the join (render.c) */
 void vk_split_go_serial(void);
@@ -1434,9 +1437,16 @@ typedef struct Surf {
     /* a copy's (a crop or a snapshot): its target's wgen when it was copied, or after the last draw that sampled the
        copy and wrote the target (vk_rt_copy_drawn) */
     u32 fb_gen;
-    /* render targets: the copy the draw g_vk_drawing samples of it, while that draw is recorded */
-    struct Surf* fb_snap;
-    u64 fb_draw;
+    /* a copy's: the split (vk_share_serial) where the renderer thread last copied it, 0 when it copied it outside a
+       split or the copy is the worker's. crop_made: the split of its last copy by either thread, 0 outside a split.
+       crop_thread: the draw thread whose copy it is (vk_render_slot, texture.c rt_copy) */
+    u32 crop_split, crop_made;
+    u8 crop_thread;
+    /* render targets: for each draw thread (vk_render_slot), the copy the draw g_vk_drawing samples of it, while that
+       draw is recorded */
+    struct Surf* fb_snap[VK_RC_SLOTS];
+    u64 fb_draw[VK_RC_SLOTS];
+    u32 wgen_prev; /* wgen before the last write (vk_surf_wrote) */
     u8 predraw;     /* a copy in crop that is a feedback draw's save attachment of set predraw - 1 (vk_rt_save) */
     struct Surf* next; /* copies: the next copy of the same render target */
     /* its row in surface.c's table, 0 when it is in none (copies, the CPU frame). The row holds its hash chain, its
@@ -1576,7 +1586,7 @@ Surf* vk_rt_snapshot(Surf* rt, int pixels);
    as well */
 void vk_rt_copy_drawn(Surf* rt);
 /* the same for a write of the draw draw (render.c's journal: the worker's writes, applied at the join) */
-void vk_rt_copy_drawn_by(Surf* rt, u64 draw);
+void vk_rt_copy_drawn_by(Surf* rt, u64 draw, u32 slot);
 extern _Thread_local u64 g_vk_drawing; /* the draw being recorded (render.c render_draw), counted from 1; 0 outside one */
 Surf* vk_rt_save(Surf* rt, u32 set);
 Surf* vk_rt_for_cpu(u64 cpu_addr, u32 w, u32 h); /* the render target the guest presents from that memory */
@@ -1809,6 +1819,9 @@ u64 vk_rt_reloads_skipped(void);
    target parked or taken back), so what was found there can be kept until it changes */
 extern _Atomic u32 g_vk_surf_epoch;
 u32 vk_surf_epoch_at(u64 gva); /* the same, for the surfaces of gva's bucket of the table only */
+/* a change of the table at gva that no surface of the table made: a copy of a target freed (texture.c rt_copy), which
+   a texture memo can hold */
+void vk_surf_changed(u64 gva);
 /* the surfaces of gva's bucket of the table: vk_surf_first, then vk_surf_next until NULL */
 Surf* vk_surf_first(u64 gva);
 Surf* vk_surf_next(const Surf* s);
@@ -2032,6 +2045,13 @@ void vk_own_release_later(void); /* under vk_lock */
    the end of its hold of vk_lock (not at vk_lock_pause), under it */
 int vk_own_held_any(void);
 void vk_own_release_held(void);
+/* held results moved between threads: a split run's worker hands its own to the renderer thread (render.c) */
+typedef struct {
+    VkOwnRes** r;
+    u32 n, cap;
+} VkOwnHeld;
+void vk_own_held_hand(VkOwnHeld* to);
+void vk_own_held_take(VkOwnHeld* from);
 /* what makes a kept result: a dispatch, a draw that writes guest memory, a copy engine, the video engines, a render
    target written back */
 enum { VK_OWN_BY_COMPUTE, VK_OWN_BY_DRAW, VK_OWN_BY_COPY, VK_OWN_BY_VIDEO, VK_OWN_BY_TARGET, VK_OWN_BY_N };
@@ -2797,6 +2817,14 @@ int vk_mirror_slice(u64 gva, u64 len, VkBuffer* buf, u64* off);
 int vk_mirror_slice_at(u64 gva, u64 cpu, u64 len, VkBuffer* buf, u64* off);
 /* a program recorded now writes [cpu, cpu + len) of the mirror: pending until the submit's harvest lands it */
 void vk_mirror_wrote(u64 cpu, u64 len);
+/* a draw's writable binding [gva, gva + len) over the mirror's pending writes, bound in the mirror at an offset that
+   align divides and written there: 0 when it can't be (another owner's bytes, not one run) */
+int vk_mirror_write_in_place(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
+/* the writes in place so far, a count, and a split's join: each half's writes before the other's commands after them */
+u64 vk_mirror_inplace_count(void);
+/* a draw starts: the writes in place of the draw before it are ordered before the next use of the mirror */
+void vk_mirror_draw_begin(void);
+void vk_mirror_order_join(void);
 /* a buffer in the mirror that a dispatch writes: its guest bytes [cpu, cpu + len) and its part of the write log */
 typedef struct {
     u64 cpu;

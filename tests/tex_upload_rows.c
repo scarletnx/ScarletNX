@@ -669,6 +669,11 @@ Surf* vk_rt_find(u64 gva) {
     return NULL;
 }
 void vk_rt_note_read(Surf* s) { (void)s; }
+void vk_surf_changed(u64 gva) { (void)gva; }
+/* draw_batches=2 (texture.c's copies for each draw thread): no run is split here */
+_Atomic int g_vk_share_on;
+_Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
+u32 vk_share_serial(void) { return 0; }
 void vk_pool_map_swapped(const Surf* t) { (void)t; }
 u64 vk_sample_hash(u64 gva, u64 len) {
     (void)gva;

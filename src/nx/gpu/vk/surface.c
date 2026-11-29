@@ -258,6 +258,7 @@ static void surf_changed(u64 gva) {
     /* item 7b's events: a surface made or freed changes no texel, its draws do (vk_rt_drawn), so its first byte alone */
     if (g_settings.texture_events_shadow && !(gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, gva, 1);
 }
+void vk_surf_changed(u64 gva) { surf_changed(gva); }
 
 /* bytes of a block-linear surface of w_bytes x h, block height 2^bh GOBs (shrunk for small surfaces, as the
    hardware does) */
@@ -287,7 +288,8 @@ static _Thread_local struct {
     VkCommandBuffer cb;
     u32 n;
     int on;
-} g_surf_batch;
+} g_surf_batch; /* each thread's own, as on main: a batch of one thread's barriers must not go into another thread's
+                   command buffer. An entry for each slot, which the threads of slot 0 shared, broke the picture */
 static void surf_batch_flush(void) {
     if (!g_surf_batch.n) return;
     VkDependencyInfo dependency = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -1358,6 +1360,7 @@ void vk_surf_wrote(Surf* s) {
     if (g_settings.texture_events_shadow && !(s->gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
     vk_shared_note(3);
     take_changed(s);
+    s->wgen_prev = s->wgen;
     s->wgen = vk_surf_gen();
     s->wseq = ++g_wseq;
 }
