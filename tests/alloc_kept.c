@@ -72,7 +72,7 @@ static void put(u32 w) {
 #define STP_FP   0xA9BF7BFDu /* stp x29, x30, [sp, #-0x10]! */
 #define LDP_FP   0xA8C17BFDu /* ldp x29, x30, [sp], #0x10 */
 static void adrp(u32 d, u64 target) {
-    i64 pages = (i64)(target >> 12) - (i64)(g_test.at >> 12);
+    u64 pages = (target >> 12) - (g_test.at >> 12); /* the bits of a negative distance, shifted unsigned */
     put(0x90000000u | (u32)(pages & 3) << 29 | (u32)(pages >> 2 & 0x7FFFF) << 5 | d);
 }
 static void add(u32 d, u32 n, u32 imm) { put(0x91000000u | imm << 10 | n << 5 | d); }
@@ -81,9 +81,9 @@ static void mov(u32 d, u32 m) { put(0xAA0003E0u | m << 16 | d); }
 static void movz(u32 d, u32 imm) { put(0x52800000u | imm << 5 | d); } /* mov wd, #imm */
 static void br(u32 n) { put(0xD61F0000u | n << 5); }
 static void blr(u32 n) { put(0xD63F0000u | n << 5); }
-static void b(u64 to) { put(0x14000000u | (u32)(((i64)to - (i64)g_test.at) >> 2 & 0x3FFFFFF)); }
-static void bl(u64 to) { put(0x94000000u | (u32)(((i64)to - (i64)g_test.at) >> 2 & 0x3FFFFFF)); }
-static void cbz(u32 t, u64 to) { put(0xB4000000u | (u32)(((i64)to - (i64)g_test.at) >> 2 & 0x7FFFF) << 5 | t); }
+static void b(u64 to) { put(0x14000000u | (u32)((to - g_test.at) >> 2 & 0x3FFFFFF)); }
+static void bl(u64 to) { put(0x94000000u | (u32)((to - g_test.at) >> 2 & 0x3FFFFFF)); }
+static void cbz(u32 t, u64 to) { put(0xB4000000u | (u32)((to - g_test.at) >> 2 & 0x7FFFF) << 5 | t); }
 
 /* each case's function at its own place, its size */
 static u64 start(u32 k) { return g_test.at = (u64)k * 0x100; }
