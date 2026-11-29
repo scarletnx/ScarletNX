@@ -10259,7 +10259,8 @@ static int kr_handles_hold(const KeptResolve* r, const DsState* ds, const FsLast
 }
 /* whether the kept resolve holds for this draw of ds, whose kept entry (draw_find) is found, ke; last0 the last
    draw's entry before draw_find */
-static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0, const DrawKept* ke) {
+static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0, const DrawKept* ke, u32 free,
+                    int handles) {
     const KeptResolve* r = kr_last();
     int why = KR_NONE;
     if (r->valid) why = KR_ENTRY;
@@ -10267,7 +10268,7 @@ static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0,
         why = KR_GROUPS;
         u32 m = 0;
         for (int k = 0; k < DS_GENS; k++) m |= (u32)(ds->gen[k] != r->gen[k]) << k;
-        if (!(m & ~KR_FREE) && ds->owner == r->owner) {
+        if (!(m & ~(KR_FREE | free)) && ds->owner == r->owner) {
             why = KR_CALL;
             DrawCall c;
             kr_call(dc, &c);
@@ -10278,7 +10279,7 @@ static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0,
                 prep_stamps(&now);
                 if (!memcmp(&now, &r->p.st, sizeof now)) {
                     why = KR_HANDLES;
-                    if (kr_handles_hold(r, ds, &g_fs_last[t_rc])) {
+                    if (!handles || kr_handles_hold(r, ds, &g_fs_last[t_rc])) {
                         why = KR_OTHER;
                         int saves = 0; /* the open pass's save attachments, which the resolve merges (prep_holds) */
                         for (u32 j = 0; g_rp[t_rc].open && j < DS_TARGETS_MAX; j++)
@@ -10389,7 +10390,9 @@ static void kre_take(KeptResolve* r, const DsState* ds) {
    its own bank words and first instance. These 60% of a scene's draws took 1,481 ns each through the full setup.
    What the draw before (the full setup's) kept for it: */
 enum { CONT_NONE, CONT_ADJACENT, CONT_GROUPS, CONT_CALL, CONT_PASS, CONT_INDEX, CONT_RESOLVE, CONT_POOL, CONT_BLOCK,
-       CONT_BANK, CONT_STORAGE, CONT_WHYS };
+       CONT_BANK, CONT_STORAGE, CONT_VERTEX, CONT_VARYING, CONT_FETCH, CONT_TEXTURES, CONT_WHYS };
+/* the groups a continuation draw can also change with draw_cont_inputs=1 */
+#define CONT_INPUTS (1u << DS_VBUF | 1u << DS_INDEX | 1u << DS_VFORMAT | 1u << DS_DYNAMIC | 1u << DS_VIEWPORTS)
 static struct {
     int valid;
     const DsState* ds;
@@ -10416,6 +10419,26 @@ static struct {
     int map_state;
     u64 map_address, map_own[2];
     u32 map_header;
+    /* draw_cont_inputs=1: the draw before's pipeline and entry (cur, found's draw or one of another vertex format),
+       what its dynamic state took (draw_dynamic), whether its topology restarts in lists, its vertex program fetches
+       its own attributes, its streams bind whole (draw_vbufs' fixed) and its fragment program takes a varying pass's
+       viewport */
+    VkPipeline pipe;
+    u32 cur;
+    VkPrimitiveTopology topo;
+    u32 writes_viewport, polygon;
+    int restart_ok, fs_depth, fetch, vb_fixed, varying;
+    /* a vertex program that fetches its attributes: whether its record (table_words) is the last one of its stage, in
+       the stage's words window, so that a draw of other streams can write its record again there (cont_words) */
+    int words_ok;
+    /* draw_cont_textures=1: the draw before's attachment feedback (stage_set's fb), and the continuation draws that
+       took other fragment textures. draw_state_check=1: the draw compared took them */
+    u32 fb;
+    u64 retexed;
+    int shadow_tex;
+    /* draw_state_check=1: the record that the short setup would write, to compare with the full setup's */
+    int shadow_words;
+    u32 shadow_n, shadow_rec[SH_RECORD_FETCH_MAX + SH_MAXTEX];
     /* the vertex and fragment programs' global buffers, as draw_storage_read gave them (cont_storage_same) */
     int gn[2];
     VkDrawGbuf gb[2][16];
@@ -10487,7 +10510,8 @@ static void vk_render_prep_log(void) {
             LOG("vulkan: continuation draws: %llu took the short setup, %.0f ns each; %llu compared with the full "
                 "setup, %llu differed; the full setup for %llu none kept, %llu not next, %llu other groups, %llu other "
                 "draw fields, %llu another pass or submission, %llu indices cut, %llu resolve, %llu pool map, %llu "
-                "block window, %llu bank, %llu storage\n",
+                "block window, %llu bank, %llu storage, %llu vertex buffers, %llu a varying pass, %llu "
+                "attributes fetched, %llu fragment textures; %llu took other fragment textures\n",
                 (unsigned long long)g_cont.taken,
                 g_cont.taken ? (double)g_cont.ticks * tick_ns / (double)g_cont.taken : 0.0,
                 (unsigned long long)g_cont.checked, (unsigned long long)g_cont.differs,
@@ -10495,7 +10519,9 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)w[CONT_GROUPS], (unsigned long long)w[CONT_CALL], (unsigned long long)w[CONT_PASS],
                 (unsigned long long)w[CONT_INDEX], (unsigned long long)w[CONT_RESOLVE],
                 (unsigned long long)w[CONT_POOL], (unsigned long long)w[CONT_BLOCK], (unsigned long long)w[CONT_BANK],
-                (unsigned long long)w[CONT_STORAGE]);
+                (unsigned long long)w[CONT_STORAGE], (unsigned long long)w[CONT_VERTEX],
+                (unsigned long long)w[CONT_VARYING], (unsigned long long)w[CONT_FETCH],
+                (unsigned long long)w[CONT_TEXTURES], (unsigned long long)g_cont.retexed);
             g_cont.taken = g_cont.ticks = g_cont.checked = g_cont.differs = 0;
             memset(g_cont.why, 0, sizeof g_cont.why);
         }
@@ -11203,6 +11229,349 @@ void vk_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     if (why) SNX_PLOT("vk pipe draw skipped", 1);
     SNX_ZONE_END(z);
 }
+/* each binding's buffer of the draw's vertex plan pl into vbuf, voff and vsize (33 each): all of them prefetched first
+   (vk_buf_prefetch), then looked up. fetch: the vertex program fetches its own attributes. fixed: each stream binds
+   whole, whatever the draw's vertices and instances (draw_cont). 0 where one can't be bound: skip names it */
+static int draw_vbufs(const DsState* ds, const DrawCall* dc, const VertexPlan* pl, int fetch, int indexed, u32 first,
+                      u32 count, u32 base_vertex, u32 base_instance, u32 instances, int skip, VkBuffer* vbuf,
+                      VkDeviceSize* voff, VkDeviceSize* vsize, int* fixed) {
+    struct {
+        u64 gva, len;
+        u32 b, base, s; /* s: the stream */
+    } vq[33];
+    u32 nvq = 0;
+    /* each stream up to the last vertex or instance the draw reads, rather than to its limit, where the limit is far:
+       a ring the game streams vertices through. A stream of VB_WHOLE bytes or less binds whole: a miss copies no more
+       than the rounding below can, and an indexed draw then needs no scan of its indices for the last vertex, which
+       was a quarter of one game's vertex buffer setup. The scan runs once, for the first stream that is larger */
+    u64 last_vertex = ~0ull;
+    *fixed = 1;
+    int last_known = !pl->vi.nbind || dc->indirect;
+    u64 last_instance = dc->indirect ? ~0ull : (u64)base_instance + instances - 1;
+    for (u32 v = 0; v < pl->vi.nbind; v++) {
+        if (pl->key[v] == ~0u || pl->key[v] == ~1u) {
+            /* the constants: staging that fails skips the draw (it once drew without the attributes) */
+            if (!frame_consts(&vbuf[v], &voff[v])) {
+                if (skip) draw_skip("constant staging could not be made");
+                return 0;
+            }
+            int zero = pl->key[v] == ~1u;
+            voff[v] += zero ? 48 : 16;
+            vsize[v] = zero ? 16 : 32; /* typed zero, or float/integer defaults */
+            continue;
+        }
+        u32 sbuf = pl->key[v] & 31;
+        /* up to a power of two of the bytes it reads: the cache keeps a range by its length, and draws of a mesh's parts
+           that end at different vertices then share a few ranges, not one each */
+        u64 limit = stream_len(&ds->vbuf, sbuf), len = limit;
+        u64 gstride = pl->guest_stride[v] ? pl->guest_stride[v] : pl->stride[v];
+        if (!last_known && !pl->vi.bind[v].divisor && limit > VB_WHOLE) {
+            last_vertex = draw_last_vertex(dc->inline_indices, &ds->index, indexed, first, count, base_vertex);
+            last_known = 1;
+        }
+        u64 last = pl->vi.bind[v].divisor ? last_instance : limit > VB_WHOLE ? last_vertex : ~0ull;
+        if (pl->vi.bind[v].divisor || limit > VB_WHOLE) *fixed = 0;
+        if (gstride && last < len / gstride) {
+            u64 need = (last + 1) * gstride, up = 4096;
+            while (up < need) up <<= 1;
+            if (up < len) len = up;
+        }
+        if (len > (64u << 20)) len = 64u << 20;
+        /* Overlapping records can need the attribute's tail beyond a stride,
+           but never beyond the guest binding's inclusive limit. */
+        len += pl->pad[v] < limit - len ? pl->pad[v] : limit - len;
+        u32 base = pl->key[v] >> 5;
+        if (base >= len) {
+            if (!frame_consts(&vbuf[v], &voff[v])) {
+                if (skip) draw_skip("constant staging could not be made");
+                return 0;
+            }
+            voff[v] += 48;
+            vsize[v] = 0;
+            continue;
+        }
+        vq[nvq].gva = stream_start(&ds->vbuf, sbuf);
+        vq[nvq].len = len;
+        vq[nvq].b = v;
+        vq[nvq].base = base;
+        vq[nvq].s = sbuf;
+        nvq++;
+    }
+    if (buf_prefetch_used() && !slots_in_place(2)) { /* vin_slot_get reads in place */
+        for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 0);
+        for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 1);
+    }
+    /* the streams' lookups under one take of the share lock (draw_batches=2) where any misses its memo (vin_get), not
+       one take each: each take moves the lock's line between the two cores */
+    int grouped = 0;
+    for (u32 q = 0; q < nvq; q++) {
+        u32 b = vq[q].b;
+        if (pl->guest_stride[b]) {
+            if (!restride(vq[q].gva + vq[q].base, vq[q].len - vq[q].base, pl->guest_stride[b], (u32)pl->stride[b],
+                          &vbuf[b], &voff[b], &vsize[b])) {
+                if (grouped) vk_share_unlock();
+                if (skip) draw_skip("a vertex stream could not be restrided");
+                return 0;
+            }
+            continue;
+        }
+        /* vertex formats have components of up to 4 bytes, which each attribute's address must be a multiple of. A
+           program that fetches its own attributes loads the aligned words that hold them: its streams take the
+           guest's 4-byte words around them, in the same pages, so that the word with a stream's last bytes is bound
+           whole (the record's length stays the stream's own) */
+        const u64 lead = fetch ? vq[q].gva & 3 : 0;
+        const u64 gva = vq[q].gva - lead, glen = fetch ? ((vq[q].gva + vq[q].len + 3) & ~3ull) - gva : vq[q].len;
+        const int slots = g_settings.draw_slots >= 2 && g_settings.draw_batches != 2;
+        if (!slots && !grouped && nvq - q > 1 && !vin_kept(gva, glen)) {
+            vk_share_lock();
+            grouped = 1;
+        }
+        const u32 sq = vq[q].s;
+        if (!(slots ? vin_slot_get(vq[q].b, gva,
+                                   sq < 16 ? bind_hint(ds, ds->vbuf.addr[sq], ds->bind.cpu.vb[sq], ds->vbuf.size[sq], gva, glen)
+                                           : 0,
+                                   glen, 4, &vbuf[vq[q].b], &voff[vq[q].b])
+                    : vin_get(gva, glen, 4, &vbuf[vq[q].b], &voff[vq[q].b]))) {
+            if (grouped) vk_share_unlock();
+            if (skip) draw_skip("a vertex buffer could not be bound");
+            return 0;
+        }
+        voff[vq[q].b] += lead + vq[q].base;
+        vsize[vq[q].b] = vq[q].len - vq[q].base;
+    }
+    if (grouped) vk_share_unlock();
+    return 1;
+}
+/* the draw's vertex input (with vertex_input_dynamic) and its vertex buffers, where they differ from the last draw's in
+   this command buffer (g_dyn): render_draw_main's and cont_draw's */
+static void vbufs_bind(VkCommandBuffer cb, const VertexPlan* pl, int fetch, int mesh, const VkBuffer* vbuf,
+                       const VkDeviceSize* voff, const VkDeviceSize* vsize, int fresh) {
+    static const VertexPlan no_vertices;
+    if (g_vk.vertex_input_dynamic && !mesh) vertex_input_set(cb, fetch ? &no_vertices : pl, fresh);
+    /* the strides: the layout's with dynamic vertex input, else dynamic state of their own where the device has it */
+    /* bound again only where they differ from the last draw's in this command buffer: every draw bound them, and one
+       game's draws bind the same streams as the draw before in most of them */
+    const VkDeviceSize* strides = !g_vk.vertex_input_dynamic && g_vk.has_dynamic_stride ? pl->stride : NULL;
+    const u32 nvb = fetch ? 0 : pl->vi.nbind; /* a program that fetches its attributes binds no vertex buffers */
+    if (nvb && (fresh || g_dyn[t_rc].vb_n != nvb || (strides != NULL) != g_dyn[t_rc].vb_strided ||
+                memcmp(g_dyn[t_rc].vb_buf, vbuf, nvb * sizeof *vbuf) || memcmp(g_dyn[t_rc].vb_off, voff, nvb * sizeof *voff) ||
+                memcmp(g_dyn[t_rc].vb_size, vsize, nvb * sizeof *vsize) ||
+                (strides && memcmp(g_dyn[t_rc].vb_stride, strides, nvb * sizeof *strides)))) {
+        rec_CmdBindVertexBuffers2(cb, 0, nvb, vbuf, voff, vsize, strides);
+        g_dyn[t_rc].vb_n = nvb;
+        g_dyn[t_rc].vb_strided = strides != NULL;
+        memcpy(g_dyn[t_rc].vb_buf, vbuf, nvb * sizeof *vbuf);
+        memcpy(g_dyn[t_rc].vb_off, voff, nvb * sizeof *voff);
+        memcpy(g_dyn[t_rc].vb_size, vsize, nvb * sizeof *vsize);
+        if (strides) memcpy(g_dyn[t_rc].vb_stride, strides, nvb * sizeof *strides);
+    }
+}
+/* the push words of the dynamic state and the viewports, PC_DYNAMIC_WORDS of them: the depth mode (snx_vp.y) for the
+   vertex stage, 0 too where the device makes the range of -1 to 1 (VK_DYN_PR_DEPTH_RANGE). With the viewport transform
+   off, the viewport's width and height (window_size), which the last stage before rasterization takes the position's
+   pixels to clip space by (SNX_SH_WINDOW_XY). The alpha test's reference (its function is the pipeline's,
+   vk_pipe_fs_spec), and the surface clip's height, which the fragment's y counts up from in a lower-left window
+   (shader/emit_io.c's shader_frag_y_origin) */
+static const u8 g_pc_dynamic[] = {1, 3, 6, 11};
+#define PC_DYNAMIC_WORDS (sizeof g_pc_dynamic)
+static void pc_dynamic(const DsState* ds, float* pc) {
+    pc[1] = ds->dyn.depth_mode || (g_vk.dyn_pr & VK_DYN_PR_DEPTH_RANGE) ? 0.0f : 1.0f;
+    u32 window_w = 0, window_h = 0;
+    if (!ds->vp.transform_on) window_size(&ds->dyn, &window_w, &window_h);
+    const u32 window_words = window_w | window_h << 16;
+    memcpy(&pc[3], &window_words, sizeof(u32));
+    memcpy(&pc[6], &ds->dyn.alpha_ref, 4);
+    memcpy(&pc[11], &ds->dyn.clip_height, sizeof(u32));
+}
+/* the draw's viewports, scissors and the dynamic state of its raster, depth and stencil, where they differ from the
+   last draw's in this command buffer (g_dyn): render_draw_main's, and a continuation draw's (cont_draw). viewport: the
+   viewports set, GUEST_VIEWPORTS of them */
+typedef struct {
+    VkPrimitiveTopology topo;
+    u32 writes_viewport, polygon;
+    int restart, indexed, mesh, edges, late_depth, after_vs, fs_depth;
+    Surf* zt;
+} DrawDyn;
+static void draw_dynamic(VkCommandBuffer cb, const DsState* ds, const DrawCall* dc, const DrawDyn* d, int fresh,
+                         VkViewport* viewport) {
+    u32 viewports = d->writes_viewport ? GUEST_VIEWPORTS : 1;
+    /* Empty viewports still run pre-raster stages and transform feedback. The zero scissor below suppresses pixels. */
+    VkRect2D scissor[GUEST_VIEWPORTS] = {{{0}}};
+    u32 sub = g_vk.props.limits.viewportSubPixelBits < g_vk.props.limits.subPixelPrecisionBits
+                  ? g_vk.props.limits.viewportSubPixelBits
+                  : g_vk.props.limits.subPixelPrecisionBits; /* the points' nudge below */
+    for (u32 i = 0; i < viewports; i++) {
+        viewport[i] = vk_viewport_from(&ds->dyn, &ds->vp, i);
+        if (ds->vp.transform_on && vk_viewport_swizzle_drawn(&ds->vp, i) != (ds->vp.swizzle[i] & DS_SWIZZLE_MASK))
+            LOG_LIMIT(4,
+                      "vulkan: viewport %u asks for the coordinate swizzle %04x and draws with %04x: a swizzle other "
+                      "than NegativeY is applied only as viewport 0's (%04x), to every viewport\n",
+                      i, ds->vp.swizzle[i] & DS_SWIZZLE_MASK, vk_viewport_swizzle_drawn(&ds->vp, i),
+                      ds->vp.swizzle[0] & DS_SWIZZLE_MASK);
+        /* A point a pixel wide covers the pixel its window position falls in on the console (OpenGL's aliased point
+           rule), so one exactly on a pixel border goes to the pixel after it. Vulkan covers the pixels whose center is
+           in the point's square, and leaves a center on its edge to the device: RADV takes the pixel before. One game
+           projects a cube map onto spherical harmonics by drawing every sample as a point at the middle of an 8x8
+           target, window (4, 4), and reads texel (4, 4) back on the CPU: its ambient light came out zero, and rooms
+           lit by it black. Points move up the guest's window axes (down a lower-left window's y) by 1/128 pixel, too
+           little to see, or by a step of the coarser of the device's viewport and rasterizer subpixel grids when that
+           is larger (Vulkan only requires 4 bits of the rasterizer's and none of the viewport's): a smaller move
+           rounds away. Not at all on a viewport without subpixel bits. Only in the modes that game draws them in,
+           the OpenGL point center (0x597) and half-integer pixel centers (0x649): the others' rules aren't known */
+        if (d->topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !d->after_vs && ds->dyn.point_nudge && sub) {
+            float e = vk_scf(1.0f / (float)(1u << (sub < 7 ? sub : 7)));
+            viewport[i].x += e;
+            viewport[i].y += (ds->dyn.window_origin & DS_ORIGIN_LOWER_LEFT) ? -e : e;
+        }
+        /* the scene's jitter a hook module's upscale asked for (vk.h, g_vk_jitter): the draws that test depth, with a
+           viewport of the render size, into the depth image given or another one of its size */
+        float jw = viewport[i].width - (float)g_vk_jitter.size[0];
+        float jh = (viewport[i].height < 0 ? -viewport[i].height : viewport[i].height) - (float)g_vk_jitter.size[1];
+        if (g_vk_jitter.on && g_rp[t_rc].zt &&
+            (g_rp[t_rc].zt->img == g_vk_jitter.depth ||
+             (g_rp[t_rc].zt->sw == g_vk_jitter.dsize[0] && g_rp[t_rc].zt->sh == g_vk_jitter.dsize[1])) &&
+            ds->dyn.depth_test && jw > -1.0f && jw < 1.0f && jh > -1.0f && jh < 1.0f) {
+            viewport[i].x += g_vk_jitter.px[0];
+            viewport[i].y += g_vk_jitter.px[1];
+        }
+        int area = viewport[i].width > 0 && viewport[i].height != 0;
+        if (!area) /* An empty guest viewport clips everything. Vulkan still needs a valid transform. */
+            viewport[i] = (VkViewport){0, 0, 1, 1, 0, 1};
+        VkRect2D sc = {{0, 0}, area ? g_rp[t_rc].ext : (VkExtent2D){0, 0}};
+        if (area && (ds->vp.scissor_on >> i & 1)) {
+            u32 xs = ds->vp.scissor_x[i], ys = ds->vp.scissor_y[i];
+            i32 x0 = (i32)vk_scf(xs & 0xFFFF), x1 = (i32)vk_scf(xs >> 16);
+            i32 y0 = (i32)vk_scf(ys & 0xFFFF), y1 = (i32)vk_scf(ys >> 16);
+            if (ds->dyn.window_origin & DS_ORIGIN_LOWER_LEFT) {
+                i32 clip_height = (i32)vk_scf((float)ds->dyn.clip_height);
+                i32 old_y0 = y0;
+                y0 = clip_height - y1;
+                y1 = clip_height - old_y0;
+            }
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (x1 > (i32)g_rp[t_rc].ext.width) x1 = (i32)g_rp[t_rc].ext.width;
+            if (y1 > (i32)g_rp[t_rc].ext.height) y1 = (i32)g_rp[t_rc].ext.height;
+            sc = x1 > x0 && y1 > y0 ? (VkRect2D){{x0, y0}, {(u32)(x1 - x0), (u32)(y1 - y0)}}
+                                    : (VkRect2D){{0, 0}, {0, 0}};
+        }
+        scissor[i] = sc;
+    }
+    if (fresh || g_dyn[t_rc].viewports != viewports || memcmp(g_dyn[t_rc].vp, viewport, viewports * sizeof *viewport)) {
+        memcpy(g_dyn[t_rc].vp, viewport, viewports * sizeof *viewport);
+        rec_CmdSetViewportWithCount(cb, viewports, viewport);
+    }
+    if (fresh || g_dyn[t_rc].viewports != viewports || memcmp(g_dyn[t_rc].sc, scissor, viewports * sizeof *scissor)) {
+        memcpy(g_dyn[t_rc].sc, scissor, viewports * sizeof *scissor);
+        rec_CmdSetScissorWithCount(cb, viewports, scissor);
+    }
+    g_dyn[t_rc].viewports = viewports;
+    /* The console clamps a fragment's depth to the viewport's clip range (SET_VIEWPORT_CLIP_MIN_Z and MAX_Z), which
+       need not be the transform's minDepth to maxDepth: NVK, which drives the same registers, turns the clamp off on
+       these GPUs by setting that range to -inf..inf. Where the clip control forces 0 to 1 (its bit 0, deko3d's clamp
+       off) the range is that. Vulkan's range is one for every viewport: viewport 0's */
+    if (g_vk.has_depth_clamp_range) {
+        float zn = ds->rkey.depth_zero_one ? 0.0f : ds->vp.z_near[0],
+              zf = ds->rkey.depth_zero_one ? 1.0f : ds->vp.z_far[0];
+        VkDepthClampRangeEXT range = {zn < zf ? zn : zf, zn < zf ? zf : zn};
+        int numbers = zn == zn && zf == zf;
+        if (!g_vk.has_depth_range_unrestricted) {
+            range.minDepthClamp = range.minDepthClamp < 0 ? 0 : range.minDepthClamp > 1 ? 1 : range.minDepthClamp;
+            range.maxDepthClamp = range.maxDepthClamp < 0 ? 0 : range.maxDepthClamp > 1 ? 1 : range.maxDepthClamp;
+        }
+        if (!numbers) range = (VkDepthClampRangeEXT){0, 0}; /* the viewport's range: the mode below says so */
+        if (!ds->rkey.depth_zero_one && viewports > 1 && (ds->vp.z_near[1] != zn || ds->vp.z_far[1] != zf))
+            LOG_LIMIT(1,
+                      "vulkan: viewport 1 clamps depth to %g..%g and viewport 0 to %g..%g: every viewport takes 0's\n",
+                      (double)ds->vp.z_near[1], (double)ds->vp.z_far[1], (double)zn, (double)zf);
+        DYNV(clamp_range, range,
+             rec_CmdSetDepthClampRangeEXT(
+                 cb, numbers ? VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT : VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT,
+                 &range));
+    }
+    /* Triangle facing has its own window-origin control, independent of viewport scale and swizzle. */
+    {
+        VkCullModeFlags cull = ds->dyn.cull;
+        VkFrontFace front = vk_render_front_face(&ds->dyn);
+        u32 prim_restart = d->restart && (d->indexed == 1 || d->indexed == 3);
+        DYN(cull, cull, rec_CmdSetCullMode(cb, cull));
+        DYN(front, front, rec_CmdSetFrontFace(cb, front));
+        if (!d->mesh) {
+            DYN(topo, d->topo, rec_CmdSetPrimitiveTopology(cb, d->topo));
+            DYN(restart, prim_restart, rec_CmdSetPrimitiveRestartEnable(cb, prim_restart));
+        }
+        /* RASTERIZE_ENABLE (0xDF) off discards the primitives, after a capture or the vertex program's stores. One game
+           draws points whose vertex program only stores to memory and writes no position: rasterized, they all lit
+           the pixel in the middle of the screen. A channel starts with it on (reset_3d, as Eden's register defaults)
+           (1 off, 2 on: 0 is a new command buffer's) */
+        u32 discard = ds->dyn.discard ? 2 : 1;
+        DYN(discard, discard, rec_CmdSetRasterizerDiscardEnable(cb, discard == 2));
+    }
+    {
+        float lw = ds->dyn.line_width;
+        lw = g_vk.feat.wideLines && lw > 0 && lw < 64 ? lw : 1.0f;
+        DYNV(lw, lw, rec_CmdSetLineWidth(cb, lw));
+    }
+    /* depth bias: enabled per polygon mode (the key's, as the device draws it), and off for a list of lines or points
+       made of polygons, which Vulkan biases only as polygons (draw_edges logs it); its values are ds_depth_bias's */
+    {
+        u32 bias_on = !d->edges && ds->dyn.bias_on >> (d->polygon == VK_POLYGON_MODE_POINT  ? 0
+                                                    : d->polygon == VK_POLYGON_MODE_LINE ? 1
+                                                                                         : 2) &
+                                    1;
+        DYN(bias_on, bias_on, rec_CmdSetDepthBiasEnable(cb, bias_on));
+        if (ds->rkey.depth_pixel_clamp && !ds->rkey.depth_no_clip) {
+            CNT(g_vk_depth_apart_draws)++;
+            if (bias_on || d->fs_depth) CNT(g_vk_depth_apart_moved)++;
+        }
+    }
+    {
+        float bias[3];
+        ds_depth_bias(&ds->dyn, g_vk_scale, bias);
+        if (!g_vk.feat.depthBiasClamp) bias[1] = 0.0f;
+        DYNV(bias, bias, rec_CmdSetDepthBias(cb, bias[0], bias[1], bias[2]));
+    }
+    DYNV(bc, ds->dyn.blend_const, rec_CmdSetBlendConstants(cb, ds->dyn.blend_const));
+    /* depth and stencil */
+    {
+        u32 dt = !d->late_depth && d->zt && ds->dyn.depth_test, dw = !d->late_depth && d->zt && ds->dyn.depth_write;
+        VkCompareOp dcmp = ds->dyn.depth_cmp;
+        DYN(dt, dt, rec_CmdSetDepthTestEnable(cb, dt));
+        DYN(dw, dw, rec_CmdSetDepthWriteEnable(cb, dw));
+        DYN(dcmp, dcmp, rec_CmdSetDepthCompareOp(cb, dcmp));
+        u32 bounds_on = !d->late_depth && d->zt && g_vk.feat.depthBounds && (dc->state_flags & DS_DRAW_DEPTH_BOUNDS);
+        if (!d->late_depth && d->zt && (dc->state_flags & DS_DRAW_DEPTH_BOUNDS) && !g_vk.feat.depthBounds)
+            LOG_LIMIT(1, "vulkan: depth bounds requested but unavailable on this device\n");
+        float bounds[2] = {0, 1};
+        if (bounds_on) {
+            bounds[0] = dc->depth_bounds[0];
+            bounds[1] = dc->depth_bounds[1];
+            for (u32 i = 0; i < 2; i++) bounds[i] = bounds[i] > 1 ? 1 : bounds[i] >= 0 ? bounds[i] : 0;
+        }
+        DYN(dbounds, bounds_on, rec_CmdSetDepthBoundsTestEnable(cb, bounds_on));
+        DYNV(depth_bounds, bounds, rec_CmdSetDepthBounds(cb, bounds[0], bounds[1]));
+    }
+    int stencil = !d->late_depth && d->zt && d->zt->f.stencil && ds->dyn.stencil_test;
+    DYN(st, (u32)stencil, rec_CmdSetStencilTestEnable(cb, stencil));
+    {
+        /* per face: fail, pass and depth fail operations (vkCmdSetStencilOp's order), the compare op, reference,
+           compare and write masks */
+        u32 sf[7] = {ds->dyn.face[0].fail, ds->dyn.face[0].pass,  ds->dyn.face[0].zfail, ds->dyn.face[0].cmp,
+                     ds->dyn.face[0].ref,  ds->dyn.face[0].cmask, ds->dyn.face[0].wmask};
+        u32 sb[7] = {ds->dyn.face[1].fail, ds->dyn.face[1].pass,  ds->dyn.face[1].zfail, ds->dyn.face[1].cmp,
+                     ds->dyn.face[1].ref,  ds->dyn.face[1].cmask, ds->dyn.face[1].wmask};
+        DYNV(sfront, sf,
+             (rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, sf[0], sf[1], sf[2], sf[3]),
+              rec_CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, sf[4]),
+              rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, sf[5]),
+              rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, sf[6])));
+        DYNV(sback, sb,
+             (rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, sb[0], sb[1], sb[2], sb[3]),
+              rec_CmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, sb[4]),
+              rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, sb[5]),
+              rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, sb[6])));
+    }
+}
 static void render_draw_main(const DsState* ds, const DrawCall* dc, DrawOwner* o, const DrawTexture* texture) {
     /* ahead: this is the draw preparation thread, which resolves the draw before the renderer thread draws it
        (render_prep_ahead): the start to the pipeline key, on the kept path, and what it found goes there. Each step
@@ -11329,7 +11698,7 @@ retry:
     if (g_settings.kept_resolve && own && !ahead && !restored && !compare && !kr_tried && g_draw_depth == 1 &&
         !t_rc) {
         kr_tried = 1;
-        int holds = kr_holds(ds, dc, found, last0, ke);
+        int holds = kr_holds(ds, dc, found, last0, ke, 0, 1);
         if (!holds && found && g_settings.kept_entry_resolves && kre_holds(kre_of(found), ds, dc, found, ke)) {
             kre_take(kre_of(found), ds);
             g_kr_stats.entry++;
@@ -12013,114 +12382,13 @@ resolved:
             return;
         }
     }
-    /* each binding's buffer: all of them prefetched first (vk_buf_prefetch), then looked up */
+    /* each binding's buffer (draw_vbufs) */
     VkBuffer vbuf[33];
     VkDeviceSize voff[33], vsize[33];
-    struct {
-        u64 gva, len;
-        u32 b, base, s; /* s: the stream */
-    } vq[33];
-    u32 nvq = 0;
-    /* each stream up to the last vertex or instance the draw reads, rather than to its limit, where the limit is far:
-       a ring the game streams vertices through. A stream of VB_WHOLE bytes or less binds whole: a miss copies no more
-       than the rounding below can, and an indexed draw then needs no scan of its indices for the last vertex, which
-       was a quarter of one game's vertex buffer setup. The scan runs once, for the first stream that is larger */
-    u64 last_vertex = ~0ull;
-    int vb_fixed = 1; /* each stream binds whole, whatever the draw's vertices and instances (draw_cont) */
-    int last_known = !pl->vi.nbind || dc->indirect;
-    u64 last_instance = dc->indirect ? ~0ull : (u64)base_instance + instances - 1;
-    for (u32 v = 0; v < pl->vi.nbind; v++) {
-        if (pl->key[v] == ~0u || pl->key[v] == ~1u) {
-            /* the constants: staging that fails skips the draw (it once drew without the attributes) */
-            if (!frame_consts(&vbuf[v], &voff[v])) {
-                draw_skip("constant staging could not be made");
-                return;
-            }
-            int zero = pl->key[v] == ~1u;
-            voff[v] += zero ? 48 : 16;
-            vsize[v] = zero ? 16 : 32; /* typed zero, or float/integer defaults */
-            continue;
-        }
-        u32 sbuf = pl->key[v] & 31;
-        /* up to a power of two of the bytes it reads: the cache keeps a range by its length, and draws of a mesh's parts
-           that end at different vertices then share a few ranges, not one each */
-        u64 limit = stream_len(&ds->vbuf, sbuf), len = limit;
-        u64 gstride = pl->guest_stride[v] ? pl->guest_stride[v] : pl->stride[v];
-        if (!last_known && !pl->vi.bind[v].divisor && limit > VB_WHOLE) {
-            last_vertex = draw_last_vertex(dc->inline_indices, &ds->index, indexed, first, count, base_vertex);
-            last_known = 1;
-        }
-        u64 last = pl->vi.bind[v].divisor ? last_instance : limit > VB_WHOLE ? last_vertex : ~0ull;
-        if (pl->vi.bind[v].divisor || limit > VB_WHOLE) vb_fixed = 0;
-        if (gstride && last < len / gstride) {
-            u64 need = (last + 1) * gstride, up = 4096;
-            while (up < need) up <<= 1;
-            if (up < len) len = up;
-        }
-        if (len > (64u << 20)) len = 64u << 20;
-        /* Overlapping records can need the attribute's tail beyond a stride,
-           but never beyond the guest binding's inclusive limit. */
-        len += pl->pad[v] < limit - len ? pl->pad[v] : limit - len;
-        u32 base = pl->key[v] >> 5;
-        if (base >= len) {
-            if (!frame_consts(&vbuf[v], &voff[v])) {
-                draw_skip("constant staging could not be made");
-                return;
-            }
-            voff[v] += 48;
-            vsize[v] = 0;
-            continue;
-        }
-        vq[nvq].gva = stream_start(&ds->vbuf, sbuf);
-        vq[nvq].len = len;
-        vq[nvq].b = v;
-        vq[nvq].s = sbuf;
-        vq[nvq].base = base;
-        nvq++;
-    }
-    if (buf_prefetch_used() && !slots_in_place(2)) { /* vin_slot_get reads in place */
-        for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 0);
-        for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 1);
-    }
-    /* the streams' lookups under one take of the share lock (draw_batches=2) where any misses its memo (vin_get), not
-       one take each: each take moves the lock's line between the two cores */
-    int grouped = 0;
-    for (u32 q = 0; q < nvq; q++) {
-        u32 b = vq[q].b;
-        if (pl->guest_stride[b]) {
-            if (!restride(vq[q].gva + vq[q].base, vq[q].len - vq[q].base, pl->guest_stride[b], (u32)pl->stride[b],
-                          &vbuf[b], &voff[b], &vsize[b])) {
-                if (grouped) vk_share_unlock();
-                draw_skip("a vertex stream could not be restrided");
-                return;
-            }
-            continue;
-        }
-        /* vertex formats have components of up to 4 bytes, which each attribute's address must be a multiple of. A
-           program that fetches its own attributes loads the aligned words that hold them: its streams take the
-           guest's 4-byte words around them, in the same pages, so that the word with a stream's last bytes is bound
-           whole (the record's length stays the stream's own) */
-        const u64 lead = k->fetch ? vq[q].gva & 3 : 0;
-        const u64 gva = vq[q].gva - lead, glen = k->fetch ? ((vq[q].gva + vq[q].len + 3) & ~3ull) - gva : vq[q].len;
-        const int slots = g_settings.draw_slots >= 2 && g_settings.draw_batches != 2;
-        if (!slots && !grouped && nvq - q > 1 && !vin_kept(gva, glen)) {
-            vk_share_lock();
-            grouped = 1;
-        }
-        const u32 sq = vq[q].s;
-        if (!(slots ? vin_slot_get(vq[q].b, gva,
-                                   sq < 16 ? bind_hint(ds, ds->vbuf.addr[sq], ds->bind.cpu.vb[sq], ds->vbuf.size[sq], gva, glen)
-                                           : 0,
-                                   glen, 4, &vbuf[vq[q].b], &voff[vq[q].b])
-                    : vin_get(gva, glen, 4, &vbuf[vq[q].b], &voff[vq[q].b]))) {
-            if (grouped) vk_share_unlock();
-            draw_skip("a vertex buffer could not be bound");
-            return;
-        }
-        voff[vq[q].b] += lead + vq[q].base;
-        vsize[vq[q].b] = vq[q].len - vq[q].base;
-    }
-    if (grouped) vk_share_unlock();
+    int vb_fixed;
+    if (!draw_vbufs(ds, dc, pl, k->fetch, indexed, first, count, base_vertex, base_instance, instances, 1, vbuf, voff,
+                    vsize, &vb_fixed))
+        return;
     if (!ahead && g_draw_depth == 1) g_ph.m_vb = ph_now();
     /* an indirect draw's arguments and count, as the GPU holds them (a compute program's results that haven't landed
        read where they are) */
@@ -12833,204 +13101,14 @@ resolved:
     /* a program that fetches its own attributes takes an empty layout: its pipeline has the layout static and ignores
        it, but where the draw binds shader objects, a vertex shader object needs vkCmdSetVertexInputEXT in each
        command buffer, after each pipeline whose static layout invalidated it (VUID-vkCmdDrawIndexed-None-04914) */
-    static const VertexPlan no_vertices;
     if (g_draw_depth == 1) g_ph.bm[0] = ph_now();
-    if (g_vk.vertex_input_dynamic && !mesh) vertex_input_set(cb, k->fetch ? &no_vertices : pl, fresh);
-    /* the strides: the layout's with dynamic vertex input, else dynamic state of their own where the device has it */
-    /* bound again only where they differ from the last draw's in this command buffer: every draw bound them, and one
-       game's draws bind the same streams as the draw before in most of them */
-    const VkDeviceSize* strides = !g_vk.vertex_input_dynamic && g_vk.has_dynamic_stride ? pl->stride : NULL;
-    const u32 nvb = k->fetch ? 0 : pl->vi.nbind; /* a program that fetches its attributes binds no vertex buffers */
-    if (nvb && (fresh || g_dyn[t_rc].vb_n != nvb || (strides != NULL) != g_dyn[t_rc].vb_strided ||
-                memcmp(g_dyn[t_rc].vb_buf, vbuf, nvb * sizeof *vbuf) || memcmp(g_dyn[t_rc].vb_off, voff, nvb * sizeof *voff) ||
-                memcmp(g_dyn[t_rc].vb_size, vsize, nvb * sizeof *vsize) ||
-                (strides && memcmp(g_dyn[t_rc].vb_stride, strides, nvb * sizeof *strides)))) {
-        rec_CmdBindVertexBuffers2(cb, 0, nvb, vbuf, voff, vsize, strides);
-        g_dyn[t_rc].vb_n = nvb;
-        g_dyn[t_rc].vb_strided = strides != NULL;
-        memcpy(g_dyn[t_rc].vb_buf, vbuf, nvb * sizeof *vbuf);
-        memcpy(g_dyn[t_rc].vb_off, voff, nvb * sizeof *voff);
-        memcpy(g_dyn[t_rc].vb_size, vsize, nvb * sizeof *vsize);
-        if (strides) memcpy(g_dyn[t_rc].vb_stride, strides, nvb * sizeof *strides);
-    }
+    vbufs_bind(cb, pl, k->fetch, mesh, vbuf, voff, vsize, fresh);
 
-    u32 viewports = last->si.writes_viewport ? GUEST_VIEWPORTS : 1;
-    /* Empty viewports still run pre-raster stages and transform feedback. The zero scissor below suppresses pixels. */
     VkViewport viewport[GUEST_VIEWPORTS] = {{0}};
-    VkRect2D scissor[GUEST_VIEWPORTS] = {{{0}}};
-    u32 sub = g_vk.props.limits.viewportSubPixelBits < g_vk.props.limits.subPixelPrecisionBits
-                  ? g_vk.props.limits.viewportSubPixelBits
-                  : g_vk.props.limits.subPixelPrecisionBits; /* the points' nudge below */
-    for (u32 i = 0; i < viewports; i++) {
-        viewport[i] = vk_viewport_from(&ds->dyn, &ds->vp, i);
-        if (ds->vp.transform_on && vk_viewport_swizzle_drawn(&ds->vp, i) != (ds->vp.swizzle[i] & DS_SWIZZLE_MASK))
-            LOG_LIMIT(4,
-                      "vulkan: viewport %u asks for the coordinate swizzle %04x and draws with %04x: a swizzle other "
-                      "than NegativeY is applied only as viewport 0's (%04x), to every viewport\n",
-                      i, ds->vp.swizzle[i] & DS_SWIZZLE_MASK, vk_viewport_swizzle_drawn(&ds->vp, i),
-                      ds->vp.swizzle[0] & DS_SWIZZLE_MASK);
-        /* A point a pixel wide covers the pixel its window position falls in on the console (OpenGL's aliased point
-           rule), so one exactly on a pixel border goes to the pixel after it. Vulkan covers the pixels whose center is
-           in the point's square, and leaves a center on its edge to the device: RADV takes the pixel before. One game
-           projects a cube map onto spherical harmonics by drawing every sample as a point at the middle of an 8x8
-           target, window (4, 4), and reads texel (4, 4) back on the CPU: its ambient light came out zero, and rooms
-           lit by it black. Points move up the guest's window axes (down a lower-left window's y) by 1/128 pixel, too
-           little to see, or by a step of the coarser of the device's viewport and rasterizer subpixel grids when that
-           is larger (Vulkan only requires 4 bits of the rasterizer's and none of the viewport's): a smaller move
-           rounds away. Not at all on a viewport without subpixel bits. Only in the modes that game draws them in,
-           the OpenGL point center (0x597) and half-integer pixel centers (0x649): the others' rules aren't known */
-        if (topo == VK_PRIMITIVE_TOPOLOGY_POINT_LIST && !gs && !tes && ds->dyn.point_nudge && sub) {
-            float e = vk_scf(1.0f / (float)(1u << (sub < 7 ? sub : 7)));
-            viewport[i].x += e;
-            viewport[i].y += (ds->dyn.window_origin & DS_ORIGIN_LOWER_LEFT) ? -e : e;
-        }
-        /* the scene's jitter a hook module's upscale asked for (vk.h, g_vk_jitter): the draws that test depth, with a
-           viewport of the render size, into the depth image given or another one of its size */
-        float jw = viewport[i].width - (float)g_vk_jitter.size[0];
-        float jh = (viewport[i].height < 0 ? -viewport[i].height : viewport[i].height) - (float)g_vk_jitter.size[1];
-        if (g_vk_jitter.on && g_rp[t_rc].zt &&
-            (g_rp[t_rc].zt->img == g_vk_jitter.depth ||
-             (g_rp[t_rc].zt->sw == g_vk_jitter.dsize[0] && g_rp[t_rc].zt->sh == g_vk_jitter.dsize[1])) &&
-            ds->dyn.depth_test && jw > -1.0f && jw < 1.0f && jh > -1.0f && jh < 1.0f) {
-            viewport[i].x += g_vk_jitter.px[0];
-            viewport[i].y += g_vk_jitter.px[1];
-        }
-        int area = viewport[i].width > 0 && viewport[i].height != 0;
-        if (!area) /* An empty guest viewport clips everything. Vulkan still needs a valid transform. */
-            viewport[i] = (VkViewport){0, 0, 1, 1, 0, 1};
-        VkRect2D sc = {{0, 0}, area ? g_rp[t_rc].ext : (VkExtent2D){0, 0}};
-        if (area && (ds->vp.scissor_on >> i & 1)) {
-            u32 xs = ds->vp.scissor_x[i], ys = ds->vp.scissor_y[i];
-            i32 x0 = (i32)vk_scf(xs & 0xFFFF), x1 = (i32)vk_scf(xs >> 16);
-            i32 y0 = (i32)vk_scf(ys & 0xFFFF), y1 = (i32)vk_scf(ys >> 16);
-            if (ds->dyn.window_origin & DS_ORIGIN_LOWER_LEFT) {
-                i32 clip_height = (i32)vk_scf((float)ds->dyn.clip_height);
-                i32 old_y0 = y0;
-                y0 = clip_height - y1;
-                y1 = clip_height - old_y0;
-            }
-            if (x0 < 0) x0 = 0;
-            if (y0 < 0) y0 = 0;
-            if (x1 > (i32)g_rp[t_rc].ext.width) x1 = (i32)g_rp[t_rc].ext.width;
-            if (y1 > (i32)g_rp[t_rc].ext.height) y1 = (i32)g_rp[t_rc].ext.height;
-            sc = x1 > x0 && y1 > y0 ? (VkRect2D){{x0, y0}, {(u32)(x1 - x0), (u32)(y1 - y0)}}
-                                    : (VkRect2D){{0, 0}, {0, 0}};
-        }
-        scissor[i] = sc;
-    }
-    if (fresh || g_dyn[t_rc].viewports != viewports || memcmp(g_dyn[t_rc].vp, viewport, viewports * sizeof *viewport)) {
-        memcpy(g_dyn[t_rc].vp, viewport, viewports * sizeof *viewport);
-        rec_CmdSetViewportWithCount(cb, viewports, viewport);
-    }
-    if (fresh || g_dyn[t_rc].viewports != viewports || memcmp(g_dyn[t_rc].sc, scissor, viewports * sizeof *scissor)) {
-        memcpy(g_dyn[t_rc].sc, scissor, viewports * sizeof *scissor);
-        rec_CmdSetScissorWithCount(cb, viewports, scissor);
-    }
-    g_dyn[t_rc].viewports = viewports;
-    /* The console clamps a fragment's depth to the viewport's clip range (SET_VIEWPORT_CLIP_MIN_Z and MAX_Z), which
-       need not be the transform's minDepth to maxDepth: NVK, which drives the same registers, turns the clamp off on
-       these GPUs by setting that range to -inf..inf. Where the clip control forces 0 to 1 (its bit 0, deko3d's clamp
-       off) the range is that. Vulkan's range is one for every viewport: viewport 0's */
-    if (g_vk.has_depth_clamp_range) {
-        float zn = ds->rkey.depth_zero_one ? 0.0f : ds->vp.z_near[0],
-              zf = ds->rkey.depth_zero_one ? 1.0f : ds->vp.z_far[0];
-        VkDepthClampRangeEXT range = {zn < zf ? zn : zf, zn < zf ? zf : zn};
-        int numbers = zn == zn && zf == zf;
-        if (!g_vk.has_depth_range_unrestricted) {
-            range.minDepthClamp = range.minDepthClamp < 0 ? 0 : range.minDepthClamp > 1 ? 1 : range.minDepthClamp;
-            range.maxDepthClamp = range.maxDepthClamp < 0 ? 0 : range.maxDepthClamp > 1 ? 1 : range.maxDepthClamp;
-        }
-        if (!numbers) range = (VkDepthClampRangeEXT){0, 0}; /* the viewport's range: the mode below says so */
-        if (!ds->rkey.depth_zero_one && viewports > 1 && (ds->vp.z_near[1] != zn || ds->vp.z_far[1] != zf))
-            LOG_LIMIT(1,
-                      "vulkan: viewport 1 clamps depth to %g..%g and viewport 0 to %g..%g: every viewport takes 0's\n",
-                      (double)ds->vp.z_near[1], (double)ds->vp.z_far[1], (double)zn, (double)zf);
-        DYNV(clamp_range, range,
-             rec_CmdSetDepthClampRangeEXT(
-                 cb, numbers ? VK_DEPTH_CLAMP_MODE_USER_DEFINED_RANGE_EXT : VK_DEPTH_CLAMP_MODE_VIEWPORT_RANGE_EXT,
-                 &range));
-    }
-    /* Triangle facing has its own window-origin control, independent of viewport scale and swizzle. */
     {
-        VkCullModeFlags cull = ds->dyn.cull;
-        VkFrontFace front = vk_render_front_face(&ds->dyn);
-        u32 prim_restart = restart && (indexed == 1 || indexed == 3);
-        DYN(cull, cull, rec_CmdSetCullMode(cb, cull));
-        DYN(front, front, rec_CmdSetFrontFace(cb, front));
-        if (!mesh) {
-            DYN(topo, topo, rec_CmdSetPrimitiveTopology(cb, topo));
-            DYN(restart, prim_restart, rec_CmdSetPrimitiveRestartEnable(cb, prim_restart));
-        }
-        /* RASTERIZE_ENABLE (0xDF) off discards the primitives, after a capture or the vertex program's stores. One game
-           draws points whose vertex program only stores to memory and writes no position: rasterized, they all lit
-           the pixel in the middle of the screen. A channel starts with it on (reset_3d, as Eden's register defaults)
-           (1 off, 2 on: 0 is a new command buffer's) */
-        u32 discard = ds->dyn.discard ? 2 : 1;
-        DYN(discard, discard, rec_CmdSetRasterizerDiscardEnable(cb, discard == 2));
-    }
-    {
-        float lw = ds->dyn.line_width;
-        lw = g_vk.feat.wideLines && lw > 0 && lw < 64 ? lw : 1.0f;
-        DYNV(lw, lw, rec_CmdSetLineWidth(cb, lw));
-    }
-    /* depth bias: enabled per polygon mode (the key's, as the device draws it), and off for a list of lines or points
-       made of polygons, which Vulkan biases only as polygons (draw_edges logs it); its values are ds_depth_bias's */
-    {
-        u32 bias_on = !edges && ds->dyn.bias_on >> (k->polygon == VK_POLYGON_MODE_POINT  ? 0
-                                                    : k->polygon == VK_POLYGON_MODE_LINE ? 1
-                                                                                         : 2) &
-                                    1;
-        DYN(bias_on, bias_on, rec_CmdSetDepthBiasEnable(cb, bias_on));
-        if (ds->rkey.depth_pixel_clamp && !ds->rkey.depth_no_clip) {
-            CNT(g_vk_depth_apart_draws)++;
-            if (bias_on || (sh.fs0 && (sh.fs0->si.sph[19] & 2u))) CNT(g_vk_depth_apart_moved)++;
-        }
-    }
-    {
-        float bias[3];
-        ds_depth_bias(&ds->dyn, g_vk_scale, bias);
-        if (!g_vk.feat.depthBiasClamp) bias[1] = 0.0f;
-        DYNV(bias, bias, rec_CmdSetDepthBias(cb, bias[0], bias[1], bias[2]));
-    }
-    DYNV(bc, ds->dyn.blend_const, rec_CmdSetBlendConstants(cb, ds->dyn.blend_const));
-    /* depth and stencil */
-    {
-        u32 dt = !late_depth && zt && ds->dyn.depth_test, dw = !late_depth && zt && ds->dyn.depth_write;
-        VkCompareOp dcmp = ds->dyn.depth_cmp;
-        DYN(dt, dt, rec_CmdSetDepthTestEnable(cb, dt));
-        DYN(dw, dw, rec_CmdSetDepthWriteEnable(cb, dw));
-        DYN(dcmp, dcmp, rec_CmdSetDepthCompareOp(cb, dcmp));
-        u32 bounds_on = !late_depth && zt && g_vk.feat.depthBounds && (dc->state_flags & DS_DRAW_DEPTH_BOUNDS);
-        if (!late_depth && zt && (dc->state_flags & DS_DRAW_DEPTH_BOUNDS) && !g_vk.feat.depthBounds)
-            LOG_LIMIT(1, "vulkan: depth bounds requested but unavailable on this device\n");
-        float bounds[2] = {0, 1};
-        if (bounds_on) {
-            bounds[0] = dc->depth_bounds[0];
-            bounds[1] = dc->depth_bounds[1];
-            for (u32 i = 0; i < 2; i++) bounds[i] = bounds[i] > 1 ? 1 : bounds[i] >= 0 ? bounds[i] : 0;
-        }
-        DYN(dbounds, bounds_on, rec_CmdSetDepthBoundsTestEnable(cb, bounds_on));
-        DYNV(depth_bounds, bounds, rec_CmdSetDepthBounds(cb, bounds[0], bounds[1]));
-    }
-    int stencil = !late_depth && zt && zt->f.stencil && ds->dyn.stencil_test;
-    DYN(st, (u32)stencil, rec_CmdSetStencilTestEnable(cb, stencil));
-    {
-        /* per face: fail, pass and depth fail operations (vkCmdSetStencilOp's order), the compare op, reference,
-           compare and write masks */
-        u32 sf[7] = {ds->dyn.face[0].fail, ds->dyn.face[0].pass,  ds->dyn.face[0].zfail, ds->dyn.face[0].cmp,
-                     ds->dyn.face[0].ref,  ds->dyn.face[0].cmask, ds->dyn.face[0].wmask};
-        u32 sb[7] = {ds->dyn.face[1].fail, ds->dyn.face[1].pass,  ds->dyn.face[1].zfail, ds->dyn.face[1].cmp,
-                     ds->dyn.face[1].ref,  ds->dyn.face[1].cmask, ds->dyn.face[1].wmask};
-        DYNV(sfront, sf,
-             (rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_FRONT_BIT, sf[0], sf[1], sf[2], sf[3]),
-              rec_CmdSetStencilReference(cb, VK_STENCIL_FACE_FRONT_BIT, sf[4]),
-              rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_FRONT_BIT, sf[5]),
-              rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_FRONT_BIT, sf[6])));
-        DYNV(sback, sb,
-             (rec_CmdSetStencilOp(cb, VK_STENCIL_FACE_BACK_BIT, sb[0], sb[1], sb[2], sb[3]),
-              rec_CmdSetStencilReference(cb, VK_STENCIL_FACE_BACK_BIT, sb[4]),
-              rec_CmdSetStencilCompareMask(cb, VK_STENCIL_FACE_BACK_BIT, sb[5]),
-              rec_CmdSetStencilWriteMask(cb, VK_STENCIL_FACE_BACK_BIT, sb[6])));
+        const DrawDyn dd = {topo, last->si.writes_viewport, (u32)k->polygon, restart, indexed, mesh, edges, late_depth,
+                            gs || tes, sh.fs0 && (sh.fs0->si.sph[19] & 2u), zt};
+        draw_dynamic(cb, ds, dc, &dd, fresh, viewport);
     }
     /* push constants: the depth mode (snx_vp.y) for the vertex stage, 0 too where the device makes the range of -1 to
        1 (VK_DYN_PR_DEPTH_RANGE), and the alpha test's reference for the fragment stage. Then the fragment stage's
@@ -13038,14 +13116,8 @@ resolved:
        window (shader/emit_io.c's shader_frag_y_origin). The test's function, the window's origin and the point
        sprite's T flip are the pipeline's (vk_pipe_fs_spec) */
     if (g_draw_depth == 1) g_ph.bm[1] = ph_now();
-    float pc[SH_PUSH_BYTES_TABLE / 4] = {0, ds->dyn.depth_mode || (g_vk.dyn_pr & VK_DYN_PR_DEPTH_RANGE) ? 0.0f : 1.0f,
-                                         0, 0};
-    /* with the viewport transform off, the viewport's width and height (window_size), which the last stage before
-       rasterization takes the position's pixels to clip space by (SNX_SH_WINDOW_XY) */
-    u32 window_w = 0, window_h = 0;
-    if (!ds->vp.transform_on) window_size(&ds->dyn, &window_w, &window_h);
-    u32 window_words = window_w | window_h << 16;
-    memcpy(&pc[3], &window_words, sizeof(u32));
+    float pc[SH_PUSH_BYTES_TABLE / 4] = {0};
+    pc_dynamic(ds, pc);
     /* the instance ID: InstanceIndex less the base instance pushed (depth_word, the 3D engine's base instance), or
        with draw parameters less BaseInstance plus what the draw's first instance adds to the base instance: the
        3D engine's instanced draws continue from an earlier draw's instances, and an indirect draw's base instance is
@@ -13062,7 +13134,6 @@ resolved:
                  : dc->indirect                     ? dc->params
                                                     : 0;
     memcpy(&pc[2], &params, sizeof(u32));
-    memcpy(&pc[6], &ds->dyn.alpha_ref, 4); /* the test's function is the pipeline's (vk_pipe_fs_spec) */
     u32 scaled_words[2] = {(u32)scaled[0], (u32)(scaled[0] >> 32)};
     memcpy(&pc[8], scaled_words, sizeof scaled_words);
     /* and of those the ones whose target has the draw's size, in the uvec4 at byte 96: the one at byte 80 holds a
@@ -13070,7 +13141,6 @@ resolved:
     u32 own_words[2] = {(u32)scaled[1], (u32)(scaled[1] >> 32)};
     memcpy(&pc[24], own_words, sizeof own_words);
     memcpy(&pc[26], &predraw, sizeof predraw); /* its z: the pre-draw capture's draw number */
-    memcpy(&pc[11], &ds->dyn.clip_height, sizeof(u32));
     float point_size = (dc->state_flags & DS_DRAW_POINT_SIZE) ? dc->point_size : 1.0f;
     if (!g_vk.feat.largePoints || !(point_size > 0)) point_size = 1.0f;
     if (point_size < g_vk.props.limits.pointSizeRange[0]) point_size = g_vk.props.limits.pointSizeRange[0];
@@ -13251,7 +13321,8 @@ resolved:
         draw_indirect(cb, indexed, abuf, aoff, cntbuf, cntoff, dc->draw_count, astride);
     } else if (indexed) {
         /* draw_cont: what the next draw can take of this one's, and a compare with the short setup's */
-        const int cont = bw != block && run_hold && run_can && indexed == 1 && plain_index && vb_fixed && own &&
+        const int cont = bw != block && run_hold && run_can && indexed == 1 && plain_index &&
+                         (vb_fixed || g_settings.continuation_inputs) && own &&
                          kr_last()->valid && !edges && !xcount && !late_depth && !programmable_blend && !capture &&
                          !predraw && !fb && !images.n && !o->pred && !tcs && !tes && !gs &&
                          !xfb_stores.range.declared &&
@@ -13264,9 +13335,21 @@ resolved:
                      run_push);
         else
             rec_CmdDrawIndexed(cb, icount, instances, first_index, voffset, base_instance);
-        if (cont)
+        if (cont) {
             cont_keep(ds, dc, &sh, vs, fs, vs_bind, isz, itype, run_off, run_push, tags, n, rt, zt, writes, zt_ro,
                       found, block_at, &storage);
+            g_cont.pipe = pipe;
+            g_cont.cur = found;
+            g_cont.topo = topo;
+            g_cont.writes_viewport = last->si.writes_viewport;
+            g_cont.polygon = (u32)k->polygon;
+            g_cont.restart_ok = (!list && topo != VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) || list_restart;
+            g_cont.fs_depth = sh.fs0 && (sh.fs0->si.sph[19] & 2u);
+            g_cont.fetch = k->fetch;
+            g_cont.vb_fixed = vb_fixed;
+            g_cont.varying = fs && fs->si.varying;
+            g_cont.fb = fb;
+        }
     } else if (run_hold)
         run_draw(cb, 0, count, instances, first, 0, base_instance, block_at, run_can, run_off, run_push);
     else
@@ -13379,6 +13462,14 @@ static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* 
         g_cont.gn[v] = (v ? fs : vs) ? storage->n[st] : 0;
         for (int i = 0; i < g_cont.gn[v]; i++) g_cont.gb[v][i] = storage->b[st][i];
     }
+    const CbWindow* const ww = &g_cb_windows[t_rc][0][CB_WINDOW_WORDS];
+    const u64 frame = vk_frame_id() + 1, wo = g_table_words[t_rc][0].o;
+    const u32 wbytes = (g_table_words[t_rc][0].n * 4 + 15) & ~15u;
+    g_cont.words_ok = g_cont.fetch && g_spirv_translate.tex_table && g_table_words[t_rc][0].frame == frame &&
+                      g_table_words[t_rc][0].n >= SH_RECORD_FETCH_TEX(snx_popcount64(vs->si.fetch_attrs)) &&
+                      ww->b == g_table_words[t_rc][0].b && ww->frame == frame && wo >= ww->base &&
+                      wo + wbytes <= ww->base + ww->range &&
+                      g_cb_offsets[t_rc][0][CB_WINDOW_WORDS] == (u16)((wo - ww->base) >> 4);
     g_cont.valid = g_cont.bytes <= sizeof g_cont.block && g_draw_run;
 }
 /* whether the draw's global buffers are where the draw before's were: then the sets that bind them hold. They are
@@ -13408,6 +13499,125 @@ static int cont_no(int why) {
 static u32 cont_pc0(const DsState* ds, const DrawCall* dc) {
     return !g_vk.has_shader_draw_parameters ? ds->dyn.depth_word : dc->base_instance - ds->dyn.depth_word;
 }
+/* whether the open pass and run are the draw before's, as it left them: nothing was recorded after its draw */
+static int cont_pass_same(VkCommandBuffer cb) {
+    return vk_submit_number() == g_cont.submit && vk_frame_id() == g_cont.frame && cb == g_cont.cb &&
+           vk_cb_begun() == g_cont.begun && g_vk_passes == g_cont.passes && g_rp[t_rc].open && g_rp[t_rc].begun &&
+           g_draw_run && g_run.cb == cb && g_run.begun == g_cont.begun && g_run.n &&
+           g_run.first_at + (g_run.n - 1) * SH_DRAW_STRIDE == g_cont.block_at;
+}
+/* the fragment keys a and b, of the fields fs_key sets (fs_key_check's) */
+static int fs_key_same(const FsKey* a, const FsKey* b) {
+    return a->tm == b->tm && a->ts == b->ts && a->dm == b->dm && a->rect == b->rect && a->rm == b->rm &&
+           a->rs == b->rs && a->df == b->df && a->unfed == b->unfed && a->minmax == b->minmax &&
+           a->queried == b->queried && !memcmp(a->query, b->query, sizeof a->query);
+}
+/* draw_cont_textures=1: the fragment program's textures resolved again (fs_key), and its set made again (stage_set),
+   where they key the fragment program that the draw before's did, no target of the draw is one of them, and neither
+   ended the pass (a texture's upload or barrier does). The kept resolve takes them for the draws after it */
+/* the first part of cont_textures, which draw_state_check=1 also takes: the textures resolved, of the same key, and
+   none a target of the draw */
+static int cont_textures_key(const DsState* ds, VkCommandBuffer cb, TexRes* fres) {
+    const KeptResolve* r = kr_last();
+    const FsKey was = g_fs_last[t_rc].fk;
+    FsKey fk;
+    fs_key(ds, r->p.sh.fs0, fres, r->p.last->si.out_mask, r->p.sh.rt_int, r->p.sh.rt_sint, &fk);
+    if (!fs_key_same(&was, &fk) || !cont_pass_same(cb)) return 0;
+    for (int i = 0; i < r->p.nf; i++) {
+        const Surf* t = fres[i].t;
+        if (!t) continue;
+        if (t == g_cont.zt) return 0;
+        for (u32 j = 0; j < g_cont.n; j++)
+            if (g_cont.rt[j] == t) return 0;
+    }
+    return 1;
+}
+/* fs_key wrote this draw's handles into g_fs_last, and the kept resolve holds the textures of before: where the
+   rebind does not take them, kr_handles_hold must not find the new handles (the next resolve is whole) */
+static void cont_textures_drop(void) {
+    g_fs_last[t_rc].valid = 0;
+}
+static int cont_textures(const DsState* ds, VkCommandBuffer cb, VkDescriptorSet* fset, u64* scaled) {
+    KeptResolve* r = kr_last();
+    const int nt = r->p.nf;
+    TexRes fres[SH_MAXTEX];
+    if (!cont_textures_key(ds, cb, fres)) {
+        cont_textures_drop();
+        return 0;
+    }
+    VkDrawStorage storage;
+    VkSh* staged[VK_DRAW_STAGES] = {g_cont.vs, NULL, NULL, NULL, g_cont.fs};
+    draw_storage_read(ds, &storage, staged);
+    DrawImages images; /* as render_draw_main starts them: no stage of the draw has storage images (cont_stages) */
+    images.n = images.sampled_general = 0;
+    int zt_ro = 0;
+    u32 fb = 0;
+    /* the fragment stage's own slots start whole, as draw_block_take starts them: the slots the map gives clear
+       theirs. The vertex stage's stay the draw before's (its set did not move) */
+    g_map_draw.own[1] = ~0ull;
+    *fset = stage_set(ds, 4, g_cont.fs, g_cont.rt, g_cont.zt, g_cont.n, &zt_ro, &fb, scaled, fres, &storage, &images,
+                      NULL, NULL);
+    if (!*fset || fb || zt_ro != g_cont.zt_ro || images.n || !cont_pass_same(cb)) {
+        draw_images_discard(&images);
+        cont_textures_drop();
+        return 0;
+    }
+    for (int i = 0; i < nt; i++) r->p.fres[i] = fres[i];
+    /* the pool map's words of the set made (its own bits are its textures') */
+    g_cont.map_state = g_map_draw.state;
+    g_cont.map_address = g_map_draw.address;
+    g_cont.map_header = g_map_draw.header;
+    g_cont.map_own[0] = g_map_draw.own[0];
+    g_cont.map_own[1] = g_map_draw.own[1];
+    return 1;
+}
+/* the block's words that a fragment set made again gives, little-endian, as render_draw_main writes them: the
+   scaled and own-size slots, the fragment bank windows, the fragment texture words' place, the pool map's words */
+static void cont_pc_textures(u8* block, const u64* scaled) {
+    snx_st_le32(block + 32, (u32)scaled[0]);
+    snx_st_le32(block + 36, (u32)(scaled[0] >> 32));
+    snx_st_le32(block + 96, (u32)scaled[1]);
+    snx_st_le32(block + 100, (u32)(scaled[1] >> 32));
+    if (g_spirv_translate.cb_windows)
+        for (u32 w = 0; w < 9; w++)
+            snx_st_le32(block + SH_PUSH_CB_WINDOW_FS + 4 * w,
+                        (u32)g_cb_offsets[t_rc][1][2 * w] | (u32)g_cb_offsets[t_rc][1][2 * w + 1] << 16);
+    if (g_spirv_translate.tex_table) {
+        const u32 at = g_cb_offsets[t_rc][1][CB_WINDOW_WORDS];
+        snx_st_le32(block + SH_PUSH_TEX_WORDS + 4, at);
+        if (!g_shader_sm86) g_cont.run_push[1] = at;
+    }
+    if (g_spirv_translate.pool_map) {
+        u64 address = g_cont.map_address;
+        u32 header = g_cont.map_header;
+        if (g_cont.map_state != 1) address = vk_pool_gpu_empty(&header);
+        u32 m3;
+        memcpy(&m3, block + SH_PUSH_BYTES_TABLE + 12, sizeof m3); /* the pools' limits: the bindings did not move */
+        const u32 w[8] = {(u32)address, (u32)(address >> 32), header, snx_le32(m3),
+                          (u32)g_cont.map_own[0], (u32)(g_cont.map_own[0] >> 32),
+                          (u32)g_cont.map_own[1], (u32)(g_cont.map_own[1] >> 32)};
+        for (u32 k = 0; k < 8; k++) snx_st_le32(block + SH_PUSH_BYTES_TABLE + 4 * k, w[k]);
+    }
+}
+/* the fragment set made again, bound with the draw before's vertex set, as render_draw_main binds them. The open run
+   of draws ends first: a heap's bind is push data (vk_descriptor_heaps_bind), which ends no run, and the run's draws
+   before this one would read the new set */
+static void cont_fset_bind(VkCommandBuffer cb, VkDescriptorSet fset) {
+    rec_run_end();
+    VkDescriptorSet sets[2] = {g_dyn[t_rc].sets[0], fset};
+    u32 dyn[2 * VK_CB_DYNAMIC_SLOTS];
+    const u32 ndyn = cb_dyn_offsets(dyn, 1);
+    if (g_dyn[t_rc].sets[1] != fset || g_dyn[t_rc].ndyn != ndyn || memcmp(g_dyn[t_rc].dyn, dyn, ndyn * sizeof *dyn)) {
+        g_dyn[t_rc].sets[1] = fset;
+        g_dyn[t_rc].ndyn = ndyn;
+        memcpy(g_dyn[t_rc].dyn, dyn, ndyn * sizeof *dyn);
+        vk_descriptors_bind(cb, g_dyn[t_rc].layout, 0, 2, sets, ndyn, dyn);
+    }
+    if (g_spirv_translate.split_sets && g_stage_tex_set[t_rc][1] && g_dyn[t_rc].sets[6] != g_stage_tex_set[t_rc][1]) {
+        g_dyn[t_rc].sets[6] = g_stage_tex_set[t_rc][1];
+        vk_descriptors_bind(cb, g_dyn[t_rc].layout, 6, 1, &g_stage_tex_set[t_rc][1], 0, NULL);
+    }
+}
 /* draw_state_check=1: the full setup of a draw that the short setup would take, at its draw command, against what
    the short setup takes from the draw before. Its block words but the banks' are the draw before's, but the first
    instance's, and nothing was recorded since the draw before's draw. The check resolves each kept draw in full,
@@ -13422,6 +13632,26 @@ static void cont_compare(int cont, const VkSh* vs, const VkSh* fs, u32 isz, VkIn
     u32 push[4];
     memcpy(push, g_cont.run_push, sizeof push);
     push[g_cont.push_at] = g_draw_block[t_rc].at;
+    /* a record written again lands where the upload ring gives it: its words, not its offset, are compared */
+    const int words = g_cont.shadow_words;
+    g_cont.shadow_words = 0;
+    /* other fragment textures: the words that the fragment set made again gives (cont_pc_textures), which check mode
+       does not make, are the full setup's */
+    const int tex = g_cont.shadow_tex;
+    g_cont.shadow_tex = 0;
+    if (tex) {
+        static const u16 at[][2] = {
+            {32, 8}, {96, 8}, {SH_PUSH_CB_WINDOW_FS, 36}, {SH_PUSH_TEX_WORDS + 4, 4}, {SH_PUSH_BYTES_TABLE, 32}};
+        for (u32 i = 0; i < sizeof at / sizeof *at; i++)
+            memcpy(g_cont_shadow_block + at[i][0], g_cont.block + at[i][0], at[i][1]);
+        if (!g_shader_sm86) push[1] = run_push[1];
+    }
+    if (words) {
+        u32 at;
+        memcpy(&at, g_cont.block + SH_PUSH_TEX_WORDS, sizeof at);
+        snx_st_le32(g_cont_shadow_block + SH_PUSH_TEX_WORDS, snx_le32(at));
+        if (!g_shader_sm86) push[0] = run_push[0];
+    }
     if (!cont) what = "draw that keeps no continuation";
     else if (vs != g_cont.vs || fs != g_cont.fs) what = "program";
     else if (isz != g_cont.isz || itype != g_cont.itype) what = "index type";
@@ -13429,8 +13659,12 @@ static void cont_compare(int cont, const VkSh* vs, const VkSh* fs, u32 isz, VkIn
     else if (n != g_cont.n || memcmp(rt, g_cont.rt, sizeof g_cont.rt) || zt != g_cont.zt) what = "target";
     else if (writes != g_cont.writes || zt_ro != g_cont.zt_ro) what = "target writes";
     else if (g_vk_passes != g_cont.passes) what = "pass";
-    else if (!g_draw_run) what = "command before it (the run ended)";
-    else if (g_run.n != g_cont.shadow_run_n) what = "run";
+    /* a fragment set made again ends the run, in the full setup and in cont_fset_bind */
+    else if (!g_draw_run && !tex) what = "command before it (the run ended)";
+    else if (!tex && g_run.n != g_cont.shadow_run_n) what = "run";
+    else if (words && (g_table_words[t_rc][0].n != g_cont.shadow_n ||
+                       memcmp(g_table_words[t_rc][0].words, g_cont.shadow_rec, g_cont.shadow_n * 4)))
+        what = "fetch record";
     else {
         /* the block: the words but the banks' sizes and bases */
         const u8* made = g_cont.block; /* the full setup wrote this draw's here (bw) */
@@ -13446,6 +13680,79 @@ static void cont_compare(int cont, const VkSh* vs, const VkSh* fs, u32 isz, VkIn
                        "setup\n", what);
     }
 }
+/* whether ke, an entry of another vertex format than k0's (the draw before's), draws with k0's pipeline, shaders,
+   fragment key and target formats, and has its empty attributes as this draw's are (kr_holds' check) */
+static int cont_entry_same(const DsState* ds, const DrawKept* ke, const DrawKept* k0) {
+    return ke->pipe && ke->pipe == g_cont.pipe && draw_shaders_same(&ke->sh, &g_cont.sh) && ke->fs == g_cont.fs &&
+           ke->k.fetch == g_cont.fetch && !memcmp(&ke->fkey, &k0->fkey, sizeof ke->fkey) &&
+           !memcmp(&ke->tf, &k0->tf, sizeof ke->tf) &&
+           attributes_empty(&ds->vbuf, &ds->vfmt, g_cont.vs->si.in_mask) == ke->plan.empty;
+}
+/* the streams of a draw that moved them, as the full setup's draw_vbufs takes them. A stream of another stride than
+   the guest's is copied by a dispatch (restride), which ends the pass: the full setup takes those */
+static int cont_streams(const DsState* ds, const DrawCall* dc, const VertexPlan* pl, VkBuffer* vbuf,
+                        VkDeviceSize* voff, VkDeviceSize* vsize, int* fixed) {
+    for (u32 b = 0; b < pl->vi.nbind; b++)
+        if (pl->guest_stride[b]) return 0;
+    return draw_vbufs(ds, dc, pl, g_cont.fetch, 1, dc->first, dc->count, dc->base_vertex, dc->base_instance,
+                      dc->instances, 0, vbuf, voff, vsize, fixed);
+}
+/* the record of the draw before's vertex program (table_words' last of the stage), with these streams' attribute
+   words (fetch_records), as stage_set writes them at SH_RECORD_ATTR. Its global buffers, scratch and texture words
+   stay: the binds did not move. It gives the record's words */
+static u32 cont_record(const VertexPlan* pl, const VkBuffer* vbuf, const VkDeviceSize* voff,
+                       const VkDeviceSize* vsize, u32* rec) {
+    u32 attr[32][4], divisor[32];
+    fetch_records(pl, vbuf, voff, vsize, attr, divisor);
+    const u32 n = g_table_words[t_rc][0].n;
+    memcpy(rec, g_table_words[t_rc][0].words, n * sizeof *rec);
+    u32* at = rec + SH_RECORD_ATTR;
+    for (u32 m = g_cont.vs->si.fetch_attrs; m; m &= m - 1, at += SH_ATTR_WORDS) {
+        const u32 i = snx_ctz32(m);
+        at[0] = attr[i][0], at[1] = attr[i][1], at[2] = attr[i][2], at[3] = attr[i][3];
+        at[4] = divisor[i];
+    }
+    return n;
+}
+/* the record written again (cont_record) in the vertex stage's own part of the ring, as table_words writes it. The
+   copy must land in the stage's words window, which the bound set holds: a window that moves needs a new set. It
+   gives the copy's place in the window, in 16-byte units (SH_PUSH_TEX_WORDS) */
+static int cont_words(const VertexPlan* pl, const VkBuffer* vbuf, const VkDeviceSize* voff,
+                      const VkDeviceSize* vsize, u32* words_at) {
+    u32 rec[SH_RECORD_FETCH_MAX + SH_MAXTEX];
+    const u32 n = cont_record(pl, vbuf, voff, vsize, rec), bytes = (n * 4 + 15) & ~15u;
+    VkBuffer b = g_table_words[t_rc][0].b;
+    u64 o = g_table_words[t_rc][0].o;
+    if (memcmp(rec, g_table_words[t_rc][0].words, n * 4)) {
+        u8* data = vk_stage_upload_own(bytes, 16, VK_UPLOAD_WORDS, &b, &o);
+        if (!data) return 0;
+        memset(data, 0, bytes);
+        memcpy(data, rec, n * 4);
+        snx_le32_array(data, n);
+        memcpy(g_table_words[t_rc][0].words, rec, n * 4);
+        g_table_words[t_rc][0].b = b;
+        g_table_words[t_rc][0].o = o;
+    }
+    const CbWindow* const w = &g_cb_windows[t_rc][0][CB_WINDOW_WORDS];
+    if (w->b != b || w->frame != vk_frame_id() + 1 || o < w->base || o + bytes > w->base + w->range ||
+        ((o - w->base) & 15)) {
+        g_cont.words_ok = 0;
+        return 0;
+    }
+    *words_at = (u32)((o - w->base) >> 4);
+    g_cb_offsets[t_rc][0][CB_WINDOW_WORDS] = (u16)*words_at;
+    return 1;
+}
+/* the block's words of the dynamic state and the viewports (pc_dynamic), little-endian */
+static void cont_pc_dynamic(const DsState* ds, u8* block) {
+    float pc[SH_PUSH_BYTES_TABLE / 4] = {0};
+    pc_dynamic(ds, pc);
+    for (u32 i = 0; i < PC_DYNAMIC_WORDS; i++) {
+        u32 w;
+        memcpy(&w, &pc[g_pc_dynamic[i]], sizeof w);
+        snx_st_le32(block + 4 * g_pc_dynamic[i], w);
+    }
+}
 static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     const u64 t0 = __builtin_readcyclecounter();
     if (!g_cont.valid) {
@@ -13455,8 +13762,14 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     if (!gpu_ds_adjacent()) return cont_no(CONT_ADJACENT);
     u32 m = 0;
     for (int k = 0; k < DS_GENS; k++) m |= (u32)(ds->gen[k] != g_cont.gen[k]) << k;
-    if (ds != g_cont.ds || ds->owner != g_cont.owner || (m & ~(1u << DS_BIND | 1u << DS_INLINE)))
+    const u32 inputs = g_settings.continuation_inputs ? CONT_INPUTS : 0;
+    if (ds != g_cont.ds || ds->owner != g_cont.owner || (m & ~(1u << DS_BIND | 1u << DS_INLINE | inputs)))
         return cont_no(CONT_GROUPS);
+    const u32 moved = m & inputs, dynamic = 1u << DS_DYNAMIC | 1u << DS_VIEWPORTS | 1u << DS_INDEX;
+    /* a varying pass's viewport is in the block, and a program that fetches its attributes has its streams in a set */
+    const int vb_new = (moved & (1u << DS_VBUF | 1u << DS_VFORMAT)) || !g_cont.vb_fixed;
+    if (g_cont.varying && (moved & (1u << DS_DYNAMIC | 1u << DS_VIEWPORTS))) return cont_no(CONT_VARYING);
+    if (g_cont.fetch && vb_new && !g_cont.words_ok) return cont_no(CONT_FETCH);
     if (!dc->count || !dc->instances || dc->indexed != 1 || dc->indirect || dc->mesh || dc->xfb_control || o->pred)
         return cont_no(CONT_CALL);
     DrawCall call;
@@ -13466,12 +13779,19 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     vk_frame_check(); /* as render_draw_main: its periodic submits */
     /* the draw before's draw is the last of the open run, so nothing was recorded after it in this pass */
     VkCommandBuffer cb = vk_cmd();
-    if (vk_submit_number() != g_cont.submit || vk_frame_id() != g_cont.frame || cb != g_cont.cb ||
-        vk_cb_begun() != g_cont.begun || g_vk_passes != g_cont.passes || !g_rp[t_rc].open || !g_rp[t_rc].begun ||
-        !g_draw_run || g_run.cb != cb || g_run.begun != g_cont.begun || !g_run.n ||
-        g_run.first_at + (g_run.n - 1) * SH_DRAW_STRIDE != g_cont.block_at)
-        return cont_no(CONT_PASS);
-    const u32 isz = g_cont.isz;
+    if (!cont_pass_same(cb)) return cont_no(CONT_PASS);
+    /* the index type, which a draw that moved the indices takes again: only one Vulkan reads in place (the full
+       setup's plain_index) */
+    u32 isz = g_cont.isz;
+    VkIndexType itype = g_cont.itype;
+    const int restart = ds->index.restart && g_cont.restart_ok;
+    if (moved & 1u << DS_INDEX) {
+        isz = ds->index.format == 0 ? 1 : ds->index.format == 1 ? 2 : 4;
+        const u32 ones = isz == 1 ? 0xFFu : isz == 2 ? 0xFFFFu : 0xFFFFFFFFu, ri = ds->index.restart_index & ones;
+        if (isz == 1 ? !(g_vk.has_index8 && (!ds->index.restart || (restart && ri == ones))) : restart && ri != ones)
+            return cont_no(CONT_INDEX);
+        itype = isz == 1 ? VK_INDEX_TYPE_UINT8_KHR : isz == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+    }
     const u64 ia = ds->index.addr, iend = ds->index.end;
     if (iend < ia || (u64)dc->first + dc->count > (iend - ia + 1) / isz || (isz == 1 && dc->count > (1u << 24)))
         return cont_no(CONT_INDEX);
@@ -13482,8 +13802,26 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     DrawKey key;
     int have_key;
     const u32 found = draw_find(ds, dc->topology, 0, epoch, 0, &key, &have_key);
-    if (!found || found != g_cont.found || !kr_holds(ds, dc, found, last0, &g_draw[t_rc].e[found]))
+    /* another entry (of another vertex format, or of dynamic state that its key reads) that draws with the draw
+       before's pipeline and shaders (draw_cont_inputs=1). The kept resolve is the last full setup's: the groups that
+       moved since it, in this draw or in the continuation draws before it, are the short setup's to bind */
+    DrawKept* const ke = found ? &g_draw[t_rc].e[found] : NULL;
+    const DrawKept* const k0 = &g_draw[t_rc].e[g_cont.found];
+    if (!found || (found != g_cont.found && !cont_entry_same(ds, ke, k0)) ||
+        !kr_holds(ds, dc, g_cont.found, last0 == g_cont.cur ? g_cont.found : last0, k0, inputs & ~KR_FREE,
+                  !g_settings.continuation_textures))
         return cont_no(CONT_RESOLVE);
+    /* other fragment textures (draw_cont_textures=1): resolved again, of the same program, keys and pools as the
+       kept resolve's (kr_handles_hold's other checks) */
+    int retex = 0;
+    if (g_settings.continuation_textures && g_cont.fs && !kr_handles_hold(kr_last(), ds, &g_fs_last[t_rc])) {
+        const FsLast* f = &g_fs_last[t_rc];
+        const KeptResolve* r = kr_last();
+        if (!f->valid || f->s0 != r->p.sh.fs0 || f->ds != gpu_ds_canonical(ds) || f->nt != r->p.nf ||
+            r->p.sh.fs0->si.nimg || r->p.res_at != 0 || g_cont.fb || r->p.fk.predraw)
+            return cont_no(CONT_TEXTURES);
+        retex = 1;
+    }
     /* the pool map's words, as the fragment set takes them (stage_set_): its page marks are taken there */
     if (g_cont.map_state == 1) {
         u64 address;
@@ -13497,6 +13835,25 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     const int check = g_settings.draw_state_check != 0;
     if (check) { /* the full setup draws it, and compares (cont_compare) */
         memcpy(g_cont_shadow_block, g_cont.block, sizeof g_cont_shadow_block);
+        if (moved & dynamic) cont_pc_dynamic(ds, g_cont_shadow_block);
+        g_cont.isz = isz;
+        g_cont.itype = itype;
+        g_cont.shadow_words = 0;
+        g_cont.shadow_tex = retex;
+        if (retex) { /* the key and targets alone: the set is made after the block is taken, as the full setup's */
+            TexRes fres[SH_MAXTEX];
+            const int same = cont_textures_key(ds, cb, fres);
+            cont_textures_drop(); /* the full setup resolves whole, and compares */
+            if (!same) return cont_no(CONT_TEXTURES);
+        }
+        if (g_cont.fetch && vb_new) {
+            VkBuffer vbuf[33];
+            VkDeviceSize voff[33], vsize[33];
+            int fixed;
+            if (!cont_streams(ds, dc, &ke->plan, vbuf, voff, vsize, &fixed)) return cont_no(CONT_VERTEX);
+            g_cont.shadow_n = cont_record(&ke->plan, vbuf, voff, vsize, g_cont.shadow_rec);
+            g_cont.shadow_words = 1;
+        }
         g_cont.shadow = 1;
         g_cont.shadow_pc0 = cont_pc0(ds, dc);
         g_cont.shadow_run_n = g_run.n;
@@ -13504,11 +13861,20 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         return 0;
     }
     g_memh_draw[t_rc]++;
+    /* the streams again: of a vertex format or buffers that moved, or that bind up to the draw's last vertex */
+    VkBuffer vbuf[33];
+    VkDeviceSize voff[33], vsize[33];
+    int vb_fixed = g_cont.vb_fixed;
+    if (vb_new && !cont_streams(ds, dc, &ke->plan, vbuf, voff, vsize, &vb_fixed)) return cont_no(CONT_VERTEX);
+    /* a program that fetches its attributes: its record again, with the streams' addresses, in its words window */
+    u32 words_at = 0;
+    if (g_cont.fetch && vb_new && !cont_words(&ke->plan, vbuf, voff, vsize, &words_at)) return cont_no(CONT_FETCH);
     /* the kept resolve's notes, as render_draw_main's restored == 2 */
-    DrawKept* ke = &g_draw[t_rc].e[found];
     targets_note(g_targets[t_rc].rt, g_targets[t_rc].zt);
-    fs_last_notes(kr_last()->p.nf);
-    g_stats.n.fs[VK_FS_KEPT]++;
+    if (!retex) { /* fs_key noted the reads of the textures it resolved */
+        fs_last_notes(kr_last()->p.nf);
+        g_stats.n.fs[VK_FS_KEPT]++;
+    }
     g_draw[t_rc].fs = g_cont.fs;
     CNT(g_vk_draw_kept)++;
     ke->used = ++g_draw[t_rc].use;
@@ -13525,10 +13891,15 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     g_map_draw.header = g_cont.map_header;
     g_map_draw.own[0] = g_cont.map_own[0];
     g_map_draw.own[1] = g_cont.map_own[1];
-    /* the banks by address, as stage_set_ takes them */
+    /* other fragment textures: the fragment set made again, after the block is taken, as the full setup makes it (its
+       banks' words that the GPU writes go into this draw's block, cb_address) */
+    VkDescriptorSet fset = VK_NULL_HANDLE;
+    u64 scaled[2] = {0};
+    if (retex && !cont_textures(ds, cb, &fset, scaled)) return cont_no(CONT_TEXTURES);
+    /* the banks by address, as stage_set_ takes them: the fragment set made again took its own */
     const VkSh* const st[2] = {g_cont.vs, g_cont.fs};
     const int stage_of[2] = {g_cont.vs_bind, 4};
-    for (int v = 0; v < 2; v++) {
+    for (int v = 0; v < 1 + !retex; v++) {
         g_cb_base_mask[t_rc][v] = 0;
         g_cb_rec_mask[t_rc][v] = 0;
         const VkSh* sh = st[v];
@@ -13561,6 +13932,12 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
             snx_st_le32(bw + w + 4, (u32)(a >> 32));
         }
     }
+    if (moved & dynamic) cont_pc_dynamic(ds, bw);
+    if (retex) cont_pc_textures(bw, scaled);
+    if (g_cont.fetch && vb_new) {
+        snx_st_le32(bw + SH_PUSH_TEX_WORDS, words_at);
+        if (!g_shader_sm86) g_cont.run_push[0] = words_at; /* the uvec4 from SH_PUSH_TEX_WORDS: the vertex's first */
+    }
     memcpy(g_draw_block[t_rc].data, bw, g_cont.bytes);
     /* the draw, as render_draw_main's indexed draw of a run */
     const u32 block_at = g_draw_block[t_rc].at;
@@ -13573,7 +13950,16 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
 #if defined(SNX_TRACY)
     const int zoned = vk_gpuprof_op_begin(cb, VK_OP_DRAW, g_cont.vs->hash * 31 + (g_cont.fs ? g_cont.fs->hash : 0), 0);
 #endif
-    const u32 first_index = index_bind(cb, ibuf, ioff, g_cont.itype, 1);
+    if (vb_new && !g_cont.fetch) vbufs_bind(cb, &ke->plan, 0, 0, vbuf, voff, vsize, 0);
+    if (retex) cont_fset_bind(cb, fset);
+    if (moved & dynamic) {
+        if (g_vk.dyn_pr) pr_dynamic(cb, &ke->k, !ds->dyn.depth_mode, 0);
+        VkViewport viewport[GUEST_VIEWPORTS];
+        const DrawDyn dd = {g_cont.topo, g_cont.writes_viewport, g_cont.polygon, restart, 1, 0, 0, 0, 0,
+                            g_cont.fs_depth, g_cont.zt};
+        draw_dynamic(cb, ds, dc, &dd, 0, viewport);
+    }
+    const u32 first_index = index_bind(cb, ibuf, ioff, itype, 1);
     run_draw(cb, 1, dc->count, dc->instances, first_index, (i32)dc->base_vertex, dc->base_instance, block_at, 1,
              g_cont.run_off, push);
 #if defined(SNX_TRACY)
@@ -13589,6 +13975,13 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     g_cont.block_at = block_at;
     g_cont.gen[DS_BIND] = ds->gen[DS_BIND];
     g_cont.gen[DS_INLINE] = ds->gen[DS_INLINE];
+    for (int k = 0; k < DS_GENS; k++)
+        if (moved >> k & 1) g_cont.gen[k] = ds->gen[k];
+    g_cont.isz = isz;
+    g_cont.itype = itype;
+    g_cont.cur = found;
+    g_cont.vb_fixed = vb_fixed;
+    g_cont.retexed += retex;
     g_cont.submit = vk_submit_number();
     g_cont.taken++;
     g_cont.ticks += __builtin_readcyclecounter() - t0;
