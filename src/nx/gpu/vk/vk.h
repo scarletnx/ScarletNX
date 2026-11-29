@@ -1937,6 +1937,9 @@ u32 vk_surf_epoch_at(u64 gva); /* the same, for the surfaces of gva's bucket of 
 /* a change of the table at gva that no surface of the table made: a copy of a target freed (texture.c rt_copy), which
    a texture memo can hold */
 void vk_surf_changed(u64 gva);
+/* the renderer's watch on GPU-side writes by GPU address (gpu_set_gva_watch): tex_events_shadow's and pool_map_skip's
+   events (render.c) */
+void vk_tex_events_gva(u64 gva, u64 n);
 /* the surfaces of gva's bucket of the table: vk_surf_first, then vk_surf_next until NULL */
 Surf* vk_surf_first(u64 gva);
 Surf* vk_surf_next(const Surf* s);
