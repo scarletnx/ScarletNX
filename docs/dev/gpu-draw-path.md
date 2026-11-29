@@ -318,6 +318,23 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      binds, 600 to 900 removed, about 60 frames a second or more, if the renderer thread stays the limit. The CPU
      still resolves each draw's pipeline and writes its record.
 
+   The extensions of the test device (an RTX 4090, driver 621.01, Vulkan 1.4 on the driver, 1.3 in the renderer)
+   for each sub-step. "In use" are on in the runtime's log, the others are in `vulkaninfo` and not in `src/`:
+
+   | Step | Extension | What it gives |
+   | --- | --- | --- |
+   | 7c, 7f | `VK_KHR_device_address_commands` (not used) | binds the index buffer and the indirect buffers by device address, with no `VkBuffer` to find |
+   | 7d | `bufferDeviceAddress` (in use) | the storage by address, as the banks and streams are now |
+   | 7e, no sets | `VK_EXT_descriptor_heap` (on, but the draws use sets: `vk_descriptors_mode` below 2) | the program indexes the heap by the texture's handle: no set to make or bind (`desc_set_cached` 41 ns and the set part 88 ns a draw) |
+   | 7f, before it | `VK_EXT_multi_draw` (not used) | the draws of a run in one CPU call, each with its `gl_DrawID`, before the compute pass exists |
+   | 7f | `VK_KHR_draw_indirect_count` (core) | a run's draws from a buffer with a count that the compute pass writes |
+   | 7f, step 8 | `VK_EXT_device_generated_commands` (not used) | the GPU's sequences can also change the shader objects (an indirect execution set), the push data and the vertex and index buffers: a run no longer ends at a program change, the most common end of a run now |
+   | step 8 | `VK_KHR_copy_memory_indirect` (in use) | the constant buffer writes as copies on the GPU into versions of the bank |
+   | step 9 | `VK_EXT_nested_command_buffer` (not used) | each batch worker records its own secondary command buffer inside the pass |
+
+   Not usable here: `VK_EXT_mesh_shader` (banned on this driver, `extension_bans.txt`). Each extension needs a check
+   that the driver gives its commands, as the ban of `VK_EXT_depth_clamp_control` shows.
+
    Expected in that world: 300 to 600 ns a draw, 2.2 to 4.4 ms of the renderer thread's 19 ms a present, about 53
    to 60 frames a second from 47.6, if the renderer thread stays the limit. The estimates of steps 1 to 4 came in
    high (770 ns a draw expected), so each sub-step measures its own share.
