@@ -43,4 +43,9 @@ void snx_arm64_set_windows(int on);
    made, -1 with the reason in error */
 int snx_arm64_object(SnxCodegen* codegen, size_t first, size_t last, const SnxNativeOptions* options, unsigned host,
                      unsigned char* made, unsigned char** object, size_t* size, char* error, size_t error_size);
+/* SnxNativeOptions.flag_reads for codegen: its function_count + 1 bytes (native.h's SNX_FLAGS_IN and _OUT), which
+   snx_arm64_object takes on any host. sites, where not NULL: the calls followed by a read of the flags whose callee
+   could take no mark ([0] through a register, [1] of a function outside the program), and [2] the branches through
+   a register that functions whose returns keep the flags leave by: code whose flags are the last stored */
+void snx_arm64_flag_reads(const SnxCodegen* codegen, unsigned char* reads, size_t* sites);
 #endif

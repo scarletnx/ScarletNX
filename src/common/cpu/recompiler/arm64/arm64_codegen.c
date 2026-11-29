@@ -93,6 +93,7 @@ static const signed char mg_pin_hosts[9] = {20, 21, 22, 23, 24, 25, 26, 27, 28};
 #define MG_JTAB_CLOBBER    0u /* X16 and X17 alone */
 #define MG_JTAB_LEADERS    24 /* fewer: the dispatch block (x86-64's measure; an arm64 device's is to come) */
 #define MG_POLL_INLINE     1  /* a loop's turn: LDR and CBZ of the poll back to its header, the call out of line */
+#define MG_FLAGS_AT_CALLS   1  /* NZCV stored at a call or a return only where the program reads it there */
 #define MG_VPIN(k) (31 - (k))
 #define MG_NVPINS 8
 #define MG_XRESERVED 0xFF80u /* V8-V15 (the callee's low halves), V7 (arm64_vec.c's scratch) */
@@ -716,6 +717,9 @@ int snx_arm64_object(SnxCodegen* codegen, size_t first, size_t last, const SnxNa
     g_host_a64 = host_a64(host);
     return mach_object(codegen, first, last, options, made, object, size, error, error_size, host);
 }
+void snx_arm64_flag_reads(const SnxCodegen* codegen, unsigned char* reads, size_t* sites) {
+    mach_flag_reads(codegen, reads, sites);
+}
 
 #else
 int snx_arm64_available(void) { return 0; }
@@ -723,6 +727,10 @@ unsigned snx_arm64_features(void) { return 0; }
 void snx_arm64_without(unsigned features) { (void)features; }
 int snx_arm64_windows(void) { return 0; }
 void snx_arm64_set_windows(int on) { (void)on; }
+void snx_arm64_flag_reads(const SnxCodegen* codegen, unsigned char* reads, size_t* sites) {
+    memset(reads, SNX_FLAGS_IN | SNX_FLAGS_OUT, codegen->function_count + 1);
+    if (sites) sites[0] = sites[1] = sites[2] = 0;
+}
 int snx_arm64_object(SnxCodegen* codegen, size_t first, size_t last, const SnxNativeOptions* options, unsigned host,
                      unsigned char* made, unsigned char** object, size_t* size, char* error, size_t error_size) {
     (void)codegen, (void)options, (void)host, (void)error, (void)error_size;
