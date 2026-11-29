@@ -462,6 +462,28 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      - **The compare (A4).** First the CPU keeps its path, and the resolve writes its addresses beside the CPU's.
        A compare on the GPU counts the banks whose bytes differ, as `gpu_mirror_sync=2` counts the mirror's. Gate: no
        difference in the world in 8 runs.
+
+       Done (A1 to A3 with the compare, `gpu_resolve_check=1`, `vk/gmmu_table.c` and `gmmu_resolve.comp`). The
+       compare composes each word of a copied bank from the mirror and the log, and compares it with the CPU's copy. A
+       present in the world: 34,000 served banks at the same address, 1,570 copied banks composed the same, 0 that
+       differ. The same in the load windows of 3 runs in a row (cut from 8 runs, by choice). What the runs found, in
+       the order found:
+       - The log needs the parts of a write that a GPU owner holds. `own_stage` leaves them unfilled for the caller.
+         Each is an entry of its own after the write's entry, with the device address of the owner's bytes.
+       - A copied bank's parts that a GPU owner holds are entries too (the copy takes them from the owner).
+       - A bank's range (`cb_range`) can go past its guest size. The record has only the bytes that its program reads.
+       - About 145 banks a present reach a GPU page with no guest page, past the end of a mapping. `vk_mirror_read`
+         stops at `gmmu_run` for them, so the mirror holds none of their pages, and its bytes there are old: the game's
+         CPU writes those pages in the submission. A snapshot at the draw showed the copy right in each differing
+         word. B keeps these banks on the copy path (`REC_NO_GUEST`).
+       - A bank over a page that the mirror has no copy of yet: its first copy is at the submission's end, after the
+         resolve. The copy path keeps it (`REC_NO_COPY`).
+       - The scan at an epoch's first record misses the CPU's writes later in the epoch. A copied bank's own pages are
+         scanned again at its record (`vk_mirror_scan_range`).
+       - About 70 banks a present have more than 64 entries over them: the list has 256, and past that a bank walks
+         the whole log. A bank of pages that are not one run resolves page by page.
+       - About 30 served banks a present have an entry over them before the draw (the rescan logs whole pages). Their
+         composed bytes are the mirror's in each run: the write was elsewhere on the page.
      - **The banks with no check (B).** The draws then take the resolve's addresses, and the CPU makes no check of a
        bank. It still stages the inline banks and writes their addresses. A bank under a GPU result or a range that
        the GPU owns keeps the CPU's path: the CPU knows them from the pending pages and the owners without a lookup
