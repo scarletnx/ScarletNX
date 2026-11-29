@@ -220,6 +220,34 @@ only the last draw's) would take their resolve from 1,510 ns to about 150 to 370
 from the resolve alone, before any change to the setup. So the order of phase 3 is now: a kept resolve for each
 template first, then 3a and 3b for all the kept draws.
 
+#### A kept resolve for each template, as built
+
+On the branch `shelve/kept-resolve-templates`, `draw_kept_resolve=1` keeps a resolve in each entry of the table (`g_kr`, by the entry's index), not only the
+last draw's. A group whose generation moved is compared by its bytes: `draw_find`'s key holds the groups that it
+hashes, and the vertex format, targets, dynamic state and viewports are kept with the resolve. Each entry keeps the
+fragment key's handles and the targets that its textures are kept over. When the handles moved, the draw resolves
+its fragment textures again (`fs_key`) and takes the kept resolve where the fragment key is the kept one.
+
+- `draw_state_check=1`, 120 s: 1,293,917 draws compared with their own resolve (phase 1 had 255,050), none
+  differed. The fragment key never changed when the textures were resolved again.
+- Not taken (that run): 326,190 none kept, 297,087 other groups by their bytes, 161,452 stamps moved, 85,923 entry
+  made again or forgotten, 174,755 resolves not kept for textures before the fragment program.
+- A/B, the same build, 2 runs of 60 s a side (`draw_timing=1`, `async_pipelines=0`). In the window of the race at
+  about 3.9 million draws in 600 presents:
+
+  | Side | fps | Records a present | Draws, ns a draw: resolve, setup, binds |
+  | --- | --- | --- | --- |
+  | Off | 43.1, 43.2 | 17.56, 17.66 ms | all: 672, 1,270, 318 |
+  | On | 44.0 | 17.39 ms | kept (63%): 203, 1,094, 284. The others: 1,260, 1,683, 392 |
+
+The resolve went down 0.46 ms a present, and the setup went up 0.33 ms. The net is about 0.1 ms, inside the noise.
+The kept draws are mostly those that the memos made cheap already (672 ns for all draws with the setting off, not
+the 1,510 ns of the full draws with it on). The misses pay the checks, the copies of the groups and a second
+resolve of the textures, and the setup loses the memos that the full resolve warmed for it.
+
+So the resolve is not the cost to cut. With the setting off, the setup to the binds is 1,270 ns of a draw's 2,260
+ns, and the resolve is 672. A cut must remove the setup of a draw, as 3a and 3b do, not make its lookups cheaper.
+
 ## The gain
 
 From the costs above, on the renderer thread, a present:
