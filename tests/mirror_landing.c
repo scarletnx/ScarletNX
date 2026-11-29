@@ -173,6 +173,7 @@ VkPipelineCache vk_pipeline_cache(void) { return VK_NULL_HANDLE; }
 void vk_queue_lock(VkQueue q) { (void)q; }
 void vk_queue_unlock(VkQueue q) { (void)q; }
 int vk_rec_unsafe(void) { return 0; }
+int vk_rec_listing(void) { return 0; } /* no thread records into a list here */
 void vk_render_end_at(const char* file, int line) { (void)file, (void)line; }
 void vk_result_begin(void) {}
 void vk_result_end(void) {}
