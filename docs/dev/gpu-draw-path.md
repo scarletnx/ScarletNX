@@ -308,15 +308,16 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      no landing: on the GPU from the mirror, as an earlier result's bytes are copied over guest memory's
      (`pending == 2`, `out_rebase`), with the landing of the draw's bytes after the harvest of the program's.
 
-     Tried and dropped: the binding took guest memory's bytes as its original with no landing, and the buffer that
-     the draw writes took the mirror's bytes by a GPU copy (`vk_mirror_slice_at`). The finishes at
-     `vk_mirror_mem_need` went from 600 (566 ms) to about 1,300 (about 205 ms) every 600 presents, in two runs: the
-     CPU's read back of the same buffers then needed the programs' writes, a shorter finish each. The frame rate
-     stayed at 46.3 and 47.8 against 47.2, as a finish holds `vk_lock` at either place. The user saw slight flicker
-     in both runs and none in a run without the change. The draws' results land before the mirror's harvest of the
-     same submission (`vk_buf` landing, then `vk_mirror_done`), and a harvest over a page with no shadow lands the
-     programs' bytes over the draw's. So the finish must go at the CPU's read too: the game reads after it waits
-     for the work, which the runtime must not count done before the GPU has done it.
+     Done (bc830098e): the binding takes guest memory's bytes as its original with no landing, and the buffer that
+     the draw writes takes the mirror's bytes by a GPU copy (`vk_mirror_slice_at`). The first try flickered. The
+     publish of the mirror submits, and that submit lands the frames that are done. A draw's result over pages that
+     the publish had taken, and not published yet, landed inside it. Then the publish gave the pages to the mirror
+     with only its programs' bytes, and the CPU's next touch landed those over the draw's. Such a result now waits
+     until the publish ends (`vk_buf_land_deferred`), and then its landing lands the mirror's page first and the
+     draw's bytes over it. That occurs 250 to 380 times every 600 presents. In two runs with no flicker, the
+     finishes at `vk_mirror_mem_need` went from 600 (556 ms) to about 1,100 (about 190 ms) every 600 presents, and
+     the frame rate from 46.0 to 47.1 and 47.4 fps. The finishes that remain are the CPU's reads back of the same
+     buffers, which need the programs' writes. They are the next cost at this place.
    - **7d. Read-only storage the same way**, through the address record (`gbuf_address`): about 100 of its 200 ns a
      draw.
    - **7e. The SM86 texture table**, as the Maxwell plain textures have (`2c189f52b`): the program reads the
