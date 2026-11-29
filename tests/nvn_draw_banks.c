@@ -230,6 +230,17 @@ static void test_bind_program(void) {
     check(d.bind.cb_addr[fs][1] == 0, "fragment bank 1 address (no data): expected 0, found %#llx",
           (unsigned long long)d.bind.cb_addr[fs][1]);
     check(d.bind.cb_size[fs][1] == 0, "fragment bank 1 size (no data): expected 0, found %#x", d.bind.cb_size[fs][1]);
+    /* no code in the vertex stage with ALL_GRAPHICS_BITS: the vertex stage and its bank 1 stay bound */
+    NvnPBindProgram r = {0};
+    r.stages = NVN_SHADER_STAGE_ALL_GRAPHICS_BITS;
+    r.st[NVN_SHADER_STAGE_FRAGMENT] = (NvnStage){.data = 0x60000, .off = 0x30, .cb = 9};
+    memcpy(g_mem + PROG, &r, sizeof r);
+    check(nvn_draw_record(&d, OP_BIND_PROGRAM, PROG, sizeof r) == 1,
+          "fragment-only ALL_GRAPHICS_BITS bind was not taken");
+    check(d.code[1] == 0x40000 && (d.prog_on & 2), "vertex stage stayed bound across fragment-only ALL_GRAPHICS_BITS");
+    check(d.bind.cb_addr[0][1] == 0x40000 + 256 * 5 && d.bind.cb_size[0][1] == 0x10000,
+          "vertex bank 1 stayed bound across fragment-only ALL_GRAPHICS_BITS");
+    check(d.code[5] == 0x60030 && (d.prog_on & 0x20), "fragment stage bound by fragment-only ALL_GRAPHICS_BITS");
 }
 
 /* a draw's dynamic state, built by sync on the draw: the window origin the driver writes and its sprite origin bit */

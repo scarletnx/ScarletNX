@@ -1144,12 +1144,18 @@ static void bind_program(NvnDraw* d, u64 payload, u32 size) {
                                                     NVN_SHADER_STAGE_TESS_CONTROL, NVN_SHADER_STAGE_TESS_EVALUATION,
                                                     NVN_SHADER_STAGE_GEOMETRY,     NVN_SHADER_STAGE_FRAGMENT};
     u32 j;
+    u32 pre_rast_changed = 0;
     memcpy(&r, GP(payload), size < sizeof r ? size : sizeof r);
     for (j = 0; j < DS_PROGRAM_SLOTS; j++) {
         i32 n = nvn_stage[j];
         const NvnStage* st = &r.st[n];
         int s = gfx_stage(n);
         if (!((u32)r.stages >> n & 1)) continue; /* a later bind replaces only its stages */
+        /* The console's NVN driver never unbinds the vertex stage (its unbind helper only disables fragment, geometry,
+           tessellation control and tessellation evaluation): a bind of a fragment-only program with
+           NVN_SHADER_STAGE_ALL_GRAPHICS_BITS (0x1f) keeps the previously bound vertex stage and its bank 1. */
+        if (n == NVN_SHADER_STAGE_VERTEX && !st->data) continue;
+        if (n != NVN_SHADER_STAGE_FRAGMENT && (st->data || (d->prog_on >> j & 1))) pre_rast_changed = 1;
         d->code[j] = 0;
         d->prog_on &= ~(1u << j);
         if (st->data && (j || r.off_a)) {
@@ -1222,9 +1228,8 @@ static void bind_program(NvnDraw* d, u64 payload, u32 size) {
         d->dx.cb_size[1] = 256 * (u32)st->cb_size;
         d->dx.cb_on = d->dx.cb_addr[1] ? d->dx.cb_on | 2u : d->dx.cb_on & ~2u;
     }
-    /* the capture layout of the program's last stage before rasterization, when it binds one */
-    if ((u32)r.stages & (NVN_SHADER_STAGE_VERTEX_BIT | NVN_SHADER_STAGE_TESS_CONTROL_BIT |
-                         NVN_SHADER_STAGE_TESS_EVALUATION_BIT | NVN_SHADER_STAGE_GEOMETRY_BIT)) {
+    /* the capture layout of the program's last stage before rasterization, when it binds or unbinds one */
+    if (pre_rast_changed) {
         if (!r.serial || !nvn_program_xfb(r.serial, &d->xfb))
             memset(&d->xfb, 0, sizeof d->xfb); /* every byte: keep compares them, the pipeline key hashes them */
         tf_buffers(d);
