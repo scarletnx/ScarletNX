@@ -304,6 +304,44 @@ dynamic state, the commits, about 150 ns) can go too, about 0.25 ms more. 3b the
 pass (`vk_gmmu_resolve_blocks`), but the mirror's check of each bank stays on the CPU until 7f C. The extension is
 `bufferDeviceAddress`, in use. No other extension is needed for 3a.
 
+A reading of the code lowers this estimate to 0.5 to 0.7 ms. The banks' work, the storage read (it is the check),
+the surface uses of the textures, the pass and the commits stay in a short path. Most of the other work is already a
+memo's hit.
+
+#### The draws resolved in full, by part
+
+The draws that phase 1 does not keep are the larger part of the renderer thread: about 3,070 a present at about 3.1
+us each (9.6 ms), against about 3,430 kept draws at 1.5 us (5.1 ms). Two runs (probe, not committed) put timers on
+them alone, with `draw_kept_resolve=1` and `tex_part_mapped=1`. About 85% of them still find their entry in the table
+(`draw_find`), and 15% make their programs and pipeline key. In ns a draw:
+
+| Part | Entry found | Made | What it is |
+| --- | --- | --- | --- |
+| `vk_frame_check` | 220 | 134 | the periodic submits (12 a present) and the checks of the frame's rings |
+| `draw_find` | 112 | 134 | the hashes of the groups and the table's lookup |
+| The shaders | 9 | 234 | `draw_shaders` |
+| `read_targets` and the targets | 80 | 95 | |
+| The fragment key | 379 | 583 | `fs_key`: the fragment program's textures resolved (`tex_resolve`) |
+| The pipeline key and the plan | 62 | 197 | |
+| The rest of the resolve | 89 | 51 | |
+| Vertex streams | 234 | | |
+| Storage | 109 | | |
+| Stage sets, 2 a draw | 1,095 | | each: constants 176, storage 49, textures 248, images and the set 51 |
+| Indices and the pass | 189 | | |
+| Binds and record | 390 | | pipeline, blend and sets 104, vertex input and dynamic state 101, push 42, the draw 76, the commits 67 |
+
+The textures are the largest part: the fragment key and the stage sets' textures parts are about 870 ns a full draw,
+about 2.7 ms a present. The constants of the two sets are 352 ns.
+
+The share of the periodic submits was tested by a setting alone. With `vk_submit_every=4096` (Eden's), the periodic
+submits went from 13.1 to 0.5 a present, but the setup of a full draw went from 1,648 to 1,759 ns, and the frame rate
+did not go up (one run a side, 40.5 and 35.4 against 41.0 and 41.5 fps at the same time of the race). So the submits
+are not what makes these draws full, and 512 stays.
+
+So a cut of the full draws starts at their textures. The GPU route is 3c: the pool map gives each handle's record on
+the GPU, and the program reads it through the texture table, so a draw resolves no texture on the CPU. What stays on
+the CPU is the surface use of each texture (its layout and the order of later writes), which the GPU cannot see.
+
 ## The gain
 
 From the costs above, on the renderer thread, a present:
