@@ -118,6 +118,6 @@ answer, and say when the specification is ambiguous.
 - The registry, for the extension and feature tables a driver must report: https://registry.khronos.org/vulkan/
 - For a Mesa driver, its own source under `src/` and its `Docs/` folder.
 
-Use WebFetch and WebSearch for these pages, and Context7 for the documentation of a library at its version. A blog, a
+Fetch these pages, or search for them. Read a library's documentation at the version in use. A blog, a
 forum post or a model's memory is not a source. An API of a host that is not a standard is not your scope. Hand that
 question to the expert of that host.

@@ -69,6 +69,6 @@ exists is the SDK's headers, Apple's pages, and what the GPU does under a measur
 - The Vulkan specification still decides what ScarletNX may assume of the API that it calls, and MoltenVK must satisfy
   it.
 
-Use WebFetch and WebSearch where a page exists. Where no page settles the question, take the measurement (`xctrace`, a
-Metal validation message) instead. Say which of the two gave the answer. Do not present a document as a standard when
+Fetch the page, or search for it, where one exists. Where no page settles the question, take the measurement
+(`xctrace`, a Metal validation message) instead. Say which of the two gave the answer. Do not present a document as a standard when
 it is not one.

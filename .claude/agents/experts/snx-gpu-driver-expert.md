@@ -64,5 +64,5 @@ defect.
 - Another implementation of the same layer, where the host has one, for the comparison.
 - The API of the host that the driver translates to is not your scope. Hand it to the expert of that host.
 
-Use WebFetch and WebSearch for these pages, and Context7 for a library at its version. Quote the section number or the
-file and line that decides the answer, and say when only a measurement settles it.
+Fetch these pages, or search for them. Read a library's own documentation at the version in use. Quote the section
+number or the file and line that decides the answer, and say when only a measurement settles it.
