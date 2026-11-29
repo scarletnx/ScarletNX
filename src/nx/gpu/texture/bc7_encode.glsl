@@ -975,6 +975,15 @@ uvec4 Solid(uint c) {
     return PackDual();
 }
 
+/* Each mode's shape, a nibble a mode of a constant (mode m in bits 4m to 4m + 3; modes 1, 2, 3, 6 and 7 are read):
+   its subsets, colour bits, p-bits and index bits, and whether it stores alpha, a bit a mode. A read is a shift and
+   a mask where the compares and selects on the mode were two to four of each (ucas: equal on those modes) */
+#define BC7_SUBSETS 0x21222322u
+#define BC7_CB 0x57777567u
+#define BC7_PK 0x22222012u
+#define BC7_IB 0x24222232u
+#define BC7_ALPHA 0xC0u
+
 uvec4 Encode() {
     opaque = true;
     bool solid = true;
@@ -1101,12 +1110,13 @@ uvec4 Encode() {
             const uint i = j - 1u;
             mode = ((opaque ? 0x233116u : 0x777776u) >> (j << 2u)) & 15u;
             part = j == 0u ? 0u : i == 4u ? third : (i & 1u) == 0u ? first : second;
-            steps = mode == 6u ? 1u : mode == 2u ? 3u : 2u;
+            const uint ms = mode << 2u;
+            steps = (BC7_SUBSETS >> ms) & 15u;
             SetShape(steps, part);
-            sh_cb = mode == 1u ? 6u : mode == 2u || mode == 7u ? 5u : 7u;
-            sh_alpha = mode == 6u || mode == 7u ? 1u : 0u;
-            sh_pk = mode == 2u ? 0u : mode == 1u ? 1u : 2u;
-            sh_ib = mode == 6u ? 4u : mode == 1u ? 3u : 2u;
+            sh_cb = (BC7_CB >> ms) & 15u;
+            sh_alpha = (BC7_ALPHA >> mode) & 1u;
+            sh_pk = (BC7_PK >> ms) & 15u;
+            sh_ib = (BC7_IB >> ms) & 15u;
             sh_mask = 15u;
         } else {
             /* rotation, then modes 5, 4 and 4 with the other index selection */
@@ -1172,11 +1182,12 @@ uvec4 Encode() {
     }
     if (best_mode == 4u || best_mode == 5u) return PackDual();
     /* the best's shape again, for Pack */
-    SetShape(best_mode == 6u ? 1u : best_mode == 2u ? 3u : 2u, best_part);
-    sh_cb = best_mode == 6u ? 7u : best_mode == 1u ? 6u : best_mode == 3u ? 7u : 5u;
-    sh_alpha = best_mode == 6u || best_mode == 7u ? 1u : 0u;
-    sh_pk = best_mode == 2u ? 0u : best_mode == 1u ? 1u : 2u;
-    sh_ib = best_mode == 6u ? 4u : best_mode == 1u ? 3u : 2u;
+    const uint bs = best_mode << 2u;
+    SetShape((BC7_SUBSETS >> bs) & 15u, best_part);
+    sh_cb = (BC7_CB >> bs) & 15u;
+    sh_alpha = (BC7_ALPHA >> best_mode) & 1u;
+    sh_pk = (BC7_PK >> bs) & 15u;
+    sh_ib = (BC7_IB >> bs) & 15u;
     return Pack();
 #endif
 }
