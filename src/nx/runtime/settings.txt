@@ -1804,8 +1804,9 @@ setting Vulkan hidden commands
     startup
     help Vulkan device commands, separated by commas, that the check of each extension's commands takes as missing
     help from the driver, to test that path: an extension that requires one goes off, and the device is made again
-    help without it, as with a driver that lists the extension without the command. The log says each. Empty: none.
-    help A name that is no device command of a Vulkan extension stops the game, naming the nearest ones
+    help without it, as with a driver that lists the extension without the command. One the renderer can go without
+    help (vkGetQueueCheckpointData2NV) leaves its extension on and is taken from the renderer. The log says each.
+    help Empty: none. A name that is no device command of a Vulkan extension stops the game, naming the nearest ones
 setting Mesh task path
     key vk_mesh_path
     int 0 2
