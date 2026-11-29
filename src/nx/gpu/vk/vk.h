@@ -3869,7 +3869,7 @@ extern u64 g_vk_async_early;
    past the submission they were made in. A texture slot: its handle kept, resolved again, or past the limits of its
    pools; its view and its sampler kept; and the lookups that went through the memo, kept or not */
 enum { VK_CB_INLINE_KEPT, VK_CB_INLINE_STAGED, VK_CB_KEPT, VK_CB_KEPT_CHECKED, VK_CB_COPIED, VK_CB_CACHE, VK_CB_PENDING,
-       VK_CB_PAST_SUBMIT, VK_CB_N };
+       VK_CB_PAST_SUBMIT, VK_CB_IN_PLACE, VK_CB_N };
 enum { VK_TEX_KEPT, VK_TEX_RESOLVED, VK_TEX_PAST, VK_TEX_VIEW_KEPT, VK_TEX_SAMPLER_KEPT, VK_TEX_MEMO, VK_TEX_N };
 /* A draw's fragment key (render.c's fs_key): the draw before's, or made again for the first of these that held it
    back, in the order fs_key asks them; then the keys made again that weren't kept for the next draw, and why */
