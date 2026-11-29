@@ -2109,6 +2109,18 @@ setting Kept resolve
     help and inline blocks, its stamps and its fragment textures) takes that draw's resolve, its shaders, targets,
     help textures and pipeline, in place of its own (docs/dev/draw-templates.md, phase 1). With draw_state_check=1
     help each one is compared with the draw's own resolve
+setting Draw continuations
+    key draw_cont
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = a draw that comes right after a draw of the same slot, records nothing between them, and changes only
+    help its constant buffers, inline blocks and draw numbers takes a short setup (docs/dev/draw-templates.md, change
+    help 4). It takes the draw before's pipeline, sets, vertex buffers and pass, which stay bound. It looks up again
+    help only its banks' addresses and its indices, and writes its block. It needs draw_kept_resolve=1 and
+    help cb_address=1. With draw_state_check=1 each such draw takes the full setup, which is compared with the
+    help short setup's results
 setting Tex part mapped
     key tex_part_mapped
     int 0 1
