@@ -29,6 +29,12 @@
 #ifndef SGX_HAS_VREGS
 #define SGX_HAS_VREGS 1
 #endif
+/* SGX_STORED_FORM: a region that is not a JIT unit's is stored and made again from its stored form before its bytes
+   (sgx_pack, sgx_unpack). 0: the machine's assembler takes the region's records as the passes left them, patched in
+   place, and no stored form is made */
+#ifndef SGX_STORED_FORM
+#define SGX_STORED_FORM 1
+#endif
 /* SGX_STATE_RM: a form's memory operand may be the state's field [base + disp], read as the number a register holds
    (x86-64's r/m). Elsewhere a form's memory operand is guest memory's alone (its bytes in the guest's order, which a
    big-endian host reverses), and sgx_fold_state folds nothing */
@@ -3600,11 +3606,13 @@ static inline void sgx_assemble_region(SgXAsm* a, SgX* x) {
         ++x->seen.kind[kind];
     }
     if (!x->direct) {
-        /* the region as it would be held: stored, and made again from its stored form alone before its bytes */
-        x->pack.n = 0;
-        x->seen.packed += sgx_pack(x);
         ++x->seen.regions;
-        sgx_unpack(x, x->pack.p);
+        if (SGX_STORED_FORM) {
+            /* the region as it would be held: stored, and made again from its stored form alone before its bytes */
+            x->pack.n = 0;
+            x->seen.packed += sgx_pack(x);
+            sgx_unpack(x, x->pack.p);
+        }
     }
     const size_t region_at = b->n;
     a->next_call = x->next_call;

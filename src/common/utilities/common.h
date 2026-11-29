@@ -378,7 +378,8 @@ typedef struct {
     SnxU64 glue[16];
 } SnxSsaCount;
 /* The line that says it, after snx_phases_line's, for guest's instructions: "ssa: 5850000 instructions for 1000000
-   guest instructions (5.85 each) in 250000 regions, 3072.0 MiB as the back end holds it, 700.0 MiB stored" */
+   guest instructions (5.85 each) in 250000 regions, 3072.0 MiB as the back end holds it, 700.0 MiB stored"; a back end
+   that stores no region (packed 0) ends it "assembled in place, none stored" */
 void snx_ssa_line(char* out, size_t size, const SnxSsaCount* ssa, SnxU64 guest);
 /* The kinds' line, each a guest instruction's share: "ssa kinds a guest instruction: forms 1.20, X loads 0.40, X
    stores 0.30, other loads 0.10, other stores 0.05, flag stores 0.20, flag reads 0.02, vector 0.10, vector state 0.05,

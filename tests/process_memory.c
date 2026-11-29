@@ -74,6 +74,11 @@ int main(void) {
         snx_ssa_line(line, sizeof line, &ssa, 1000000);
         assert(!strcmp(line, "ssa: 5850000 instructions for 1000000 guest instructions (5.85 each) in 250000 "
                              "regions, 3072.0 MiB as the back end holds it, 700.0 MiB stored"));
+        /* and of a back end that assembles its regions in place: no stored size to say */
+        const SnxSsaCount in_place = {.instructions = 5850000, .bytes = (SnxU64)3 << 30, .region_count = 250000};
+        snx_ssa_line(line, sizeof line, &in_place, 1000000);
+        assert(!strcmp(line, "ssa: 5850000 instructions for 1000000 guest instructions (5.85 each) in 250000 "
+                             "regions, 3072.0 MiB as the back end holds it, assembled in place, none stored"));
         /* its kinds, each a guest instruction's share, in the line's own order; and the code's parts in MiB */
         SnxSsaCount parts = {0};
         const SnxU64 hundredths[15] = {120, 10, 5, 20, 2, 1, 1, 15, 11, 3, 4, 6, 40, 30, 7};
