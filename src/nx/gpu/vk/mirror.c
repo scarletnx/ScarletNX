@@ -2184,6 +2184,7 @@ void vk_mirror_submit_sync(void) {
         g_sync.st.copies += g_sync.nfirst;
         g_sync.nfirst = 0;
     }
+    if (g_settings.gpu_resolve) vk_gmmu_resolve_blocks(vk_cmd_upload(1)); /* after the first copies, before the draws */
     sync_stage();
     VkCommandBuffer cb = VK_NULL_HANDLE;
     if (g_sync.ncmd) {
