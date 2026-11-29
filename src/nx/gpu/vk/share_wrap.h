@@ -45,6 +45,7 @@ static inline int sh_vk_buf_draw_has_alias(const VkDrawStorage* draw) {
 }
 static inline int sh_vk_buf_draw_prepare(VkDrawStorage* draw) {
     if (!vk_share_on()) return vk_buf_draw_prepare(draw);
+    if (vk_buf_draw_prepare_plain(draw)) return 1;
     vk_share_lock_at(6);
     int const r = vk_buf_draw_prepare(draw);
     vk_share_unlock();
@@ -128,13 +129,10 @@ static inline int sh_vk_buf_pending(u64 gva, u64 len) {
     vk_share_unlock();
     return r;
 }
-static inline u64 sh_vk_buffer_address(VkBuffer b) {
-    if (!vk_share_on()) return vk_buffer_address(b);
-    vk_share_lock_at(18);
-    u64 const r = vk_buffer_address(b);
-    vk_share_unlock();
-    return r;
-}
+/* no lock: vkGetBufferDeviceAddress needs no host synchronization, and a buffer that a draw binds is freed only once
+   its frame is done (vk_defer_buffer). It was the share lock's most taken call, 16,100 takes a present, and the call
+   takes about 8 ns on either thread with the lock or without it */
+static inline u64 sh_vk_buffer_address(VkBuffer b) { return vk_buffer_address(b); }
 static inline VkResult sh_vk_buffer_create(const VkBufferCreateInfo* info, const DevMemWant* allocation, VkBuffer* buffer, DevMem* memory, DevMemInfo* details) {
     if (!vk_share_on()) return vk_buffer_create(info, allocation, buffer, memory, details);
     vk_share_lock_at(19);
@@ -533,6 +531,7 @@ static inline void sh_vk_pages_read(u64 gva, u64 len) {
         vk_pages_read(gva, len);
         return;
     }
+    if (vk_pages_read_plain()) return;
     vk_share_lock_at(70);
     vk_pages_read(gva, len);
     vk_share_unlock();
@@ -708,6 +707,7 @@ static inline void sh_vk_rt_note_read(Surf* s) {
         vk_rt_note_read(s);
         return;
     }
+    if (vk_rt_note_read_plain(s)) return;
     vk_share_lock_at(93);
     vk_rt_note_read(s);
     vk_share_unlock();

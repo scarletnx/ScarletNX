@@ -2114,6 +2114,14 @@ void vk_render_stats_log(void) {
         }
     if (at) LOG("vulkan: new sets' buffer offsets that moved, by stage set/binding:%s\n", line);
     memset(g_dset_moved, 0, sizeof g_dset_moved);
+    if (n->cb_window[VK_CBW_PLACED] + n->cb_window[VK_CBW_ALONE] !=
+        w->cb_window[VK_CBW_PLACED] + w->cb_window[VK_CBW_ALONE])
+        LOG("vulkan: constant buffer windows in the last %llu presents: %llu banks in one, %llu bound alone, %llu "
+            "searches of the rings' chunks for the buffer\n",
+            (unsigned long long)presents,
+            (unsigned long long)(n->cb_window[VK_CBW_PLACED] - w->cb_window[VK_CBW_PLACED]),
+            (unsigned long long)(n->cb_window[VK_CBW_ALONE] - w->cb_window[VK_CBW_ALONE]),
+            (unsigned long long)(n->cb_window[VK_CBW_SEARCHED] - w->cb_window[VK_CBW_SEARCHED]));
     LOG("vulkan: lookups in the last %llu presents: constant buffers %llu inline kept, %llu inline staged, %llu kept, "
         "%llu kept after the pending check, %llu copied from the CPU, %llu from the buffer cache, %llu pending, %llu of "
         "the kept ones past their submission; textures %llu kept, %llu resolved again, %llu past the pools, %llu views "
@@ -4804,10 +4812,16 @@ static VkDescriptorSet stage_set(const DsState* ds, int stage, VkSh* s, Surf** r
    descriptor and keeps its set, where each new copy's offset made a new set. RPCS3's constant ring windows, the idea
    only. A copy that is in no chunk, or past where a window from it can reach, binds alone with offset 0. A window
    stays within its frame (frame, vk_frame_id() + 1): a chunk the frame copies into lives through it, and one destroyed
-   later may give its handle to a smaller one */
+   later may give its handle to a smaller one.
+   A buffer in no chunk and not the mirror (a region of guest memory read in place, the buffer cache's own) is in none
+   until a chunk is made, which only then could take its handle: each bank keeps the last such buffer (none) and the
+   rings' count of chunks made when it was searched for (none_made), and binds it alone again with no search. Read in
+   place, every bank's buffer is such a one, and each bind searched the chunks for it */
 typedef struct {
     VkBuffer b;
     u64 base, range, frame;
+    VkBuffer none;
+    u64 none_made;
 } CbWindow;
 /* bank 18: the texture words of a program that reads the texture table (ShCaps.tex_table, table_words) */
 #define CB_WINDOW_WORDS 18
@@ -4907,7 +4921,13 @@ static int cb_window_place(int vs_fs, int bank, u32 page, VkBuffer b, u64 o, u32
     if (epoch) w = &g_cb_epoch[t_rc];
     if (w->b != b || w->frame != frame || o < w->base || o + sz > w->base + w->range) {
         /* the ring's chunks, and the GPU mirror, which is as big as guest memory (cb_get binds banks in it) */
-        const u64 size = b == vk_mirror_buffer() ? (u64)AS_SIZE : vk_stage_buffer_size(b),
+        const VkBuffer mirror = vk_mirror_buffer();
+        if (b != mirror && b == w->none && w->none_made == vk_ring_made()) {
+            g_stats.n.cb_window[VK_CBW_ALONE]++;
+            return 0;
+        }
+        if (b != mirror) g_stats.n.cb_window[VK_CBW_SEARCHED]++;
+        const u64 size = b == mirror ? (u64)AS_SIZE : vk_stage_buffer_size(b),
                   align = g_vk.props.limits.minUniformBufferOffsetAlignment;
         u64 at = align ? o / align * align : o;
         /* a copy in the bank's part of the ring: the window starts at the part's start, and holds the whole part. At
@@ -4917,13 +4937,24 @@ static int cb_window_place(int vs_fs, int bank, u32 page, VkBuffer b, u64 o, u32
         if (!epoch && vk_stage_upload_part(page, b, o, &start) &&
             !(align && start % align) && o + sz <= start + 65536)
             at = start;
-        if (!size || at >= size || (o - at) & 15) return 0;
+        if (!size) {
+            w->none = b;
+            w->none_made = vk_ring_made();
+        }
+        if (!size || at >= size || (o - at) & 15) {
+            g_stats.n.cb_window[VK_CBW_ALONE]++;
+            return 0;
+        }
         const u64 reach = size - at < 65536 ? size - at : 65536;
-        if (o + sz > at + reach) return 0;
-        *w = (CbWindow){b, at, reach, frame};
+        if (o + sz > at + reach) {
+            g_stats.n.cb_window[VK_CBW_ALONE]++;
+            return 0;
+        }
+        *w = (CbWindow){b, at, reach, frame, w->none, w->none_made};
     }
     *base = w->base;
     *range = w->range;
+    g_stats.n.cb_window[VK_CBW_PLACED]++;
     return 1;
 }
 /* A program of the texture table (ShaderInfo.tex_table): its words, one for each plain texture slot, in a window of
@@ -6011,6 +6042,15 @@ u64 vk_drawn(void) {
     return n;
 }
 u64 g_vk_skipped, g_vk_mesh_draws, g_vk_mesh_drawn, g_vk_mesh_task_compute;
+/* The work each slot set up (t_rc): its draws, each on a line of its own. With g_vk_dispatches (the renderer thread's
+   alone), they number the work being set up for the checks that ask whether a use is the same work's (vk_work_id).
+   vk_drawn() + g_vk_dispatches did that before, but in a split run (draw_batches=2) the two threads' draws could
+   have one number. Apart from g_drawn_n, which a feedback draw's save draw and a capture's slices set back */
+static struct {
+    alignas(64) u64 n;
+} g_work_n[RC_SLOTS];
+u64 vk_work_id(void) { return (g_vk_dispatches + g_work_n[t_rc].n) << 2 | t_rc; }
+static_assert(RC_SLOTS <= 4, "vk_work_id keeps the slot in two bits");
 static alignas(64) typeof(g_vk_skipped) w_g_vk_skipped;
 static alignas(64) typeof(g_vk_mesh_draws) w_g_vk_mesh_draws;
 static alignas(64) typeof(g_vk_mesh_drawn) w_g_vk_mesh_drawn;
@@ -8350,6 +8390,9 @@ static struct {
     u32 apply, n;
     VkRecList* list;
     int ok, pending;
+    /* the worker waits for the ring or for the renderer thread's half: it adds no more uses before it
+       (vk_pages_split_end) */
+    _Atomic u32 asked;
     u64 submit; /* the submission the worker's commands name their command buffer in */
     /* waiting: the renderer thread set up its half, ended its pass and waits in the join, so the worker may record
        into the ring itself (vk_split_go_serial). serial: the worker did, and may have submitted */
@@ -8443,6 +8486,9 @@ static void split_log(void) {
    g_split.waiting), with none of its takes of the share lock held, which that half needs. Then it reads the half's
    writes whole, as the GPU will have them before its own draws */
 static void rdep_wait(void) {
+    /* no more uses in place before the wait: the join orders the ones so far (vk_pages_split_end) before it raises
+       g_split.waiting */
+    atomic_store_explicit(&g_split.asked, 1, memory_order_release);
     const u32 held = vk_share_release_all();
     for (u32 spins = 0; !atomic_load_explicit(&g_split.waiting, memory_order_acquire); spins++)
         if (spins & 255)
@@ -8521,6 +8567,8 @@ void vk_split_go_serial(void) {
        the pass its list went on in ends there, and the join knows that none is open (render_split_join) */
     vk_render_end();
     g_split.took = 1;
+    /* it adds no more uses in place before the ring: the join orders the ones so far (vk_pages_split_end) */
+    atomic_store_explicit(&g_split.asked, 1, memory_order_release);
     /* the share lock let go meanwhile: the renderer thread's draws to the join take it, and they come before this
        one in the order */
     const u32 held = vk_share_release_all();
@@ -8569,6 +8617,13 @@ static void render_split_join(void) {
         }
     } else
         vk_render_end();
+    /* The worker's uses of guest memory in place before the ring are all noted once it is done, or waits for the
+       ring or for this half (asked): its first ones get a barrier after this half's where they need one, before its
+       list. That barrier ends the pass, which the worker's commands go on in when they inherit it. The worker then
+       orders its uses after that with those of both halves */
+    while (!vk_prep_done() && !atomic_load_explicit(&g_split.asked, memory_order_acquire)) plat_spin_hint();
+    const int open = g_rp[0].open;
+    if (vk_pages_split_end() && g_split.inherit && open) split_pass_again();
     atomic_store_explicit(&g_split.waiting, 1, memory_order_release);
     vk_prep_join_wait();
     atomic_store_explicit(&g_split.waiting, 0, memory_order_relaxed);
@@ -8648,11 +8703,14 @@ static void render_split(const DsState* running) {
     g_split.inherit = g_rp[0].open && g_rp[0].begun && !g_rp[0].rate && (g_rp[0].n || g_rp[0].zt);
     if (g_split.inherit) g_split.pass = g_rp[0];
     g_split.took = 0;
+    atomic_store_explicit(&g_split.asked, 0, memory_order_relaxed);
+    vk_pages_split_begin(); /* the worker's uses in place, apart from this half's */
     vk_share_active(1); /* before the worker's first call */
     const u64 t3 = ph_now();
     g_split.t_snap += t2 - t1;
     g_split.t_cmd += t3 - t2;
     if (!vk_prep_kick_work(render_split_run)) {
+        vk_pages_split_end(); /* no use noted */
         vk_share_active(0);
         gpu_ds_batch_end(); /* the queue's hold */
         vk_unlock();
@@ -10645,6 +10703,7 @@ static void draw_commit(const DsState* ds, const DrawOwner* o, const DrawShaders
         target_written(zt);
     vk_share_unlock();
     vk_drawn_one();
+    g_work_n[t_rc].n++;
     if (mesh) CNT(g_vk_mesh_drawn)++;
     if (sh->task_compute) CNT(g_vk_mesh_task_compute)++;
 }
