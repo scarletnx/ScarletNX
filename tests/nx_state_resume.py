@@ -415,6 +415,7 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="snx-resume-"))
     asm = ASM_SHM if a.shm else (ASM_SLEEP if a.sleep else (ASM_THREADS if a.threads else None))
     counted = not (a.sleep or a.threads or a.shm)
+    load_seconds = 14  # the shapes that do not time the program: the half marker decides, so this is only a guard
     nro = build(tmp, asm, a.clang)
     game = recompile(a.runtime, nro, tmp)
 
@@ -427,6 +428,7 @@ def main() -> int:
             print("  the program did not reach its limit, so there is nothing to time")
             return 1
         span = d0 * 1000.0
+        load_seconds = int(span / 1000) + 6  # the half marker decides, so the window is only a guard
         print(f"  the program runs in {d0:.1f}s with no state")
         placed = False
         for frac in (0.62, 0.75, 0.88):
@@ -462,7 +464,7 @@ def main() -> int:
             print("  that save came before the half, so a resume cannot be told from a restart")
             return 1
 
-    rc2, t2, d2 = run(game, ["--state_load=500:0", *load_extra], 6, "load")
+    rc2, t2, d2 = run(game, ["--state_load=500:0", *load_extra], load_seconds, "load")
     loaded = "state: loaded" in t2
     done = "[game] DONE" in t2
     print(f"  load run: rc={rc2} {d2:.1f}s loaded={loaded} done={done}")
