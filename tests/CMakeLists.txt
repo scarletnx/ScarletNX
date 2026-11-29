@@ -59,6 +59,7 @@ if(SNX_TEST_SANITIZERS)
         snx_arm_rt scarletnx-recompiler scarletnx-recompiler-shared
         # the driver, its extraction, the first start's setup, the settings and the build's line
         snx_driver snx_nx_module hactool_lib snx_setup snx_settings snx_settings_runtime snx_build_info
+        snx_c_locale # strtod and snprintf in the C locale, which the settings, the common code and the tests link
         snx-test-build-info
         # the game module ahead of time: its builders and its descriptor
         snx_nx_aot snx_nx_descriptor
