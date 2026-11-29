@@ -2109,6 +2109,16 @@ setting Kept resolve
     help and inline blocks, its stamps and its fragment textures) takes that draw's resolve, its shaders, targets,
     help textures and pipeline, in place of its own (docs/dev/draw-templates.md, phase 1). With draw_state_check=1
     help each one is compared with the draw's own resolve
+setting Kept entry resolves
+    key draw_kept_entries
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = each draw table entry keeps its last resolve, and a later draw of the entry takes it, also with draws of
+    help other state between them, where the groups whose generations moved have the same bytes and the stamps, the
+    help bindings and the fragment textures hold (docs/dev/draw-templates.md). It needs draw_kept_resolve=1. With
+    help draw_state_check=1 each one is compared with the draw's own resolve
 setting Draw continuations
     key draw_cont
     int 0 1
