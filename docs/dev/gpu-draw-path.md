@@ -369,6 +369,12 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      whose resolve the memo kept take its word with no view, sampler or table lookup (about 60 to 80 ns a slot, 100 to
      130 ns a draw).
 
+     Done as one entry in the memo (`TexMemo.slot`) for the frame, with the view, the sampler, the layout and the
+     word. Two timed runs a side, in the first world window: the textures part went from 144 and 148 ns a set to 143
+     and 141, about 8 ns a draw. The view and sampler lookups fell from about 36 to 13 ns a draw, but that time held
+     two clock reads of the probe at each call. What a slot made again still pays is the memo and the texture it
+     touches.
+
      Tried in shadow and dropped: the parts kept by the write events alone (`draw-cost.md`, its step 2), keyed by the
      program, the pools, the targets and the handles with no stamps, and valid while the generations of the textures
      and of their headers hold. Over all the stages, 1,024 parts a stage, in the world a present: 7,283 sets with
