@@ -392,13 +392,14 @@ static void note_read(Surf* t) {
    GPU-side write since it was made (noted): a repeat touches nothing, as the surface is touched for the present
    already and its memory is unchanged. With draw_batches=2 each of those checks was a take of the share lock at each
    draw. A set where a lookup found nothing isn't kept, so it is tried again */
-static struct {
+typedef struct {
     u64 gen; /* 0: nothing kept */
     u64 noted_gen; /* gpu_mem_generation() before the last read checks of the kept set, in present noted_present */
     u32 noted_present, noted; /* noted: those checks were made and none of the set was put aside */
     u32 epoch, n;
     Surf *rt[8], *zt;
-} g_targets[RC_SLOTS];
+} TargetsMemo;
+static TargetsMemo g_targets[RC_SLOTS];
 u64 g_vk_targets_kept;
 static alignas(64) typeof(g_vk_targets_kept) w_g_vk_targets_kept;
 /* the surfaces of the targets ds names, without opening anything: a multisampled one's pixels are its samples
@@ -3247,6 +3248,15 @@ typedef struct {
     FsKey fk;
 } FsLast;
 static FsLast g_fs_last[RC_SLOTS];
+/* the memo s into d, with only the slots it holds */
+static void fs_last_copy(FsLast* d, const FsLast* s) {
+    memcpy(d, s, offsetof(FsLast, handles));
+    const size_t n = s->nt < 0 ? 0 : s->nt > SH_MAXTEX ? SH_MAXTEX : (size_t)s->nt;
+    memcpy(d->handles, s->handles, n * sizeof *d->handles);
+    memcpy(d->res, s->res, n * sizeof *d->res);
+    memcpy(d->over, s->over, n * sizeof *d->over);
+    d->fk = s->fk;
+}
 /* the reads of the first nt textures of the fragment key's memo noted, as its hit (fs_key) and the kept resolve take
    them. A target read whole is noted read on each draw, as tex_resolve's hit does. Not a crop of one (a copy in no
    row of the surface table, rt_crop): its generation never moves, so it would reload the target at its address on
@@ -6769,6 +6779,7 @@ typedef struct {
        streams the vertex program doesn't read. The attributes changed in a third of one game's draws, and comparing
        what was read kept 66% of its draws where the register groups alone kept 60% */
     DsVertexFormat vfmt;
+    u32 made; /* g_draw_made when draw_keep made it: a resolve kept for the entry (draw_kept_entries) is of this one */
     u32 vstreams; /* the streams the attributes the vertex program reads name */
 } DrawKept;
 /* a group's hash at a generation (g_draw[t_rc].group) */
@@ -6793,6 +6804,7 @@ static struct {
     VkSh* fs; /* the fragment shader the last draw drew with, which a capture's resolve reads */
     int told; /* draw_state_check=1's line is in the log */
 } g_draw[RC_SLOTS];
+static u32 g_draw_made; /* counts the entries draw_keep made (DrawKept.made) */
 u64 g_vk_draw_kept, g_vk_draw_checked;
 static alignas(64) typeof(g_vk_draw_kept) w_g_vk_draw_kept;
 static alignas(64) typeof(g_vk_draw_checked) w_g_vk_draw_checked;
@@ -7033,6 +7045,7 @@ static u32 draw_keep(const DsState* ds, const DrawKey* key, u32 found, u32 epoch
     u32 slot = draw_slot(key, found);
     DrawKept* e = &g_draw[t_rc].e[slot];
     e->key = *key;
+    e->made = ++g_draw_made;
     g_stats.n.made++;
     e->epoch = epoch;
     e->used = ++g_draw[t_rc].use;
@@ -8523,6 +8536,10 @@ static int tex_res_same(const TexRes* a, const TexRes* b) {
    (g_fs_last), read again from the banks */
 #define KR_FREE (1u << DS_BIND | 1u << DS_VBUF | 1u << DS_INDEX | 1u << DS_INLINE)
 enum { KR_NONE, KR_ENTRY, KR_GROUPS, KR_CALL, KR_STAMPS, KR_HANDLES, KR_OTHER, KR_WHYS };
+/* the groups the kept resolve compares by generation (all but KR_FREE), which are DsState's from the programs to the
+   viewports, and the target formats (of the targets' bytes) */
+#define KR_GROUP_BYTES (offsetof(DsState, vbuf) - offsetof(DsState, prog))
+static_assert(DS_PROGRAMS == 0 && DS_VIEWPORTS == 7 && DS_VBUF == 8, "the groups of KeptResolve.groups, in order");
 typedef struct {
     int valid;
     u32 owner;
@@ -8530,14 +8547,35 @@ typedef struct {
     DsBindings bind;
     DrawCall dc; /* kr_call's */
     DrawPrep p;
+    /* draw_kept_entries=1: the entry's DrawKept.made and g_kre_forgets at the keep, read_targets' memo and the fragment
+       key's memo as the resolve left them, and the groups' bytes, for a draw of the entry with other draws before it */
+    u32 made, forgets;
+    TargetsMemo targets;
+    FsLast fs;
+    u8 groups[KR_GROUP_BYTES];
 } KeptResolve;
 static KeptResolve g_kr[RC_SLOTS];
-/* the counts of the stats line: the draws that took it, those that compared it (draw_state_check=1), why the others
-   didn't, and the resolves not kept because a stage before the fragment program reads textures */
+/* The kept resolves by entry (draw_kept_entries=1), by the entry's index: a draw whose entry isn't the draw before's,
+   or whose groups' generations moved, takes its entry's last resolve where the groups' bytes are the same. The state
+   goes from one entry to another and back in most draws that resolve in full: a probe of the race found 42% of these
+   draws with the bytes of their entry's last draw. g_kre_last: the draw before's, which kr_holds asks (&g_kr[0], never
+   kept in this mode, for none) */
+#define KRE_SLOTS 128
+static KeptResolve g_kre[KRE_SLOTS];
+static KeptResolve* g_kre_last = &g_kr[0];
+static u32 g_kre_forgets; /* kr_forget's count: a kept resolve of an earlier count holds for no draw */
+static KeptResolve* kr_last(void) { return g_settings.kept_entry_resolves && !t_rc ? g_kre_last : &g_kr[t_rc]; }
+static KeptResolve* kre_of(u32 found) { return &g_kre[found % KRE_SLOTS]; }
+/* the counts of the stats line: the draws that took it, those that took their entry's (draw_kept_entries=1), those
+   that compared it (draw_state_check=1), why the others didn't, and the resolves not kept because a stage before the
+   fragment program reads textures */
 static struct {
-    u64 taken, checked, why[KR_WHYS], vtex;
+    u64 taken, entry, checked, why[KR_WHYS], vtex;
 } g_kr_stats;
-static void kr_forget(void) { g_kr[t_rc].valid = 0; }
+static void kr_forget(void) {
+    kr_last()->valid = 0;
+    if (!t_rc) g_kre_forgets++;
+}
 static DrawPrep g_kr_cmp; /* the kept resolve a draw compares with its own (draw_state_check=1) */
 /* the draw's fields the resolve reads: all but its numbers, and whether it is indirect, not where */
 static void kr_call(const DrawCall* dc, DrawCall* out) {
@@ -8549,10 +8587,9 @@ static void kr_call(const DrawCall* dc, DrawCall* out) {
     out->xfb_control = dc->xfb_control != 0;
 }
 /* whether the fragment program's handles, read again from the banks, are the memo's, and its textures quiet */
-static int kr_handles_hold(const KeptResolve* r, const DsState* ds) {
+static int kr_handles_hold(const KeptResolve* r, const DsState* ds, const FsLast* f) {
     const VkSh* s0 = r->p.sh.fs0;
     if (!s0) return 1;
-    const FsLast* f = &g_fs_last[t_rc];
     if (!f->valid || f->s0 != s0 || f->ds != gpu_ds_canonical(ds) || f->nt != r->p.nf) return 0;
     u32 h[SH_MAXTEX];
     tex_handles(ds, 4, ds->bind.tex_bank, &s0->si, f->nt, h);
@@ -8561,7 +8598,7 @@ static int kr_handles_hold(const KeptResolve* r, const DsState* ds) {
 /* whether the kept resolve holds for this draw of ds, whose kept entry (draw_find) is found, ke; last0 the last
    draw's entry before draw_find */
 static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0, const DrawKept* ke) {
-    const KeptResolve* r = &g_kr[t_rc];
+    const KeptResolve* r = kr_last();
     int why = KR_NONE;
     if (r->valid) why = KR_ENTRY;
     if (r->valid && found && found == r->p.found && found == last0 && !memcmp(&ke->key, &r->p.key, sizeof ke->key)) {
@@ -8579,7 +8616,7 @@ static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0,
                 prep_stamps(&now);
                 if (!memcmp(&now, &r->p.st, sizeof now)) {
                     why = KR_HANDLES;
-                    if (kr_handles_hold(r, ds)) {
+                    if (kr_handles_hold(r, ds, &g_fs_last[t_rc])) {
                         why = KR_OTHER;
                         int saves = 0; /* the open pass's save attachments, which the resolve merges (prep_holds) */
                         for (u32 j = 0; g_rp[t_rc].open && j < DS_TARGETS_MAX; j++)
@@ -8597,7 +8634,7 @@ static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0,
 /* the draw's resolve kept for the next draw (p filled as a draw made ahead fills it), or none: one whose stages before
    the fragment program read textures, which the kept resolve doesn't read again */
 static void kr_keep(const DsState* ds, const DrawCall* dc) {
-    KeptResolve* r = &g_kr[t_rc];
+    KeptResolve* r = kr_last();
     const DrawShaders* s = &r->p.sh;
     if ((s->vs && s->vs->si.ntex) || (s->tcs && s->tcs->si.ntex) || (s->tes && s->tes->si.ntex) ||
         (s->gs && s->gs->si.ntex) || r->p.res_at == 1) {
@@ -8611,7 +8648,75 @@ static void kr_keep(const DsState* ds, const DrawCall* dc) {
     memcpy(r->gen, ds->gen, sizeof r->gen);
     memcpy(&r->bind, &ds->bind, sizeof r->bind);
     kr_call(dc, &r->dc);
+    if (g_settings.kept_entry_resolves && !t_rc) {
+        r->made = g_draw[t_rc].e[r->p.found].made;
+        r->forgets = g_kre_forgets;
+        r->targets = g_targets[t_rc];
+        fs_last_copy(&r->fs, &g_fs_last[t_rc]);
+        memcpy(r->groups, (const u8*)ds + offsetof(DsState, prog), sizeof r->groups);
+    }
     r->valid = 1;
+}
+/* what of each group the resolve reads, by byte ranges of DsState: all of it but the vertex format, which it reads
+   only through the entry's (draw_find checks vertex_format_holds for each draw), the vertex stage's depth word and the
+   scissors, which only the setup after it reads (the push constants, the dynamic scissors). A probe of the race: of
+   the draws whose entry's resolve failed on its groups' bytes, 274,000 of 545,000 had another depth word alone, 72,000
+   other scissors, 124,000 other attributes in the vertex format */
+typedef struct {
+    u16 at, end;
+} KrRange;
+#define KR_RANGE(a, b) {(u16)offsetof(DsState, a), (u16)offsetof(DsState, b)}
+static const KrRange g_kr_read[DS_VBUF][2] = {
+    [DS_PROGRAMS] = {KR_RANGE(prog, vfmt)},
+    [DS_VFORMAT] = {{0, 0}},
+    [DS_BLEND] = {KR_RANGE(blend, rkey)},
+    [DS_RASTER_KEY] = {KR_RANGE(rkey, xfb)},
+    [DS_XFB] = {KR_RANGE(xfb, tgt)},
+    [DS_TARGETS] = {KR_RANGE(tgt, dyn)},
+    [DS_DYNAMIC] = {KR_RANGE(dyn, dyn.depth_word)},
+    [DS_VIEWPORTS] = {KR_RANGE(vp.transform_on, vp.scissor_on), KR_RANGE(vp.scale, vp.scissor_x)},
+};
+/* whether the groups of ds whose generations moved since r was kept have r's bytes where the resolve reads them
+   (draw_kept_entries=1) */
+static int kre_groups_hold(const KeptResolve* r, const DsState* ds) {
+    for (u32 k = 0; k < DS_GENS; k++) {
+        if (ds->gen[k] == r->gen[k] || (KR_FREE >> k & 1)) continue;
+        const u32 g = k == DS_TARGET_FORMATS ? DS_TARGETS : k; /* a generation of the targets' bytes */
+        if (g >= DS_VBUF) return 0;
+        for (u32 i = 0; i < 2; i++) {
+            const KrRange q = g_kr_read[g][i];
+            if (memcmp((const u8*)ds + q.at, r->groups + (q.at - offsetof(DsState, prog)), (size_t)(q.end - q.at)))
+                return 0;
+        }
+    }
+    return 1;
+}
+/* whether r, the resolve kept for the entry found (ke), holds for this draw of ds: the checks of kr_holds, with the
+   groups compared by their bytes where their generations moved, and the fragment key's memo as r's resolve left it */
+static int kre_holds(const KeptResolve* r, const DsState* ds, const DrawCall* dc, u32 found, const DrawKept* ke) {
+    if (!r->valid || r->forgets != g_kre_forgets || r->p.found != found || r->made != ke->made ||
+        ds->owner != r->owner || !kre_groups_hold(r, ds))
+        return 0;
+    DrawCall c;
+    kr_call(dc, &c);
+    if (memcmp(&ds->bind.tex_pool, &r->bind.tex_pool, sizeof r->bind - offsetof(DsBindings, tex_pool)) ||
+        memcmp(&c, &r->dc, sizeof c))
+        return 0;
+    PrepStamps now;
+    prep_stamps(&now);
+    if (memcmp(&now, &r->p.st, sizeof now) || !kr_handles_hold(r, ds, &r->fs)) return 0;
+    for (u32 j = 0; g_rp[t_rc].open && j < DS_TARGETS_MAX; j++)
+        if (g_rp[t_rc].rt[j] && g_rp[t_rc].rt[j]->predraw) return 0;
+    return attributes_empty(&ds->vbuf, &ds->vfmt, r->p.sh.vs->si.in_mask) == ke->plan.empty;
+}
+/* r taken for this draw of ds: the draw before's for the next draw, with ds's generations, and the memos of
+   read_targets and the fragment key put back as r's resolve left them (their checks of a later draw read them) */
+static void kre_take(KeptResolve* r, const DsState* ds) {
+    memcpy(r->gen, ds->gen, sizeof r->gen);
+    g_kre_last = r;
+    g_targets[t_rc] = r->targets;
+    if (g_targets[t_rc].gen) g_targets[t_rc].gen = ds->gen[DS_TARGETS]; /* the same bytes (kre_groups_hold) */
+    fs_last_copy(&g_fs_last[t_rc], &r->fs);
 }
 /* ------------------------------------------------------------ continuation draws (draw_cont=1) */
 /* A draw whose record comes right after the record of the draw before (gpu_ds_adjacent), of the same slot, which
@@ -8700,11 +8805,13 @@ static void vk_render_prep_log(void) {
                 joined ? (double)join_wait * tick_ns / (double)joined : 0.0);
         if (g_settings.kept_resolve) {
             const u64* w = g_kr_stats.why;
-            LOG("vulkan: kept resolves: %llu draws took the draw before's, %llu compared it; not taken for %llu none "
-                "kept, %llu another entry, %llu other groups, %llu other bindings or draw fields, %llu stamps moved, "
+            LOG("vulkan: kept resolves: %llu draws took the draw before's or their entry's (%llu their entry's), %llu "
+                "compared it; not the draw before's for %llu none kept, %llu another entry, %llu other groups, %llu other "
+                "bindings or draw fields, %llu stamps moved, "
                 "%llu other fragment handles, %llu save attachments or vertex inputs; %llu resolves not kept for "
                 "textures before the fragment program\n",
-                (unsigned long long)g_kr_stats.taken, (unsigned long long)g_kr_stats.checked,
+                (unsigned long long)g_kr_stats.taken, (unsigned long long)g_kr_stats.entry,
+                (unsigned long long)g_kr_stats.checked,
                 (unsigned long long)w[KR_NONE], (unsigned long long)w[KR_ENTRY], (unsigned long long)w[KR_GROUPS],
                 (unsigned long long)w[KR_CALL], (unsigned long long)w[KR_STAMPS], (unsigned long long)w[KR_HANDLES],
                 (unsigned long long)w[KR_OTHER], (unsigned long long)g_kr_stats.vtex);
@@ -9523,24 +9630,33 @@ retry:
     DrawKept* ke = found ? &g_draw[t_rc].e[found] : NULL;
     int kept = found != 0;
     /* the last draw's resolve, where it holds for this draw: taken as a result made ahead is, or compared with this
-       resolve (draw_state_check=1). Else none is kept past this draw until its own resolve ends */
+       resolve (draw_state_check=1), else the entry's last resolve (draw_kept_entries=1). Else none is the draw
+       before's past this draw until its own resolve ends: the entries' stay */
     if (g_settings.kept_resolve && own && !ahead && !restored && !compare && !kr_tried && g_draw_depth == 1 &&
         !t_rc) {
         kr_tried = 1;
-        if (kr_holds(ds, dc, found, last0, ke)) {
+        int holds = kr_holds(ds, dc, found, last0, ke);
+        if (!holds && found && g_settings.kept_entry_resolves && kre_holds(kre_of(found), ds, dc, found, ke)) {
+            kre_take(kre_of(found), ds);
+            g_kr_stats.entry++;
+            holds = 1;
+        }
+        if (holds) {
             if (check) { /* a copy: this draw's own resolve is kept in its place at the end */
-                g_kr_cmp = g_kr[t_rc].p;
+                g_kr_cmp = kr_last()->p;
                 compare = &g_kr_cmp;
                 g_kr_comparing = 1;
                 g_kr_stats.checked++;
             } else {
                 g_kr_stats.taken++;
-                use = &g_kr[t_rc].p;
+                use = &kr_last()->p;
                 prep_taken = 1; /* a retry resolves in full, and asks prep_holds of no kept resolve */
                 restored = 2;
                 goto resolved;
             }
-        } else
+        } else if (g_settings.kept_entry_resolves)
+            g_kre_last = &g_kr[0];
+        else
             g_kr[t_rc].valid = 0;
     }
     if (!kept) AHEAD_FAIL("a draw that keeps no earlier draw's state");
@@ -10034,10 +10150,17 @@ retry:
        draw_kept_resolve=1: a resolve with no step a draw made ahead fails, kept for the next draw (kr_keep) */
     const int kr_rec = !ahead && g_settings.kept_resolve && pure && kept && own && !restored && g_draw_depth == 1 &&
                        !t_rc && !edges && !saves && !late_depth && !programmable_blend;
-    if (!ahead && !kr_rec && g_draw_depth == 1 && !t_rc) g_kr[t_rc].valid = 0;
+    if (!ahead && !kr_rec && g_draw_depth == 1 && !t_rc) {
+        if (g_settings.kept_entry_resolves) { /* the entry's kept resolve too: this resolve of it isn't one to keep */
+            if (found && kre_of(found)->p.found == found) kre_of(found)->valid = 0;
+            g_kre_last = &g_kr[0];
+        } else
+            g_kr[t_rc].valid = 0;
+    }
     if (ahead || kr_rec) {
         if (ahead && !kept) gpu_spec_fail("a draw that keeps no earlier draw's state");
-        DrawPrep* p = ahead ? ahead : &g_kr[t_rc].p;
+        if (!ahead && g_settings.kept_entry_resolves) g_kre_last = kre_of(found);
+        DrawPrep* p = ahead ? ahead : &kr_last()->p;
         p->key = key;
         p->have_key = have_key;
         p->found = found;
@@ -11407,7 +11530,7 @@ resolved:
     } else if (indexed) {
         /* draw_cont: what the next draw can take of this one's, and a compare with the short setup's */
         const int cont = bw != block && run_hold && run_can && indexed == 1 && plain_index && vb_fixed && own &&
-                         g_kr[t_rc].valid && !edges && !xcount && !late_depth && !programmable_blend && !capture &&
+                         kr_last()->valid && !edges && !xcount && !late_depth && !programmable_blend && !capture &&
                          !predraw && !fb && !images.n && !o->pred && !tcs && !tes && !gs &&
                          !xfb_stores.range.declared &&
                          cont_stages(vs, fs) && vk_buf_writable_none();
@@ -11662,7 +11785,7 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     /* the kept resolve's notes, as render_draw_main's restored == 2 */
     DrawKept* ke = &g_draw[t_rc].e[found];
     targets_note(g_targets[t_rc].rt, g_targets[t_rc].zt);
-    fs_last_notes(g_kr[t_rc].p.nf);
+    fs_last_notes(kr_last()->p.nf);
     g_stats.n.fs[VK_FS_KEPT]++;
     g_draw[t_rc].fs = g_cont.fs;
     CNT(g_vk_draw_kept)++;
