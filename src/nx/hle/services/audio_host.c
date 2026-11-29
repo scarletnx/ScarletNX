@@ -32,7 +32,7 @@ static int lasts(u32 samples, u32 rate, u32 seconds) { return (u64)samples >= (u
 /* samples at rate as whole milliseconds of sound, the nearest */
 static u32 held_ms(u64 samples, u32 rate) { return (u32)((samples * 1000 + rate / 2) / rate); }
 
-/* The bytes the host holds when sound comes are how far the sound trails the clock, which a stall of whatever makes
+/* The samples the host holds when sound comes are how far the sound trails the clock, which a stall of whatever makes
    the sound leaves higher (the host ran out, then got the stall's sound at once) for good, as does a device that
    plays slower than the clock: so once nothing that came found the host empty for SNX_AUDIO_HOST_CALM_S, the sound over
    SNX_AUDIO_HOST_TARGET_MS that the host held through the whole last SNX_AUDIO_HOST_WINDOW_S is played away by
