@@ -4453,6 +4453,10 @@ static int room_for(u64* use, u64 bytes, u64 high, u32* coldr, u32 cold, int bw_
         u64 got = g_rows.ended_list.head ? ended_reclaim(need, ended_before, 0, NULL) : 0;
         if (got < need) got += vk_buf_reclaim_ended(ended_before, need - got);
         *use = *use > got ? *use - got : 0;
+        /* what went may have held the row the walk below goes on from: it starts again at the list's head, where the
+           rows it passed are skipped again. Walked on from a freed row, it read a surface that was gone (a split's
+           draw thread with a 3 GB budget, 1 run in 4) */
+        if (got && *coldr) *coldr = g_rows.lists[VK_LRU_TEX].head;
     }
     while (*use + bytes > high && *coldr) {
         Surf* c = g_rows.surf[*coldr];
