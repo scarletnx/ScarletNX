@@ -93,7 +93,7 @@ enum {
 };
 typedef struct {
     u64 right, wrong[POOL_SKIP_WRONG_N], unclaimed[POOL_SKIP_EV_N], cleared[POOL_SKIP_EV_N];
-    u64 events, walks, walked, take_ns, walk_ns;
+    u64 events, epochs, asked, ask_full, take_ns, ask_ns;
 } PoolSkipCounts;
 /* t's image is another one now (vk_pool_map_swapped): the records over its memory are cleared at once, as the swap
    can come in a draw's own resolve, after the draw took the events in. Under vk_lock */
