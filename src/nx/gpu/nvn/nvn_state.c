@@ -14,6 +14,6 @@ void nvn_init(void) {
     pm_init(&g_nvn.cmd.lock);
     pm_init(&g_nvn.replay.lock);
     pm_init(&g_nvn.copy.read_lock);
-    /* the cooperative calls a state recreates: its jobs, which the save skips and a load queues again */
+    /* the cooperative calls a state leaves out: its jobs, whose addresses a load would not reuse */
     gpu_set_coop_range(&g_nvn.replay.jobs[0], &g_nvn.replay.jobs[NVN_JOBS]);
 }

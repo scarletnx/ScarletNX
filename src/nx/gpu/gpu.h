@@ -554,8 +554,8 @@ void gpu_call_renderer(void (*fn)(void*), void* arg, const u32* chans, u32 nchan
 /* Cooperative calls return 0 while waiting and 1 when complete. A lane's calls stay ordered; other lanes and
    ordinary calls can run while it waits. The callback owns its resume cursor. Lane is in [0,63]. */
 void gpu_call_poll(int (*fn)(void*), void* arg, u32 lane);
-/* The arguments of the cooperative calls a state recreates (the NVN jobs): the save skips one whose argument is in
-   [lo, hi), and the owner queues it again after a load */
+/* The arguments of the runtime's own cooperative calls (the NVN jobs): the save leaves out an entry of the queue whose
+   argument is in [lo, hi), because it names the saving process */
 void gpu_set_coop_range(const void* lo, const void* hi);
 /* whether lane has a cooperative call queued or running */
 int gpu_lane_busy(u32 lane);
