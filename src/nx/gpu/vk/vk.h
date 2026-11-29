@@ -2240,6 +2240,9 @@ void vk_own_publish_submitted(u64 cpu, u64 size, VkOwnRes* r, u64 off);
 /* mirror.c: the pages the mirror took in once their programs were done, published GPU-owned. Where nothing is being
    recorded (a draw being set up, a submission): at the end of a GPU job or a wait, and before the CPU reads them */
 void vk_mirror_publish(void);
+/* in vk_mirror_publish, which lands the results deferred inside it at its end (vk_buf_land_deferred) */
+int vk_mirror_publishing(void);
+void vk_buf_land_deferred(void);
 /* cmd.c: 1 inside a landing, a frame's recycling or a submission, where nothing may be recorded or submitted */
 int vk_rec_unsafe(void);
 /* mirror.c: guest memory [cpu, cpu + size) landed from an owner: the mirror's shadow of its pages goes */
