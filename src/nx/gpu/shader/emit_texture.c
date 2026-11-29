@@ -280,8 +280,8 @@ void shader_direct_table_element(DirectCtx* c, int slot) {
     const u32 at = shader_push_read(c, c->cbw_push, c->words_member, c->cba_fs ? 1 : 0, c->u32_type);
     const u32 word =
         spv_emit_uniform_component(&c->emit, c->tbl_words_ptr, c->tbl_words, c->zero,
-                                   spv_emit_iadd_u32(&c->emit, c->u32_type, at, shader_u32(c, (u32)slot / 4)),
-                                   shader_u32(c, (u32)slot & 3), c->u32_type);
+                                   spv_emit_iadd_u32(&c->emit, c->u32_type, at, shader_u32(c, (c->tbl_word0 + (u32)slot) / 4)),
+                                   shader_u32(c, (c->tbl_word0 + (u32)slot) & 3), c->u32_type);
     /* the image index within the table's array whatever the word holds, as sm86_translate.c's table_element */
     const u32 image =
         spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, word, shader_u32(c, SNX_TABLE_IMAGES - 1));

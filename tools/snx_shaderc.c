@@ -45,6 +45,7 @@ int main(int argc, char** argv) {
     const char *dir = NULL, *out = NULL;
     int validate = 0, verbose = 0, flush = SH_FTZ_MODE, dispatch_reconverge = 0, opt = 0;
     int tex_table = 0, pool_map = 0, gbuf_address = 0, cb_address = 0, table_asked = 0, draw_index = 0;
+    int vertex_fetch = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--out") && i + 1 < argc)
             out = argv[++i];
@@ -74,16 +75,18 @@ int main(int argc, char** argv) {
             tex_table = gbuf_address = cb_address = 1;
         else if (!strcmp(argv[i], "--draw-index")) /* and each block by DrawIndex (ShCaps.draw_index, draw_merge) */
             tex_table = gbuf_address = cb_address = draw_index = 1;
+        else if (!strcmp(argv[i], "--vertex-fetch")) /* with the table, vertex programs fetch their own attributes */
+            tex_table = vertex_fetch = 1;
         else if (!strcmp(argv[i], "--direct")) { /* accepted for older corpus commands */
         } else if (argv[i][0] != '-' && !dir)
             dir = argv[i];
         else {
-            fprintf(stderr, "usage: %s CORPUS_DIR [--out DIR] [--validate] [--verbose] [--no-flush | --native-flush] [--opt] [--sm86] [--no-doubles] [--dispatch-reconverge] [--tex-table] [--pool-map] [--gbuf-address]\n", argv[0]);
+            fprintf(stderr, "usage: %s CORPUS_DIR [--out DIR] [--validate] [--verbose] [--no-flush | --native-flush] [--opt] [--sm86] [--no-doubles] [--dispatch-reconverge] [--tex-table] [--pool-map] [--gbuf-address] [--vertex-fetch]\n", argv[0]);
             return 2;
         }
     }
     if (!dir) {
-        fprintf(stderr, "usage: %s CORPUS_DIR [--out DIR] [--validate] [--verbose] [--no-flush | --native-flush] [--opt] [--sm86] [--no-doubles] [--dispatch-reconverge] [--tex-table] [--pool-map] [--gbuf-address]\n", argv[0]);
+        fprintf(stderr, "usage: %s CORPUS_DIR [--out DIR] [--validate] [--verbose] [--no-flush | --native-flush] [--opt] [--sm86] [--no-doubles] [--dispatch-reconverge] [--tex-table] [--pool-map] [--gbuf-address] [--vertex-fetch]\n", argv[0]);
         return 2;
     }
     /* Match a renderer with non-uniform sampled image array indexing. Otherwise indexed
@@ -110,6 +113,12 @@ int main(int argc, char** argv) {
         g_spirv_translate.tex_table = (unsigned)table_asked;
         g_spirv_translate.cb_windows = 1;
         g_spirv_translate.cb_address = (unsigned)cb_address;
+    }
+    /* vertex programs that fetch their own attributes by device address (ShCaps.vertex_fetch), with draw parameters.
+       An SM86 program needs global memory by address for it, as vk/pipeline.c gives it */
+    if (vertex_fetch && (!g_shader_sm86 || g_spirv_translate.gbuf_address)) {
+        g_spirv_translate.vertex_fetch = 1;
+        g_spirv_translate.draw_parameters = 1;
     }
     DIR* directory = opendir(dir);
     if (!directory) {
