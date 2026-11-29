@@ -8184,6 +8184,7 @@ static int check_hmma_file_key(void) {
 #include "vulkan_stamp_runtime.inc"
 #include "vulkan_owned_page_reads.inc"
 #include "vulkan_owned_kept_copy.inc"
+#include "vulkan_split_holds.inc"
 #include "vulkan_writeback_sweep.inc"
 
 /* key's row among the settings the runtime applies itself (options.c's), or NULL */
@@ -8871,6 +8872,8 @@ static int run_headless(int argc, char** argv) {
             result = check_owned_page_reads();
         else if (!strcmp(name, "owned_kept_copy"))
             result = check_owned_kept_copy();
+        else if (!strcmp(name, "split_worker_holds"))
+            result = check_split_worker_holds();
         else if (!strcmp(name, "index_draws"))
             result = check_index_draws();
         else if (!strcmp(name, "memory_release"))
@@ -9415,6 +9418,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_fragment_quad());
     CHECK(!check_owned_page_reads());
     CHECK(!check_owned_kept_copy());
+    CHECK(!check_split_worker_holds());
     CHECK(!check_memory_release());
     CHECK(!check_frag_coord_origin());
     CHECK(!check_varying_passes());
