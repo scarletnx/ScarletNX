@@ -35,7 +35,11 @@ void snx_x64_cache_stats(SnxX64CacheStats* stats);
 /* every unit let go and the counts started again: a test's */
 void snx_x64_cache_clear(void);
 /* the SHA-256 (FIPS 180-4) the keys are, of size bytes: here, as the recompiler's library links the system's libraries
-   alone (tests/recompiler_symbols.cmake) */
+   alone (tests/recompiler_symbols.cmake). Its blocks are the processor's SHA instructions' where an x86-64 one has
+   them, the C rounds' elsewhere: the same digests */
 void snx_x64_cache_sha256(const void* data, size_t size, unsigned char out[32]);
+/* the same by the C rounds whatever the processor has, for a test of the two against each other: 1 where
+   snx_x64_cache_sha256 uses the processor's instructions here, 0 where it is these rounds too */
+int snx_x64_cache_sha256_plain(const void* data, size_t size, unsigned char out[32]);
 
 #endif
