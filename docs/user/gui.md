@@ -140,7 +140,8 @@ built in, drawn at the window's size ([lunasvg](https://github.com/sammycage/lun
   `~/.switch`, and names the keys of `~/.switch` it would use until then), and an `aes_keys.txt` is the 3DS's, installed
   to `~/.3ds/aes_keys.txt` (`%USERPROFILE%\.3ds` on Windows), where the 3DS driver reads it. Any other file is the
   DS's ARM7 BIOS when it is named `bios7.bin`, has 16384 bytes or the NDS row has the focus: it is installed as
-  `bios7.bin` in the data folder (`~/.local/share/scarletnx/bios7.bin`, `%APPDATA%\scarletnx\bios7.bin` on Windows)
+  `bios7.bin` in the data folder (`~/.local/share/scarletnx/bios7.bin` on Linux,
+  `~/Library/Application Support/scarletnx/bios7.bin` on macOS, `%APPDATA%\scarletnx\bios7.bin` on Windows)
   when its CRC-32 is 0x1280F0D5, the console's, and refused otherwise, the screen saying its size or its CRC-32 and the
   BIOS's. `scarletnx-nds` decrypts with it a card image whose secure area is still encrypted
   ([The DS](../platforms/nds/README.md#the-secure-area)). Only **encrypted** 3DS files need the
@@ -450,7 +451,9 @@ two; left out, none), `probe_mode` (Amberlith Mode's `quick`, the default, or `f
   the newest game log. Beside it, whole, the launcher's logs (`launcher/`) and the games' logs of the last 14 days, each
   game's runs, its updates' too, under `games/<its name> [<its folder>]/` by when each was last written; in every file
   a home folder is written `~`. **Share Log** saves that summary alone as `scarletnx.log`. Either
-  goes in `share/` of Folders' Logs (`~/.local/state/scarletnx/share/`; on iOS Documents' `logs/share/`, which the Files
+  goes in `share/` of Folders' Logs (on Linux `~/.local/state/scarletnx/share/`,
+  on macOS `~/Library/Application Support/scarletnx/state/share/`, on Windows `%APPDATA%\scarletnx\state\share\`; on
+  iOS Documents' `logs/share/`, which the Files
   app shows), emptied of what was shared before, and that folder opens in the system's file manager, to share from
   there. **Open Logs Folder** opens Folders' Logs, where they all are. After a run or a recompile of the queue that
   ended abnormally (not by ESC) it blinks red, as Install Keys does, until its logs are saved or a run ends well.
@@ -516,7 +519,8 @@ two; left out, none), `probe_mode` (Amberlith Mode's `quick`, the default, or `f
   loaded with and the options the menu has now; a game whose file is gone leaves the
   list instead, and a made game whose file to play from is not found asks first, as in the list (below). The list is kept in `recent.txt`, beside `last-run.log`, at the root of the menu's state
   folder ([Usage](usage.md#folders)): `$XDG_STATE_HOME/scarletnx/` on Linux, by default
-  `~/.local/state/scarletnx/`, `%APPDATA%\scarletnx\state\` on Windows, or the data folder's `state/` on Android. An
+  `~/.local/state/scarletnx/`, `~/Library/Application Support/scarletnx/state/` on macOS,
+  `%APPDATA%\scarletnx\state\` on Windows, or the data folder's `state/` on Android. An
   older version's, in a `gui/` folder, stay where they are. A line per
   game: `switch`, `linux` or `3ds`, `file` or `games` (a program from recompiled/, run as it is: the token keeps its old name),
   the path and the name, separated by tabs. A list that cannot be written there is named in the
