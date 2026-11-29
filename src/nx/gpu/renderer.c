@@ -173,7 +173,10 @@ u64 gpu_draw_marks_take(u64 sums[DM_N]) {
     return n;
 }
 const void* gpu_ds_running(void) { return g_ds_running; }
-/* the last draw record's place in the queue's records (gq_seq) and its slot, and whether the running one is next */
+/* the last draw record's place in the queue's records other than constant buffer uploads (gq_seq) and its slot, and
+   whether the running one is next. An upload between two draws doesn't keep the second from continuing the first:
+   the continuation looks up its banks again (cb_address) and checks the kept resolve's handles (kr_holds). A Maxwell
+   game's inline uploads came about three a draw, and 2.27 M draws in 600 presents took the full setup for them */
 static struct {
     u64 seq;
     u32 slot;
@@ -217,10 +220,11 @@ static void ds_run(const void* arg, u64 bytes) {
             g_draw_marks[DM_CALL] = DRAW_MARK();
             u64 all_seq, cb_seq;
             gq_seq(&all_seq, &cb_seq);
-            g_ds_adj.adjacent = g_ds_adj.drew && all_seq == g_ds_adj.seq + 1 && r.slot == g_ds_adj.slot && !r.fresh;
+            g_ds_adj.adjacent =
+                g_ds_adj.drew && all_seq - cb_seq == g_ds_adj.seq + 1 && r.slot == g_ds_adj.slot && !r.fresh;
             g_renderer->draw(c, &dc, own);
             gq_seq(&all_seq, &cb_seq);
-            g_ds_adj.seq = all_seq;
+            g_ds_adj.seq = all_seq - cb_seq;
             g_ds_adj.slot = r.slot;
             g_ds_adj.drew = 1;
             g_ds_adj.adjacent = 0;

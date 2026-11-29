@@ -3290,6 +3290,18 @@ static int fs_last_holds(const TexRes* res, const TexOver* over, int nt, u32 ww_
     }
     return 1;
 }
+/* whether only constant buffer uploads wrote since generation since, and none of them the headers of the first nt
+   handles in the pools of b: a Maxwell game uploads about three times a draw, and each moved the generation that the
+   fragment key's memo and the kept resolve hold by. The handles themselves are read again from the bank */
+static int uploads_only_since(u64 since, const DsBindings* b, const u32* handles, int nt) {
+    if (gpu_mem_generation_other() > since) return 0;
+    for (int i = 0; i < nt; i++) {
+        const u64 tic_at = b->tex_pool + (handles[i] & 0xFFFFF) * 32ull,
+                  tsc_at = b->smp_pool + ((handles[i] >> 20) & 0xFFF) * 32ull;
+        if (gpu_mem_dirty_since(since, tic_at, 32) || gpu_mem_dirty_since(since, tsc_at, 32)) return 0;
+    }
+    return 1;
+}
 /* whether each slot's texture of res is one the memo keeps, with the target each is kept over into over (by slot) */
 static int fs_last_keepable(const TexRes* res, int nt, TexOver* over) {
     for (int i = 0; i < nt; i++) {
@@ -3340,7 +3352,7 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
                             g_fs_last[t_rc].tex_max != b->tex_max || g_fs_last[t_rc].smp_max != b->smp_max ||
                             g_fs_last[t_rc].smp_mode != b->smp_mode || g_fs_last[t_rc].tex_bank != b->tex_bank
                         ? VK_FS_POOLS
-                    : g_fs_last[t_rc].gw != gw                                               ? VK_FS_GPU
+                    : g_fs_last[t_rc].gw != gw && !uploads_only_since(g_fs_last[t_rc].gw, b, handles, nt) ? VK_FS_GPU
                     : g_fs_last[t_rc].adds != adds                                           ? VK_FS_RESULTS
                     : g_fs_last[t_rc].img_adds != img_adds                                   ? VK_FS_IMAGES
                     : g_fs_last[t_rc].take != take                                           ? VK_FS_TAKE
@@ -8619,6 +8631,16 @@ static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0,
                 why = KR_STAMPS;
                 PrepStamps now;
                 prep_stamps(&now);
+                /* only uploads since the keep: the fragment program's handles are read again (kr_handles_hold), and
+                   its headers checked here. The other stages' textures are never kept (kr_keep) */
+                const KeptResolve* const fr = r;
+                const FsLast* const fl = &g_fs_last[t_rc];
+                if (now.gw != r->p.st.gw && fr->p.sh.fs0 && fl->valid && fl->s0 == fr->p.sh.fs0 &&
+                    uploads_only_since(r->p.st.gw, &ds->bind, fl->handles, fl->nt)) {
+                    now.gw = r->p.st.gw;
+                    handles = 1;
+                } else if (now.gw != r->p.st.gw && !fr->p.sh.fs0 && uploads_only_since(r->p.st.gw, &ds->bind, NULL, 0))
+                    now.gw = r->p.st.gw;
                 if (!memcmp(&now, &r->p.st, sizeof now)) {
                     why = KR_HANDLES;
                     if (!handles || kr_handles_hold(r, ds, &g_fs_last[t_rc])) {
