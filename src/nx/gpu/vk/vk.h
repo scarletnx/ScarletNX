@@ -2246,6 +2246,8 @@ void vk_buf_land_deferred(void);
 int vk_rec_unsafe(void);
 /* mirror.c: guest memory [cpu, cpu + size) landed from an owner: the mirror's shadow of its pages goes */
 void vk_mirror_landed(u64 cpu, u64 size);
+/* owned.c: the device address of an owned part's first byte (own_lookup's, own_stage's) in its producer's resource */
+u64 vk_own_address(void* res, u64 res_off);
 int vk_own_init(void);
 void vk_own_log(void); /* statistics: the kept results in use, and the freed buffers in the pool */
 /* once a present, with nothing of a draw being set up: the freed buffers no result took for a while go, and when
@@ -3060,6 +3062,10 @@ int vk_mirror_pending(u64 gva, u64 len);
    only as far as the CPU touched it (vk_mirror_publish). The mirror holds the range's bytes then, guest memory not */
 int vk_mirror_holds(u64 gva, u64 len);
 int vk_mirror_holds_at(u64 cpu, u64 len); /* vk_mirror_holds of the run at guest address cpu */
+/* each page of guest [cpu, cpu + len) has a copy in the mirror that a sync recorded */
+int vk_mirror_synced(u64 cpu, u64 len);
+/* vk_mirror_scan_written over guest [cpu, cpu + len) alone: its held pages written since the last scan, to fn */
+void vk_mirror_scan_range(u64 cpu, u64 len, void (*fn)(u64 cpu, u64 n));
 int vk_mirror_owns_any(void);             /* the mirror is made and owns pages: makes nothing, as vk_mirror_on() can */
 void vk_mirror_mem_need(u64 gva, u64 len);
 /* at a submit, recorded into cb: the pages its programs wrote, copied for landing; and once submissions up to done are,
@@ -3087,9 +3093,13 @@ int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
 u64 vk_mirror_address(void);
 /* gmmu_table.c (docs/dev/gpu-draw-path.md step 7f, A1 and A2): the GPU's copy of the GPU MMU's table, made again over
    a change of a mapping (under vk_lock); with gpu_resolve_check, a bank's record of the CPU's answer (the mirror's
-   address, 0 for a copy), each submission's resolve and compare of them, and its line in the log */
+   address it served, or its copy's), each submission's resolve and compare of them, and its line in the log */
 void vk_gmmu_table_changed(u64 gva, u64 size);
-void vk_gmmu_rec(u64 gva, u32 size, u64 expect);
+void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served);
+void vk_gmmu_log_write(u64 cpu, u64 n); /* a write of guest memory into the write log, with its bytes now */
+/* mirror.c: fn for each run of held pages that the game's CPU wrote since the sync, or since the last scan of this
+   submission */
+void vk_mirror_scan_written(void (*fn)(u64 cpu, u64 n));
 void vk_gmmu_resolve_submit(void);
 void vk_gmmu_log(double presents);
 void vk_mirror_read_pending(int kind);
