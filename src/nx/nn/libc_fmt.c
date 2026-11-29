@@ -15,6 +15,8 @@
    sscanf's directives each go to the host's sscanf, with %n after it for how far it read, writing straight through
    the guest's pointers (the guest's types and the host's are the same size and order, a long double apart).
 
+   Both run in the C locale (libc_std.c's libc_locale_c), the SDK's only one, whatever the process's is.
+
    The standard output (printf, puts, putchar, perror's standard error) is the runtime's log, a line at a time, as a
    game's svcOutputDebugString is ("[game] ..."). Off on Windows, as libc_str */
 #include "nx/nn/hook.h"
@@ -233,7 +235,7 @@ static int format_known(const char* f) {
 }
 static int is_long(const Spec* s) { return s->len[0] && strchr("lzjtq", s->len[0]); }
 /* fmt formatted into o with a's arguments: what it wrote, or -1 */
-static int format(CPU* c, Out* o, const char* f, Args* a) {
+static int format_in(CPU* c, Out* o, const char* f, Args* a) {
     Spec s;
     char spec[48];
     while (*f) {
@@ -346,6 +348,14 @@ static int format(CPU* c, Out* o, const char* f, Args* a) {
     return (int)o->n;
 }
 
+/* format_in under the C locale, the SDK's: %f writes a decimal point whatever the process's locale */
+static int format(CPU* c, Out* o, const char* f, Args* a) {
+    libc_locale_c();
+    int n = format_in(c, o, f, a);
+    libc_locale_back();
+    return n;
+}
+
 /* the formatted string into the guest's buffer, at most size bytes with its terminator: the whole length */
 static i32 to_guest(CPU* c, u64 dst, u64 size, Out* o, int n) {
     if (n >= 0 && size) {
@@ -450,7 +460,7 @@ void libc_perror(CPU* c, u64 s) {
 }
 
 /* ---- sscanf: each directive the host's sscanf's, %n after it saying how far it read */
-static int scan(CPU* c, const char* in, const char* f, Args* a) {
+static int scan_in(CPU* c, const char* in, const char* f, Args* a) {
     size_t at = 0;
     int assigned = 0, converted = 0;
     while (*f) {
@@ -532,6 +542,13 @@ static int scan(CPU* c, const char* in, const char* f, Args* a) {
         at += (size_t)used;
     }
     return assigned;
+}
+/* scan_in under the C locale, the SDK's: %f reads a decimal point whatever the process's locale */
+static int scan(CPU* c, const char* in, const char* f, Args* a) {
+    libc_locale_c();
+    int n = scan_in(c, in, f, a);
+    libc_locale_back();
+    return n;
 }
 i32 libc_vsscanf(CPU* c, u64 s, u64 fmt, u64 ap) {
     Args a;

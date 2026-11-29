@@ -7,16 +7,18 @@
    that returns a pointer into its argument returns the guest address of the same byte; one that sets errno sets the
    guest's, which __errno_location, the SDK's own, finds for the calling thread.
 
-   The character classes and conversions are the C locale's, which the SDK's libc is in and the host is too (the
-   runtime never calls setlocale). rand, srand and rand_r are musl's generators, which the SDK's are, with a state of
-   their own apart from the runtime's; srand48 and lrand48 stay the SDK's code, as drand48 and the rest share their
-   seed. qsort and bsearch call the game's comparison function for each comparison the host's makes
-   (hook_guest_call). The family is off on Windows, whose C library lacks half of these and has another RAND_MAX */
+   The character classes, the case and the conversions of numbers are the C locale's, the SDK's libc's only one: each
+   handler whose host function reads the locale runs it under C (libc_locale_c), whatever the process's is. rand,
+   srand and rand_r are musl's generators, which the SDK's are, with a state of their own apart from the runtime's;
+   srand48 and lrand48 stay the SDK's code, as drand48 and the rest share their seed. qsort and bsearch call the
+   game's comparison function for each comparison the host's makes (hook_guest_call). The family is off on Windows,
+   whose C library lacks half of these and has another RAND_MAX */
 #define _GNU_SOURCE /* glibc's strcasestr */
 #include "nx/nn/hook.h"
 #include "common/utilities/bits.h"
 #include "nn/hooks.hook.h"
 #include "nx/hle/kernel/kernel.h"
+#include "nx/runtime/platform/log.h"
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
@@ -40,7 +42,12 @@ static char* strcasestr(const char* s, const char* sub) {
     return *sub ? NULL : (char*)s;
 }
 #else
+#include <locale.h>
+#include <pthread.h>
 #include <strings.h>
+#if defined(__APPLE__) || defined(__FreeBSD__)
+#include <xlocale.h>
+#endif
 #endif
 
 /* BSD's strlcpy and strlcat, which glibc has only since 2.38: the length of the string they tried to make */
@@ -109,6 +116,38 @@ int libc_get_errno(CPU* c) {
     return at ? libc_errno_host((int)snx_ld_le32(hook_host(c, at))) : 0;
 }
 
+/* ---- the C locale on the calling thread (uselocale), from libc_locale_c to libc_locale_back, a nested pair inside the
+   outer one's. The process's locale is whatever a library the runtime loads set: one that calls setlocale(LC_ALL, "")
+   in a windowed run gives the user's, where strtof reads "0.5" as 0 under a decimal comma, and printf writes "0,5" */
+#if !defined(_WIN32)
+static struct {
+    locale_t c;
+    int made; /* newlocale's errno where it gave none */
+} g_c_locale;
+static _Thread_local struct {
+    locale_t was;
+    int depth;
+} t_c_locale;
+static void c_locale_make(void) {
+    g_c_locale.c = newlocale(LC_ALL_MASK, "C", (locale_t)0);
+    g_c_locale.made = errno;
+}
+void libc_locale_c(void) {
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, c_locale_make);
+    if (g_c_locale.c == (locale_t)0)
+        fatal("hooks: newlocale gave no C locale (%s): the C library's handlers would read the process's",
+              strerror(g_c_locale.made));
+    if (!t_c_locale.depth++) t_c_locale.was = uselocale(g_c_locale.c);
+}
+void libc_locale_back(void) {
+    if (!--t_c_locale.depth) uselocale(t_c_locale.was);
+}
+#else /* the family is off */
+void libc_locale_c(void) {}
+void libc_locale_back(void) {}
+#endif
+
 /* ---- strings and memory */
 i32 libc_memcmp(CPU* c, u64 a, u64 b, u64 n) { return n ? memcmp(S(a), S(b), (size_t)n) : 0; }
 u64 libc_memchr(CPU* c, u64 s, i32 ch, u64 n) { return n ? GN(memchr(S(s), ch, (size_t)n)) : 0; }
@@ -116,11 +155,21 @@ u64 libc_strlen(CPU* c, u64 s) { return strlen(S(s)); }
 u64 libc_strnlen(CPU* c, u64 s, u64 n) { return strnlen(S(s), (size_t)n); }
 i32 libc_strcmp(CPU* c, u64 a, u64 b) { return strcmp(S(a), S(b)); }
 i32 libc_strncmp(CPU* c, u64 a, u64 b, u64 n) { return strncmp(S(a), S(b), (size_t)n); }
-i32 libc_strcasecmp(CPU* c, u64 a, u64 b) { return strcasecmp(S(a), S(b)); }
-i32 libc_strncasecmp(CPU* c, u64 a, u64 b, u64 n) { return strncasecmp(S(a), S(b), (size_t)n); }
+i32 libc_strcasecmp(CPU* c, u64 a, u64 b) {
+    libc_locale_c();
+    i32 r = strcasecmp(S(a), S(b));
+    libc_locale_back();
+    return r;
+}
+i32 libc_strncasecmp(CPU* c, u64 a, u64 b, u64 n) {
+    libc_locale_c();
+    i32 r = strncasecmp(S(a), S(b), (size_t)n);
+    libc_locale_back();
+    return r;
+}
 i32 libc_strncasecmp_l(CPU* c, u64 a, u64 b, u64 n, u64 locale) { /* every locale of the SDK's is C's */
     (void)locale;
-    return strncasecmp(S(a), S(b), (size_t)n);
+    return libc_strncasecmp(c, a, b, n);
 }
 i32 libc_strcoll(CPU* c, u64 a, u64 b) { return strcmp(S(a), S(b)); } /* the C locale's collation */
 u64 libc_strcpy(CPU* c, u64 d, u64 s) {
@@ -145,7 +194,12 @@ u64 libc_strlcat(CPU* c, u64 d, u64 s, u64 n) { return lcat(S(d), S(s), (size_t)
 u64 libc_strchr(CPU* c, u64 s, i32 ch) { return GN(strchr(S(s), ch)); }
 u64 libc_strrchr(CPU* c, u64 s, i32 ch) { return GN(strrchr(S(s), ch)); }
 u64 libc_strstr(CPU* c, u64 s, u64 sub) { return GN(strstr(S(s), S(sub))); }
-u64 libc_strcasestr(CPU* c, u64 s, u64 sub) { return GN(strcasestr(S(s), S(sub))); }
+u64 libc_strcasestr(CPU* c, u64 s, u64 sub) {
+    libc_locale_c();
+    char* r = strcasestr(S(s), S(sub));
+    libc_locale_back();
+    return GN(r);
+}
 u64 libc_strpbrk(CPU* c, u64 s, u64 set) { return GN(strpbrk(S(s), S(set))); }
 u64 libc_strspn(CPU* c, u64 s, u64 set) { return strspn(S(s), S(set)); }
 u64 libc_strcspn(CPU* c, u64 s, u64 set) { return strcspn(S(s), S(set)); }
@@ -189,7 +243,11 @@ i32 libc_memset_s(CPU* c, u64 d, u64 size, i32 ch, u64 n) {
 #define CTYPE(name)                                                                                                    \
     i32 libc_##name(CPU* c, i32 ch) {                                                                                  \
         (void)c;                                                                                                       \
-        return ch >= -1 && ch <= 255 && name(ch) ? 1 : 0;                                                              \
+        if (ch < 0 || ch > 255) return 0; /* EOF is none of them */                                                    \
+        libc_locale_c();                                                                                               \
+        i32 r = name(ch) ? 1 : 0;                                                                                      \
+        libc_locale_back();                                                                                            \
+        return r;                                                                                                      \
     }
 CTYPE(isalnum)
 CTYPE(isalpha)
@@ -206,24 +264,44 @@ CTYPE(isxdigit)
 #undef CTYPE
 i32 libc_tolower(CPU* c, i32 ch) {
     (void)c;
-    return ch >= -1 && ch <= 255 ? tolower(ch) : ch;
+    if (ch < 0 || ch > 255) return ch; /* EOF as it is */
+    libc_locale_c();
+    i32 r = tolower(ch);
+    libc_locale_back();
+    return r;
 }
 i32 libc_toupper(CPU* c, i32 ch) {
     (void)c;
-    return ch >= -1 && ch <= 255 ? toupper(ch) : ch;
+    if (ch < 0 || ch > 255) return ch; /* EOF as it is */
+    libc_locale_c();
+    i32 r = toupper(ch);
+    libc_locale_back();
+    return r;
 }
 
-/* ---- numbers from text: the end pointer back as a guest address, errno the guest's */
-i32 libc_atoi(CPU* c, u64 s) { return atoi(S(s)); }
-i64 libc_atol(CPU* c, u64 s) { return atol(S(s)); }
-i64 libc_atoll(CPU* c, u64 s) { return atoll(S(s)); }
-f64 libc_atof(CPU* c, u64 s) { return atof(S(s)); }
+/* ---- numbers from text: the end pointer back as a guest address, errno the guest's (set after the locale is back:
+   its __errno_location is the game's code) */
+#define ATO(name, T, call)                                                                                             \
+    T libc_##name(CPU* c, u64 s) {                                                                                     \
+        libc_locale_c();                                                                                               \
+        T v = (T)call(S(s));                                                                                           \
+        libc_locale_back();                                                                                            \
+        return v;                                                                                                      \
+    }
+ATO(atoi, i32, atoi)
+ATO(atol, i64, atol)
+ATO(atoll, i64, atoll)
+ATO(atof, f64, atof)
+#undef ATO
 #define STRTO(name, T, call)                                                                                           \
     T libc_##name(CPU* c, u64 s, u64 end, i32 base) {                                                                  \
         char* e;                                                                                                       \
+        libc_locale_c();                                                                                               \
         errno = 0;                                                                                                     \
         T v = (T)call(S(s), &e, base);                                                                                 \
-        libc_set_errno(c, errno);                                                                                           \
+        int err = errno;                                                                                               \
+        libc_locale_back();                                                                                            \
+        libc_set_errno(c, err);                                                                                        \
         if (end) snx_st_le64(hook_host(c, end), G(e));                                                                 \
         return v;                                                                                                      \
     }
@@ -234,17 +312,23 @@ STRTO(strtoull, u64, strtoull)
 #undef STRTO
 f64 libc_strtod(CPU* c, u64 s, u64 end) {
     char* e;
+    libc_locale_c();
     errno = 0;
     f64 v = strtod(S(s), &e);
-    libc_set_errno(c, errno);
+    int err = errno;
+    libc_locale_back();
+    libc_set_errno(c, err);
     if (end) snx_st_le64(hook_host(c, end), G(e));
     return v;
 }
 f32 libc_strtof(CPU* c, u64 s, u64 end) {
     char* e;
+    libc_locale_c();
     errno = 0;
     f32 v = strtof(S(s), &e);
-    libc_set_errno(c, errno);
+    int err = errno;
+    libc_locale_back();
+    libc_set_errno(c, err);
     if (end) snx_st_le64(hook_host(c, end), G(e));
     return v;
 }

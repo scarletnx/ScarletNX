@@ -287,6 +287,11 @@ int libc_get_errno(CPU* c); /* the guest thread's errno, as the host's number */
 int libc_errno_musl(int host);
 int libc_errno_host(int musl);
 int libc_wide_ready(void);
+/* libc_std.c: the C locale, the SDK's C library's only one, on the calling thread until libc_locale_back, for a
+   handler whose host function reads the locale (a number's decimal point, the character classes and case): the
+   process's is whatever a library the runtime loads set. Pairs nest */
+void libc_locale_c(void);
+void libc_locale_back(void);
 /* alloc.c: the host allocator's arena in guest memory is made (made at the first call): 0 without one, and the alloc
    family is then off */
 int alloc_ready(void);
