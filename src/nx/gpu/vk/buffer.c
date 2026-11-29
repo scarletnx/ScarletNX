@@ -2258,7 +2258,7 @@ static void ww_mark_range(u64 o, u64 e) {
 static WwRange g_wchg[WW_CHG_N];
 static _Atomic int g_wchg_n; /* atomic: read without the lock to skip it */
 /* nonzero from before ww_take_changed empties the list to after its last mark: a reader with no share lock
-   (vk_ww_take_plain) that sees the list empty meanwhile does not yet see the stamps of what it took */
+   (vk_ww_settled) that sees the list empty meanwhile does not yet see the stamps of what it took */
 static _Atomic u32 g_wchg_busy;
 static PMutex g_wchg_lock = PMUTEX_INIT;
 void vk_mem_changed(u64 cpu, u64 len) {

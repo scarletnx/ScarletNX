@@ -5501,7 +5501,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
             held = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed) == tp->surf_epoch;
             /* a target's read check, as its lookup makes it (tex_resolve), before the checks that it can change */
             for (u32 k = 0; k < tp->nbp && held; k++)
-                if (tp->bp[k] && tp->bp[k]->is_rt) vk_rt_note_read(tp->bp[k]);
+                if (tp->bp[k] && tp->bp[k]->is_rt) note_read(tp->bp[k]); /* with its memo, as tex_resolve */
             const u32 ww = vk_ww_epoch();
             for (u32 k = 0; k < tp->nbp && held; k++) {
                 const Surf* b = tp->bp[k];
@@ -8399,7 +8399,7 @@ static struct {
     _Atomic int waiting;
     int serial;
     u64 splits, draws, serials, submitted; /* submitted: the splits the renderer thread's half submitted in */
-    u64 inplace; /* vk_mirror_inplace_count at the split's start */
+    u64 inplace;    /* vk_mirror_inplace_count at the split's start */
     VkOwnHeld held; /* the worker's held results, which the renderer thread takes at the join (vk_own_held_hand) */
     /* the pass the worker's commands begin in: the renderer thread's open pass at the split, which goes on across
        the join (render_split_join). inherit 0: none, and the worker's first draw begins its own */
@@ -8592,6 +8592,10 @@ static void split_pass_again(void) {
 }
 static void render_split_join(void) {
     const u64 tj = ph_now();
+    /* a draw of the first half that wrote the mirror in place (the worker's never do, vk_mirror_write_in_place): its
+       writes before the worker's commands, also the ones a worker that took the ring records into it from here. The
+       barrier ends the pass: the check below then begins the split's pass again for the worker's commands */
+    if (vk_mirror_inplace_count() != g_split.inplace) vk_mirror_order_join();
     /* The first half's pass ends before the worker may take the ring, and the worker's commands begin their own.
        Where the worker's commands go on in the pass of the split (inherit), the pass stays open when it is still
        that one: the same targets in the same layouts need no barrier, and draws of one pass are ordered. Otherwise
@@ -8626,13 +8630,6 @@ static void render_split_join(void) {
     vk_cmd_split(VK_NULL_HANDLE, VK_NULL_HANDLE);
     /* the worker took the ring: its commands in it ended the pass, and the rest of them begin their own */
     if (g_split.took) g_rp[0].open = g_rp[0].begun = g_rp[0].clears = 0;
-    /* a draw of either half that wrote the mirror in place: its writes before the other half's commands after them.
-       The barrier ends the pass, which the worker's commands still go on in unless the worker took the ring */
-    if (vk_mirror_inplace_count() != g_split.inplace) {
-        const int open = g_rp[0].open;
-        vk_mirror_order_join();
-        if (g_split.inherit && open && !g_split.took) split_pass_again();
-    }
     cnt_fold();
     vk_share_active(0);
     if (!g_split.ok) fatal("vulkan: draw_batches=2: a worker's command list ran out of memory\n");
