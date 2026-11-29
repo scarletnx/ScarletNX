@@ -405,6 +405,70 @@ A reading of the code lowers this estimate to 0.5 to 0.7 ms. The banks' work, th
 the surface uses of the textures, the pass and the commits stay in a short path. Most of the other work is already a
 memo's hit.
 
+#### Change 4: continuation draws
+
+A kept draw is almost always a draw whose record changed only the free groups of the kept resolve (`DS_BIND`,
+`DS_VBUF`, `DS_INDEX`, `DS_INLINE`, `KR_FREE`). The front end knows this when it writes the record: `gpu_ds_record`
+already finds the groups, chunks and inline ranges that changed. A probe (2026-11-29, not committed) marked each draw
+record that is next to a draw record of the same slot, is not fresh, and changed only free groups, and asked whether
+the renderer kept its resolve. One window of 600 presents in the race, 2.53 million draws:
+
+| Draws | Kept by the renderer | Count | ns in `g_renderer->draw` |
+| --- | --- | --- | --- |
+| Continuations | yes | 1,294,997 | 1,481 |
+| Continuations | no | 235,149 | 3,426 |
+| Others | yes | 1,081 | 2,658 |
+| Others | no | 998,469 | 3,770 |
+
+So 99.9% of the kept draws are continuations, and 85% of the continuations are kept. The continuations come in long
+runs: of 2.53 million draws, 1.82 million are in runs of 2 or more, and 744,000 in runs of 16 or more. About 2,160
+kept continuations a present cost about 1.75 us each with the record's own part (3g), about 3.8 ms of the renderer
+thread.
+
+A continuation keeps the draw before's entry (its other groups have the same generations), its pipeline and its
+sets. What changes are the bank addresses (98% of kept draws), the index (25%), the streams (13%) and the inline
+block (11%). The change gives these draws a path of their own:
+
+1. **The mark.** `DsRecord` gets a bit: a continuation of the draw record before it, as above. The front end sets it
+   at no cost.
+2. **The resolve.** A continuation whose draw before kept its resolve skips `render_draw_main`'s entry and
+   `draw_find`, and takes the kept resolve after the checks that a continuation can fail: the draw's fields and the
+   bindings past the banks (`kr_call`), the stamps (`prep_stamps`), the fragment handles (`kr_handles_hold`) and the
+   empty attributes. `vk_frame_check` runs at the run's start, and at each 64th draw inside a run.
+3. **The setup.** The short path of 3a: the draw's block is the draw before's (from a CPU copy, never from the
+   write-combined staging) with its own bank addresses (`cb_address`) and the mirror's check of each bank, stream
+   and index range that moved. It binds no set, keeps the vertex input and the dynamic state, and joins the merged
+   run with its own first index. A check that fails takes the full path for that draw.
+4. **The records.** After a draw, the renderer thread looks at the next record (`gq_peek_call`). A continuation runs
+   at once, under the same hold of `vk_lock`, and its state groups are applied with the next one's lines
+   prefetched. This takes the lock's bookkeeping and the record's dispatch off each draw (about 0.3 us, 3g).
+5. **The GPU pass (3b).** The block takes the bank gvas raw, and `vk_gmmu_resolve_blocks` (`MODE_BLOCKS`) gives
+   their mirror addresses on the GPU. The mirror's check of each range stays on the CPU until the GPU can tell which
+   pages the mirror serves (7f C in `gpu-draw-path.md`).
+6. **Later: generated commands.** With `VK_EXT_device_generated_commands`, a run can change its program inside one
+   indirect execution (3e). That needs the driver's support of the extension on the test device.
+
+The continuations that are not kept (235,149) fail a check that a free group cannot change: most likely the stamps,
+the fragment handles, or a resolve not kept for textures before the fragment program. The probe did not split them
+by cause. A continuation whose
+handles moved can resolve its fragment textures alone (`fs_key`) and keep the rest, as the shelved per-template kept
+resolve did. That is a later step.
+
+| Step | Removes, a continuation | Estimate, a present |
+| --- | --- | --- |
+| 2 | the entry of `render_draw_main`, `draw_find`, `vk_frame_check` (about 150 to 250 ns) | 0.3 to 0.5 ms |
+| 3 | the constants' records, streams, storage and set work (about 500 to 600 ns of 988) | 1.1 to 1.3 ms |
+| 4 | the lock, the dispatch, and the misses of `ds_apply` (about 250 ns) | 0.5 ms |
+| 5 | the GPU MMU records of the banks (about 35 to 100 ns) | 0.1 to 0.2 ms |
+
+Together, about 2 to 2.5 ms of the 20 ms that the renderer thread runs a present in the race, about 10% to 13% of
+the frame rate, while the renderer thread stays the limit. Each step has a setting of its own, `draw_state_check=1`
+compares the step's result with the full path, and an A/B of 2 runs gates it.
+
+The extensions: `bufferDeviceAddress` (in use) for steps 3 and 5, `VK_KHR_draw_indirect_count` (core, in use) for
+the runs of step 5, and `VK_EXT_device_generated_commands` (not used) for step 6. `VK_EXT_multi_draw` (not used) is
+no help, because each draw of a run has its own block.
+
 #### The draws resolved in full, by part
 
 The draws that phase 1 does not keep are the larger part of the renderer thread: about 3,070 a present at about 3.1
