@@ -164,6 +164,9 @@ static const signed char sgx_a32_strex_win64[3] = {9, 2, 10};
 #define SGX_A32_STREX_CLOBBER (1u << 1) /* RCX, its compare's */
 #define SGX_CARRY 0
 #define SGX_DIV_ARM 0
+/* a form's r/m operand reads the state's field at [base + disp] as its register forms read a register: the state's
+   general registers are operands where they are (mach.h's sgx_fold_state) */
+#define SGX_STATE_RM 1
 /* x86's implicit <XMM0> operand (PBLENDVB's): a vector form's operand no field encodes is in XMM0 */
 #define SGX_IMPLICIT_X0 1
 /* the vector forms mach.h's front makes values with: a 16-byte load (of the pool) and store (of the state), a vector

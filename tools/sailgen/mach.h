@@ -29,6 +29,12 @@
 #ifndef SGX_HAS_VREGS
 #define SGX_HAS_VREGS 1
 #endif
+/* SGX_STATE_RM: a form's memory operand may be the state's field [base + disp], read as the number a register holds
+   (x86-64's r/m). Elsewhere a form's memory operand is guest memory's alone (its bytes in the guest's order, which a
+   big-endian host reverses), and sgx_fold_state folds nothing */
+#ifndef SGX_STATE_RM
+#define SGX_STATE_RM 0
+#endif
 #ifndef SGX_FP_HELPERS
 #define SGX_FP_HELPERS 0 /* mach_a64.h's exact helpers for all the floating point, not the machine's own code */
 #endif
@@ -2355,14 +2361,15 @@ static inline int sgx_state_still(const SgX* x, int a, int b, int disp, unsigned
     }
     return 1;
 }
-/* A general register of the state as an operand where it is, [base + disp], on a machine whose forms take memory
-   (x86-64's r/m: SgXSel.rm; none elsewhere). Read once, by a form that reads it as r/m, the load is that operand and
+/* A general register of the state as an operand where it is, [base + disp], on a machine whose forms take the state
+   as memory (SGX_STATE_RM: x86-64's r/m, SgXSel.rm). Read once, by a form that reads it as r/m, the load is that operand and
    no register holds it (ADD r64, r/m64). Read once, changed by a form tied to it and stored back at once, the
    register is changed there (XOR r/m64, r64: no load, no store). An addition that became LEA is ADD again for either
    where no flags an earlier instruction made are read after it. The candidate that takes memory there is another of
    the primitive's with the same flags (its operands the other way round); one whose result then overwrites a value
    still read is left as it was. Backward, so that the flags read after each instruction are known at it */
 static inline void sgx_fold_state(SgX* x) {
+    if (!SGX_STATE_RM) return;
     unsigned char* uses = x->vlive; /* each value's readers, 2 for more than one */
     int from = x->n;                /* the earliest instruction whose flags one after the current reads */
     memset(uses, 0, (size_t)x->nv + 1);
