@@ -589,6 +589,11 @@ unit's function is a relocation with that many bytes for its addend (`mach_codeg
 `arm64_codegen.c`'s `mg_entry_at`; `arm64_entry_code`). A JIT unit's call out of it, a call through a slot and
 Windows' functions, whose check stays past the prologue, give the target as before.
 
+A guest's access is LDR or STR at [base, register] or at [base, #displacement], never both: where an access has a
+register and a displacement, guest memory's base plus the register is one ADD a region (`SGX_MEM_INDEX_OR_DISP`,
+`mach_a64.h`'s `sgx_base`), and every access of that register in the region is then one instruction at its own
+displacement (`arm64_access_code`).
+
 Windows on Arm's convention is AAPCS64 too, with X18 the system's (no value's here), so the code for it
 (`SNX_ARM64_F_WIN`) is the same words but for a guest function's frame (`arm64_codegen.c`): there its spill slots are
 below the saved registers, a SUB of SP after the prologue's last save, the form the unwinder reads; elsewhere above
