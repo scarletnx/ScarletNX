@@ -407,8 +407,15 @@ typedef struct GfxOut {
     struct GfxOut* next;
     /* being set up to be written back on the GPU once its dispatch is recorded (back_record), never pending */
     int back;
+    /* its frame was done while the mirror published pages it covers (land_deferred): ptr is a copy of its staging's
+       bytes, which it frees */
+    int ptr_alloc;
 } GfxOut;
 static GfxOut *g_out, *g_out_tail;
+/* results whose frame was done inside a publish of the mirror (vk_mirror_publishing), over pages it had not
+   published yet: they land after it, in the order their frames were done */
+static GfxOut *g_defer, *g_defer_tail;
+static u64 g_defer_n; /* for the statistics: the results deferred */
 /* the results of the draw or dispatch being set up, for each thread: two draws are set up at once in a split run
    (draw_batches=2) */
 static _Thread_local GfxOut *g_prep, *g_prep_tail;
@@ -991,6 +998,7 @@ static void out_block_free(GfxOut* o) {
 static void out_free(GfxOut* o) {
     for (u32 k = 0; k < o->nlogs; k++) vk_wlog_unref(o->logs[k].log);
     free(o->logs);
+    if (o->ptr_alloc) free(o->ptr);
     if (o->keep) vk_own_res_unref(o->keep); /* a made owner stays published: it holds memory's bytes */
     out_block_free(o);
 }
@@ -1001,17 +1009,50 @@ enum { TAIL_WALK, TAIL_LAND, TAIL_RETIRE, TAIL_MIRROR, TAIL_UMA, TAIL_N };
 static u64 g_tail_calls, g_tail_ns[TAIL_N];
 void vk_buf_frame_done_log(void) {
     vk_lock();
-    u64 calls = g_tail_calls, ns[TAIL_N];
+    u64 calls = g_tail_calls, ns[TAIL_N], deferred = g_defer_n;
     memcpy(ns, g_tail_ns, sizeof ns);
     g_tail_calls = 0;
+    g_defer_n = 0;
     memset(g_tail_ns, 0, sizeof g_tail_ns);
     vk_unlock();
     if (calls)
         LOG("vulkan: the landings of finished submissions over the last 600 presents: %llu calls, %.2f ms finding the "
             "outputs, %.2f ms landing them, %.2f ms retiring logs, %.2f ms in the mirror's done, %.2f ms in the UMA "
-            "done\n",
+            "done, %llu outputs landed after a publish of the mirror\n",
             (unsigned long long)calls, (double)ns[TAIL_WALK] / 1e6, (double)ns[TAIL_LAND] / 1e6,
-            (double)ns[TAIL_RETIRE] / 1e6, (double)ns[TAIL_MIRROR] / 1e6, (double)ns[TAIL_UMA] / 1e6);
+            (double)ns[TAIL_RETIRE] / 1e6, (double)ns[TAIL_MIRROR] / 1e6, (double)ns[TAIL_UMA] / 1e6,
+            (unsigned long long)deferred);
+}
+static void land_out(GfxOut* o, GfxOut* rest) {
+    g_nchg = 0;
+    if (!o->org)
+        land_logged(o);
+    else {
+        vk_write_changed_runs(o->addr, o->ptr, o->org, o->size, chg_add, o);
+        g_buffer.wstat.merged++;
+    }
+    out_pages(o, -1);
+    out_rebase_later(o, rest);
+    if (copy_stats_on()) {
+        g_wb_outputs++;
+        g_wb_bytes += o->size;
+    }
+    out_free(o);
+}
+/* the results deferred inside a publish of the mirror, after it: their landing lands the mirror's pages first (the
+   trap's owner), and then their changed bytes, so the draw's bytes win, as when they land with no publish. Not inside
+   a landing, whose changed runs (g_chg) they would take: that landing calls it when it ends */
+void vk_buf_land_deferred(void) {
+    if (!g_defer || t_buffer.out_landing) return;
+    t_buffer.out_landing++;
+    while (g_defer) {
+        GfxOut* o = g_defer;
+        g_defer = o->next;
+        if (!g_defer) g_defer_tail = NULL;
+        o->next = NULL;
+        land_out(o, g_defer);
+    }
+    t_buffer.out_landing--;
 }
 void vk_buf_frame_done(u64 frame) {
     u64 t_part = plat_ns(), t_next;
@@ -1034,7 +1075,7 @@ void vk_buf_frame_done(u64 frame) {
     }
     g_out_tail = NULL;
     for (GfxOut* o = g_out; o; o = o->next) g_out_tail = o;
-    atomic_store_explicit(&g_gfx_any, g_out != NULL || done != NULL, memory_order_relaxed);
+    atomic_store_explicit(&g_gfx_any, g_out != NULL || done != NULL || g_defer != NULL, memory_order_relaxed);
     DevMem invalidated = 0;
     t_next = plat_ns();
     g_tail_ns[TAIL_WALK] += t_next - t_part;
@@ -1061,22 +1102,29 @@ void vk_buf_frame_done(u64 frame) {
             memcpy(o->org, o->initial, o->size);
             o->initial = NULL;
         }
-        g_nchg = 0;
-        if (!o->org)
-            land_logged(o);
-        else {
-            vk_write_changed_runs(o->addr, o->ptr, o->org, o->size, chg_add, o);
-            g_buffer.wstat.merged++;
+        /* Inside a publish of the mirror (its submit lands the frames done), over pages the publish took and has not
+           published yet: landing now finished the GPU's work (vk_mirror_mem_need cannot publish them again), and
+           the publish then gave the pages to the mirror with its bytes, which the CPU's next touch landed over these.
+           It lands after the publish, over the mirror's pages (land_deferred). Its pages stay pending until then */
+        if (vk_mirror_publishing() && vk_mirror_pending(o->addr, o->size)) {
+            u8* copy = malloc(o->size);
+            if (!copy) fatal("Out of memory keeping a graphics storage result");
+            memcpy(copy, o->ptr, o->size);
+            o->ptr = copy;
+            o->ptr_alloc = 1;
+            if (g_defer_tail)
+                g_defer_tail->next = o;
+            else
+                g_defer = o;
+            g_defer_tail = o;
+            o->next = NULL;
+            g_defer_n++;
+            continue;
         }
-        out_pages(o, -1);
-        out_rebase_later(o, done);
-        if (copy_stats_on()) {
-            g_wb_outputs++;
-            g_wb_bytes += o->size;
-        }
-        out_free(o);
+        land_out(o, done);
     }
     t_buffer.out_landing--;
+    if (!vk_mirror_publishing()) vk_buf_land_deferred();
     t_next = plat_ns();
     g_tail_ns[TAIL_LAND] += t_next - t_part;
     t_part = t_next;
@@ -1095,7 +1143,7 @@ void vk_buf_frame_done(u64 frame) {
     t_next = plat_ns();
     g_tail_ns[TAIL_MIRROR] += t_next - t_part;
     t_part = t_next;
-    atomic_store_explicit(&g_gfx_any, g_out != NULL, memory_order_relaxed);
+    atomic_store_explicit(&g_gfx_any, g_out != NULL || g_defer != NULL, memory_order_relaxed);
     vk_uma_frame_done(frame);
     g_tail_ns[TAIL_UMA] += plat_ns() - t_part;
 }
@@ -3551,9 +3599,21 @@ static int copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off, int ordered)
        needs no landing or wait here: a write-only one has none, and another's is copied on the GPU (writable_owned)
        or read as below */
     int back = !pending && logged && back_can(gva, len);
-    if (!pending && !back) gmem_need(gva, len);
-    if (!pending && !back && keep_new(gva, len, bind_align, ordered, buf, off)) return 1;
-    int owned = !pending && range_owned(gva, len);
+    /* Over writes of the mirror's programs in the commands still being recorded, which the CPU reads back (so not in
+       place, above): the original bytes are guest memory's as they are, and the buffer the draw writes takes the
+       mirror's bytes on the GPU, the programs' writes over the CPU's, as an earlier result's are copied over guest
+       memory's (pending 2). Taking guest memory's bytes with the programs' writes in them finished the GPU's work, on
+       the thread that records the draws, once a present in one game's world (about 1 ms). The landing lands each byte
+       that differs from the original, the programs' bytes and the draw's, over the mirror's pages as they land first
+       (the mirror owns them once published). A landing inside the publish waits until it ends (land_deferred): the
+       publish gave the pages to the mirror after it, and the mirror's bytes landed over the draw's (a flicker) */
+    VkBuffer mb = VK_NULL_HANDLE;
+    u64 mo = 0, mcpu = 0;
+    const int from_mirror = !pending && !logged && !back && vk_mirror_pending(gva, len) && !range_owned(gva, len) &&
+                            gmmu_run(gva, len, &mcpu) == len && vk_mirror_slice_at(gva, mcpu, len, &mb, &mo);
+    if (!pending && !back && !from_mirror) gmem_need(gva, len);
+    if (!pending && !back && !from_mirror && keep_new(gva, len, bind_align, ordered, buf, off)) return 1;
+    int owned = !pending && !from_mirror && range_owned(gva, len);
     if (owned) (void)written_since_gva(gva, len, 0); /* establish the CPU-write baseline before the GPU copy */
     o = gfx_out_new((u32)(((gva & 0xFFF) + len + 0xFFF) >> 12), logged && pending != 2 ? 0 : len);
     if (!o) return 0;
@@ -3565,7 +3625,7 @@ static int copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off, int ordered)
         g_buffer.wstat.copied += len;
     } else if (logged)
         o->org = NULL;
-    else if (pending == 2) { /* guest memory's bytes, with the earlier results copied over them below (out_rebase) */
+    else if (pending == 2 || from_mirror) { /* guest memory's bytes, with the earlier results copied over them below */
         read_untracked(gva, o->org, len);
         g_buffer.wstat.copied += len;
     } else if (!owned) {
@@ -3620,12 +3680,22 @@ static int copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off, int ordered)
             rec_CmdFillBuffer(vk_cmd_upload(0), *buf, *off, (len + 3) & ~3ull, 0);
             o->no_input = 1;
         }
+    } else if (from_mirror) { /* the mirror's bytes, after the programs' writes, before the draw's reads and writes */
+        vk_render_end(); /* copies happen outside rendering passes */
+        copy_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                     VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkBufferCopy r = {mo, *off, len};
+        rec_CmdCopyBuffer(vk_cmd(), mb, *buf, 1, &r);
+        copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        g_buffer.wstat.copied += len;
     } else {
         memcpy(o->ptr, o->org, len);
         g_buffer.wstat.copied += len;
     }
     o->addr = gva;
     o->size = len;
+    o->ptr_alloc = 0;
     o->buf = *buf;
     o->off = *off;
     o->frame = vk_submit_number();
