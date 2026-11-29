@@ -121,6 +121,8 @@ checked with `draw_state_check=1` and an A/B before the next one starts.
 | 3d | vertex buffers of programs that do not fetch | `VK_EXT_device_generated_commands` or `VK_KHR_device_address_commands` | not used, not used | those draws take the full path |
 | 3e | runs across program changes | `VK_EXT_device_generated_commands` (an indirect execution set) | not used | one indirect call for each run of one program |
 | 3f | the copies, compares and clears of each draw's setup (all draws, full and kept) | none for the CPU cuts; for the copied banks, the GPU resolve's composed banks (`gpu_resolve`, `vk/gmmu_resolve.comp`) | in use | the CPU copies as now |
+| 3g | the draw records' time outside the timed phases (about 3.4 ms a present) | none: first a timer | | |
+| 3h | the periodic submits on the renderer thread (220 ns a full draw) | timeline semaphores (core), for a submit from a thread of its own | in use | the submit on the renderer thread as now |
 
 **3a: the short path.** Before `render_draw_main`, a draw whose kept resolve holds (`kr_holds`, phase 1) does not
 enter it. It writes a packet into the draw block, with no work on its streams, banks or textures:
@@ -193,6 +195,35 @@ Already tried and not gained: static buffers for the stack frames of `stage_set_
 vertex input compared by a plan serial (2026-11-23, `renderer-micro-opts-no-gain`). So the order is the GPU route for
 the copied banks first, then the compares that a kept part already answers. The gain is at most the 7.8%, about 1.4
 ms a present, and each cut alone is about 0.5% of the thread.
+
+**The renderer thread now.** The baseline of these steps (`draw_kept_resolve=1`, `tex_part_mapped=1`, the GPU paths
+on, one window of 600 presents in the race at about 41 fps, 24.4 ms a present):
+
+| Part | A present |
+| --- | --- |
+| The records the renderer thread runs | 7,776 records in 17.8 ms (73% of the present), 2.29 us a record |
+| The draw records (`gq_run`'s time by kind) | 7,374 in 18.06 ms, 2,450 ns each |
+| The draws resolved in full, their timed phases | about 3,070 at 3.16 us (resolve 1,131, setup 1,648, binds 380): about 9.7 ms |
+| The kept draws, their timed phases | about 3,440 at 1.41 us (resolve 147, setup 989, binds 277): about 4.9 ms |
+| The draw records outside the timed phases (3g) | about 3.4 ms |
+| The other records (clears, writes, calls, barriers) | each 0.2 ms or less |
+| Submissions | 30.4, 13.1 of them periodic (3h) |
+| The front end (the GPU thread) | 6.7 ms, 0.90 us a draw or dispatch |
+
+The time by kind (18.06 ms) is more than the records' total (17.8 ms): the two lines are of different windows, and the
+time by kind includes its own timers. So the 3.4 ms outside the phases is an upper bound. Phase 3 so far took about 0.1
+to 0.15 ms off this (`tex_part_mapped`).
+
+**3g: the draw records outside the phases.** The phases of `draw_timing=1` start after `vk_mirror_draw_begin` and
+`bp_draw` and end before `prep_join_now`, and they count only the draws that come to their binds. The record's own
+part (`ds_run` and the state groups that `ds_apply` copies into the draw state) and the draws that end before their
+binds are outside them. That is about 3.4 ms a present, more than any part in the splits above. First a timer for each
+of these parts, then a cut of the largest.
+
+**3h: the periodic submits.** `vk_frame_check` costs 220 ns a full draw (about 0.7 ms a present), for 13 periodic
+submits a present. Fewer submits did not help (`vk_submit_every=4096` above). The route is a submit from a thread of
+its own: the renderer thread ends the command buffer and gives it to that thread, which submits it with the timeline
+semaphore's next value.
 
 The same sampler puts 4,888 samples (13.6%) in `ntdll.dll` under `gq_run`. The records' timers found no record that
 waits ("Measured before the build of 3a"), so that wait is first timed directly in `gq_run`, before it counts as a
