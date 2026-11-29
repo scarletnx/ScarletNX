@@ -89,7 +89,8 @@ int snx_audio_host_frame(AudioHostQueue* q, u32 rate, u32 n, u32 queued, const A
 
 /* Of n frames at in, channels of little-endian s16 each, played as m (1 < m < n), the frames from to from + count,
    into out: each at its place on in's time, between the two frames around it, the first and the last kept, so the
-   sound still meets the next where it did */
+   sound still meets the next where it did. Out may be in itself from frame 0: frame j is read from frames j and on,
+   and written once they are read */
 void snx_audio_host_shorten(const u8* in, u32 n, u32 channels, u32 m, u32 from, u32 count, u8* out) {
     for (u32 j = 0; j < count; j++) {
         u64 at = (u64)(from + j) * (n - 1);
