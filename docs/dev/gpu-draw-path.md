@@ -318,8 +318,28 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      finishes at `vk_mirror_mem_need` went from 600 (556 ms) to about 1,100 (about 190 ms) every 600 presents, and
      the frame rate from 46.0 to 47.1 and 47.4 fps. The finishes that remain are the CPU's reads back of the same
      buffers, which need the programs' writes. They are the next cost at this place.
+
+     Folded into 7f, not built alone. The CPU must still check the page bits of each bank and stream before the
+     mirror serves it, and those bits are kept by CPU address (`vk_mirror_read`). So the CPU still walks the GPU
+     MMU's run, and a table on the GPU saves the CPU nothing, but adds a load for each read of a bank on the GPU. In
+     7f the CPU no longer checks each draw's ranges, and the table is the first part of 7f.
    - **7d. Read-only storage the same way**, through the address record (`gbuf_address`): about 100 of its 200 ns a
      draw.
+
+     Measured, and folded into 7f with 7c. SM86 programs already read their read-only storage by address, and a
+     range that the mirror serves already takes the mirror's address (`stage_set_`). The guest address in the record
+     needs the GPU table of 7c, and the CPU still checks the page bits. A probe split the draw's storage part (115 ns
+     a draw with the probe, 94 without it) as: the vertex fetch records 35%, the prepare 21 to 26%, the read of the
+     programs' global addresses 18 to 20%, the alias check 10%, the prefetches 7%. Each part includes about 8 ns of
+     the probe's own clock.
+
+     Tried and dropped:
+     - A cache of the mirror's device address in place of `vkGetBufferDeviceAddress` for each stream gave nothing
+       (116 ns).
+     - `fetch_records` with only the program's attributes (`fetch_attrs`) in place of all 32 saved about 5 ns a draw
+       with no probe (89 against 94 ns). But 2 of its 3 runs had a flicker that the user saw in no other run, unlike
+       the flicker of the GPU copy. A check counted 0 records in 4.2 million draws that the program read and the fetch
+       did not write. The mechanism is not known.
    - **7e. The SM86 texture table**, as the Maxwell plain textures have (`2c189f52b`): the program reads the
      texture's handle and indexes the table on the GPU, and the draw writes no texture descriptors. About 150 of the
      280 ns a draw of the textures parts.
