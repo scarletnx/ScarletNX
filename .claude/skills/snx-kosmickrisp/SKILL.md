@@ -56,11 +56,14 @@ with no token. `vulkan/kk_debug.h` lists the bits.
 
 ## Metal 4 facts that cost time to learn
 
+The SDK headers do not carry the stage attributes. Apple's Metal Shading Language specification gives them, sections
+5.1.7 and 5.1.8.
+
 - `MTLIndexType` has **only** `UInt16 = 0` and `UInt32 = 1`. There is no 8-bit index type, so never advertise
   `VK_EXT_index_type_uint8` or `VK_KHR_index_type_uint8`. The caller widens instead.
 - MTL4 descriptors carry **no depth or stencil pixel format**. Depth and stencil are encoder state in Metal 4.
-- A mesh pipeline takes `metal::mesh<Vertex, Primitive, NV, NP, topology>` **by value**. The primitive type may be
-  `void`. A mesh function returns `void`.
+- A mesh function takes an argument of type `metal::mesh<V, P, NV, NP, t>`, which carries the exported mesh data, and
+  it returns `void`. The primitive type `P` may be `void`.
 - The task payload uses the `object_data` address space: `object_data T &payload [[payload]]` to write,
   `const object_data T &payload [[payload]]` to read.
 - `mesh_grid_properties` is a plain parameter of an **object** function only, with no attribute.
@@ -102,8 +105,8 @@ Metal validation ships with Xcode and needs no install.
 MTL_DEBUG_LAYER=1 MTL_DEBUG_LAYER_ERROR_MODE=nslog ./<game>
 ```
 
-`MTL_DEBUG_LAYER_ERROR_MODE` takes `ignore`, `assert`, `nslog`, `oslog` or `exception`. Any other value stops the
-process inside Metal. Read the messages from the unified log:
+`MTL_DEBUG_LAYER_ERROR_MODE` takes `assert`, `ignore` or `nslog`, and `man MetalValidation` lists every validation
+variable and its values. Read the messages from the unified log:
 
 ```sh
 log stream --predicate 'process == "<game>"' --style compact

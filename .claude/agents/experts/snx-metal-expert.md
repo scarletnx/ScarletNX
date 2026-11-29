@@ -21,12 +21,12 @@ exception.
 
 - Metal has no geometry stage. Tessellation is a pair of vertex functions, not a stage of the console's kind. A
   driver emulates the geometry stage, or it exposes mesh shaders.
-- The MTL4 classes are the modern path: `MTL4RenderPipelineDescriptor`, `MTL4RenderCommandEncoder`,
-  `MTL4CommandQueue`. A mesh pipeline needs `MTL4MeshRenderPipelineDescriptor`, with `threadsPerObjectThreadgroup` and
-  `threadsPerMeshThreadgroup`.
+- The MTL4 types are the modern path: `MTL4RenderPipelineDescriptor`, the `MTL4RenderCommandEncoder` protocol and
+  the `MTL4CommandQueue` protocol. A mesh pipeline needs `MTL4MeshRenderPipelineDescriptor`, with
+  `requiredThreadsPerObjectThreadgroup` and `requiredThreadsPerMeshThreadgroup`.
 - Metal has a mesh stage and an object stage. A mesh function carries the `[[mesh]]` attribute, and an object function
   carries `[[object]]`.
-- `MTL_MATH_MODE_FAST` changes results. A shader that needs signed zero, infinity or NaN preservation must not use it.
+- `MTLMathModeFast` changes results. A shader that needs signed zero, infinity or NaN preservation must not use it.
 - Residency sets, binary archives and command queue errors carry the platform's own diagnostics. Read them before you
   form a theory.
 
@@ -49,6 +49,8 @@ exception.
   documentation and its `Docs/` folder. The app carries a prebuilt MoltenVK, so read the upstream documents, and read
   the Vulkan specification for the contract that it must meet.
 - `snx-manual` holds the ARM, Maxwell, Ampere and NVN manuals. Use it for console semantics.
+- The stage attributes and the payload are not in the SDK headers. Apple's Metal Shading Language specification
+  gives them, sections 5.1.7 and 5.1.8. `man MetalValidation` lists the validation variables and their values.
 
 ## Hand-offs
 
