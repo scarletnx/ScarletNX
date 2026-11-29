@@ -2311,6 +2311,25 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         if (!(textures[i].flags & SNX_TEX_INDEXED) &&
             ((textures[i].flags & 1) || (si->tex_int_mask >> i & 1) || textures[i].type > 3))
             table_prog = 0;
+    /* pool_map: a table program's plain slots read their handles and the draw's pool map by device address (the
+       per-draw block's SH_DRAW_MAP), as an SM86 program does: each handle's bank (a bound slot's SH_MAP_BOUND_BANK, a
+       bindless slot's own) becomes a bank read by address */
+    int map_prog = table_prog && g_spirv_translate.pool_map && g_spirv_translate.cb_address;
+    for (int i = 0; map_prog && i < texture_count; i++) {
+        if (!shader_map_plain(&textures[i])) continue;
+        const u32 bank = textures[i].bindless ? textures[i].bl_cbuf & 31u : SH_MAP_BOUND_BANK;
+        if (bank >= 18 || bank >= g_spirv_translate.uniform_cbufs) map_prog = 0;
+    }
+    for (int i = 0; map_prog && i < texture_count; i++) {
+        if (!shader_map_plain(&textures[i])) continue;
+        const u32 bank = textures[i].bindless ? textures[i].bl_cbuf & 31u : SH_MAP_BOUND_BANK,
+                  end = ((textures[i].cbuf_off * 4) | 15u) + 1;
+        if (!cbuf_used[bank] || cbuf_max[bank]) /* 0: a bank read at any offset */
+            if (end > cbuf_max[bank]) cbuf_max[bank] = end;
+        cbuf_used[bank] = 1;
+        cba_banks |= 1u << bank;
+        needs_i64 = 1;
+    }
     /* vertex_fetch (docs/dev/gpu-draw-path.md step 8): a vertex program fetches the generic attributes it reads by
        device address, from the words of its record, as an SM86 program does (vertex_fetch.h), where the draw bound
        vertex buffers and set a vertex input state before. The attributes are private vec4s that the prologue fills
@@ -2825,6 +2844,10 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         interfaces[count++] = c->tbl_words;
         c->cba_fs = stage == ST_FS; /* the words' offset is y of SH_PUSH_TEX_WORDS */
         si->tex_table = 1;
+        if (map_prog) {
+            si->tex_table |= SH_TEX_TABLE_MAP;
+            c->tbl_map = 1;
+        }
     }
     if (fetch_mask) { /* the record is in the draw's words, and the texture words come after its attributes */
         if (!c->tbl_words) {

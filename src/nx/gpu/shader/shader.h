@@ -553,6 +553,20 @@ static inline void shader_query_hint_unpack(const u32 words[SH_QUERY_WORDS], u8 
 #define SH_MAP_NULL             0u
 enum { SH_MAP_CLASS_2D, SH_MAP_CLASS_2D_ARRAY, SH_MAP_CLASS_3D, SH_MAP_CLASS_CUBE, SH_MAP_CLASS_CUBE_ARRAY,
        SH_MAP_CLASS_MS, SH_MAP_CLASS_MS_ARRAY, SH_MAP_CLASSES };
+/* the view class of a plain slot's record (SH_MAP_CLASS_*), by its type, array and multisample bits */
+static inline u32 shader_map_class(const ShTex* t) {
+    if (t->flags & 2) return t->array ? SH_MAP_CLASS_MS_ARRAY : SH_MAP_CLASS_MS;
+    if (t->type == 2) return SH_MAP_CLASS_3D;
+    if (t->type == 3) return t->array ? SH_MAP_CLASS_CUBE_ARRAY : SH_MAP_CLASS_CUBE;
+    return t->array ? SH_MAP_CLASS_2D_ARRAY : SH_MAP_CLASS_2D;
+}
+/* whether the pool map can give slot t's view and sampler: a plain slot, its handle one word of a constant buffer */
+static inline int shader_map_plain(const ShTex* t) {
+    return !(t->flags & (SNX_TEX_INDEXED | SNX_TEX_MEMORY)) && !t->bl2;
+}
+/* the constant buffer of a Maxwell program's bound texture handles where it reads the pool map: the bank that the NVN
+   front end binds (nvn_draw.c's tex_bank). The renderer gives no map to a draw of another bank (DsBindings.tex_bank) */
+#define SH_MAP_BOUND_BANK       2u
 #define SH_MAP_FLAGS_WORD       4u      /* the record's word of flags */
 #define SH_MAP_FLAG_INT         1u      /* the format's numbers are integers */
 #define SH_MAP_FLAG_SINT        2u      /* signed ones */
