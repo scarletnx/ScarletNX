@@ -3087,7 +3087,7 @@ static u32 map_half(Ctx* c, u32 index, u32 half) {
 /* whether the pool map gives slot's view and sampler: a plain slot, its handle one word of a constant buffer */
 static int map_slot(const Ctx* c, int slot) {
     const ShTex* t = &c->si->tex[slot];
-    return g_spirv_translate.pool_map && !(t->flags & (SNX_TEX_INDEXED | SNX_TEX_MEMORY)) && !t->bl2;
+    return g_spirv_translate.pool_map && shader_map_plain(t);
 }
 /* slot's word as the draw's texture words hold one (image slot | sampler slot << SNX_TABLE_SAMPLER_SHIFT), from the
    pool map: the handle the slot's constant buffer word holds, its TIC index (bits 0-19) and its TSC index (20-31),
@@ -3107,11 +3107,7 @@ static u32 map_slots(Ctx* c, int slot) {
                  op2(c, SPV_OP_U_LESS_THAN_EQUAL, c->t_bool, tsc, ubits(c, limits, 20, 12)));
     tic = u_select(c, ok, tic, c->zero);
     tsc = u_select(c, ok, tsc, c->zero);
-    const u32 ms = (t->flags & 2) != 0, type = t->type == 0 ? 1u : t->type;
-    const u32 cls = ms ? (t->array ? SH_MAP_CLASS_MS_ARRAY : SH_MAP_CLASS_MS)
-                    : type == 2 ? SH_MAP_CLASS_3D
-                    : type == 3 ? (t->array ? SH_MAP_CLASS_CUBE_ARRAY : SH_MAP_CLASS_CUBE)
-                                : (t->array ? SH_MAP_CLASS_2D_ARRAY : SH_MAP_CLASS_2D);
+    const u32 cls = shader_map_class(t);
     u32 page = map_word(c, spv_emit_iadd_u32(&c->e, c->t_u32,
                                              map_word(c, spv_emit_iadd_u32(&c->e, c->t_u32, header, cu(c, SH_MAP_TIC_DIR))),
                                              spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, tic,

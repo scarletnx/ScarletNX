@@ -1668,8 +1668,8 @@ setting Pool map
     default 0
     startup
     words Off|On
-    help 1 = an Ounce game's textures, where the GPU reads its global memory by address and has unified image
-    help layouts, come to each draw through a map of the game's texture and sampler pools on the GPU, which the draws
+    help 1 = a game's textures, where the GPU has unified image layouts and reads an Ounce game's global memory or a
+    help Switch game's constant banks by address (cb_address=1), come to each draw through a map of the game's texture and sampler pools on the GPU, which the draws
     help that sampled them before taught: a draw writes no word for a texture the map holds, and leaves out the read
     help barriers that the barriers at the writer cover (writer_barriers, on with it). The log counts the textures
     help through the map, and why the others are not, every 600 presents. For measuring the step to bindless textures
