@@ -69,8 +69,40 @@ typedef struct {
 } VkPoolGpuCounts;
 int vk_pool_gpu_draw(u64 tex_pool, u32 tex_max, u64 smp_pool, u32 smp_max, u64* address, u32* header);
 int vk_pool_gpu_take(u32 handle, u32 cls, int shadow, VkImageView view, VkSampler smp, u32* image_slot);
-void vk_pool_gpu_learn(u32 handle, u32 cls, int shadow, VkImageView view, VkSampler smp, u32 image_slot,
-                       u32 sampler_slot);
+/* t: the texture the slot's view is of, which the record vouches for (pool_map_skip) */
+void vk_pool_gpu_learn(u32 handle, u32 cls, int num, int shadow, VkImageView view, VkSampler smp, u32 image_slot,
+                       u32 sampler_slot, const Surf* t);
+/* pool_map_skip, the shadow of a valid record's skip: what cleared a record, and why a claim was wrong */
+enum {
+    POOL_SKIP_EV_NONE,    /* never valid */
+    POOL_SKIP_EV_GPU,     /* a GPU-side write over its texture or header (the watch by GPU address, a draw, a copy) */
+    POOL_SKIP_EV_SURFACE, /* a surface made or freed there */
+    POOL_SKIP_EV_PENDING, /* a result pending there, or the pages under results remapped */
+    POOL_SKIP_EV_CPU,     /* a CPU write, at a new write epoch */
+    POOL_SKIP_EV_VIEW,    /* its view destroyed */
+    POOL_SKIP_EV_SWAP,    /* its texture's image swapped (moved, hosted, made again in another format) */
+    POOL_SKIP_EV_ALL,     /* every record: the page tables changed, the queue ran over, an event too wide */
+    POOL_SKIP_EV_N
+};
+enum {
+    POOL_SKIP_WRONG_UNTAKEN, /* the record did not hold the slot's view and sampler */
+    POOL_SKIP_WRONG_TEXTURE, /* the slot resolved another texture */
+    POOL_SKIP_WRONG_LOADED,  /* the same texture loaded again, or another image or lowest level */
+    POOL_SKIP_WRONG_TAKEN,   /* a drawn target taken into it */
+    POOL_SKIP_WRONG_N
+};
+typedef struct {
+    u64 right, wrong[POOL_SKIP_WRONG_N], unclaimed[POOL_SKIP_EV_N], cleared[POOL_SKIP_EV_N];
+    u64 events, walks, walked, take_ns, walk_ns;
+} PoolSkipCounts;
+/* t's image is another one now (vk_pool_map_swapped): the records over its memory are cleared at once, as the swap
+   can come in a draw's own resolve, after the draw took the events in. Under vk_lock */
+void vk_pool_gpu_swapped(const Surf* t);
+/* an event over [gva, gva + n) by GPU address (POOL_SKIP_EV_*), from any thread: taken in at the next draw */
+void vk_pool_gpu_event(u64 gva, u64 n, u32 why);
+/* a mapped slot's own outcome (took: through the map, with texture t), against what its valid record claimed */
+void vk_pool_gpu_judge(u32 handle, u32 cls, int num, int shadow, VkImageView view, VkSampler smp, int took,
+                       const Surf* t);
 u64 vk_pool_gpu_empty(u32* header);
 void vk_pool_gpu_view_gone(VkImageView v);
 void vk_pool_gpu_count(int why);

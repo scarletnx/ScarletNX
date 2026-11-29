@@ -322,6 +322,7 @@ static void queue_event(const Surf* t, VkImageView v) {
     pm_unlock(&g_pool.lk);
 }
 void vk_pool_map_swapped(const Surf* t) {
+    vk_pool_gpu_swapped(t);
     if (t) queue_event(t, VK_NULL_HANDLE);
 }
 void vk_pool_map_view_gone(VkImageView v) {
