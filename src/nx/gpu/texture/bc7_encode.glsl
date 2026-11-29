@@ -1136,11 +1136,14 @@ uvec4 Encode() {
         bool better = true;
         for (uint s = 0u; s < steps; s++) {
             if (dual) {
-                const bool colour = s == 0u;
-                sh_mask = colour ? 7u : 8u;
-                sh_alpha = colour ? 0u : 1u;
-                sh_cb = mode == 4u ? (colour ? 5u : 6u) : (colour ? 7u : 8u);
-                sh_ib = mode == 4u && (isb != 0u) == colour ? 3u : 2u;
+                /* s 0 the colour, 1 the alpha: channels 7 then 8, alpha s, colour bits 5 and 6 (mode 4) or 7 and 8
+                   (mode 5), mode + mode + s - 3, and 3-bit weights where mode 4's index selection gives them to this
+                   pass: isb ^ s is 1 then, and mode 4 | it less mode keeps it where mode 5 | it does not (ucas find's
+                   forms, equal on modes 4 and 5, isb and s 0 or 1) */
+                sh_mask = 7u + s;
+                sh_alpha = s;
+                sh_cb = mode + mode + s - 3u;
+                sh_ib = (mode | (isb ^ s)) - mode + 2u;
             }
             FitSubset(dual ? 0u : s);
             err += fit_err;
