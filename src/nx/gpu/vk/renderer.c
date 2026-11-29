@@ -155,7 +155,7 @@ static int guest_covered(u64 a, u64 size) {
 static int mapping_lands(u64 gva, u64 size, int kind) {
     if (kind == GPU_MAPPING_GMMU) return 0;
     if (kind == GPU_MAPPING_GUEST || size == ~0ull || gva + size < gva)
-        return g_pend_any.total || own_any() || atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed);
+        return atomic_load_explicit(&g_pend_any.total, memory_order_relaxed) || own_any() || atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed);
     return guest_held(gva, size);
 }
 /* The brackets of this thread that skipped vk_lock, a bit each by depth: mem.c's brackets don't nest, the GMMU's
@@ -205,7 +205,7 @@ static void vkr_mapping_begin(u64 gva, u64 size, int kind) {
            run and reach the driver first */
         vk_uma_mapping_begin(gva, size);
     } else {
-        vk_release_drain(); /* before any translation changes: a payload loses the pages it gained */
+        vk_release_drain_gpu(gva, size); /* before the range's translation changes: a payload there loses its pages */
         vk_buf_mem_need_map(gva, size);
         vk_mirror_mem_need(gva, size);
         vk_gfx_image_mem_need(gva, size);

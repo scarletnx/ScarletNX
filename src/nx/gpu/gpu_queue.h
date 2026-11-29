@@ -52,6 +52,12 @@ void gq_call(GqFn fn, const void* arg, u64 bytes);
 /* the calls queued next (up to max) whose function is one of fns[0..nfns): each one's function, arguments and size,
    up to the first record of another kind */
 u32 gq_peek_records(const GqFn* fns, u32 nfns, GqFn* fn, const void** args, u64* sizes, u32 max);
+/* a call that writes or reads n ranges of guest memory as it runs: the front end's reads there (gq_read_wait) wait
+   for it. A range that the call reads counts too, so that a write of the front end there can wait (nvn_replay.c) */
+typedef struct {
+    u64 gva, size;
+} GqRange;
+void gq_call_writes(GqFn fn, const void* arg, u64 bytes, const GqRange* ranges, u32 n);
 /* a name for fn's records in the stats line of the records' time, and names for the first word of their payload */
 void gq_name(GqFn fn, const char* name, const char* const* subs, u32 nsubs);
 void gq_seq(u64* all, u64* cb); /* the records run so far, and the constant buffer writes of them */

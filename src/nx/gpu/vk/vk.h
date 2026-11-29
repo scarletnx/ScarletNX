@@ -88,6 +88,9 @@ typedef struct {
     int has_copy_indirect;
     int has_inplace_loads; /* block linear loads read GPU results by device address (vk_bl_move_src) */
     int has_descriptor_heaps;
+    /* a draw thread's draws that fell back from heaps (render.c's retry), by its recording slot (VK_RC_SLOTS): the
+       other thread's draws of a split keep them. vk_heaps() reads both */
+    u8 heaps_off[4];
     int cb_address; /* the vk_cb_address setting: with heaps, constant buffers by address (vk_cb_addr_mask) */
     int has_descriptor_heap_support; /* enabled device feature, retained during a draw's buffer fallback */
     VkPhysicalDeviceDescriptorBufferPropertiesEXT descriptor_props;
@@ -391,6 +394,8 @@ int vk_lock_held(void);  /* this thread holds vk_lock */
 void vk_lock_lend(int on);
 /* the share lock of split runs (draw_batches=2, share_wrap.h): on while a run is split, and each call's take */
 void vk_share_active(int on);
+/* the split that turned the share lock on last, counted from 1 (draw_batches=2) */
+u32 vk_share_serial(void);
 /* this thread's record of the shading rate state bound in the command buffer is gone: the next draw binds it */
 void vk_vrs_forget(void);
 /* a run is split now: inline, as each wrapped call of share_wrap.h reads it first and calls straight through while
@@ -417,6 +422,7 @@ int vk_prep_kick(void);
    renderer thread */
 void vk_shared_note(u32 which);
 void vk_prep_join_wait(void); /* waits for the work of vk_prep_kick_work, however late the thread takes it */
+int vk_prep_done(void);       /* the work of vk_prep_kick_work is done: vk_prep_join_wait does not wait */
 int vk_prep_kick_work(void (*work)(void)); /* a batch of draws on the thread (render.c), vk_lock lent to it */
 int vk_prep_join(void);
 void vk_prep_counts(u64* kicks, u64* cancels);
@@ -455,7 +461,8 @@ void vk_surf_view_reset(void);
 void vk_surf_before_reset(const struct Surf* s);
 /* the slot of the per-draw memos this thread uses (render.c's RC_SLOTS): 0 but on a batch's worker */
 #define VK_RC_SLOTS 4
-u32 vk_render_slot(void);
+extern _Thread_local u32 g_vk_slot; /* render.c's t_rc */
+static inline u32 vk_render_slot(void) { return g_vk_slot; }
 /* a split run's worker (draw_batches=2) that needs the recording ring itself: back when the renderer thread's half is
    in the ring and it waits in the join (render.c) */
 void vk_split_go_serial(void);
@@ -463,6 +470,9 @@ void vk_split_go_serial(void);
 void vk_rec_list_serial(void);
 /* the command buffers a split run's worker records against (begun at the split), or none (cmd.c) */
 void vk_cmd_split(VkCommandBuffer cb, VkCommandBuffer up);
+static_assert(sizeof g_vk.heaps_off == VK_RC_SLOTS, "a heaps_off for each recording slot");
+/* whether this thread's draw records with descriptor heaps */
+static inline int vk_heaps(void) { return g_vk.has_descriptor_heaps && !g_vk.heaps_off[g_vk_slot]; }
 void vk_prep_times(u64* lat, u64* work, u64* joined, u64* join_wait); /* in counter ticks */
 /* Lets go of vk_lock for work that needs nothing it guards, when this thread holds it once (an outer hold can't be let
    go of here): 1 when it let go. vk_lock_resume(that) takes it again. What the hold saw before can have changed when
@@ -804,6 +814,16 @@ u64 vk_stage_buffer_size(VkBuffer b); /* a ring chunk's size, 0 for another buff
 u64 vk_stage_chunk(void);
 /* Streamed buffer snapshots in host RAM, with the same frame lifetime as vk_stage. */
 u8* vk_stage_upload(u64 size, u64 align, VkBuffer* buf, u64* off);
+/* as vk_stage_upload without the share lock held: out of this thread's part of the ring, which takes the lock only for
+   a new part (draw_batches=2). page picks the part: 0 the thread's shared one, 1 to VK_UPLOAD_PAGES - 1 one of their
+   own, which the copies of one constant bank take (render.c's cb_get_) */
+#define VK_UPLOAD_PAGES (1 + DS_GFX_STAGES * DS_CBUFS + 2)
+/* the parts of the texture words of the vertex and fragment stages (render.c's table_words) */
+#define VK_UPLOAD_WORDS (1 + DS_GFX_STAGES * DS_CBUFS)
+u8* vk_stage_upload_own(u64 size, u64 align, u32 page, VkBuffer* buf, u64* off);
+/* whether off in buf is in this thread's part page of this frame (vk_stage_upload_own): 1 and the part's start in
+   *start. A window that starts there holds every copy of the part, as a part is a window's 64 KiB */
+int vk_stage_upload_part(u32 page, VkBuffer buf, u64 off, u64* start);
 /* the host's writes to staging made visible to the GPU before a submission to another queue reads them */
 void vk_stage_flush(void);
 /* the waits a graphics submission takes at most (cmd.c's submit, record.c's copy of them): vk_submit_after's or the
@@ -1020,7 +1040,7 @@ vk_cbuf_type(u32 slot); /* the descriptor type of a constant buffer slot (g_spir
    mappings (PipeKey.cb_addr) and the draw's table take the mask from the same ShaderInfo */
 static inline u32 vk_cb_addr_mask(const ShaderInfo* si) {
     u32 m = 0;
-    if (!g_vk.has_descriptor_heaps || !g_vk.cb_address) return 0;
+    if (!vk_heaps() || !g_vk.cb_address) return 0;
     for (u32 b = si->cbuf_mask & 0x3FFFFu; b; b &= b - 1) {
         u32 i = snx_ctz32(b);
         if (si->cbuf_max[i] && si->cbuf_max[i] < 0x10000 && vk_cbuf_type(i) == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
@@ -1432,10 +1452,18 @@ typedef struct Surf {
     /* a copy's (a crop or a snapshot): its target's wgen when it was copied, or after the last draw that sampled the
        copy and wrote the target (vk_rt_copy_drawn) */
     u32 fb_gen;
-    /* render targets: the copy the draw g_vk_drawing samples of it, while that draw is recorded */
-    struct Surf* fb_snap;
-    u64 fb_draw;
+    /* a copy's: the split (vk_share_serial) where the renderer thread last copied it, 0 when it copied it outside a
+       split or the copy is the worker's. crop_made: the split of its last copy by either thread, 0 outside a split.
+       crop_thread: the draw thread whose copy it is (vk_render_slot, texture.c rt_copy) */
+    u32 crop_split, crop_made;
+    u8 crop_thread;
+    /* render targets: for each draw thread (vk_render_slot), the copy the draw g_vk_drawing samples of it, while that
+       draw is recorded */
+    struct Surf* fb_snap[VK_RC_SLOTS];
+    u64 fb_draw[VK_RC_SLOTS];
+    u32 wgen_prev; /* wgen before the last write (vk_surf_wrote) */
     u8 predraw;     /* a copy in crop that is a feedback draw's save attachment of set predraw - 1 (vk_rt_save) */
+    u8 corner;      /* a copy in crop that a texture reads as a corner or in another format (rt_crop): its why + 1 */
     u8 copy_why;    /* a copy in crop: the VK_RT_COPY_ reason it was made for (a later bind may reuse it), a feedback
                        draw's save copy VK_RT_COPY_FEEDBACK */
     struct Surf* next; /* copies: the next copy of the same render target */
@@ -1568,16 +1596,21 @@ int vk_rt_same_layout(const Surf* s, u32 w, u32 h, int bl, u32 bh, u32 pitch); /
 /* a copy of a target, for a draw that samples it while writing it. pixels: the target's pixels are brought into the
    copy; 0 for a program that only asks the texture's size or levels, which takes the copy as it is */
 Surf* vk_rt_snapshot(Surf* rt, int pixels);
+/* rt's copies that a texture read as a corner or in another format (rt_crop) in this present or the one before, made
+   again where rt was drawn since: called outside a pass, after one that drew rt ended (render.c's render_begin) */
+void vk_rt_corners_refresh(Surf* rt);
 /* a draw wrote rt: when it sampled a copy of rt (a crop or a snapshot), the copy stands for rt with that draw's writes
    as well */
 void vk_rt_copy_drawn(Surf* rt);
 /* the same for a write of the draw draw (render.c's journal: the worker's writes, applied at the join) */
-void vk_rt_copy_drawn_by(Surf* rt, u64 draw);
+void vk_rt_copy_drawn_by(Surf* rt, u64 draw, u32 slot);
 extern _Thread_local u64 g_vk_drawing; /* the draw being recorded (render.c render_draw), counted from 1; 0 outside one */
 Surf* vk_rt_save(Surf* rt, u32 set);
 Surf* vk_rt_for_cpu(u64 cpu_addr, u32 w, u32 h); /* the render target the guest presents from that memory */
 /* a render target read where its guest memory is (a texture, a present): reload it if the GPU wrote its memory */
 void vk_rt_note_read(Surf* s);
+/* 1 when a read of s now would do nothing, as this thread's memo of its last read shows: no share lock (surface.c) */
+int vk_rt_note_read_plain(const Surf* s);
 /* The guest (or a GPU engine's result) writes [gva, gva + size): every pending target over those bytes goes to
    memory first, except one the write covers whole when whole says the caller writes every byte of its range. Such a
    target's image has nothing of its own to give back, so it is dropped instead: memory is the truth (rt_cover.h) */
@@ -1830,6 +1863,9 @@ u64 vk_rt_reloads_skipped(void);
    target parked or taken back), so what was found there can be kept until it changes */
 extern _Atomic u32 g_vk_surf_epoch;
 u32 vk_surf_epoch_at(u64 gva); /* the same, for the surfaces of gva's bucket of the table only */
+/* a change of the table at gva that no surface of the table made: a copy of a target freed (texture.c rt_copy), which
+   a texture memo can hold */
+void vk_surf_changed(u64 gva);
 /* the surfaces of gva's bucket of the table: vk_surf_first, then vk_surf_next until NULL */
 Surf* vk_surf_first(u64 gva);
 Surf* vk_surf_next(const Surf* s);
@@ -2114,6 +2150,13 @@ void vk_own_release_later(void); /* under vk_lock */
    the end of its hold of vk_lock (not at vk_lock_pause), under it */
 int vk_own_held_any(void);
 void vk_own_release_held(void);
+/* held results moved between threads: a split run's worker hands its own to the renderer thread (render.c) */
+typedef struct {
+    VkOwnRes** r;
+    u32 n, cap;
+} VkOwnHeld;
+void vk_own_held_hand(VkOwnHeld* to);
+void vk_own_held_take(VkOwnHeld* from);
 /* what makes a kept result: a dispatch, a draw that writes guest memory, a copy engine, the video engines, a render
    target written back */
 enum { VK_OWN_BY_COMPUTE, VK_OWN_BY_DRAW, VK_OWN_BY_COPY, VK_OWN_BY_VIDEO, VK_OWN_BY_TARGET, VK_OWN_BY_N };
@@ -2677,6 +2720,9 @@ void vk_null_headers_forget(void);
 /* The texture table (table.c): the set of ShCaps.tex_table, with a slot for each sampled view in a layout and for each
    sampler. vk_table_init says if the device can hold it (and why not, in why), and makes it */
 int vk_table_init(char* why, size_t size);
+/* the bytes of the table's own descriptor buffer, 0 without one: they count in the device's descriptor buffer address
+   spaces with the arena's (descriptors.c's arena_shared, after vk_table_init) */
+VkDeviceSize vk_table_descriptor_bytes(void);
 /* the push constant bytes of a draw's pipeline layouts (pipeline.c) */
 u32 vk_push_bytes(void);
 /* With ShCaps.gbuf_address (table.c): the scratch words that an access past a global buffer's length goes to, made
@@ -2690,6 +2736,9 @@ VkDescriptorSet vk_table_set(void);
    when the table is full */
 int vk_table_words(const VkImageView* views, const VkImageLayout* layouts, const VkSampler* samplers, u32 n,
                    u32* words);
+/* vk_table_words where each view and sampler already has its near entry, with no share lock: 0 where one hasn't */
+int vk_table_words_near(const VkImageView* views, const VkImageLayout* layouts, const VkSampler* samplers, u32 n,
+                        u32* words);
 /* a view that is destroyed now (vk_image_view_destroy): its slots are free again */
 void vk_table_forget_view(VkImageView view);
 /* The pool map's use of the table (ShCaps.pool_map): image slot 0 and sampler slot 0 kept for the null texture and
@@ -2711,7 +2760,7 @@ static inline int vk_tic_empty(const u32* tic) { return tic[0] == 0; }
    keeps vk_null_view's 1x1 image: a size query of an empty header reads 1x1 on the console, and 0 from a null
    descriptor. Not with descriptor heaps yet: their writes take a NULL resource for a null descriptor too, which
    descriptor_heaps.c does not write */
-static inline int vk_null_descriptors(void) { return g_vk.null_descriptor && !g_vk.has_descriptor_heaps; }
+static inline int vk_null_descriptors(void) { return g_vk.null_descriptor && !vk_heaps(); }
 /* the step robustBufferAccess2 checks uniform ranges in: 16, or the device's alignment where that is larger */
 static inline u32 vk_cb_step(void) {
     return g_vk.robust_buffer2 && g_vk.robust_ubo_align > 16 ? g_vk.robust_ubo_align : 16;
@@ -2886,6 +2935,15 @@ u32 vk_wlog_runs(VkWriteLog* l, u32 part, u32 size, VkRunFn fn, void* user);
    (wlog_merge.comp), every other byte of dst kept. from, to, src_off and dst_off are multiples of 4; the caller orders
    it after that work and before what uses dst. 0 when it can't be (no descriptor set left), with nothing recorded */
 int vk_wlog_merge(VkWriteLog* l, u32 part, u32 from, u32 to, VkBuffer src, u64 src_off, VkBuffer dst, u64 dst_off);
+/* len bytes of a pending result over guest memory as the CPU's landing would leave them, in the command buffer being
+   recorded (result_merge.comp): the result's bytes from res_off in res, the original bytes from in_off in in, guest
+   memory's bytes after them from in_off + gap, into out from out_off, which can be res_off in res itself when that is
+   a multiple of 4. The bytes around the range in out keep theirs. in_off is a multiple of the storage offset
+   alignment, gap and out_off of 4. The caller orders it after the result's writer and before what reads out. 0 when
+   it can't be (no descriptor set left), with nothing recorded */
+int vk_result_merge(VkBuffer res, u64 res_off, VkBuffer in, u64 in_off, u64 gap, VkBuffer out, u64 out_off, u64 len);
+/* whether vk_result_merge's alignments and the device's limits take that merge, with nothing recorded */
+int vk_result_merge_fits(u64 res_off, u64 in_off, u64 gap, u64 out_off, u64 len);
 void vk_wlog_stats(u64* logs, u64* bytes, u64* in_use, u64* windows);
 /* the host logs cleared at their last unref so far, the window flags those clears read, and the windows cleared */
 void vk_wlog_clear_stats(u64* unrefs, u64* scanned, u64* cleared);
@@ -2901,6 +2959,14 @@ int vk_mirror_slice(u64 gva, u64 len, VkBuffer* buf, u64* off);
 int vk_mirror_slice_at(u64 gva, u64 cpu, u64 len, VkBuffer* buf, u64* off);
 /* a program recorded now writes [cpu, cpu + len) of the mirror: pending until the submit's harvest lands it */
 void vk_mirror_wrote(u64 cpu, u64 len);
+/* a draw's writable binding [gva, gva + len) over the mirror's pending writes, bound in the mirror at an offset that
+   align divides and written there: 0 when it can't be (another owner's bytes, not one run) */
+int vk_mirror_write_in_place(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
+/* the writes in place so far, a count, and a split's join: each half's writes before the other's commands after them */
+u64 vk_mirror_inplace_count(void);
+/* a draw starts: the writes in place of the draw before it are ordered before the next use of the mirror */
+void vk_mirror_draw_begin(void);
+void vk_mirror_order_join(void);
 /* a buffer in the mirror that a dispatch writes: its guest bytes [cpu, cpu + len) and its part of the write log */
 typedef struct {
     u64 cpu;
@@ -2968,9 +3034,9 @@ typedef struct {
     int n[VK_DRAW_STAGES];
     VkBuffer map_buf[VK_DRAW_STAGES];
     u64 map_off[VK_DRAW_STAGES], map_size[VK_DRAW_STAGES];
-    /* a vertex program that fetches its own attributes (ShaderInfo.vertex_fetch): each attribute's 4 words of its
-       record (SH_RECORD_ATTR) and its instance divisor (SH_RECORD_DIVISOR), which render.c's fetch_records fills from
-       the draw's vertex streams */
+    /* a vertex program that fetches its own attributes (ShaderInfo.vertex_fetch): each attribute's address, length
+       and format and its instance divisor, which render.c's fetch_records fills from the draw's vertex streams. The
+       record takes those of the attributes the program reads (ShaderInfo.fetch_attrs, SH_RECORD_ATTR) */
     u32 attr[32][4];
     u32 divisor[32];
     /* last: a draw clears what is above and the n[stage] buffers each stage has (render.c's draw_storage_read), not
@@ -2985,6 +3051,11 @@ static inline int vk_draw_storage_any(const VkDrawStorage* draw) {
 }
 int vk_buf_draw_has_alias(const VkDrawStorage* draw);
 int vk_buf_draw_prepare(VkDrawStorage* draw);
+/* with no share lock: whether no binding of the draw can share a page with a writable one, which needs no page list
+   (vk_buf_draw_has_alias is 0 then), and vk_buf_draw_prepare of such a draw where this thread's map of a draw with
+   nothing aliased was staged in this split already (0 when the share lock's path must do it) */
+int vk_buf_draw_plain(const VkDrawStorage* draw);
+int vk_buf_draw_prepare_plain(VkDrawStorage* draw);
 /* Why an aliasing draw's group of bindings went to the page atlas, not in place (buffer.c's alias_in_place): the way
    is off (no unified memory, uma_copies=2); a binding not one run of mapped guest memory; the
    group in no one region; a region that a wait would make; an offset off the storage alignment; a write over newer
@@ -3111,6 +3182,12 @@ void vk_render_predicate_drop(u32 pred);
 void vk_release_retire(u32 id);
 int vk_release_wait(u32 id, u32 thresh, int block); /* renderer.h's release_wait */
 void vk_release_drain(void);
+/* the queued releases whose payloads meet GPU range [gva, gva + size), with all queued before them: performed before
+   the GMMU changes that range. A release writes its payload, and takes its pages' counts back, through the GMMU when
+   it is performed, so a change of its own range in between would point both at other memory. A release elsewhere
+   keeps its place in the queue: a map of fresh GPU memory waited for all of the GPU's queued work, with vk_lock held,
+   up to half a second at a time while one game streamed in its scenery */
+void vk_release_drain_gpu(u64 gva, u64 size);
 /* query.c: the samples-passed counter with occlusion queries (renderer.h samples_*), under vk_lock. vk_query_draw before
    a game's draw in a rendering pass, vk_query_pass_end before the pass ends or a draw of the renderer's own in it
    (render.c), vk_query_flush outside a pass before a submit (cmd.c), where the reports' copies are recorded */
@@ -3378,6 +3455,9 @@ VkSh* vk_shader_mesh(const DsState* ds, u64 gva, int stage, const DsMeshKey* k, 
 /* whether the constant buffer words s's translation read still hold in ds's bound buffers (vk_shader_get's check on
    a hit, for a caller that kept s) */
 int vk_shader_cb_hold(const DsState* ds, const VkSh* s);
+/* whether nothing wrote the code of s at gva (and its VertexA's at gva_a, 0 for none) since wseen (vk_ww_now) and gw
+   (gpu_mem_generation): vk_shader_get's own check of a shader it found at that address before */
+int vk_shader_code_quiet(const VkSh* s, u64 gva, u64 gva_a, u32 wseen, u64 gw);
 /* counts the translations put in the shader table: after a new one, vk_shader_get can give another translation of
    a program than it gave before */
 u32 vk_shader_fold_gen(void);
@@ -3773,6 +3853,7 @@ extern u64 g_vk_skipped; /* draws skipped (unsupported topology, failed shader) 
 /* the draws recorded, by every thread that sets up draws (render.c: each one counts its own, draw_batches=2) */
 u64 vk_drawn(void);
 void vk_drawn_one(void); /* a draw recorded, counted on this thread's own count */
+u64 vk_work_id(void); /* the draw or dispatch being set up on this thread: a number no other work has (render.c) */
 /* vertex streams restrided on the GPU for a draw so far (render.c's restride): a stride that isn't a multiple of its
    attributes' components, without VK_EXT_legacy_vertex_attributes */
 u64 vk_render_restrided(void);
@@ -4027,6 +4108,7 @@ enum {
     VK_PROF_MIRROR_FOLD,     /* a dispatch's write log into the GPU mirror's mask (mirror_fold.comp) */
     VK_PROF_MIRROR_HARVEST,  /* the mirror's pages written in a submit, out for landing (mirror_harvest.comp) */
     VK_PROF_WLOG_MERGE,      /* a logged result written back on the GPU (wlog_merge.comp) */
+    VK_PROF_RESULT_MERGE,    /* a pending result over the CPU's later writes, for a read (result_merge.comp) */
     VK_PROF_BL_MOVE,         /* a block linear move (blocklinear.c) */
     VK_PROF_DEPTH_PACK,      /* a depth target packed into guest layout (depth_pack.comp) */
     VK_PROF_TEXCONV,         /* a texture format converted (texconv.comp) */
