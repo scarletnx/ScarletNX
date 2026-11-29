@@ -2485,7 +2485,8 @@ if(TARGET OpenSSL::Crypto AND NOT SNX_TOOLS_ONLY)
     snx_hookgen(snx-test-nn-prepo SPEC "${PROJECT_SOURCE_DIR}/src/nx/nn/prepo.hook" A32_MARKED)
     add_test(NAME nn_prepo COMMAND snx-test-nn-prepo)
     # the native audio outs (nn/audio.c): what OpenAudioOut writes into the game's AudioOut, the buffers' play and
-    # release on the clock, the buffer event, and audio.hook's table
+    # release on the clock, the buffer event, the host's queue under a device slower than the clock, and audio.hook's
+    # table
     add_executable(snx-test-nn-audio nn_audio.c "${PROJECT_SOURCE_DIR}/src/nx/nn/version.c")
     snx_test_target(snx-test-nn-audio gnu23)
     snx_service_swipc(snx-test-nn-audio)

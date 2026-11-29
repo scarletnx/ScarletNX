@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 /* The native audio outs (src/nx/nn/audio.c), their handlers called as the hooks call them, on a stand-in CPU over a
-   guest buffer, with a clock the test moves and a host output that keeps what it was given: what OpenAudioOut writes
-   into the game's AudioOut, the buffers' play and release on the clock, Stop and Flush, the buffer event, the ring's
-   bound, an out with no host device, and audio.hook's table */
+   guest buffer, with a clock the test moves and a host output that keeps what it was given, or plays it: what
+   OpenAudioOut writes into the game's AudioOut, the buffers' play and release on the clock, Stop and Flush, the buffer
+   event, the ring's bound, an out with no host device, what the host holds past the buffers still to play under a
+   device slower than the clock, and audio.hook's table */
 #include "nx/hle/services/services_int.h"
 #include <stdarg.h>
 
 #include "nx/nn/audio.c"
+#include "nx/hle/services/audio_host.c"
 #include "nx/hle/hle.c"
 #include "nn/hooks.hook.inc" /* audio.hook's table and adapters */
 #include "support/hook32_read.h"
@@ -26,7 +28,20 @@ struct PAudio {
     int started;
     float volume;
     u32 channels;
+    u32 held; /* the bytes it says it still holds: a check's, or a device's that plays */
+    /* a device that plays (a period set): from its start it takes take bytes every period ns, playing silence for what
+       it does not find, and keeps none of what it is given */
+    u64 period, next, silent;
+    u32 take;
 };
+static void device_run(PAudio* a) {
+    while (a->period && a->started && a->next <= test_now) {
+        u32 n = a->held < a->take ? a->held : a->take;
+        a->held -= n;
+        a->silent += a->take - n;
+        a->next += a->period;
+    }
+}
 
 static void test_fail(const char* expression, int line) {
     fprintf(stderr, "nn_audio.c:%d: check failed: %s\n", line, expression);
@@ -54,21 +69,34 @@ PAudio* plat_audio_open(u32 rate, u32 channels) {
 }
 void plat_audio_close(PAudio* a) { free(a); }
 int plat_audio_queue(PAudio* a, const void* samples, u32 bytes) {
-    CHECK(a && bytes && bytes <= sizeof a->pcm - a->bytes);
+    CHECK(a && bytes);
     CHECK(bytes % (a->channels * 2) == 0); /* SDL refuses a part of a frame, and the whole call with it */
+    if (a->period) {
+        device_run(a);
+        a->held += bytes;
+        a->queued++;
+        return 1;
+    }
+    CHECK(bytes <= sizeof a->pcm - a->bytes);
     memcpy(a->pcm + a->bytes, samples, bytes);
     a->bytes += bytes;
     a->queued++;
     return 1;
 }
 void plat_audio_start(PAudio* a, int started) {
-    if (a) a->started = started;
+    if (!a) return;
+    a->started = started;
+    a->next = test_now + a->period;
 }
 void plat_audio_clear(PAudio* a) {
     if (a) {
-        a->bytes = 0;
+        a->bytes = a->held = 0;
         a->cleared++;
     }
+}
+u32 plat_audio_queued(PAudio* a) {
+    device_run(a);
+    return a->held;
 }
 void plat_audio_volume(PAudio* a, float volume) {
     if (a) a->volume = volume;
@@ -91,12 +119,17 @@ int snx_audio_guest_ok(u64 addr, u64 size, u32 perm) {
     }
     return 1;
 }
-static char test_last_log[256]; /* the last warning */
+static char test_last_log[256];  /* the last warning */
+static char test_last_line[512]; /* the last line that is no warning, and how many there were */
+static unsigned test_lines;
 void logf_(int level, const char* format, ...) {
     va_list ap;
-    if (level) return;
     va_start(ap, format);
-    vsnprintf(test_last_log, sizeof test_last_log, format, ap);
+    if (level) {
+        vsnprintf(test_last_line, sizeof test_last_line, format, ap);
+        test_lines++;
+    } else
+        vsnprintf(test_last_log, sizeof test_last_log, format, ap);
     va_end(ap);
 }
 void kobj_ref(KObj* o) { o->refs++; }
@@ -442,6 +475,113 @@ static void test_turn_before_the_clock(void) {
     test_now += 1000000; /* its 48 frames */
     nnaudio_out_tick(test_now);
     CHECK(kev(q->ev)->signaled && released(T_OUT) == 1 && taken[0] == B(1));
+    nnaudio_close_out(&cpu, &L, T_OUT);
+}
+
+/* A host whose device plays a thousandth slower than the clock the out plays on (its crystal and the host's clock
+   apart: 10 ms of sound taken every 10.01 ms), under a game that keeps four buffers of 20 ms queued and appends each
+   one again as it comes back. The buffers come back on the clock, so the game's pace is the console's; what the host
+   holds past what the clock has yet to play of them is how far the sound trails the game */
+#define DRIFT_SAMPLES 0x5000u /* a buffer's 20 ms of stereo, 3840 bytes */
+typedef struct {
+    u32 least, most; /* ms the host held after a turn of the clock and the game's appends */
+    u32 trails;      /* the most of it past what the clock has yet to play */
+    u64 silent;      /* ms of silence the device played */
+    unsigned given;  /* buffers given to the host, whole or shorter */
+} Held;
+/* the frames the clock has yet to play of q's queued buffers */
+static u64 still_to_play(const AudOut* q) {
+    u64 frames = 0;
+    for (u32 k = 0; k < q->nqueued; k++) frames += q->frames[(q->first + q->nreleased + k) % AUDOUT_BUFFERS];
+    return frames - q->head_played;
+}
+static Held held_until(u64 out, PAudio* host, u64 seconds) {
+    Held h = {~0u, 0, 0, host->silent, host->queued};
+    for (u64 turn = 0; turn < seconds * 200; turn++) { /* the clock's turns, 5 ms apart */
+        u64 b;
+        test_now += 5000000;
+        nnaudio_out_tick(test_now);
+        while ((b = nnaudio_get_released_out_buffer(&cpu, out)) != 0) CHECK(nnaudio_append_out_buffer(&cpu, out, b));
+        u32 held = plat_audio_queued(host) / 4;
+        u64 pending = still_to_play(out_at(out));
+        u32 ms = held / 48, trails = held > pending ? (u32)(held - pending) / 48 : 0;
+        if (ms < h.least) h.least = ms;
+        if (ms > h.most) h.most = ms;
+        if (trails > h.trails) h.trails = trails;
+    }
+    h.silent = (host->silent - h.silent) / 192;
+    h.given = host->queued - h.given;
+    return h;
+}
+static void test_slow_device(void) {
+    AudOut* q = open_output(T_OUT);
+    PAudio* host = q->output;
+    host->period = 10010000;
+    host->take = 10 * 192;
+    for (u32 i = 0; i < 4; i++) CHECK(append(T_OUT, 0x60 + i, DRIFT_SAMPLES, 3840, 3840, 0) == 1);
+    CHECK(nnaudio_start_out(&cpu, T_OUT) == 0);
+    unsigned lines = test_lines;
+    /* the host holds the four buffers' 60 to 80 ms and what it is behind: a millisecond more each second until it is
+       past the renderers' target of 20 ms for 10 s, then held there by playing each buffer 0.1% shorter; never silent,
+       no buffer dropped. Where it would trail the game by 100 ms at 100 s, and 600 at 600 */
+    Held h = held_until(T_OUT, host, 100);
+    CHECK(h.least == 70 && h.most == 111 && h.trails == 31 && !h.silent && h.given == 5000);
+    for (u32 w = 1; w < 6; w++) {
+        h = held_until(T_OUT, host, 100);
+        CHECK(h.least >= 83 && h.most <= 111 && h.trails <= 31 && !h.silent && h.given == 5000);
+    }
+    /* the clock played every frame of the 600 s, and gave back every buffer as it did */
+    CHECK(nnaudio_get_out_played_sample_count(&cpu, T_OUT) == 600 * 48000);
+    /* and the log said it every 10 s of buffers: 0.1% of 10 s played away, the 10 ms the device fell behind */
+    CHECK(test_lines == lines + 60);
+    const char* line =
+        "audio: audio out 1000: the host held 21 to 31 ms of sound more than its buffers still to play, "
+        "over the last 10 s, 25 ms on average; 0 buffers found it holding no more than them, 0 found more "
+        "than 200 ms and were dropped, and 334 were played shorter, 10.0 ms of sound in all, to bring it "
+        "back to 20 ms\n";
+    if (strcmp(test_last_line, line)) fprintf(stderr, "got:  %s", test_last_line);
+    CHECK(!strcmp(test_last_line, line));
+    nnaudio_close_out(&cpu, &L, T_OUT);
+}
+
+/* A started out whose host says it holds more than the buffers queued before: past 100 ms, the next buffer is played
+   0.5% shorter at once, every frame between the two of the buffer around its place, the first and the last kept, in
+   pieces when it is longer than the piece the runtime keeps; past 200 ms it is not given to the host at all. Either
+   way the clock plays it whole and gives it back as before. A stopped out's host is not playing: its buffers go
+   whole */
+static void test_held_past(void) {
+    parameter(48000, 6);
+    CHECK(nnaudio_open_default_out(&cpu, &L, T_OUT, PARAMS) == 0);
+    AudOut* q = out_at(T_OUT);
+    PAudio* host = q->output;
+    CHECK(nnaudio_start_out(&cpu, T_OUT) == 0);
+    /* 960 frames of 6 channels: a ramp of 30 a frame, each channel 1 above the one before */
+    for (u32 i = 0; i < 960; i++)
+        for (u32 c = 0; c < 6; c++) snx_st_le16(GP(DRIFT_SAMPLES + 12 * i + 2 * c), (u16)(i16)(i * 30 - 14400 + c));
+    host->held = 150 * 576; /* 150 ms of 6 channels, and nothing queued before */
+    CHECK(append(T_OUT, 0x5A, DRIFT_SAMPLES, 11520, 11520, 0) == 1);
+    /* 0.5% of 960 is 4.8: 4 frames left out, given as 512 and 444 */
+    CHECK(host->queued == 2 && host->bytes == 956 * 12);
+    for (u32 j = 0; j < 956; j++) {
+        i32 at = (i16)snx_ld_le16(host->pcm + 12 * j);
+        if (j) {
+            i32 step = at - (i16)snx_ld_le16(host->pcm + 12 * (j - 1));
+            CHECK(step == 30 || step == 31);
+        }
+        for (u32 c = 1; c < 6; c++) CHECK((i16)snx_ld_le16(host->pcm + 12 * j + 2 * c) == at + (i32)c);
+    }
+    CHECK((i16)snx_ld_le16(host->pcm) == -14400 && (i16)snx_ld_le16(host->pcm + 12 * 955) == 959 * 30 - 14400);
+    /* past 200 ms over the 20 ms still to play: not given */
+    host->held = (20 + 201) * 576;
+    CHECK(append(T_OUT, 0x5B, DRIFT_SAMPLES, 11520, 11520, 0) == 1);
+    CHECK(host->queued == 2 && host->bytes == 956 * 12 && q->nqueued == 2);
+    test_now += 40000000;
+    CHECK(released(T_OUT) == 2 && taken[0] == B(0x5A) && taken[1] == B(0x5B));
+    CHECK(nnaudio_get_out_played_sample_count(&cpu, T_OUT) == 1920);
+    nnaudio_stop_out(&cpu, T_OUT);
+    host->held = 250 * 576;
+    CHECK(append(T_OUT, 0x5C, DRIFT_SAMPLES, 11520, 11520, 0) == 1);
+    CHECK(host->queued == 3 && host->bytes == 960 * 12);
     nnaudio_close_out(&cpu, &L, T_OUT);
 }
 
@@ -941,6 +1081,8 @@ int main(void) {
     test_partial_frame();
     test_two_outs();
     test_turn_before_the_clock();
+    test_slow_device();
+    test_held_past();
     test_device();
     test_ins();
     test_applet();

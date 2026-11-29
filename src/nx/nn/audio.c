@@ -44,6 +44,9 @@
 #define OUT_PCM_INT16   2 /* nn::audio::SampleFormat */
 
 static const char out_name[] = "DeviceOut";
+/* the log's line about an out's host output: what it holds past the buffers the clock has yet to play */
+static const AudioHostWords out_words = {"buffers", " more than its buffers still to play,",
+                                         "found it holding no more than them"};
 
 /* frames of 48 kHz in ns, without overflowing for days of uptime */
 static u64 frames_in(u64 ns) {
@@ -78,6 +81,45 @@ static u32 out_advance(AudOut* q, u64 now) {
         q->t0_frames = 0;
     }
     return released;
+}
+
+/* the frames the clock has yet to play of the queued buffers */
+static u64 out_pending(const AudOut* q) {
+    u64 frames = 0;
+    for (u32 k = 0; k < q->nqueued; k++) frames += q->frames[(q->first + q->nreleased + k) % AUDOUT_BUFFERS];
+    return frames - q->head_played;
+}
+
+/* The n frames at p of a buffer the game appended, given to the host. The console plays an out's buffers one after
+   the other, so the host given each buffer as it comes holds no more than what the clock has yet to play of the ones
+   queued before it, pending; what it holds past that is how far the sound trails the game, which a device that plays
+   slower than the clock (the host's clock and the device's apart) or loses a take leaves higher for good. So a started
+   out's buffer is given to the host shorter, or not at all, by the renderers' rule (audio_host.c), which keeps that
+   near its target and says it in the log; the buffer's release stays on the clock */
+static void out_play(AudOut* q, const u8* p, u32 n, u64 pending) {
+    u32 frame = q->channels * 2, cut = 0;
+    if (q->started) {
+        u64 held = plat_audio_queued(q->output) / frame, past = held > pending ? held - pending : 0;
+        char line[SNX_AUDIO_HOST_LINE];
+        int got = snx_audio_host_frame(&g_host.audio.held[POOL_INDEX(g_hle.audio.outs_pool, q)], SNX_AUDIO_OUT_RATE, n,
+                                       past < 0xFFFFFFFFu ? (u32)past : 0xFFFFFFFFu, &out_words, line, sizeof line);
+        if (line[0]) LOG("audio: audio out %llx: %s", (unsigned long long)q->guest, line);
+        if (got < 0) { /* a rare decision: the host held more than the bound */
+            SNX_ZONE_T(z_out_dropped, "audio out append", "the host held too much: dropped");
+            return;
+        }
+        cut = (u32)got;
+    }
+    if (!cut) {
+        plat_audio_queue(q->output, p, n * frame);
+        return;
+    }
+    u32 m = n - cut, room = (u32)sizeof g_host.audio.shorter / frame;
+    for (u32 from = 0; from < m; from += room) {
+        u32 count = m - from < room ? m - from : room;
+        snx_audio_host_shorten(p, n, q->channels, m, from, count, g_host.audio.shorter);
+        plat_audio_queue(q->output, g_host.audio.shorter, count * frame);
+    }
 }
 
 /* hands every queued buffer back, unplayed: Stop and Flush */
@@ -175,6 +217,7 @@ static u32 open_out(CPU* c, const HookLayout_nn_audio_AudioOut* L, u64 out, u64 
     q->guest = out;
     q->channels = channels;
     q->volume = 1.0f;
+    g_host.audio.held[POOL_INDEX(g_hle.audio.outs_pool, q)] = (AudioHostQueue){0};
     pm_unlock(&g_host.audio.lk);
     /* outside the lock: the host's device may take long to open, and the event's attach runs the game's code */
     host = plat_audio_open(SNX_AUDIO_OUT_RATE, channels);
@@ -314,6 +357,7 @@ int nnaudio_append_out_buffer(CPU* c, u64 out, u64 buffer) {
         q->t0 = guest_ns();
         q->t0_frames = 0;
     }
+    u64 pending = out_pending(q);
     i = (q->first + q->nreleased + q->nqueued) % AUDOUT_BUFFERS;
     q->tag[i] = buffer;
     q->frames[i] = (u32)((size < 0xFFFFFFFFu ? size : 0xFFFFFFFFu) / (q->channels * 2u));
@@ -322,7 +366,7 @@ int nnaudio_append_out_buffer(CPU* c, u64 out, u64 buffer) {
         /* from the buffer's start, whatever the data offset holds */
         if (size <= 0xFFFFFFFFu && size <= capacity && snx_audio_guest_ok(samples, size, PERM_R))
             /* the frames the clock plays, a part of one at the end left out: SDL refuses it, and the buffer with it */
-            plat_audio_queue(q->output, hook_host(c, samples), q->frames[i] * q->channels * 2u);
+            out_play(q, hook_host(c, samples), q->frames[i], pending);
         else {
             SNX_ZONE_T(z_out_silence, "audio out append", "buffer unreadable, played as silence"); /* rare */
             WARN_LIMIT(4, "audio: buffer %#llx (%llu bytes, capacity %llu) isn't readable, played as silence\n",
@@ -614,6 +658,7 @@ void nnaudio_out_state_rebuild(void) {
     for (i = 0; i < AUDOUT_MAX; i++) {
         AudOut* q = &g_hle.audio.outs_pool[i];
         if (!q->guest) continue;
+        g_host.audio.held[i] = (AudioHostQueue){0};
         q->output = plat_audio_open(SNX_AUDIO_OUT_RATE, q->channels);
         plat_audio_volume(q->output, q->volume * g_hle.audio.device_volume);
         if (q->started) plat_audio_start(q->output, 1);
