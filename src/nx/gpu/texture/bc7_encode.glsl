@@ -28,17 +28,20 @@
    alone, for the largest. */
 
 /* BC7's partitions: two subsets (a bit a texel, the texel's subset), three subsets (two bits a texel); and the
-   anchors, the texel of each subset after the first whose weight drops its top bit (two: bits 0 to 3; three: the
-   second subset's bits 4 to 7, the third's 8 to 11). The Khronos Data Format Specification's BPTC tables */
-const uint P2[64] = {
-    0xCCCCu, 0x8888u, 0xEEEEu, 0xECC8u, 0xC880u, 0xFEECu, 0xFEC8u, 0xEC80u,
-    0xC800u, 0xFFECu, 0xFE80u, 0xE800u, 0xFFE8u, 0xFF00u, 0xFFF0u, 0xF000u,
-    0xF710u, 0x008Eu, 0x7100u, 0x08CEu, 0x008Cu, 0x7310u, 0x3100u, 0x8CCEu,
-    0x088Cu, 0x3110u, 0x6666u, 0x366Cu, 0x17E8u, 0x0FF0u, 0x718Eu, 0x399Cu,
-    0xAAAAu, 0xF0F0u, 0x5A5Au, 0x33CCu, 0x3C3Cu, 0x55AAu, 0x9696u, 0xA55Au,
-    0x73CEu, 0x13C8u, 0x324Cu, 0x3BDCu, 0x6996u, 0xC33Cu, 0x9966u, 0x0660u,
-    0x0272u, 0x04E4u, 0x4E40u, 0x2720u, 0xC936u, 0x936Cu, 0x39C6u, 0x639Cu,
-    0x9336u, 0x9CC6u, 0x817Eu, 0xE718u, 0xCCF0u, 0x0FCCu, 0x7744u, 0xEE22u};
+   anchors, the texel of each subset after the first whose weight drops its top bit. The Khronos Data Format
+   Specification's BPTC tables. P2A holds both in one word a partition, so a shape of two subsets reads one: the
+   partition of two subsets in bits 0 to 15, the anchor of its second subset in bits 16 to 19, and those of the second
+   and third subsets of the partition of three in bits 20 to 23 and 24 to 27 (the anchors fit the top half that the 16
+   bits of a partition left empty: 512 bytes for the three tables, 768 apart) */
+const uint P2A[64] = {
+    0xF3FCCCCu, 0x83F8888u, 0x8FFEEEEu, 0x3FFECC8u, 0xF8FC880u, 0xF3FFEECu, 0x3FFFEC8u, 0x8FFEC80u,
+    0xF8FC800u, 0xF8FFFECu, 0xF6FFE80u, 0xF6FE800u, 0xF6FFFE8u, 0xF5FFF00u, 0xF3FFFF0u, 0x83FF000u,
+    0xF3FF710u, 0x832008Eu, 0xF887100u, 0x3F208CEu, 0xF32008Cu, 0x8387310u, 0xF683100u, 0x8AF8CCEu,
+    0x352088Cu, 0xF883110u, 0x6826666u, 0xA62366Cu, 0xF8817E8u, 0xF580FF0u, 0xAF2718Eu, 0x8F2399Cu,
+    0xF8FAAAAu, 0x3FFF0F0u, 0xF365A5Au, 0xA5833CCu, 0xA623C3Cu, 0x8A855AAu, 0x98F9696u, 0xAFFA55Au,
+    0x6F273CEu, 0xF3813C8u, 0x8F2324Cu, 0xF523BDCu, 0x3F26996u, 0x6FFC33Cu, 0x6FF9966u, 0x8F60660u,
+    0xF360272u, 0x3F204E4u, 0xF564E40u, 0xF582720u, 0xF5FC936u, 0xF8F936Cu, 0xF5239C6u, 0xFA2639Cu,
+    0xF5F9336u, 0xFAF9CC6u, 0xF8F817Eu, 0xFDFE718u, 0x3FFCCF0u, 0xFC20FCCu, 0xF327744u, 0x83FEE22u};
 const uint P3[64] = {
     0xAA685050u, 0x6A5A5040u, 0x5A5A4200u, 0x5450A0A8u, 0xA5A50000u, 0xA0A05050u, 0x5555A0A0u, 0x5A5A5050u,
     0xAA550000u, 0xAA555500u, 0xAAAA5500u, 0x90909090u, 0x94949494u, 0xA4A4A4A4u, 0xA9A59450u, 0x2A0A4250u,
@@ -48,15 +51,6 @@ const uint P3[64] = {
     0x500AA550u, 0xAAAA4444u, 0x66660000u, 0xA5A0A5A0u, 0x50A050A0u, 0x69286928u, 0x44AAAA44u, 0x66666600u,
     0xAA444444u, 0x54A854A8u, 0x95809580u, 0x96969600u, 0xA85454A8u, 0x80959580u, 0xAA141414u, 0x96960000u,
     0xAAAA1414u, 0xA05050A0u, 0xA0A5A5A0u, 0x96000000u, 0x40804080u, 0xA9A8A9A8u, 0xAAAAAA44u, 0x2A4A5254u};
-const uint ANCHORS[64] = {
-    0xF3Fu, 0x83Fu, 0x8FFu, 0x3FFu, 0xF8Fu, 0xF3Fu, 0x3FFu, 0x8FFu,
-    0xF8Fu, 0xF8Fu, 0xF6Fu, 0xF6Fu, 0xF6Fu, 0xF5Fu, 0xF3Fu, 0x83Fu,
-    0xF3Fu, 0x832u, 0xF88u, 0x3F2u, 0xF32u, 0x838u, 0xF68u, 0x8AFu,
-    0x352u, 0xF88u, 0x682u, 0xA62u, 0xF88u, 0xF58u, 0xAF2u, 0x8F2u,
-    0xF8Fu, 0x3FFu, 0xF36u, 0xA58u, 0xA62u, 0x8A8u, 0x98Fu, 0xAFFu,
-    0x6F2u, 0xF38u, 0x8F2u, 0xF52u, 0x3F2u, 0x6FFu, 0x6FFu, 0x8F6u,
-    0xF36u, 0x3F2u, 0xF56u, 0xF58u, 0xF5Fu, 0xF8Fu, 0xF52u, 0xFA2u,
-    0xF5Fu, 0xFAFu, 0xF8Fu, 0xFDFu, 0x3FFu, 0xFC2u, 0xF32u, 0x83Fu};
 /* SNX_NO_ARRAYS 1: a build that keeps no array, for the passes most blocks of a texture take on GPUs that are slow
    with an array a shader indexes by a value (texconv.glsl's ASTC build's second pass). The texels are 16 words,
    read through PX and written by name or through PX_SET; a loop over them is then for the compiler to unroll, which
@@ -244,7 +238,8 @@ void SetShape(uint ns, uint part) {
 #if SNX_ASTC_ENC
         uint v = AS_P2(part); /* ASTC's partitions, a seed each (astc_encode.glsl) */
 #else
-        uint v = P2[part];
+        const uint pa = P2A[part];
+        uint v = pa & 0xFFFFu;
 #endif
         v = (v | (v << 8u)) & 0x00FF00FFu;
         v = (v | (v << 4u)) & 0x0F0F0F0Fu;
@@ -252,13 +247,13 @@ void SetShape(uint ns, uint part) {
         v = (v | (v << 1u)) & 0x55555555u;
         sh_pbits = v;
 #if !SNX_ASTC_ENC /* an ASTC block has no anchors */
-        sh_anchor1 = ANCHORS[part] & 15u;
+        sh_anchor1 = (pa >> 16u) & 15u;
 #endif
     } else {
         sh_pbits = P3[part];
-        const uint an = ANCHORS[part];
-        sh_anchor1 = (an >> 4u) & 15u;
-        sh_anchor2 = an >> 8u; /* ANCHORS holds 12 bits, so no mask (ucas) */
+        const uint an = P2A[part];
+        sh_anchor1 = (an >> 20u) & 15u;
+        sh_anchor2 = an >> 24u; /* P2A ends at bit 27, so no mask (ucas) */
     }
 }
 

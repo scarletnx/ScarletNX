@@ -127,10 +127,10 @@ void main() {
         }
         uint part = 64u, miss = 0u;
         if (other != 0u && !more) {
-            /* P2's bit k is texel k's subset, and texel 0 is of subset 0 in all 64, as it is here */
+            /* P2A's bit k is texel k's subset (bits 0 to 15), and texel 0 is of subset 0 in all 64, as it is here */
             miss = 17u;
             for (uint p = 0u; p < 64u; p++) {
-                const uint d = uint(bitCount(other ^ P2[p]));
+                const uint d = uint(bitCount(other ^ (P2A[p] & 0xFFFFu)));
                 if (d < miss) {
                     miss = d;
                     part = p;
