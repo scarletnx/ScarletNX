@@ -10,7 +10,8 @@
    deprecated: the
    default an older version wrote in every game's .ini is no pick, so the game runs Automatic and nothing is said over
    its picture; a pick is carried to vk_descriptors_mode, and --vk_descriptors=N is this run's. And the FPS limit's,
-   showcase's and stats's keys: the value now and before it, in the log and the toast alike, and the .ini given it */
+   showcase's and stats's keys: the value now and before it, in the log and the toast alike, and the .ini given it. And
+   heap_max_mb's megabytes under a process locale whose decimal point is a comma: "1.5" is a megabyte and a half */
 #include "common/utilities/common.h"
 #include "nx/hle/services/hid.h"
 #include "nx/hle/services/services.h"
@@ -21,6 +22,7 @@
 #include "common/utilities/game_ini.h"
 #include "snx_settings.h" /* settings_arg, as a driver and the game read a command line */
 #include "nx/runtime/options.h"
+#include "support/comma_locale.h"
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/hud.h"
 #include "nx/runtime/platform/log.h"
@@ -1343,6 +1345,19 @@ static char* picks_written(const char* path) {
    words in the log and over the game (the toast's text), and writes the new one to the game's picks, the .ini keeping
    its own. The FPS limit's three:
    a number off and back to it, the game's pace off and back, and a run that started off going to the game's pace */
+void options_heap_max_set(const IniOpt* o, const char* v);
+static void test_heap_max_comma(void) {
+    const char* name = test_comma_locale();
+    if (!name) {
+        test_comma_locale_skip("options_tv_mode");
+        return;
+    }
+    g_layout.heap_size = 1ull << 32; /* the cap's own ceiling */
+    options_heap_max_set(NULL, "1.5");
+    CHECK(g_heap_max == 1572864); /* the host's strtod would read 1 */
+    g_heap_max = 0, g_layout.heap_size = 0;
+    setlocale(LC_ALL, "C");
+}
 static void test_key_steps(void) {
     char *dir = snx_temp_dir(NULL), *path, *text, said[64];
     int was = 0;
@@ -1433,6 +1448,7 @@ int main(int argc, char** argv) {
     test_emulated_cores_old();
     test_dlss_old();
     test_key_steps();
+    test_heap_max_comma();
     printf("options_tv_mode: ok\n");
     return 0;
 }

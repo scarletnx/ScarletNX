@@ -3,6 +3,7 @@
 /* The game's menu (runtime/platform/overlay.c): where it goes, its pages, what a tap, a move or a step does, its look;
    and ui.c's atlas and text */
 #include "nx/runtime/platform/overlay.h"
+#include "support/comma_locale.h"
 #include <math.h>
 #include "nx/runtime/platform/hud.h"
 #include "common/utilities/stats.h"
@@ -1555,6 +1556,12 @@ int main(void) {
         assert(overlay_side(1) == OVERLAY_NONE && !strcmp(picks.applied, "resolution=1.25"));
         draw();
         assert(shows("< 1.25 * >") && *(float*)resolution->var == 1.0f); /* the next start's; the run keeps its 1 */
+        if (test_comma_locale()) { /* a decimal comma the process took from a library: stepped from 1.25, written 1.5 */
+            assert(overlay_side(1) == OVERLAY_NONE && !strcmp(picks.applied, "resolution=1.5"));
+            setlocale(LC_ALL, "C");
+            assert(overlay_side(-1) == OVERLAY_NONE && !strcmp(picks.applied, "resolution=1.25"));
+        } else
+            test_comma_locale_skip("overlay");
         assert(overlay_back() == OVERLAY_NONE);
         draw();
         assert(text_at(1, 0, "SCARLETNX  /  SETTINGS"));

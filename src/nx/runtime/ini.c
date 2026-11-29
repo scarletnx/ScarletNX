@@ -2,6 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 /* the .ini's settings tables (ini.h): finding a key, reading a value into its variable, and writing it back */
 #include "nx/runtime/ini.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/common.h" /* SNX_IOS */
 #include <limits.h>
 #include <stdarg.h>
@@ -118,7 +119,7 @@ void ini_read(const IniOpt* o, const char* v) {
         if (o->set) o->set(o, v);
         return;
     }
-    d = strtod(v, &end);
+    d = snx_strtod(v, &end);
     if (end == v || d != d) { /* NaN would pass the range unclamped */
         say(o, v);
         return;
@@ -145,13 +146,13 @@ int ini_check(const IniOpt* o, const char* v, char* out, size_t n) {
         snprintf(out, n, "%s's value is longer than %u bytes", o->key, (unsigned)o->size - 1);
         return -1;
     }
-    d = strtod(v, &end);
+    d = snx_strtod(v, &end);
     if (end != v && !*end && d == d && d >= o->lo && d <= o->hi && (o->type == INI_FLOAT || d == (double)(long)d))
         return 0;
     if (o->type == INI_INT)
-        snprintf(out, n, "%s=%s is not a whole number from %.0f to %.0f", o->key, v, o->lo, o->hi);
+        snx_snprintf_c(out, n, "%s=%s is not a whole number from %.0f to %.0f", o->key, v, o->lo, o->hi);
     else
-        snprintf(out, n, "%s=%s is not a number from %g to %g", o->key, v, o->lo, o->hi);
+        snx_snprintf_c(out, n, "%s=%s is not a number from %g to %g", o->key, v, o->lo, o->hi);
     return -1;
 }
 
@@ -159,7 +160,7 @@ void ini_format(const IniOpt* o, char* out, size_t n) {
     if (o->type == INI_INT)
         snprintf(out, n, "%d", *(const int*)o->var);
     else if (o->type == INI_FLOAT)
-        snprintf(out, n, "%g", *(const float*)o->var);
+        snx_snprintf_c(out, n, "%g", (double)*(const float*)o->var);
     else
         snprintf(out, n, "%s", (const char*)o->var);
 }
@@ -167,7 +168,7 @@ void ini_format(const IniOpt* o, char* out, size_t n) {
 int ini_at_default(const IniOpt* o) {
     if (o->type == INI_TEXT) return !strcmp((const char*)o->var, o->def ? o->def : "");
     if (!o->def) return atomic_load_explicit((_Atomic const int*)o->var, memory_order_relaxed) == INT_MIN;
-    double def = strtod(o->def, NULL);
+    double def = snx_strtod(o->def, NULL);
     if (o->type == INI_INT) return atomic_load_explicit((_Atomic const int*)o->var, memory_order_relaxed) == (int)def;
     return atomic_load_explicit((_Atomic const float*)o->var, memory_order_relaxed) == (float)def;
 }
