@@ -385,6 +385,10 @@ typedef struct {
     PMutex lk; /* the audio outs, the device's volume, and an hwopus open's count and take */
     /* a game pause: hold asks the clock's thread to stop at the top of its turn, held says it has, both under lk */
     PCond hold_cv;
+    /* each audio out's host output as its buffers found it (nn/audio.c), by the out's slot, and a piece of a buffer
+       played shorter, both under lk */
+    AudioHostQueue held[AUDOUT_MAX];
+    u8 shorter[512 * 6 * 2];
 } HostAudio;
 
 /* ---- audren.c */
