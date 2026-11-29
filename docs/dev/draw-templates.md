@@ -13,7 +13,7 @@
 * [Gates](#gates)
 
 Status: a design for review. Phase 1 is built behind `draw_kept_resolve`, off by default ("Phase 1 as built" below).
-Phase 2 was built before as `pool_map_skip=2` and shelved ("Phase 2 as built before"). The numbers come from one game's title screen race demo on
+Phase 2 was built before as `pool_map_skip=2` and shelved ("Phase 2 as built before"). Phase 3 has a plan in slices, each with its extension ("Phase 3 in slices"). The numbers come from one game's title screen race demo on
 Windows (RTX 4090, `draw_batches=0`, `gpu_mirror_sync=3`, `cb_address=1`, fps unlocked), from the timer marks of
 `render_draw_main` (`g_ph` in `src/nx/gpu/vk/render.c`) and from the runtime's sampler.
 
@@ -92,6 +92,91 @@ writes, for each draw:
 Each run of draws of one template becomes one `vkCmdDrawIndexedIndirectCount`. The CPU no longer touches the
 constants, the buffer lookups or most of the binds. A draw then costs about its template lookup and its packet,
 estimated 200 to 400 ns.
+
+#### Phase 3 in slices, with the extension of each
+
+The map of the setup after the resolve (`render.c`, from `resolved:` to the merge in `run_draw`) gives the work that
+a same-state draw still does on the CPU. With the GPU paths on (tp7), in ns a draw:
+
+| Work | Same state | What does it |
+| --- | --- | --- |
+| Resolve | 449 (370 with phase 1) | the entry of `render_draw_main`, `draw_find`, the kept check |
+| Vertex streams | 113 | `stream_len`, `vin_get` and `vk_mirror_served` (the memo), a new bind when `voff` moves |
+| Storage | 78 | `draw_storage_read`, the addresses from the bank words |
+| Constants | 386 | `vk_mirror_bank`, a `GtRec` from `vk_gmmu_rec` and the size word for each bank |
+| Textures | 289 | the slot loop (`tex_resolve`, `tex_bind_view`, `vk_surf_use`, `tex_bind_sampler`), then `vk_pool_gpu_take` |
+| Binds and the rest | 392 | the index (`vin_get`, `index_bind`), the push words, the block words, the merge |
+
+A new bind of a vertex buffer ends the merged run, and in the race most kept draws move their streams. So the runs
+stay short, and the binds are the larger part of the last row.
+
+The slices go in this order. Each one stands on the one before it, each has a setting of its own, and each is
+checked with `draw_state_check=1` and an A/B before the next one starts.
+
+| Slice | What moves | Extension | State on the test device | Without it |
+| --- | --- | --- | --- | --- |
+| 3a | the short path and the packet | `bufferDeviceAddress` | in use | no slice: the full path |
+| 3b | banks, streams and storage to the GPU pass | `bufferDeviceAddress`, `VK_KHR_draw_indirect_count` | in use, core | no slice |
+| 3c | the textures of a kept draw | `VK_EXT_descriptor_heap` | on, not used by the draws (`vk_descriptors_mode` below 2) | the pool map table in sets (the shelved skip) |
+| 3d | vertex buffers of programs that do not fetch | `VK_EXT_device_generated_commands` or `VK_KHR_device_address_commands` | not used, not used | those draws take the full path |
+| 3e | runs across program changes | `VK_EXT_device_generated_commands` (an indirect execution set) | not used | one indirect call for each run of one program |
+
+**3a: the short path.** Before `render_draw_main`, a draw whose kept resolve holds (`kr_holds`, phase 1) does not
+enter it. It writes a packet into the draw block, with no work on its streams, banks or textures:
+
+- for each stage, the bank gvas and sizes, raw from the bank words;
+- the stream gvas and lengths, the index gva, its format, first and count;
+- the draw numbers (vertex or index count, instances, base vertex) and the offset of its inline copy.
+
+The CPU check that stays is the one of `vk_mirror_served` on each range, from its memo. A range that the mirror
+does not serve sends the draw to the full path. In 3a the draw still takes the last draw's texture set, so the slice
+takes only the draws whose handles hold (about 80% of the hits). Its extension is `bufferDeviceAddress`, which the
+runtime uses now: the packet holds gvas, and the pass of 3b gives them device addresses.
+
+**3b: the GPU pass.** A compute pass before the render pass reads the packets of the frame's runs. It extends
+`vk_gmmu_resolve_blocks` (`MODE_BLOCKS`), which writes the bank addresses into the blocks now. For each packet it:
+
+- turns each gva into a mirror address through the GPU memory map table;
+- writes the block words of the banks, and the attribute records of a program that fetches its own attributes
+  (`k->fetch`, the records that `fetch_records` fills on the CPU now);
+- writes the indirect record, with `firstIndex` from the index range's offset in the mirror buffer.
+
+A run of draws of one template then becomes one `vkCmdDrawIndexedIndirectCount` (`VK_KHR_draw_indirect_count`,
+core), with the count that the pass writes. A program that fetches binds no vertex buffer (`render.c`, the `nvb`
+of a fetch), so a moved stream no longer ends the run. 3a and 3b together remove the constants, streams, storage,
+index and most of the binds from a kept draw: about 1,000 of its 1,741 ns.
+
+**3c: textures that change.** A kept draw whose handles differ from the last draw's (20% of the hits) needs its own
+textures. With `VK_EXT_descriptor_heap` (`vk_descriptors_mode=2`), the program indexes the heap by the texture's
+handle. The pool map gives the records on the GPU, so the draw makes and binds no set. One run with heaps gave 49.4
+against 47.3 fps with sets. Without heaps, the shelved pool map skip (`pool_map_skip=2`) gives the same table in sets.
+That skip gained nothing alone, because its draws still entered the draw path. Here they do not.
+
+**3d: programs that do not fetch.** A vertex program that reads its attributes through vertex input needs its
+buffers bound. `VK_EXT_device_generated_commands` binds them from a token that the pass writes for each draw.
+`VK_KHR_device_address_commands` binds them by address on the CPU, with no `VkBuffer` to find. Without either, these
+draws take the full path. The first measurement of phase 3 is the share of kept draws whose vertex program fetches.
+If that share is large, 3d comes last.
+
+**3e: runs across program changes.** A change of program is now the most common end of a run.
+`VK_EXT_device_generated_commands` with an indirect execution set of shader objects lets the pass change the program
+inside a run, with push data for each draw. Without it, each run of one program is one indirect call.
+
+Not usable here: `VK_EXT_mesh_shader` (banned on this driver, `extension_bans.txt`). `VK_EXT_multi_draw` (not used)
+gives a run's draws in one CPU call, but it needs the CPU numbers of each draw, so it is only a fallback for 3b on a
+device with no indirect count. Each extension needs a check that the driver gives its commands, as the ban of
+`VK_EXT_depth_clamp_control` shows.
+
+| After | Kept draws | Renderer thread a present |
+| --- | --- | --- |
+| Phase 1 (built) | about 1,660 ns | about 16.4 ms |
+| 3a and 3b | about 600 ns on the 80% whose handles hold | about 12 to 13 ms |
+| 3c | about 500 ns on all the hits | about 11 to 12 ms |
+| 3d and 3e | the same a draw, longer runs | about 10 to 11 ms, and fewer indirect calls |
+
+These assume that the kept draws are 60% of the draws (phase 1's count) and that their vertex programs fetch. The
+other 40% keep the full path. The phase 3 row of "The gain" assumes that templates of earlier draws hit as well, which
+needs a kept resolve for each template, not only the last draw's.
 
 ## The gain
 
