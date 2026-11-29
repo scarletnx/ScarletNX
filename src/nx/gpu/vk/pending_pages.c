@@ -188,11 +188,19 @@ typedef struct {
     int delta;
     int any; /* g_pend_any counts it too: the GPU pages' generations move (addr_gens.h) */
 } AliasAdd;
+/* the watch on the ranges whose pending results change (pend_set_watch): pool_map_skip's events */
+static void (*_Atomic g_pend_watch)(u64 gva, u64 n);
+void pend_set_watch(void (*fn)(u64 gva, u64 n)) { atomic_store_explicit(&g_pend_watch, fn, memory_order_release); }
+static void pend_watch_call(u64 gva, u64 n) {
+    void (*fn)(u64, u64) = atomic_load_explicit(&g_pend_watch, memory_order_acquire);
+    if (fn) fn(gva, n);
+}
 static void alias_add(void* ctx, u64 gva, u64 n) {
     const AliasAdd* a = ctx;
     for (PendPages* t = a->t; t; t = t->also) leaves_add(t->gpu, gva >> 12, (gva + n - 1) >> 12, a->delta);
     /* after the counts: a reader whose sum holds this bump finds the result at the GPU pages (pend_hit) */
     if (a->any) addr_gens_bump(ADDR_GENS_GPU, gva, n);
+    if (a->any) pend_watch_call(gva, n);
 }
 /* whether g_pend_any counts what t counts */
 static int counts_any(const PendPages* t) {
@@ -352,7 +360,10 @@ void pend_remap(u64 gva, u64 size) {
         }
     }
     /* what the pages show changed, and their counts with it: after the counts, as alias_add bumps */
-    for (i = 0; i < n; i++) addr_gens_bump(ADDR_GENS_GPU, r[2 * i] << 12, (r[2 * i + 1] - r[2 * i] + 1) << 12);
+    for (i = 0; i < n; i++) {
+        addr_gens_bump(ADDR_GENS_GPU, r[2 * i] << 12, (r[2 * i + 1] - r[2 * i] + 1) << 12);
+        pend_watch_call(r[2 * i] << 12, (r[2 * i + 1] - r[2 * i] + 1) << 12);
+    }
     pend_unlock();
 }
 void pend_add_pages(PendPages* t, u64 first, u64 last, int delta) {

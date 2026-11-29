@@ -39,6 +39,8 @@ struct PendPages {
 /* the lock of every table's changes (above): reentrant, taken after vk_lock and before mem.c's lock and the GMMU's.
    A mapping change holds it while it changes memory (gpu/vk/renderer.c), so nothing the renderer holds over guest
    memory is added meanwhile (own_begin's caller takes it too) */
+/* a function called with each range whose pending results g_pend_any counts change, on any thread */
+void pend_set_watch(void (*fn)(u64 gva, u64 n));
 void pend_lock(void);
 void pend_unlock(void);
 /* the guest pages pending compute results, graphics results and queued releases cover, all together: a read that meets

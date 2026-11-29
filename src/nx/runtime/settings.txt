@@ -1627,6 +1627,18 @@ setting Draw state check
     help compared too. A texture the quick check finds unchanged is checked the full way too, and the log counts where
     help the full check found a change. The buffers and images of a draw past the count it has of each, which a draw
     help leaves unwritten, hold a pattern, so a read past a count shows. Slow: for checking what a draw keeps
+setting Pool map skip
+    key pool_map_skip
+    int 0 1
+    default 0
+    startup
+    words Off|Shadow
+    help 1 = with the pool map, a record that a draw's slot took or learned is valid until a write over its texture or
+    help header clears it (a CPU write at a new write epoch, a GPU-side write, a surface made or freed, a result
+    help pending, its view destroyed, a change of the GPU's page tables). Each slot still runs as before, and the log
+    help counts every 600 presents the claims that its outcome agreed with and those it did not, by cause. With
+    help draw_state_check=1 it names the first wrong ones. Nothing on the screen changes. For checking the events that
+    help a draw's skip of its valid textures will take (docs/dev/draw-cost.md, item 7b)
 setting Pool map shadow
     key pool_map_shadow
     int 0 1
