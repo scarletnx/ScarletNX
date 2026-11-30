@@ -12010,6 +12010,10 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     u32 push[4];
     memcpy(push, g_cont.run_push, sizeof push);
     push[g_cont.push_at] = block_at;
+    /* the lookups since the check above can end the pass: a texture upload, a pass for other targets, a submit. The
+       draw then goes to the full setup, which opens its pass after its lookups. Drawn here, it had no pass, and its
+       query began outside one: one game's device was lost at its first scene */
+    if (!cont_pass_same(cb)) return cont_no(CONT_PASS);
     vk_query_draw(cb, ds->owner);
     const u32 tags = g_cont.tags | vk_buf_sources() | vk_tex_tags();
     rec_draw_tag(g_cont.vs->hash, g_cont.fs ? g_cont.fs->hash : 0, tags);
