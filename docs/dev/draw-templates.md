@@ -2,19 +2,31 @@
 <!-- Copyright 2026 the ScarletNX contributors -->
 # Draw templates and draws that the GPU expands (design, not built)
 
+The settings that this page names to turn its steps on are gone. The mirror sync that binds, the GPU resolve, the
+constant banks by address, the draw runs, the kept resolve, the continuation draws and their inputs, the kept texture
+parts of mapped programs, and the Maxwell texture table and vertex fetch are now the only path. `draw_state_check=1`
+runs the compares that their check modes ran. The kept entry resolves, the texture rebind of continuation draws and
+the pool map skip shadow gave no gain, and their code is gone.
+
 ## Index
 
 * [The problem](#the-problem)
 * [What the earlier designs found](#what-the-earlier-designs-found)
 * [The design](#the-design)
+  * [Phase 1: a template for each draw state](#phase-1-a-template-for-each-draw-state)
+  * [Phase 2: textures from a table on the GPU](#phase-2-textures-from-a-table-on-the-gpu)
+  * [Phase 3: the GPU expands the draws](#phase-3-the-gpu-expands-the-draws)
 * [The gain](#the-gain)
 * [Risks](#risks)
 * [Phase 0: the template probe](#phase-0-the-template-probe)
+  * [The resolve that exists, by its path](#the-resolve-that-exists-by-its-path)
+  * [Phase 1 as built: the kept resolve](#phase-1-as-built-the-kept-resolve)
+  * [Phase 2 as built before](#phase-2-as-built-before)
 * [Gates](#gates)
 
 Status: a design for review. Phase 1 is built behind `draw_kept_resolve`, off by default ("Phase 1 as built" below).
-Phase 2 was built before as `pool_map_skip=2` and shelved ("Phase 2 as built before"). Phase 3 has a plan in slices, each with its extension ("Phase 3 in slices"). The numbers come from one game's title screen race demo on
-Windows (RTX 4090, `draw_batches=0`, `gpu_mirror_sync=3`, `cb_address=1`, fps unlocked), from the timer marks of
+Phase 2 was built before as `pool_map_skip` at 2 and shelved ("Phase 2 as built before"). Phase 3 has a plan in slices, each with its extension ("Phase 3 in slices"). The numbers come from one game's title screen race demo on
+Windows (RTX 4090, `draw_batches=0`, `gpu_mirror_sync` at 3, `cb_address` at 1, fps unlocked), from the timer marks of
 `render_draw_main` (`g_ph` in `src/nx/gpu/vk/render.c`) and from the runtime's sampler.
 
 ## The problem
@@ -163,7 +175,7 @@ the models is the one of `vk_descriptors_mode`:
    needs the update-after-bind limits that `vk_table_init` checks (the table's images and samplers and 1,024 more).
 
 A device that has none of the three, or whose limits are too low, keeps the draw's own set, and its kept draws take
-the full path. The shelved pool map skip (`pool_map_skip=2`) gave the table in sets alone. It gained nothing,
+the full path. The shelved pool map skip (`pool_map_skip` at 2) gave the table in sets alone. It gained nothing,
 because its draws still entered the draw path. Here they do not.
 
 **3d: programs that do not fetch.** A vertex program that reads its attributes through vertex input needs its
@@ -197,7 +209,7 @@ about 8.9 MB a present:
 
 | KB a present | Calls a present | Caller | What it copies |
 | --- | --- | --- | --- |
-| 2,065 | 253 | `sync_stage` (`vk/mirror.c`) | the CPU-written pages into staging, for the GPU mirror's sync (`gpu_mirror_sync=3`) |
+| 2,065 | 253 | `sync_stage` (`vk/mirror.c`) | the CPU-written pages into staging, for the GPU mirror's sync (`gpu_mirror_sync` at 3) |
 | 1,653 | 24 | `cpu_read` (`vk/owned.c`) | guest ranges into host staging for the buffer cache |
 | 1,445 | 499 | `cb_get_` (`vk/render.c`) | the constant banks that the mirror does not serve |
 | 1,427 | 358 | `vk_guest_peek` (`vk/owned.c`) | the texture checks' hashes (`texture.c`), in pieces past the owned bytes |
@@ -217,7 +229,7 @@ vertex input compared by a plan serial (2026-11-23, `renderer-micro-opts-no-gain
 the copied banks first, then the compares that a kept part already answers. The gain is at most the 7.8%, about 1.4
 ms a present, and each cut alone is about 0.5% of the thread.
 
-**The renderer thread now.** The baseline of these steps (`draw_kept_resolve=1`, `tex_part_mapped=1`, the GPU paths
+**The renderer thread now.** The baseline of these steps (`draw_kept_resolve` at 1, `tex_part_mapped` at 1, the GPU paths
 on, one window of 600 presents in the race at about 41 fps, 24.4 ms a present):
 
 | Part | A present |
@@ -288,7 +300,7 @@ needs a kept resolve for each template, not only the last draw's.
 
 #### Measured before the build of 3a
 
-Three runs of the race with the GPU paths on and `draw_kept_resolve=1` (probes, not committed):
+Three runs of the race with the GPU paths on and `draw_kept_resolve` at 1 (probes, not committed):
 
 - **The kept draws.** Of 2.34 million in 600 presents, all have a vertex program that fetches its attributes, all are
   indexed from an index buffer, and none is indirect. Since the draw before, the bank bindings moved in 98%, the
@@ -319,7 +331,7 @@ template first, then 3a and 3b for all the kept draws.
 
 #### A kept resolve for each template, as built
 
-On the branch `shelve/kept-resolve-templates`, `draw_kept_resolve=1` keeps a resolve in each entry of the table (`g_kr`, by the entry's index), not only the
+On the branch `shelve/kept-resolve-templates`, `draw_kept_resolve` at 1 keeps a resolve in each entry of the table (`g_kr`, by the entry's index), not only the
 last draw's. A group whose generation moved is compared by its bytes: `draw_find`'s key holds the groups that it
 hashes, and the vertex format, targets, dynamic state and viewports are kept with the resolve. Each entry keeps the
 fragment key's handles and the targets that its textures are kept over. When the handles moved, the draw resolves
@@ -348,7 +360,7 @@ ns, and the resolve is 672. A cut must remove the setup of a draw, as 3a and 3b 
 #### The setup of a kept draw, by part
 
 One run (probe, not committed) put the timers of `draw_timing=1` on the kept draws alone, with
-`draw_kept_resolve=1` (phase 1). 1.32 million kept draws in 600 presents, a cold driver cache:
+`draw_kept_resolve` at 1 (phase 1). 1.32 million kept draws in 600 presents, a cold driver cache:
 
 | Part | ns a draw | What it is |
 | --- | --- | --- |
@@ -366,13 +378,13 @@ records, about 150 to 250 ns. The mirror's checks of the banks, streams and indi
 until the GPU can tell which pages it serves (7f C in `gpu-draw-path.md`). The textures (292 ns) are the largest
 part, and a kept draw has the handles of the draw before it (`kr_handles_hold`): its texture words are that draw's.
 
-The kept textures part under the pool map (`tex_part_mapped=1`, as built) keeps 58% of the parts. The textures part of
+The kept textures part under the pool map (`tex_part_mapped` at 1, as built) keeps 58% of the parts. The textures part of
 a stage set went from 186 to 170 ns, and the setup of a kept draw from 1,057 to 984 ns. That is about 0.14 ms a
 present, inside the noise of the frame rate.
 
 #### What a kept draw shares with the draw before it
 
-One run (probe, not committed, `tex_part_mapped=1`) compared each kept draw that follows a kept draw of the same entry
+One run (probe, not committed, `tex_part_mapped` at 1) compared each kept draw that follows a kept draw of the same entry
 with that draw. 1.03 million of the 1.28 million kept draws in 600 presents did. The block words came from 1 pair in 64
 (15,621 blocks). The staging of the blocks is write-combined, and a probe that read each block fell to 3 fps.
 
@@ -469,9 +481,9 @@ The extensions: `bufferDeviceAddress` (in use) for steps 3 and 5, `VK_KHR_draw_i
 the runs of step 5, and `VK_EXT_device_generated_commands` (not used) for step 6. `VK_EXT_multi_draw` (not used) is
 no help, because each draw of a run has its own block.
 
-##### Steps 2 and 3, built: `draw_cont=1` (2026-11-29)
+##### Steps 2 and 3, built: `draw_cont` at 1 (2026-11-29)
 
-The setting `draw_cont` (with `draw_kept_resolve=1` and `cb_address=1`) builds steps 2 and 3 as one short path,
+The setting `draw_cont` (with `draw_kept_resolve` at 1 and `cb_address` at 1) builds steps 2 and 3 as one short path,
 `cont_draw` in `render.c`, which `render_draw` takes in place of `render_draw_main`. The mark of step 1 is on the
 renderer's side: `ds_run` sets `gpu_ds_adjacent()` when the running record is the next one after a draw record of the
 same slot (`gq_seq`) and is not fresh.
@@ -514,7 +526,7 @@ before's (no count yet), and step 4.
 
 The draws that phase 1 does not keep are the larger part of the renderer thread: about 3,070 a present at about 3.1
 us each (9.6 ms), against about 3,430 kept draws at 1.5 us (5.1 ms). Two runs (probe, not committed) put timers on
-them alone, with `draw_kept_resolve=1` and `tex_part_mapped=1`. About 85% of them still find their entry in the table
+them alone, with `draw_kept_resolve` at 1 and `tex_part_mapped` at 1. About 85% of them still find their entry in the table
 (`draw_find`), and 15% make their programs and pipeline key. In ns a draw:
 
 | Part | Entry found | Made | What it is |
@@ -544,8 +556,8 @@ So a cut of the full draws starts at their textures. The GPU route is 3c: the po
 the GPU, and the program reads it through the texture table, so a draw resolves no texture on the CPU. What stays on
 the CPU is the surface use of each texture (its layout and the order of later writes), which the GPU cannot see.
 
-**The skip again, on top of the kept textures part (2026-11-29).** The shelved skip (`pool_map_skip=2`, commit
-`79d3a05e6` on `shelve/pool-map-skip-on`) was put on this branch's head, with `tex_part_mapped=1`, and run in the race
+**The skip again, on top of the kept textures part (2026-11-29).** The shelved skip (`pool_map_skip` at 2, commit
+`79d3a05e6` on `shelve/pool-map-skip-on`) was put on this branch's head, with `tex_part_mapped` at 1, and run in the race
 for 150 s a side with one binary and a warm cache:
 
 | | Skip off | Skip on |
@@ -602,7 +614,7 @@ The probe (in the worktree, not committed) counts, over each log interval:
 - the fragment keys that differ from the last of the same programs;
 - the same for the draws whose groups changed.
 
-Results in the race demo (`draw_merge=0`, 3.88 million draws in 600 presents, the last full interval of a 120 s run):
+Results in the race demo (`draw_merge` at 0, 3.88 million draws in 600 presents, the last full interval of a 120 s run):
 
 | Count | Value |
 | --- | --- |
@@ -624,7 +636,7 @@ phase 2 can key them by the programs, with no header bits in the shader. One dra
 than the template's last draw, so the handles must be read for each draw (on the GPU, in phase 2), not kept in the
 template.
 
-A second run had the GPU paths that exist on: `draw_merge=1`, `gpu_resolve=1` and `pool_map=1`. The template counts
+A second run had the GPU paths that exist on: `draw_merge` at 1, `gpu_resolve` at 1 and `pool_map=1`. The template counts
 stayed the same (94.8%, 5.2%, 0.0% new, 20.2%, 0.0%). The setup a draw, in ns, with the probe's own cost in both:
 
 | Draws | Paths off | Paths on | Changed parts (off, on) |
@@ -664,7 +676,7 @@ and 3 remove them.
 
 ### Phase 1 as built: the kept resolve
 
-`draw_kept_resolve=1` keeps the last draw's resolve (a `DrawPrep`, as `draw_prep` fills it) when no step of the
+`draw_kept_resolve` at 1 keeps the last draw's resolve (a `DrawPrep`, as `draw_prep` fills it) when no step of the
 resolve is one that a draw made ahead fails. The next draw takes it when `draw_find` gives the same entry, the groups
 but `DS_BIND`, `DS_VBUF`, `DS_INDEX` and `DS_INLINE` and the bindings past the banks are the same, its draw fields
 but the numbers are the same, the stamps of `prep_stamps` did not move, and the fragment program's handles are the
@@ -702,7 +714,7 @@ So the gain is about 107 draws a present at about 2.2 us each, about 0.2 ms. A k
 needs a check of each read it made, in place of the stamps, and that is the full resolve's memos again. This change is
 not built.
 
-#### Built: `draw_kept_entries=1` (2026-11-29)
+#### Built: `draw_kept_entries` at 1 (2026-11-29)
 
 The entry's resolve is now built behind `draw_kept_entries` (off by default). Each entry keeps its last resolve in one
 of 128 slots, with the bytes of its groups, the targets memo and the fragment key memo. A draw whose draw before's
@@ -731,7 +743,7 @@ full resolve, and to split the slow ones by the memo that misses.
 
 ### Phase 2 as built before
 
-Step 2 of item 7b in `draw-cost.md` is phase 2 on the CPU side: with `pool_map_skip=2`, a plain slot whose pool map
+Step 2 of item 7b in `draw-cost.md` is phase 2 on the CPU side: with `pool_map_skip` at 2, a plain slot whose pool map
 record is valid binds through the map with no resolve, view or sampler of its own. It is on the branch
 `shelve/pool-map-skip-on`. In the race with `draw_batches=0`, 2 runs a side: no map 46.95 fps, the skip 45.65 fps,
 and the renderer thread the same (2.11 and 2.10 us a record). So phase 2 gains only together with phase 3, where a

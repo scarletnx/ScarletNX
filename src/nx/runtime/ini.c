@@ -514,6 +514,21 @@ static const struct {
     {"ir_branch_profile", "went with LLVM's branch odds: the native back ends read no profile"},
     {"llvm_pass_*", "went with LLVM's passes: the native back ends run none"},
     {"llvm_*", "went with LLVM's options: the native back ends have none"},
+    {"gpu_mirror_sync", "the GPU mirror always syncs on the GPU: draw_state_check=1 compares it"},
+    {"gpu_resolve", "the GPU always resolves the draws' addresses"},
+    {"gpu_resolve_check", "now draw_state_check"},
+    {"mirror_memo", "the mirror's memo is always on: draw_state_check=1 checks it"},
+    {"cb_address", "constant banks go by address where the device has buffer addresses"},
+    {"draw_merge", "draws merge into runs where the device has the draw parameters"},
+    {"draw_kept_resolve", "the kept resolve is always on"},
+    {"draw_kept_entries", "went with no replacement: it saved no time"},
+    {"draw_cont", "the draw continuations are always on"},
+    {"draw_cont_inputs", "the draw continuations always keep their inputs"},
+    {"draw_cont_textures", "went with no replacement: it saved no time"},
+    {"tex_part_mapped", "the texture parts always follow the pool map"},
+    {"maxwell_texture_table", "Maxwell programs always take the texture table"},
+    {"maxwell_vertex_fetch", "Maxwell vertex programs always fetch their own attributes"},
+    {"pool_map_skip", "went with no replacement: it saved no time"},
     {NULL, NULL}};
 const char* ini_deprecated(const char* k) {
     int i;

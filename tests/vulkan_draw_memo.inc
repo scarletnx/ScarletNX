@@ -344,7 +344,10 @@ static int life_case(GpuChannel* channel, const char* what, int tex, const u8* e
     int counted = !counts[0].differs && !counts[1].differs;
     for (int run = 0; run < 2; run++) {
         if (keeps & 1) counted &= counts[run].past != 0;
-        if (keeps & 2) counted &= counts[run].views != 0 && counts[run].samplers != 0;
+        /* with the texture table, a draw's textures come through the table and the pool map, which keep no views or
+           samplers of the draw's own: only the run with draw_state_check=1 looks them up so */
+        const int own_views = run || !g_spirv_translate.tex_table;
+        if ((keeps & 2) && own_views) counted &= counts[run].views != 0 && counts[run].samplers != 0;
         if (keeps & 4) counted &= counts[run].sets != 0;
     }
     if (!counted)

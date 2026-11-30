@@ -73,7 +73,7 @@ int main(int argc, char** argv) {
             tex_table = gbuf_address = 1;
         else if (!strcmp(argv[i], "--cb-address")) /* and constant banks by address (ShCaps.cb_address) */
             tex_table = gbuf_address = cb_address = 1;
-        else if (!strcmp(argv[i], "--draw-index")) /* and each block by DrawIndex (ShCaps.draw_index, draw_merge) */
+        else if (!strcmp(argv[i], "--draw-index")) /* and each block by DrawIndex (ShCaps.draw_index) */
             tex_table = gbuf_address = cb_address = draw_index = 1;
         else if (!strcmp(argv[i], "--vertex-fetch")) /* with the table, vertex programs fetch their own attributes */
             tex_table = vertex_fetch = 1;
@@ -106,9 +106,8 @@ int main(int argc, char** argv) {
         g_spirv_translate.cb_address = (unsigned)cb_address;
         g_spirv_translate.draw_index = (unsigned)draw_index;
     }
-    /* a Maxwell program has no global memory by address: its texture table only where --tex-table asks
-       (maxwell_texture_table), its banks by address need only the windows, and its pool map the table and the banks by
-       address (vk/pipeline.c) */
+    /* a Maxwell program has no global memory by address: its texture table only where --tex-table asks, its banks
+       by address need only the windows, and its pool map the table and the banks by address (vk/pipeline.c) */
     if (!g_shader_sm86 && (tex_table || cb_address)) {
         g_spirv_translate.gbuf_address = 0;
         g_spirv_translate.tex_table = (unsigned)table_asked;

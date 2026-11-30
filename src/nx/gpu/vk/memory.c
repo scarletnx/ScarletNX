@@ -311,6 +311,16 @@ static void bind_flush(void) {
 }
 
 void vk_sparse_batch_flush(void) { bind_flush(); }
+u64 vk_sparse_batch_done(void) {
+    u64 v = 0;
+    return g_bind.sem && VK_OK(vkGetSemaphoreCounterValue(g_vk.dev, g_bind.sem, &v)) ? v : 0;
+}
+int vk_sparse_batch_wait(u64 batch) {
+    if (batch > g_bind.issued) bind_flush();
+    vk_rec_sync(); /* the batch goes to the queue on the recording thread (bind_run) */
+    const VkHostTimeline t = {.sem = g_bind.sem};
+    return vk_host_wait(&t, batch);
+}
 int vk_sparse_flush(VkSemaphoreSubmitInfo* wait) {
     bind_flush();
     if (g_bind.waited == g_bind.issued) return 0;
