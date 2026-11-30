@@ -1542,6 +1542,16 @@ u32 vk_surf_gen_now(void) { return g_surf_gen; }
    vk_rt_drawn_in returned since its last write is written or drawn again (take_seen). A texture searched each time
    it was bound, and found the targets it had copied already: most of its searches in one game */
 static u64 g_take_gen = 1;
+/* the texture events' bump of s's range for a write into it: none where no reader took a sum since s's last bump,
+   as that bump is still newer than any sum a reader kept. Each draw into a target bumped its whole range, about
+   41,700 bumps of 58 granules a present in one game (10 ms) */
+static void ev_bump(Surf* s) {
+    const u32 reads = addr_gens_reads(ADDR_GENS_WRITE);
+    if (s->ev_bumped && s->ev_reads == reads) return;
+    addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
+    s->ev_reads = reads;
+    s->ev_bumped = 1;
+}
 u64 vk_rt_take_gen(void) { return g_take_gen; }
 /* the count moved for target s, whose range starts at gva (its own address before a park sets the top bit): the
    range's generation too (ADDR_GENS_TAKE). Without it, a texture searched again after any target anywhere changed,
@@ -1559,7 +1569,7 @@ void vk_surf_wrote(Surf* s) {
     /* item 7b's events in shadow: its pixels changed, by a draw or a copy, blit or pack into it. A kept texture
        (render.c tex_events) asks its own write generation and the take count over it instead, as its check does: a
        bump over a whole target at each draw cost 500 ns a draw */
-    if (g_settings.texture_events_shadow && !(s->gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
+    if (g_settings.texture_events_shadow && !(s->gva >> 63)) ev_bump(s);
     vk_shared_note(3);
     take_changed(s);
     s->wgen_prev = s->wgen;
@@ -3733,7 +3743,7 @@ static u32 rt_own_runs(const Surf* s, u64 size, u64 run[][2], u32 max) {
 }
 void vk_rt_drawn(Surf* s) {
     /* item 7b's events in shadow: what a texture over the target's memory should show changed (vk_surf_wrote) */
-    if (g_settings.texture_events_shadow && !(s->gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
+    if (g_settings.texture_events_shadow && !(s->gva >> 63)) ev_bump(s);
     take_changed(s);
     linear_note(s);
     s->draw_wseq = s->wseq;
