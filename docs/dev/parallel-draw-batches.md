@@ -30,6 +30,7 @@
   * [The search for a scene that the renderer thread limits](#the-search-for-a-scene-that-the-renderer-thread-limits)
   * [A scene that the renderer thread limits: game-0f645a44 (2026-11-29)](#a-scene-that-the-renderer-thread-limits-game-0f645a44-2026-11-29)
   * [The ceiling of a split with no waits (2026-11-29)](#the-ceiling-of-a-split-with-no-waits-2026-11-29)
+  * [The second round of cuts to a draw's setup (2026-11-29)](#the-second-round-of-cuts-to-a-draws-setup-2026-11-29)
 * [Split runs: who owns the state of a draw (design)](#split-runs-who-owns-the-state-of-a-draw-design)
   * [What a draw shares today](#what-a-draw-shares-today)
   * [Two faults of order](#two-faults-of-order)
@@ -522,6 +523,35 @@ the rate on this host, which other work loads by 5 to 10%. Together, in the orde
 (`--stats=1`, no `draw_timing`, load averages 5 to 14): 77.0, 94.0, 94.1, 93.2, 92.8, 83.4 fps, and the renderer
 thread's time a record in the scene 2.57, 2.14, 2.06, 2.14, 2.11, 2.35 us. The base runs at 77.0 and 83.4 fps had the
 highest loads. The two runs at the same load (5) give 2.14 against 2.06 us, about 4% less.
+
+### The second round of cuts to a draw's setup (2026-11-29)
+
+The same route, base and change in the order A, B, B, A, with `--stats=1 --draw_timing=1`:
+
+- **Descriptor sets that last.** With descriptor sets, the cache of sets by their writes was scoped to the frame, as
+  the sets came from the frame slot's pools. About 1,900 sets a present were new, and 85% of them had the writes of a
+  set that an earlier frame made. The renderer thread now asks a table of sets that last first (`record.c`,
+  `vk_rec_lasting_find`). The sets that no cache held fell from 1,111,000 to 152,000 in 600 presents, and
+  `desc_set_cached` from about 167 to about 147 ns a draw. A set is written again in place only where the new writes
+  cover the same bindings: a descriptor left from older writes named a guest memory import that `uma.c` destroyed
+  while a command buffer bound the set. Each found set still asks the generations of its objects once a frame, as
+  about 11 deferred buffers go at each frame's recycle (`dead_free`): `vk_rec_lasting_find` is 1.5% of the thread.
+- **The last kept draw's key.** About 620 draws a present fail the last kept entry past its owner's check (most on
+  the vertex format) and took `draw_memo_key` again. They now copy the entry's key: `draw_memo_key` went from 0.7% to
+  0.2% of the thread's samples.
+- **Not kept: the holds of kept draws** (`vk_shader_chosen`, `vk_shader_cb_hold`, about 4.2% of the thread). A walk
+  that skips the translations that fold fewer words left `vk_shader_chosen` at 2.2%. The cost is the checks of the
+  translations that fold more and of the chosen one. A memo of the spans of guest memory for each draw's checks
+  (58% of about 18,000 spans a present were asked again in the same draw) moved 0.5% out of `gmem_cpu_bytes` and
+  spent it on the memo. A cut needs the checks to be skipped while nothing wrote the banks, not made cheaper.
+- **Not started: the texture table kept valid by writes** (item 7b's step 2 of [draw-cost.md](draw-cost.md)). In the
+  profile the texture memo is 6.6% of the thread: `vk_tex_recheck` 2.4% (its quiet check 1.4%),
+  `tex_memo_unwritten` 1.0% and `tex_memo_unpended` 0.9%. Step 2 still meets the problem that step 1 found: no event
+  is no write only once every watched page of the epoch is taken in.
+
+Together (load averages 7 to 16): resolve, setup and binds 2,204 and 2,213 ns a draw in base, 2,252 and 2,153 with
+the cuts; the renderer thread's time a record 2.104 and 2.107 us against 2.124 and 2.061; 94.3 and 94.4 fps against
+93.9 and 96.0. Both cuts are under the noise of the rate on this host.
 
 ## Split runs: who owns the state of a draw (design)
 
