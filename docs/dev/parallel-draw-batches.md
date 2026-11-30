@@ -28,6 +28,8 @@
   * [Split runs: the changes that made the split gain](#split-runs-the-changes-that-made-the-split-gain)
   * [Split runs: fewer takes of the share lock](#split-runs-fewer-takes-of-the-share-lock)
   * [The search for a scene that the renderer thread limits](#the-search-for-a-scene-that-the-renderer-thread-limits)
+  * [A scene that the renderer thread limits: game-0f645a44 (2026-11-29)](#a-scene-that-the-renderer-thread-limits-game-0f645a44-2026-11-29)
+  * [The ceiling of a split with no waits (2026-11-29)](#the-ceiling-of-a-split-with-no-waits-2026-11-29)
 * [Split runs: who owns the state of a draw (design)](#split-runs-who-owns-the-state-of-a-draw-design)
   * [What a draw shares today](#what-a-draw-shares-today)
   * [Two faults of order](#two-faults-of-order)
@@ -490,6 +492,36 @@ Two other results of the same route:
   that the frame rate shows.
 - `nvn2vk` (MIT) splits its recordings each 512 draws and 2 ms, and keeps uniform updates in the pass. ScarletNX
   already submits 25 times a present and keeps uniform updates in the pass. So neither is the gap here.
+
+### The ceiling of a split with no waits (2026-11-29)
+
+Two designs could take away the worker's waits in `rdep_wait`: a take recorded by the worker before the other half
+draws the target, from the state the target will have then, or textures that are the target's image (`one-image.md`).
+Their ceiling was measured first. A scratch build made `rdep_meets` answer 0, so the worker never waited. Its picture
+can be wrong and its threads race, so it is a ceiling only. The same route, `--stats=1 --draw_timing=1`, in the order
+base, split, base, split (load averages 7 to 13):
+
+| Build | fps (median of 80 to 150 s) |
+| --- | --- |
+| Base (`draw_batches=0`) | 75.0, 74.8, 77.2, 73.0 |
+| Split as built (`draw_batches=2`) | 65.7 |
+| Split, no waits | 75.5, 82.0, 78.2, 78.8 |
+
+With no waits the worker drew about 1,740 of the 3,600 draws a present (6.57 ms of its work), and the joins waited
+0.001 ms. But a draw on the renderer thread cost about 3,800 to 3,960 ns (resolve 1,045 to 1,143, setup 2,136 to
+2,202, binds 616 to 638), against about 2,600 ns in base, and the worker's draws cost about the same. Each thread's
+draws are about 46% dearer than one thread's, so the two halves together take about what one thread takes alone. The
+share lock was taken 21,060 times a present on the renderer thread, and 4,637 of them waited.
+
+So neither design can gain more than about 4% in this scene, as each removes only the waits. The split gains here
+only when a draw on two threads costs what it costs on one: the share lock's takes, the lines that both cores write,
+and the caches that each thread fills for half of the stream. Until then, the cost of each draw's setup on the
+renderer thread is the lever. The cuts made after this measurement (`vk_lock` kept from one draw record to the next,
+the statistics of new sets and runs left to `draw_timing`, the owners' regions of 64 KiB) are each under the noise of
+the rate on this host, which other work loads by 5 to 10%. Together, in the order base, cuts, cuts, base, cuts, base
+(`--stats=1`, no `draw_timing`, load averages 5 to 14): 77.0, 94.0, 94.1, 93.2, 92.8, 83.4 fps, and the renderer
+thread's time a record in the scene 2.57, 2.14, 2.06, 2.14, 2.11, 2.35 us. The base runs at 77.0 and 83.4 fps had the
+highest loads. The two runs at the same load (5) give 2.14 against 2.06 us, about 4% less.
 
 ## Split runs: who owns the state of a draw (design)
 
