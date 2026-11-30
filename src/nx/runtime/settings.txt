@@ -1662,7 +1662,7 @@ setting Texture events
 setting Texture recent ranges
     key tex_recent_ranges
     int 0 1
-    default 0
+    default 1
     startup
     words Off|On
     help 1 = the renderer's last answer for each texture handle holds over a GPU write elsewhere: it asks whether the
@@ -1671,7 +1671,7 @@ setting Texture recent ranges
 setting TIC state
     key tic_state
     int 0 1
-    default 0
+    default 1
     startup
     words Off|On
     help 1 = with pool_map, the renderer keeps the work of each texture header of the pool (its texture, view and
@@ -1679,10 +1679,20 @@ setting TIC state
     help that samples no target of its draw takes the pool map with no lookup of its own. With draw_state_check=1
     help each such slot is also made in full, and the log counts the ones that differ. For measuring the step
     help (docs/dev/named-draws.md, step 4)
+setting Fragment cold slots
+    key fs_cold
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = with tic_state, the fragment key takes a slot whose texture header's state holds from that state, with
+    help no lookup of its own, and a draw that changed only such slots of the last key keeps it (and the kept
+    help resolve). With draw_state_check=1 each such slot is also made in full, and the log counts the ones that
+    help differ. For measuring the step (docs/dev/named-draws.md, step 4, items 5 and 6)
 setting Pool map
     key pool_map
     int 0 1
-    default 0
+    default 1
     startup
     words Off|On
     help 1 = a game's textures, where the GPU has unified image layouts and reads an Ounce game's global memory or a

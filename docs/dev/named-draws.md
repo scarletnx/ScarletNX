@@ -23,14 +23,14 @@ steps in order, with the gain that each measured or that its probe estimates:
 | # | Step | State | Gain a present |
 | --- | --- | --- | --- |
 | 0 | Probes 0 to 0e: where the textures' time goes | done | none (measurements) |
-| 1 | `tex_recent_ranges`: a handle's last answer holds over GPU writes elsewhere | done, off | measured: none visible (estimated 0.25 ms, under the spread of the windows) |
-| 2 | `tex_events`: a kept texture with no write over its memory gets no check | built, off; check passed before and after the bump fix (0 wrong claims) | first 7.4 ms slower (a bump of each target at each draw); with the fix 1 ms faster in the mean, inside the spread |
+| 1 | `tex_recent_ranges`: a handle's last answer holds over GPU writes elsewhere | done, on by default since step 4 | measured: none visible (estimated 0.25 ms, under the spread of the windows) |
+| 2 | `tex_events`: a kept texture with no write over its memory gets no check | built, on by default since step 4; check passed before and after the bump fix (0 wrong claims) | first 7.4 ms slower (a bump of each target at each draw); with the fix 1 ms faster in the mean, inside the spread |
 | 3a | Read marks for each 2 MiB region: a target bumps again only after a read of its range | built, no setting; check passed | commits after a draw 340 → 100 ns (off: 71 ns); fps not conclusive (2 windows a side) |
 | 3b | `tex_event_epochs`: the CPU part of the read kept inside a write epoch | tried, check passed, not kept | about 0.07 ms a present: only 24 % of the reads in play are in an epoch that already took the texture in (3 epochs a present) |
 | 3 | The writers push marks to the surfaces (an index from memory to surfaces) | designed, set aside; the probe of the take (2026-11-30) found little left | at most about 0.3 ms a present with the scanner order (0.2 ms of real takes on the renderer thread); step 4 goes first |
-| 4 | A and B (`tic_state`): cold slots get no resolve, view or sampler, and `fs_key` is skipped | slice 1 built (items 1 to 4); check passed, 74 % of the map's slots cold | alone and `tex_events` alone: no gain against `pool_map=1`; the two together: 2.0 ms a present faster than `pool_map=1`, 0.85 ms faster than main (ranges overlap); a repeat is next | estimated 1 to 1.5 ms |
+| 4 | A and B (`tic_state`): cold slots get no resolve, view or sampler, and `fs_key` is skipped | slice 1 built (items 1 to 4), on by default with `pool_map`; check passed, 74 % of the map's slots cold. Slice 2 (`fs_cold`, items 5 and 6) built, checked in the load only | alone and `tex_events` alone: no gain against `pool_map=1`; the two together: 2.0 ms a present faster than `pool_map=1`, 0.85 ms faster than main (ranges overlap); a repeat is next | estimated 1 to 1.5 ms |
 | 5 | C: the GPU expands the cold draws | designed | estimated about 3.5 ms |
-| 6 | Targets marked at each pass | designed | at most 0.2 ms |
+| 6 | Targets marked at each pass | dropped from the queue (2026-11-30): no later step needs it | at most 0.2 ms |
 | 7 | Cheaper submits (after the mirror works with `vk_submit_every=0`) | blocked | up to 1.2 ms |
 | 8 | D: state found by content ID | designed | about 0.65 ms |
 | 9 | E: runs across pipeline changes | an idea | not measured |
@@ -253,7 +253,8 @@ The steps after the probes, each with the gates of item 1:
    full draw: about 1.3 us, about 3.5 ms a present. A packet cannot hold the resolves of a slot, so C needs A and B
    first. A draw with a hot slot keeps the path of today and ends the run. Gate also: the draws that become packets,
    a present, and the GPU's time of the compute pass.
-3. **Targets marked at each pass, and no handle reads.** After A and B, the CPU reads each slot's handle only to find
+3. **Targets marked at each pass, and no handle reads.** Dropped from the queue on 2026-11-30: C, the cheaper
+   submits, D and E do not need it, and it saves at most 0.2 ms. After A and B, the CPU reads each slot's handle only to find
    its TIC's state and compare its surface with the draw's targets. The draw's targets change only at a pass. So at
    each pass the CPU marks the TICs that name its targets, through an index from a surface to its TICs. A draw reads
    no handles unless its program can sample a marked TIC, and that test is for each program and pass, not for each
@@ -495,6 +496,37 @@ The fourth corner (`pool_map=1`, `tex_events=1`, `tex_recent_ranges=1`, `tic_sta
 Each one alone gives nothing against the pool map. Together they give about 2 ms a present, and 0.85 ms against
 main. But each other `pool_map=1` side has a window or two as low as most windows of the full side (15.56, 16.82,
 16.91 ms). The sides ran one after the other in one session, so a repeat of the full side is the test of this result.
+
+On 2026-11-30 the user chose to turn on the four settings by default: `pool_map`, `tic_state`, `tex_events` and
+`tex_recent_ranges`. No run checked the new defaults themselves. The full side above used the same values. Each
+setting stays, so a run can still turn one off.
+
+A default reaches only an `.ini` that does not list the setting. The `.ini` of the test copy lists each setting
+with its value, so it keeps the four at 0. The runs of this plan give them on the command line.
+
+### Step 4, slice 2: `fs_cold` (2026-11-30, built, not committed)
+
+Slice 2 is items 5 and 6 of the design, behind the setting `fs_cold` (0 or 1, default 0, member
+`fragment_cold_slots`).
+
+- `fs_key` takes a fragment slot whose TIC state holds (`tic_holds`, the checks of slice 1 before the target and
+  the take) from that state, with no resolve. The `TexRes` gets the Surf and the header words of the state, so the
+  code that reads it after `fs_key` (the blend check, `predraw_choose`, `stage_set_`) needs no change. The bits of
+  the key come from the same code (`fs_slot_bits`) on those words.
+- A slot that samples a target of the draw, a split surface, and a program with a TXQ mask take the path of today.
+- Item 6: other handles do not end the memo of `fs_key` (`g_fs_last`) or the kept resolve (`kr_handles_hold`) when
+  each changed slot is cold, keys no bit, and is not a target of the draw.
+
+The check run (all new settings on, `fs_cold=1`, `draw_state_check=1`) ended at 59 s, in the load, with no window in
+play. In its last window, a present had 152 fragment slots from their TIC state, 0.00 different, 83 of 122 fragment
+keys with each slot so, and 25 memo ends kept for cold handles (23 of them of the kept resolve). No warning, and 0
+draws that came out other in 5 windows. A check in play and an A/B pair against `fs_cold=0` are still to come.
+
+The first pair (all new settings on, `draw_timing=1`) ended at 49 s and 51 s, with one window a side that started in
+the load. So it does not compare. In those windows, with `fs_cold=1`, `fs_key` fell from 471 to 344 ns a draw, the
+entry's find and check from 804 to 624 ns, and the stage sets from 1,348 to 979 ns. But the on window resolved
+twice as many draws in full (2.88 M against 1.49 M), and its renderer thread took 19.13 ms against 15.20 ms. In
+play, 14,549 fragment slots a present came from their TIC state. The work stopped here on 2026-11-30.
 
 Why the cold slots save nothing alone is not known. Possible causes, in the order to probe:
 
