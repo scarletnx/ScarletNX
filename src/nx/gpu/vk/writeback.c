@@ -24,6 +24,17 @@ void vk_writeback_diag(u64* cmp, u64* chg) {
     *cmp = g_wb_cmp_bytes;
     *chg = g_wb_chg_bytes;
 }
+/* draw_timing=1 (docs/dev/named-draws.md step 11): the nanoseconds of the landings' parts, the target flush before the
+   first write, the writes, the page stamps, and the stamps' count and pages */
+static u64 g_wbp_ns[3], g_wbp_stamps, g_wbp_stamp_pages;
+void vk_writeback_parts(u64 ns[3], u64* stamps, u64* pages) {
+    memcpy(ns, g_wbp_ns, sizeof g_wbp_ns);
+    *stamps = g_wbp_stamps;
+    *pages = g_wbp_stamp_pages;
+    memset(g_wbp_ns, 0, sizeof g_wbp_ns);
+    g_wbp_stamps = g_wbp_stamp_pages = 0;
+}
+static u64 wbp_now(void) { return g_settings.draw_timing ? plat_ns() : 0; }
 
 /* whether [p, p + n) overlaps the guest's address space, where pages the GPU holds fault when read. From AS_BASE:
    under NCE g_mem is 0, and on Android what lies below the moved layout is the app's own (mem.c) */
@@ -62,16 +73,26 @@ typedef struct {
    texture over it: with guest memory copied (vk_memory=1), one game's textures took about 1,000 full checks a frame
    for a GPU write on their granules, and 94 with it imported */
 static void land_stamp(Landing* l) {
-    if (l->sb > l->sa) gpu_mem_written_shader(l->sa, l->sb - l->sa);
+    if (l->sb > l->sa) {
+        const u64 t = wbp_now();
+        gpu_mem_written_shader(l->sa, l->sb - l->sa);
+        if (t) {
+            g_wbp_ns[2] += plat_ns() - t;
+            g_wbp_stamps++;
+            g_wbp_stamp_pages += ((l->sb - 1) >> 12) - (l->sa >> 12) + 1;
+        }
+    }
     l->sa = l->sb = 0;
 }
 static void land_flush(Landing* l) {
     if (l->we == l->ws) return;
     g_wb_chg_bytes += l->we - l->ws;
+    const u64 t = wbp_now();
     if (l->dst)
         memcpy(l->dst + l->ws, l->res + l->ws, l->we - l->ws);
     else
         gmem_write(l->addr + l->ws, l->res + l->ws, l->we - l->ws);
+    if (t) g_wbp_ns[1] += plat_ns() - t;
     /* the pages written, for the stamp: a run on the stamp's last page or the next one goes on with it */
     const u64 a = l->addr + l->ws, b = l->addr + l->we;
     if (l->sb > l->sa && (a >> 12) <= ((l->sb - 1) >> 12) + 1)
@@ -129,7 +150,9 @@ void vk_write_changed_runs(u64 addr, const u8* res, const u8* org, u32 size, VkC
                 begun = 1;
                 vk_result_begin();
                 /* the granules that changed land, not every byte of the range: a target there keeps its pixels */
+                const u64 t = wbp_now();
                 vk_rt_before_write(addr, size, 0);
+                if (t) g_wbp_ns[0] += plat_ns() - t;
                 l.dst = gmem_ptr(addr, size);
                 cur = l.dst;
                 if (!cur) {

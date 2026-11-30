@@ -1446,6 +1446,13 @@ static u64 mir_batch_over(u64 gva, u64 len) {
     }
     return at;
 }
+/* draw_timing=1 (docs/dev/named-draws.md step 11): the finishes below that a storage result's landing caused
+   (vk_result_landing), their nanoseconds, and the last address */
+static u64 g_mir_land_fin, g_mir_land_fin_ns, g_mir_land_fin_gva, g_mir_fin, g_mir_fin_ns;
+void vk_mirror_land_finishes(u64* n, u64* ns, u64* gva, u64* all, u64* all_ns) {
+    *n = g_mir_land_fin, *ns = g_mir_land_fin_ns, *gva = g_mir_land_fin_gva, *all = g_mir_fin, *all_ns = g_mir_fin_ns;
+    g_mir_land_fin = g_mir_land_fin_ns = g_mir_fin = g_mir_fin_ns = 0;
+}
 void vk_mirror_mem_need(u64 gva, u64 len) {
     if (g_mir.on <= 0 || !len || !mir_pending(gva, len)) return;
     u64 t_need = snx_tracy_attached() ? plat_ns() : 0; /* a plot's alone */
@@ -1474,7 +1481,18 @@ void vk_mirror_mem_need(u64 gva, u64 len) {
     if (mir_pending(gva, len)) {
         SNX_MSG("vk pres: a CPU read of pending mirror bytes needs a finish",
                 sizeof("vk pres: a CPU read of pending mirror bytes needs a finish") - 1);
+        const u64 t = g_settings.draw_timing ? plat_ns() : 0;
         vk_finish_letting_go(); /* the wait is outside any zone; only its total cost is plotted */
+        if (t) {
+            const u64 d = plat_ns() - t;
+            g_mir_fin++;
+            g_mir_fin_ns += d;
+            if (vk_result_landing()) {
+                g_mir_land_fin++;
+                g_mir_land_fin_ns += d;
+                g_mir_land_fin_gva = gva;
+            }
+        }
     }
     vk_mirror_publish();
     vk_unlock();

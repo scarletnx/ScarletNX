@@ -3232,6 +3232,8 @@ void vk_buf_stats(u32* count, u64* bytes);
 void vk_buf_writable_stats(u64* copied, u64* read_back, u64* merged);
 /* temporary writeback diagnosis: bytes compared (memcmp) and bytes actually changed and written back */
 void vk_writeback_diag(u64* cmp, u64* chg);
+void vk_writeback_parts(u64 ns[3], u64* stamps, u64* pages);
+void vk_mirror_land_finishes(u64* n, u64* ns, u64* gva, u64* all, u64* all_ns);
 /* guest memory checked by its contents so far: compared with a pending result's original bytes, hashed whole, and
    sampled (tests count them: write tracking's answers stand in for them) */
 void vk_buf_checks(u64* compares, u64* hashes, u64* samples);

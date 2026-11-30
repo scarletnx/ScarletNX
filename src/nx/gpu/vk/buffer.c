@@ -1007,6 +1007,31 @@ static void out_free(GfxOut* o) {
    the landing of the results, the retire of the dispatches' logs, vk_mirror_done, vk_uma_frame_done) */
 enum { TAIL_WALK, TAIL_LAND, TAIL_RETIRE, TAIL_MIRROR, TAIL_UMA, TAIL_N };
 static u64 g_tail_calls, g_tail_ns[TAIL_N];
+/* draw_timing=1 (docs/dev/named-draws.md step 11): the landings by path (kept in their owner, logged, compared with
+   their original bytes, deferred past a publish of the mirror), each path's count, bytes and nanoseconds, and the four
+   outputs that took longest, under vk_lock */
+enum { LP_KEEP, LP_LOGGED, LP_MERGED, LP_DEFER, LP_N };
+static struct {
+    u64 n[LP_N], bytes[LP_N], ns[LP_N], inval_ns;
+    u64 uc_n, uc_bytes, uc_ns; /* the compared ones whose copy is in memory that is not cached */
+    struct {
+        u64 addr, ns;
+        u32 size, path;
+    } top[4];
+} g_lp;
+static void lp_note(int path, const GfxOut* o, u64 ns) {
+    g_lp.n[path]++;
+    g_lp.bytes[path] += o->size;
+    g_lp.ns[path] += ns;
+    int at = 4;
+    while (at > 0 && g_lp.top[at - 1].ns < ns) at--;
+    if (at == 4) return;
+    for (int k = 3; k > at; k--) g_lp.top[k] = g_lp.top[k - 1];
+    g_lp.top[at].addr = o->addr;
+    g_lp.top[at].ns = ns;
+    g_lp.top[at].size = o->size;
+    g_lp.top[at].path = (u32)path;
+}
 void vk_buf_frame_done_log(void) {
     vk_lock();
     u64 calls = g_tail_calls, ns[TAIL_N], deferred = g_defer_n;
@@ -1022,6 +1047,38 @@ void vk_buf_frame_done_log(void) {
             (unsigned long long)calls, (double)ns[TAIL_WALK] / 1e6, (double)ns[TAIL_LAND] / 1e6,
             (double)ns[TAIL_RETIRE] / 1e6, (double)ns[TAIL_MIRROR] / 1e6, (double)ns[TAIL_UMA] / 1e6,
             (unsigned long long)deferred);
+    if (!g_settings.draw_timing) return;
+    vk_lock();
+    const typeof(g_lp) lp = g_lp;
+    g_lp = (typeof(g_lp)){0};
+    vk_unlock();
+    static const char* const path[LP_N] = {"kept", "logged", "compared", "deferred"};
+    LOG("vulkan: landings by path over the last 600 presents: kept in their owner %llu (%.2f MB, %.2f ms), logged %llu "
+        "(%.2f MB, %.2f ms), compared with their original bytes %llu (%.2f MB, %.2f ms), deferred %llu (%.2f MB); "
+        "invalidates %.2f ms\n",
+        (unsigned long long)lp.n[LP_KEEP], (double)lp.bytes[LP_KEEP] / 1048576.0, (double)lp.ns[LP_KEEP] / 1e6,
+        (unsigned long long)lp.n[LP_LOGGED], (double)lp.bytes[LP_LOGGED] / 1048576.0, (double)lp.ns[LP_LOGGED] / 1e6,
+        (unsigned long long)lp.n[LP_MERGED], (double)lp.bytes[LP_MERGED] / 1048576.0, (double)lp.ns[LP_MERGED] / 1e6,
+        (unsigned long long)lp.n[LP_DEFER], (double)lp.bytes[LP_DEFER] / 1048576.0, (double)lp.inval_ns / 1e6);
+    u64 cmp, chg, wns[3], stamps, pages;
+    vk_writeback_diag(&cmp, &chg);
+    vk_writeback_parts(wns, &stamps, &pages);
+    static u64 cmp_was, chg_was;
+    LOG("vulkan: the landings' parts over the last 600 presents: %.2f MB compared, %.2f MB changed; the target flush "
+        "%.2f ms, the writes %.2f ms, %llu page stamps of %llu pages %.2f ms\n",
+        (double)(cmp - cmp_was) / 1048576.0, (double)(chg - chg_was) / 1048576.0, (double)wns[0] / 1e6,
+        (double)wns[1] / 1e6, (unsigned long long)stamps, (unsigned long long)pages, (double)wns[2] / 1e6);
+    cmp_was = cmp;
+    chg_was = chg;
+    LOG("vulkan:   of the compared ones, in memory that is not cached: %llu (%.2f MB, %.2f ms)\n", (unsigned long long)lp.uc_n,
+        (double)lp.uc_bytes / 1048576.0, (double)lp.uc_ns / 1e6);
+    u64 fn, fns, fgva, fall, fall_ns;
+    vk_mirror_land_finishes(&fn, &fns, &fgva, &fall, &fall_ns);
+    LOG("vulkan:   mirror finishes for a CPU touch of pending bytes: %llu (%.2f ms), %llu of them inside a landing (%.2f ms, the last at %llx)\n",
+        (unsigned long long)fall, (double)fall_ns / 1e6, (unsigned long long)fn, (double)fns / 1e6, (unsigned long long)fgva);
+    for (int k = 0; k < 4 && lp.top[k].ns; k++)
+        LOG("vulkan:   a long landing: %s, %u bytes at %llx, %.3f ms\n", path[lp.top[k].path], lp.top[k].size,
+            (unsigned long long)lp.top[k].addr, (double)lp.top[k].ns / 1e6);
 }
 static void land_out(GfxOut* o, GfxOut* rest) {
     g_nchg = 0;
@@ -1104,11 +1161,15 @@ void vk_buf_frame_done(u64 frame) {
     while (done) {
         GfxOut* o = done;
         done = o->next;
+        const u64 lp0 = g_settings.draw_timing ? plat_ns() : 0;
         if (o->keep) { /* behind a result that waits, it waits too, so that the older bytes do not land over its own */
-            if (g_defer)
+            if (g_defer) {
+                if (lp0) lp_note(LP_DEFER, o, 0);
                 defer_add(o);
-            else
+            } else {
+                if (lp0) lp_note(LP_KEEP, o, plat_ns() - lp0);
                 land_kept(o);
+            }
             continue;
         }
         if (o->mem != invalidated) {
@@ -1116,6 +1177,7 @@ void vk_buf_frame_done(u64 frame) {
                 fatal("Could not invalidate a graphics storage buffer after its frame completed");
             invalidated = o->mem;
         }
+        if (lp0) g_lp.inval_ns += plat_ns() - lp0;
         if (o->initial) {
             if (!VK_OK(vk_devmem_invalidate(o->initial_mem, 0, VK_WHOLE_SIZE)))
                 fatal("Could not invalidate a graphics storage buffer baseline");
@@ -1135,9 +1197,27 @@ void vk_buf_frame_done(u64 frame) {
             o->ptr = copy;
             o->ptr_alloc = 1;
             defer_add(o);
+            if (lp0) lp_note(LP_DEFER, o, 0);
             continue;
         }
+        const int lp_path = o->org ? LP_MERGED : LP_LOGGED;
+        int lp_uc = 0;
+        if (lp0 && lp_path == LP_MERGED) {
+            DevMemInfo mi;
+            vk_devmem_info(o->mem, &mi);
+            lp_uc = !(vk_devmem_props()->memoryTypes[mi.type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+        }
+        const u64 lp1 = lp0 ? plat_ns() : 0;
         land_out(o, done);
+        if (lp0) {
+            const u64 d = plat_ns() - lp1;
+            lp_note(lp_path, o, d);
+            if (lp_uc) {
+                g_lp.uc_n++;
+                g_lp.uc_bytes += o->size;
+                g_lp.uc_ns += d;
+            }
+        }
     }
     t_buffer.out_landing--;
     if (!vk_mirror_publishing()) vk_buf_land_deferred();
