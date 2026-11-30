@@ -3058,11 +3058,11 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         if (stage == ST_VS) {
             spv_emit_draw_parameters_capability(&c->emit);
             c->dx_id = spv_emit_builtin_input_u32(&c->emit, c->u32_type, SPV_BUILT_IN_DRAW_INDEX);
-            c->dx_out = spv_emit_output_vec4(&c->emit, c->u32_type, dl);
+            c->dx_out = spv_emit_output_vec4(&c->emit, c->f32_type, dl); /* a float: shader.h SH_DRAW_INDEX_LOCATION */
             interfaces[count++] = c->dx_id;
             interfaces[count++] = c->dx_out;
         } else {
-            c->dx_in = spv_emit_input_vec4(&c->emit, c->u32_type, dl, 1); /* flat */
+            c->dx_in = spv_emit_input_vec4(&c->emit, c->f32_type, dl, 1); /* flat, a float */
             interfaces[count++] = c->dx_in;
         }
     } else if (g_spirv_translate.draw_index && g_spirv_translate.cb_address &&
@@ -3071,7 +3071,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         /* the last stage before the rasterizer with no block place to give declares the generic all the same, never
            written: the fragment program's input there needs an output in the stage before it (VUID-RuntimeSpirv-
            OpEntryPoint-08743). Its SH_SPEC_DRAW_VARYING is then 0, so it reads push.x, not the input */
-        interfaces[count++] = spv_emit_output_vec4(&c->emit, c->u32_type, dl);
+        interfaces[count++] = spv_emit_output_vec4(&c->emit, c->f32_type, dl);
     }
     if (base_vertex) {
         c->dp_push = push;
@@ -3286,7 +3286,8 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             case_literals[case_count] = UINT32_MAX - 1;
             case_labels[case_count++] = wait_label;
         }
-        if (c->dx_out) spv_emit_store(&c->emit, c->dx_out, shader_block_at(c)); /* for the fragment program */
+        if (c->dx_out) /* for the fragment program */
+            spv_emit_store(&c->emit, c->dx_out, spv_emit_unary(&c->emit, SPV_OP_CONVERT_U_TO_F, c->f32_type, shader_block_at(c)));
         if (stage == ST_VS || stage == ST_TES || stage == ST_GS) {
             u32 one_f = spv_emit_constant_f32(&c->emit, c->f32_type, 1.0f);
             if (point_size) {
@@ -3320,7 +3321,8 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         spv_emit_selection_merge(&c->emit, dispatch_merge);
         spv_emit_switch_u32(&c->emit, selector, dispatch_default, case_literals, case_labels, case_count);
     }
-    if (c->dx_out && (!has_flow || structure)) spv_emit_store(&c->emit, c->dx_out, shader_block_at(c));
+    if (c->dx_out && (!has_flow || structure))
+        spv_emit_store(&c->emit, c->dx_out, spv_emit_unary(&c->emit, SPV_OP_CONVERT_U_TO_F, c->f32_type, shader_block_at(c)));
     if ((stage == ST_VS || stage == ST_TES || stage == ST_GS) && (!has_flow || structure)) {
         u32 one_f = spv_emit_constant_f32(&c->emit, c->f32_type, 1.0f);
         if (point_size) {
