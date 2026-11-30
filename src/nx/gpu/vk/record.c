@@ -2313,10 +2313,17 @@ static RecPools g_rpools[VK_FRAMES];
 /* stand-ins handed out in each slot since its reset (the GPU thread's count): atomic, as both of draw_batches=2's
    threads make sets with no share lock (vk_rec_new_set) */
 static _Atomic u32 g_frame_sets[VK_FRAMES];
+/* the frame (plus 1) each slot was last reset for (vk_rec_frame_reset): a set that lasts, used in an earlier frame of
+   the slot, is free */
+static u64 g_slot_reset[VK_FRAMES];
 
 static int rec_set_standin(VkDescriptorSet s) { return ((u64)(uintptr_t)s & ~(u64)(REC_SETS - 1)) == REC_STANDIN; }
+static int rec_set_lasting(VkDescriptorSet s);
+static VkDescriptorSet rec_lasting_real(VkDescriptorSet s);
 static VkDescriptorSet rec_set_real(VkDescriptorSet s) {
-    return rec_set_standin(s) ? g_rset[(u64)(uintptr_t)s & (REC_SETS - 1)] : s;
+    return rec_set_standin(s)   ? g_rset[(u64)(uintptr_t)s & (REC_SETS - 1)]
+           : rec_set_lasting(s) ? rec_lasting_real(s)
+                                : s;
 }
 /* count sets of layout from slot f's pools into sets: count, or 1 when a fresh pool can't hold that many, 0 when none */
 static u32 rec_alloc_n(RecPools* f, VkDescriptorSetLayout layout, VkDescriptorSet* sets, u32 count) {
@@ -2367,6 +2374,7 @@ static void frame_reset_run(const void* p) {
 }
 void vk_rec_frame_reset(u32 slot) {
     atomic_store_explicit(&g_frame_sets[slot], 0, memory_order_relaxed);
+    g_slot_reset[slot] = vk_frame_id() + 1; /* the sets that last, used in the slot's earlier frames, are free */
     if (g_rec <= 0) return;
     *(u32*)rec_push(frame_reset_run, sizeof slot) = slot;
     rec_commit();
@@ -2421,18 +2429,9 @@ typedef struct {
     u32 n, slot, id;
     VkDescriptorSetLayout layout;
 } NewSetArgs;
-static void new_set_run(const void* p) {
-    const NewSetArgs* x = p;
-    /* the packet is the recording thread's now: the copied writes are pointed at their copied descriptors in place */
-    VkWriteDescriptorSet* w = (VkWriteDescriptorSet*)((u8*)p + REC_AL(sizeof *x));
-    const u8* pinfo = (const u8*)w + REC_AL(x->n * sizeof *w); /* the descriptors vk_rec_new_set copied into the packet */
-    VkDescriptorSet set = rec_alloc(&g_rpools[x->slot], x->layout);
-    g_rset[x->id] = set;
-    if (!set) {
-        LOG_LIMIT(1, "vulkan: a frame used all its descriptor pools (draws are drawn without their resources)\n");
-        return;
-    }
-    for (u32 i = 0; i < x->n; i++) {
+/* set's writes w, with their descriptors at pinfo (a packet's copies), into the batch */
+static void rec_set_write(VkDescriptorSet set, u32 n, const VkWriteDescriptorSet* w, const u8* pinfo) {
+    for (u32 i = 0; i < n; i++) {
         u64 isize = write_info_size(&w[i]);
         if (g_desc_batch.n == DESC_BATCH_WRITES || g_desc_batch.ibytes + REC_AL(isize) > DESC_BATCH_BYTES)
             desc_batch_flush();
@@ -2448,18 +2447,42 @@ static void new_set_run(const void* p) {
         pinfo += REC_AL(isize);
     }
 }
+static void new_set_run(const void* p) {
+    const NewSetArgs* x = p;
+    /* the packet is the recording thread's now: the copied writes are pointed at their copied descriptors in place */
+    const VkWriteDescriptorSet* w = (const VkWriteDescriptorSet*)((const u8*)p + REC_AL(sizeof *x));
+    const u8* pinfo = (const u8*)w + REC_AL(x->n * sizeof *w); /* the descriptors vk_rec_new_set copied into the packet */
+    VkDescriptorSet set = rec_alloc(&g_rpools[x->slot], x->layout);
+    g_rset[x->id] = set;
+    if (!set) {
+        LOG_LIMIT(1, "vulkan: a frame used all its descriptor pools (draws are drawn without their resources)\n");
+        return;
+    }
+    rec_set_write(set, x->n, w, pinfo);
+}
+/* the packet of a set's writes: the args, then the writes, then a copy of each write's descriptors */
+static void* rec_set_packet(RecFn fn, u64 args, u32 n, const VkWriteDescriptorSet* w) {
+    u64 size = REC_AL(args) + REC_AL(n * sizeof *w);
+    for (u32 i = 0; i < n; i++) size += REC_AL(write_info_size(&w[i]));
+    void* x = rec_push(fn, size);
+    VkWriteDescriptorSet* c = (VkWriteDescriptorSet*)((u8*)x + REC_AL(args));
+    u8* info = (u8*)c + REC_AL(n * sizeof *c);
+    memcpy(c, w, n * sizeof *w);
+    for (u32 i = 0; i < n; i++) {
+        u64 s = write_info_size(&w[i]);
+        memcpy(info, write_info(&w[i]), s);
+        info += REC_AL(s);
+    }
+    return x;
+}
 VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w) {
     vk_shared_note(18);
-    u64 size = REC_AL(sizeof(NewSetArgs)) + REC_AL(n * sizeof *w);
     int chained = 0;
     /* a slot's pools are reset when its frame starts, in the first vk_cmd (frame_recycle): before the frame's first
        set is made from them, not after it, which freed the set its draw then bound */
     vk_cmd();
     u32 slot = vk_frame_slot();
-    for (u32 i = 0; i < n; i++) {
-        size += REC_AL(write_info_size(&w[i]));
-        chained |= w[i].pNext != NULL;
-    }
+    for (u32 i = 0; i < n; i++) chained |= w[i].pNext != NULL;
     if (g_rec <= 0 || chained) { /* allocated and written here, from the frame's own pools, which both threads share */
         vk_share_lock();
         VkDescriptorSet set = vk_desc_alloc(layout);
@@ -2475,20 +2498,191 @@ VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWrit
         vk_share_unlock();
         return set;
     }
-    NewSetArgs* x = rec_push(new_set_run, size);
-    VkWriteDescriptorSet* c = (VkWriteDescriptorSet*)((u8*)x + REC_AL(sizeof *x));
-    u8* info = (u8*)c + REC_AL(n * sizeof *c);
     u32 id = atomic_fetch_add_explicit(&g_rset_next, 1, memory_order_relaxed) & (REC_SETS - 1);
+    NewSetArgs* x = rec_set_packet(new_set_run, sizeof(NewSetArgs), n, w);
     *x = (NewSetArgs){n, slot, id, layout};
-    memcpy(c, w, n * sizeof *w);
-    for (u32 i = 0; i < n; i++) {
-        u64 s = write_info_size(&w[i]);
-        memcpy(info, write_info(&w[i]), s);
-        info += REC_AL(s);
-    }
     atomic_fetch_add_explicit(&g_frame_sets[slot], 1, memory_order_relaxed);
     rec_commit();
     return (VkDescriptorSet)(uintptr_t)(REC_STANDIN | id);
+}
+
+/* Sets that last from frame to frame: a set whose writes an earlier frame made is bound again, where the cache of
+   the frame's sets (render.c desc_set_cached) makes it new. In one game's world 1,900 sets a present were new, and 85%
+   of them an earlier frame had made with the same writes. An entry keeps the generations of the objects its writes
+   name (vk_descriptor_object_gen): a forget of one, before its handle can come back, ends it. It names the frame that
+   used it last, and is written again only after that frame's slot was reset (its work is done). The sets come from
+   pools of the recording thread that free single sets, and their stand-ins (REC_LASTING_TAG) stay the entry's while it
+   lasts. The renderer thread alone makes and finds them */
+#define REC_LASTING         (1u << 14)
+#define REC_LASTING_TAG     0x5EC6000000000000ull
+#define REC_LASTING_OBJECTS 12
+#define REC_LASTING_POOLS   32
+typedef struct {
+    u64 h0, h1;
+    u64 used;    /* the frame (vk_frame_id) that used it last plus 1, 0 for none */
+    u64 forgets; /* vk_descriptor_heaps_forgets when its objects were last found whole: none went since, none to ask */
+    u32 slot, n; /* that frame's slot, and the objects it names: 0 for an empty entry */
+} RecLasting;
+static RecLasting g_rlast[REC_LASTING];
+/* each entry's objects and their generations, asked only when an object went since the entry's last look */
+static struct {
+    u32 obj[REC_LASTING_OBJECTS], gen[REC_LASTING_OBJECTS];
+} g_rlast_obj[REC_LASTING];
+/* the recording thread's side: each entry's set, its layout, and whether it came from a frame's pools as no lasting
+   pool had room (bad: the renderer thread then lets the entry go) */
+static struct {
+    VkDescriptorSet set;
+    VkDescriptorSetLayout layout;
+    u64 bindings; /* the bindings its writes cover: a write in place covers them all, or names an object gone */
+    u32 pool;
+    u8 framed;
+} g_rlast_set[REC_LASTING];
+static _Atomic u8 g_rlast_bad[REC_LASTING];
+static VkDescriptorPool g_rlast_pool[REC_LASTING_POOLS];
+static u32 g_rlast_npool;
+static u64 g_rlast_stats[5]; /* found, made, ended by a forget, no free entry, looks at the objects */
+static int rec_set_lasting(VkDescriptorSet s) {
+    return ((u64)(uintptr_t)s & ~(u64)(REC_LASTING - 1)) == REC_LASTING_TAG;
+}
+typedef struct {
+    u32 n, slot, k;
+    VkDescriptorSetLayout layout;
+} LastingArgs;
+static void lasting_set_run(const void* p) {
+    const LastingArgs* x = p;
+    const VkWriteDescriptorSet* w = (const VkWriteDescriptorSet*)((const u8*)p + REC_AL(sizeof *x));
+    const u8* pinfo = (const u8*)w + REC_AL(x->n * sizeof *w);
+    typeof(g_rlast_set[0])* e = &g_rlast_set[x->k];
+    /* the bindings the writes cover, each one element whole: else none in place (~0) */
+    u64 bindings = 0;
+    for (u32 i = 0; i < x->n && bindings != ~0ull; i++)
+        bindings = w[i].dstBinding < 64 && !w[i].dstArrayElement && w[i].descriptorCount == 1
+                       ? bindings | 1ull << w[i].dstBinding
+                       : ~0ull;
+    /* The entry's last frame is done: its set is written again in place where the writes cover the bindings its last
+       ones did, else freed for a new one. A descriptor left from the last writes names an object that can go while a
+       command buffer binds the set, which ends the command buffer (the validation layer found it of the guest memory
+       imports, uma.c gone_out). One from a frame's pools went with their reset */
+    if (e->set && (e->framed || e->layout != x->layout || e->bindings != bindings || bindings == ~0ull)) {
+        if (!e->framed) {
+            desc_batch_flush();
+            vkFreeDescriptorSets(g_vk.dev, g_rlast_pool[e->pool], 1, &e->set);
+        }
+        e->set = VK_NULL_HANDLE;
+    }
+    for (u32 i = 0; !e->set && i <= g_rlast_npool && i < REC_LASTING_POOLS; i++) {
+        if (i == g_rlast_npool) {
+            if (!(g_rlast_pool[i] = vk_desc_pool_make(0, VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT))) break;
+            g_rlast_npool++;
+        }
+        VkDescriptorSetAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+                                          .descriptorPool = g_rlast_pool[i],
+                                          .descriptorSetCount = 1,
+                                          .pSetLayouts = &x->layout};
+        if (vkAllocateDescriptorSets(g_vk.dev, &ai, &e->set) != VK_SUCCESS) e->set = VK_NULL_HANDLE;
+        e->pool = i;
+        e->framed = 0;
+    }
+    if (!e->set) {
+        e->set = rec_alloc(&g_rpools[x->slot], x->layout);
+        e->framed = 1;
+        atomic_store_explicit(&g_rlast_bad[x->k], 1, memory_order_release);
+        LOG_LIMIT(1, "vulkan: the pools of descriptor sets that last are full: a set is the frame's alone\n");
+    }
+    e->layout = x->layout;
+    e->bindings = bindings;
+    if (e->set) rec_set_write(e->set, x->n, w, pinfo);
+}
+/* the objects the writes name, as generation counters: 0 where they are more than an entry keeps */
+static u32 lasting_objects(u32 n, const VkWriteDescriptorSet* w, u32* obj) {
+    u32 m = 0;
+    for (u32 i = 0; i < n; i++)
+        for (u32 j = 0; j < w[i].descriptorCount; j++) {
+            u64 key = 0;
+            switch (w[i].descriptorType) {
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+                case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+                case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC:
+                    key = (u64)(uintptr_t)w[i].pBufferInfo[j].buffer;
+                    break;
+                case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+                case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER: key = (u64)(uintptr_t)w[i].pTexelBufferView[j]; break;
+                /* samplers last the run (the sampler cache keeps them) */
+                default: key = (u64)(uintptr_t)w[i].pImageInfo[j].imageView;
+            }
+            if (!key) continue;
+            const u32 o = vk_descriptor_object_index(key);
+            u32 k = 0;
+            while (k < m && obj[k] != o) k++;
+            if (k < m) continue;
+            if (m == REC_LASTING_OBJECTS) return 0;
+            obj[m++] = o;
+        }
+    return m ? m : REC_LASTING_OBJECTS + 1; /* none named: a set of null descriptors lasts too */
+}
+static int lasting_free(const RecLasting* e) { return !e->used || g_slot_reset[e->slot] > e->used; }
+VkDescriptorSet vk_rec_lasting_find(VkDescriptorSetLayout layout, const u64 hash[2]) {
+    if (g_rec <= 0 || vk_dslayout_arrays(layout)) return VK_NULL_HANDLE;
+    vk_cmd(); /* as vk_rec_new_set: the slot is reset before its frame's first set */
+    const u32 way = (u32)(hash[0] >> 20) & (REC_LASTING - 2); /* an even entry and the one after it */
+    const u64 forgets = vk_descriptor_heaps_forgets(); /* before the generations: a forget after it moves it */
+    for (u32 k = way; k < way + 2; k++) {
+        RecLasting* e = &g_rlast[k];
+        if (!e->n || e->h0 != hash[0] || e->h1 != hash[1]) continue;
+        const u32 m = e->n > REC_LASTING_OBJECTS || e->forgets == forgets ? 0 : e->n; /* past the objects: none */
+        u32 j = 0;
+        g_rlast_stats[4] += m != 0;
+        while (j < m && vk_descriptor_object_gen(g_rlast_obj[k].obj[j]) == g_rlast_obj[k].gen[j]) j++;
+        e->forgets = forgets;
+        if (j < m || atomic_load_explicit(&g_rlast_bad[k], memory_order_acquire)) {
+            e->n = 0; /* free once its last frame is done */
+            g_rlast_stats[2]++;
+            continue;
+        }
+        e->used = vk_frame_id() + 1;
+        e->slot = vk_frame_slot();
+        g_rlast_stats[0]++;
+        return (VkDescriptorSet)(uintptr_t)(REC_LASTING_TAG | k);
+    }
+    return VK_NULL_HANDLE;
+}
+VkDescriptorSet vk_rec_lasting_make(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w,
+                                    const u64 hash[2]) {
+    if (g_rec <= 0 || vk_dslayout_arrays(layout)) return VK_NULL_HANDLE;
+    for (u32 i = 0; i < n; i++)
+        if (w[i].pNext) return VK_NULL_HANDLE;
+    vk_cmd();
+    const u32 slot = vk_frame_slot();
+    const u64 used = vk_frame_id() + 1, forgets = vk_descriptor_heaps_forgets();
+    const u32 way = (u32)(hash[0] >> 20) & (REC_LASTING - 2);
+    RecLasting *a = &g_rlast[way], *b = a + 1;
+    RecLasting* e = lasting_free(a) && (!lasting_free(b) || a->used <= b->used) ? a : lasting_free(b) ? b : NULL;
+    u32 obj[REC_LASTING_OBJECTS];
+    const u32 nobj = e ? lasting_objects(n, w, obj) : 0;
+    if (!nobj) {
+        g_rlast_stats[3] += e == NULL;
+        return VK_NULL_HANDLE;
+    }
+    const u32 k = (u32)(e - g_rlast);
+    *e = (RecLasting){.h0 = hash[0], .h1 = hash[1], .used = used, .forgets = forgets, .slot = slot, .n = nobj};
+    for (u32 j = 0; j < nobj && j < REC_LASTING_OBJECTS; j++) {
+        g_rlast_obj[k].obj[j] = obj[j];
+        g_rlast_obj[k].gen[j] = vk_descriptor_object_gen(obj[j]);
+    }
+    atomic_store_explicit(&g_rlast_bad[k], 0, memory_order_relaxed);
+    LastingArgs* x = rec_set_packet(lasting_set_run, sizeof(LastingArgs), n, w);
+    *x = (LastingArgs){n, slot, k, layout};
+    rec_commit();
+    g_rlast_stats[1]++;
+    return (VkDescriptorSet)(uintptr_t)(REC_LASTING_TAG | k);
+}
+static VkDescriptorSet rec_lasting_real(VkDescriptorSet s) {
+    return g_rlast_set[(u64)(uintptr_t)s & (REC_LASTING - 1)].set;
+}
+void vk_rec_lasting_stats(u64 out[5]) {
+    memcpy(out, g_rlast_stats, sizeof g_rlast_stats);
+    memset(g_rlast_stats, 0, sizeof g_rlast_stats);
 }
 
 /* the command kinds the recording thread drained since the last report, by name, most first: where its time (the ring
