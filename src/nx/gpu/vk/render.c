@@ -1974,6 +1974,7 @@ enum { SLOT_KEPT, SLOT_PLACE, SLOT_INLINE, SLOT_LOOKUP, SLOT_TABLE_KEPT, SLOT_TA
        /* the kept shaders' fold seals: held with no read, and the words read (an event, or no seal yet) */
        SLOT_SEAL_KEPT, SLOT_SEAL_READ,
        SLOT_SET_FIELDS, SLOT_SET_KEYED, /* the stage sets found by their writes' fields, and by their key */
+       SLOT_CHOSEN_KEPT, SLOT_CHOSEN_ASKED, /* the chosen translations' seals: held, and the chooser asked */
        SLOT_N };
 static u64 g_slot_n[SLOT_N];
 static alignas(64) typeof(g_slot_n) w_g_slot_n;
@@ -2369,7 +2370,8 @@ void vk_render_stats_log(void) {
             "(draw_state_check); kept slots' stamps asked again for a submission %llu, a barrier %llu, a write in place "
             "%llu; slots ended by their region or pages %llu, a region gone %llu, the mappings %llu; the fragment key's "
             "texture slots %llu kept, %llu looked up; fragment keys %llu from the table, %llu made, %llu entries "
-            "stale; fold seals %llu held, %llu words read; stage sets %llu by their writes' fields, %llu by their key\n",
+            "stale; fold seals %llu held, %llu words read; stage sets %llu by their writes' fields, %llu by their key; "
+            "chosen translations %llu held, %llu asked\n",
             (unsigned long long)presents, (unsigned long long)n[SLOT_KEPT], (unsigned long long)n[SLOT_PLACE],
             (unsigned long long)n[SLOT_INLINE], (unsigned long long)n[SLOT_LOOKUP],
             (unsigned long long)n[SLOT_TABLE_KEPT], (unsigned long long)n[SLOT_TABLE_SAME],
@@ -2383,7 +2385,8 @@ void vk_render_stats_log(void) {
             (unsigned long long)n[SLOT_TX_RESOLVED], (unsigned long long)n[SLOT_FK_TABLE],
             (unsigned long long)n[SLOT_FK_MADE], (unsigned long long)n[SLOT_FK_STALE],
             (unsigned long long)n[SLOT_SEAL_KEPT], (unsigned long long)n[SLOT_SEAL_READ],
-            (unsigned long long)n[SLOT_SET_FIELDS], (unsigned long long)n[SLOT_SET_KEYED]);
+            (unsigned long long)n[SLOT_SET_FIELDS], (unsigned long long)n[SLOT_SET_KEYED],
+            (unsigned long long)n[SLOT_CHOSEN_KEPT], (unsigned long long)n[SLOT_CHOSEN_ASKED]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -6094,10 +6097,10 @@ static struct {
         u32 stage, banks;
     } table[5]; /* each set's last table: made in that frame of the stage's slots, while all of them held */
 } g_slots[RC_SLOTS];
-void vk_render_slot_counts(u64 n[30]) {
-    for (u32 k = 0; k < 30; k++) n[k] = k < SLOT_N ? g_slot_total[k] + g_slot_n[k] + w_g_slot_n[k] : 0;
+void vk_render_slot_counts(u64 n[40]) {
+    for (u32 k = 0; k < 40; k++) n[k] = k < SLOT_N ? g_slot_total[k] + g_slot_n[k] + w_g_slot_n[k] : 0;
 }
-_Static_assert(SLOT_N <= 30 && SLOT_WRONG == VK_SLOT_N_TEST_WRONG && SLOT_SEAL_KEPT == VK_SLOT_N_TEST_SEAL_KEPT,
+_Static_assert(SLOT_N <= 40 && SLOT_WRONG == VK_SLOT_N_TEST_WRONG && SLOT_SEAL_KEPT == VK_SLOT_N_TEST_SEAL_KEPT,
                "vk_render_slot_counts' rows, as vk.h numbers them for the tests");
 static void slot_wrong(const char* what) {
     CNT(g_slot_n)[SLOT_WRONG]++;
@@ -7652,7 +7655,7 @@ typedef struct {
        words of, and the write tracking's epoch and clock and the GPU-side writes' generation when its words held */
     struct {
         u64 bind, gw, adds;
-        u32 epoch, ok;
+        u32 epoch, ok, fold;
     } seal[6];
 } DrawKept;
 /* a group's hash at a generation (g_draw[t_rc].group) */
@@ -7823,18 +7826,24 @@ static int draw_code_quiet(const DrawKept* e, const DsState* ds) {
    and the read lands it). Any of those reads the words again (vk_shader_cb_hold) and seals them anew. The write
    tracking's pages cannot tell more inside an epoch: a page written before the seal still counts as written since it
    until its scan takes it in. With draw_state_check, a seal that holds is checked against the words themselves */
-static int fold_seal_holds(DrawKept* e, int i, const DsState* ds, const VkSh* s, u32 epoch) {
+/* chosen 1: the same seal for a shader that is not its program's top translation (HOLD_CHOSEN): the translation the
+   chooser gives (vk_shader_chosen) depends on the same words, and on the translations there are (vk_shader_fold_gen,
+   which a new one moves) */
+static int fold_seal_holds(DrawKept* e, int i, const DsState* ds, const VkSh* s, u32 epoch, int chosen) {
     __typeof__(e->seal[0])* f = &e->seal[i];
     const u64 bind = vk_shader_cb_bind_sum(ds, s), gw = gpu_mem_generation(), adds = cb_adds();
-    if (f->ok && f->bind == bind && f->epoch == epoch && f->gw == gw && f->adds == adds) {
-        CNT(g_slot_n)[SLOT_SEAL_KEPT]++;
-        if (g_settings.draw_state_check && !vk_shader_cb_hold(ds, s)) slot_wrong("folded constant buffer words");
+    const u32 fold = vk_shader_fold_gen();
+    const int k = chosen ? SLOT_CHOSEN_KEPT : SLOT_SEAL_KEPT;
+    if (f->ok && f->bind == bind && f->epoch == epoch && f->gw == gw && f->adds == adds && f->fold == fold) {
+        CNT(g_slot_n)[k]++;
+        if (g_settings.draw_state_check && !(chosen ? vk_shader_chosen(ds, s) : vk_shader_cb_hold(ds, s)))
+            slot_wrong(chosen ? "chosen translation" : "folded constant buffer words");
         return 1;
     }
-    CNT(g_slot_n)[SLOT_SEAL_READ]++;
+    CNT(g_slot_n)[k + 1]++;
     f->ok = 0;
-    if (!vk_shader_cb_hold(ds, s)) return 0;
-    *f = (__typeof__(*f)){.ok = 1, .bind = bind, .gw = gw, .adds = adds, .epoch = epoch};
+    if (!(chosen ? vk_shader_chosen(ds, s) : vk_shader_cb_hold(ds, s))) return 0;
+    *f = (__typeof__(*f)){.ok = 1, .bind = bind, .gw = gw, .adds = adds, .epoch = epoch, .fold = fold};
     return 1;
 }
 /* whether entry e, whose groups' bytes are this draw's, holds for this draw of ds, as far as what is checked before
@@ -7865,9 +7874,11 @@ static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u3
     for (int i = 0; i < 6; i++) {
         if (!used[i]) continue;
         if (e->not_top >> i & 1) {
-            if (!vk_shader_chosen(ds, used[i])) return hold_no(HOLD_CHOSEN);
+            if (!(g_settings.draw_slots >= 3 ? fold_seal_holds(e, i, ds, used[i], epoch, 1)
+                                             : vk_shader_chosen(ds, used[i])))
+                return hold_no(HOLD_CHOSEN);
         } else if (used[i]->cbr.n &&
-                   !(g_settings.draw_slots >= 3 ? fold_seal_holds(e, i, ds, used[i], epoch) : vk_shader_cb_hold(ds, used[i])))
+                   !(g_settings.draw_slots >= 3 ? fold_seal_holds(e, i, ds, used[i], epoch, 0) : vk_shader_cb_hold(ds, used[i])))
             return hold_no(HOLD_CB);
     }
     return 1;
