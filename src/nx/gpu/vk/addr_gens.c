@@ -10,6 +10,7 @@ static struct {
     _Atomic u32 slot[ADDR_GENS_SLOTS];
     _Atomic u32 all;
     _Atomic u32 reads; /* addr_gens_reads */
+    _Atomic u32 mark[ADDR_GENS_REGIONS]; /* the count of the last read over each region (addr_gens_read_since) */
 } g_addr_gens[ADDR_GENS_SPACES];
 
 /* The log of ADDR_GENS_TEX's bumps by slot (addr_gens_log_drain), on once a reader asks for it: each entry is the
@@ -68,6 +69,16 @@ u32 addr_gens_slots(u64 a, u64 size, u32* out, u32 cap) {
 u32 addr_gens_reads(int space) { return atomic_load_explicit(&g_addr_gens[space].reads, memory_order_acquire); }
 /* the spaces that ADDR_GENS_TEX sums */
 static int tex_sums(int space) { return space == ADDR_GENS_GPU || space == ADDR_GENS_WRITE || space == ADDR_GENS_TAKE; }
+int addr_gens_read_since(int space, u64 a, u64 size, u32 since) {
+    if (!size) return 0;
+    const u64 r0 = a >> ADDR_GENS_REGION_SHIFT, e = (a + size - 1) >> ADDR_GENS_REGION_SHIFT;
+    if (e < r0 || e - r0 >= ADDR_GENS_REGION_MAX) return 1;
+    for (u64 r = r0; r <= e; r++)
+        if ((i32)(atomic_load_explicit(&g_addr_gens[space].mark[r & (ADDR_GENS_REGIONS - 1)], memory_order_acquire) -
+                  since) > 0)
+            return 1;
+    return 0;
+}
 void addr_gens_bump_all(int space) {
     atomic_fetch_add_explicit(&g_addr_gens[space].all, 1, memory_order_release);
     if (tex_sums(space)) atomic_fetch_add_explicit(&g_addr_gens[ADDR_GENS_TEX].all, 1, memory_order_release);
@@ -100,11 +111,21 @@ void addr_gens_bump(int space, u64 a, u64 size) {
         for (u64 g = first; n--; g++) atomic_fetch_add_explicit(&slot[slot_of(g)], 1, memory_order_release);
 }
 int addr_gens_tex_events(void) { return g_settings.texture_events || g_settings.texture_events_shadow; }
+/* a read of space over [a, a + size): its count, and the count on each region it touches (addr_gens_read_since) */
+static void read_note(int space, u64 a, u64 size) {
+    const u32 read = atomic_fetch_add_explicit(&g_addr_gens[space].reads, 1, memory_order_acq_rel) + 1;
+    for (u64 r = a >> ADDR_GENS_REGION_SHIFT, e = (a + size - 1) >> ADDR_GENS_REGION_SHIFT; r <= e; r++)
+        atomic_store_explicit(&g_addr_gens[space].mark[r & (ADDR_GENS_REGIONS - 1)], read, memory_order_release);
+}
 int addr_gens_read(int space, u64 a, u64 size, u32* gen) {
     u64 first, n = granules(a, size, &first);
     if (!n || n > ADDR_GENS_READ_MAX) return 0;
-    /* before the sum: a writer that sees the count moved bumps again, and a bump that the sum misses moves the next */
-    atomic_fetch_add_explicit(&g_addr_gens[space].reads, 1, memory_order_acq_rel);
+    /* before the sum: a writer that sees the count moved bumps again, and a bump that the sum misses moves the next.
+       A read of ADDR_GENS_TEX reads the spaces it sums too, whose writers ask their own counts */
+    read_note(space, a, size);
+    if (space == ADDR_GENS_TEX)
+        for (int k = 0; k < ADDR_GENS_SPACES; k++)
+            if (tex_sums(k)) read_note(k, a, size);
     u32 sum = atomic_load_explicit(&g_addr_gens[space].all, memory_order_acquire);
     for (u64 g = first; n--; g++) sum += atomic_load_explicit(&g_addr_gens[space].slot[slot_of(g)], memory_order_acquire);
     *gen = sum;
