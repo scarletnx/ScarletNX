@@ -3060,7 +3060,10 @@ typedef struct {
     u32 present;
     u64 take;
 } TexRecent;
-static TexRecent g_tex_recent[RC_SLOTS][1u << TEX_RECENT_BITS];
+/* two ways for each set: way 1 only with tex_recent_ranges, and g_tex_recent_mru the way of each set that a lookup
+   found or filled last */
+static TexRecent g_tex_recent[RC_SLOTS][1u << TEX_RECENT_BITS][2];
+static u8 g_tex_recent_mru[RC_SLOTS][1u << TEX_RECENT_BITS];
 /* whether t's last check left it quiet in this present and write tracking epoch (texture.c's tex_check, Surf.quiet):
    its next check is one compare and gives t again. A texture that isn't (memory no granule watch covers, a failed
    upload, Auto's turn to BC7 pending) is checked in full at each lookup, whose answer a cache can't keep */
@@ -3125,20 +3128,58 @@ static void tex_probe_log(void) {
     g_tex_probe.presents = g_tex_probe.sum_handles = g_tex_probe.sum_entries = g_tex_probe.sum_pools = 0;
     g_tex_probe.sum_resolves = g_tex_probe.max_handles = g_tex_probe.max_entries = 0;
 }
+/* tex_recent_ranges: no GPU write since r's stamp to r's headers or to the memory of its texture, and of the target
+   that a texture over one is kept over. The other stamps of r still hold the rest of its answer (the surface table
+   keeps its Surf, the targets' takes, the results, the CPU's writes): a texture's check (tex_check) gives the same
+   answer for GPU writes outside its memory, and the memo's hit asks no more than the headers. The stamp moves to gw,
+   which was read before this check, so a write after the read is newer than it */
+/* draw_state_check with tex_recent_ranges: the entries kept over a GPU write elsewhere that were compared, and those
+   that differed */
+static _Atomic u64 g_tex_recent_chk[2];
+/* the entries that held over a GPU write elsewhere, and those that a GPU write to their ranges dropped */
+static _Atomic u64 g_tex_recent_ranges[2];
+static int tex_recent_unwritten(TexRecent* r, u64 gw) {
+    const u64 tic_at = r->tic_base + (r->x.handle & 0xFFFFF) * 32ull,
+              tsc_at = r->tsc_base + ((r->x.handle >> 20) & 0xFFF) * 32ull;
+    const Surf* t = r->kind == TEX_RECENT_HEADERS ? NULL : r->x.t;
+    const Surf* o = r->kind == TEX_RECENT_OVER ? r->over.rt : NULL;
+    const int held = !gpu_mem_dirty_since(r->gw, tic_at, 32) && !gpu_mem_dirty_since(r->gw, tsc_at, 32) &&
+                     !(t && gpu_mem_dirty_since(r->gw, t->gva, vk_surf_guest_size(t))) &&
+                     !(o && o != t && gpu_mem_dirty_since(r->gw, o->gva, vk_surf_guest_size(o)));
+    atomic_fetch_add_explicit(&g_tex_recent_ranges[!held], 1, memory_order_relaxed);
+    if (held) r->gw = gw;
+    return held;
+}
 static void tex_resolve_(const DsState* ds, u32 handle, TexRes* x) {
     tex_probe(ds, handle);
     const DsBindings* b = &ds->bind;
-    TexRecent* r = &g_tex_recent[t_rc][((u64)handle * VK_FIB_MULT) >> (64 - TEX_RECENT_BITS)];
+    const u32 set_at = (u32)(((u64)handle * VK_FIB_MULT) >> (64 - TEX_RECENT_BITS));
+    TexRecent* const set = g_tex_recent[t_rc][set_at];
+    const int ranges = g_settings.texture_recent_ranges;
+    /* the way that holds the handle, else the one to fill: way 0 only without tex_recent_ranges */
+    const int way = !ranges                                    ? 0
+                    : set[0].kind && set[0].x.handle == handle ? 0
+                    : set[1].kind && set[1].x.handle == handle ? 1
+                                                               : !g_tex_recent_mru[t_rc][set_at];
+    TexRecent* r = &set[way];
+    g_tex_recent_mru[t_rc][set_at] = (u8)way;
     /* the results added count the writes in place too, as the memo's do */
     const u64 gw = gpu_mem_generation(),
               adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + vk_uma_writes(),
               img_adds = vk_gfx_image_adds();
     const u32 surf_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed), ww_epoch = vk_ww_epoch();
     const u64 take = vk_rt_take_gen();
-    if (r->kind && r->x.handle == handle && r->ds == gpu_ds_canonical(ds) && r->tic_base == b->tex_pool && r->tsc_base == b->smp_pool &&
-        r->tex_max == b->tex_max && r->smp_max == b->smp_max && r->gw == gw && r->adds == adds &&
-        r->img_adds == img_adds && r->surf_epoch == surf_epoch && r->ww_epoch == ww_epoch && !b->smp_mode &&
-        !state_check()) {
+    const int gw_moved = r->gw != gw;
+    const int holds = r->kind && r->x.handle == handle && r->ds == gpu_ds_canonical(ds) && r->tic_base == b->tex_pool &&
+                      r->tsc_base == b->smp_pool && r->tex_max == b->tex_max && r->smp_max == b->smp_max &&
+                      r->adds == adds && r->img_adds == img_adds && r->surf_epoch == surf_epoch &&
+                      r->ww_epoch == ww_epoch && !b->smp_mode &&
+                      (!gw_moved || (ranges && tex_recent_unwritten(r, gw)));
+    /* under draw_state_check, an entry that held over a GPU write elsewhere is compared with the memo's answer */
+    const int range_check = holds && gw_moved && state_check();
+    const TexRes was = range_check ? r->x : (TexRes){0};
+    const int was_kind = r->kind;
+    if (holds && !state_check()) {
         Surf* t = r->x.t;
         if (r->kind == TEX_RECENT_HEADERS && gpu_spec()) {
             gpu_spec_fail("a texture to look up");
@@ -3188,6 +3229,18 @@ static void tex_resolve_(const DsState* ds, u32 handle, TexRes* x) {
     /* a way just kept is asked about the storage images pending over its texture at its next lookup only */
     const int memo = tex_resolve_memo(ds, handle, x);
     x->over = memo >= 3;
+    if (range_check) {
+        const int same = !memcmp(was.tic, x->tic, sizeof was.tic) && !memcmp(was.tsc, x->tsc, sizeof was.tsc) &&
+                         (was_kind == TEX_RECENT_HEADERS || was.t == x->t);
+        atomic_fetch_add_explicit(&g_tex_recent_chk[0], 1, memory_order_relaxed);
+        if (!same) {
+            atomic_fetch_add_explicit(&g_tex_recent_chk[1], 1, memory_order_relaxed);
+            WARN_LIMIT(16,
+                       "vulkan: draw_state_check: texture handle %08x, kept over a GPU write elsewhere (kind %d), is not "
+                       "the one the memo gives\n",
+                       handle, was_kind);
+        }
+    }
     if (!memo || ((memo == 1 || memo == 3) && atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed))) return;
     const TexOver over = memo >= 3 ? tex_over_of(x) : (TexOver){0};
     if (memo >= 3 && !over.rt) return;
@@ -7871,6 +7924,7 @@ void vk_render_draws_forget(void) {
                     g_tex_memo[slot].set[i][w].slot.frame = 0;
     /* and the caches in front of them, which keep Surfs, buffers and words by those addresses too */
     memset(g_tex_recent, 0, sizeof g_tex_recent); /* TEX_RECENT_NONE */
+    memset(g_tex_recent_mru, 0, sizeof g_tex_recent_mru);
     for (u32 slot = 0; slot < RC_SLOTS; slot++) g_fs_last[slot].valid = 0;
     memset(g_storage_recent, 0, sizeof g_storage_recent);
     memset(g_cb_windows, 0, sizeof g_cb_windows);
@@ -9825,6 +9879,15 @@ static void vk_render_prep_log(void) {
         if (chk)
             LOG("vulkan: draw_state_check: %llu kept textures parts made again in full, %llu came out other\n",
                 (unsigned long long)chk, (unsigned long long)chk_bad);
+        const u64 rk = atomic_exchange_explicit(&g_tex_recent_ranges[0], 0, memory_order_relaxed),
+                  rd = atomic_exchange_explicit(&g_tex_recent_ranges[1], 0, memory_order_relaxed),
+                  rc = atomic_exchange_explicit(&g_tex_recent_chk[0], 0, memory_order_relaxed),
+                  rc_bad = atomic_exchange_explicit(&g_tex_recent_chk[1], 0, memory_order_relaxed);
+        if (rk + rd)
+            LOG("vulkan: texture handles' last answers over the last 600 presents (tex_recent_ranges): %llu held over a "
+                "GPU write elsewhere, %llu dropped by a write to their headers or texture; draw_state_check compared "
+                "%llu, %llu came out other\n",
+                (unsigned long long)rk, (unsigned long long)rd, (unsigned long long)rc, (unsigned long long)rc_bad);
         if (tick_ns && kicks)
             LOG("vulkan: draw_prep's thread: %.0f ns from a kick to its take, %.0f ns of work a draw given; %llu joins "
                 "waited for it, %.0f ns each\n",
