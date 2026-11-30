@@ -58,7 +58,7 @@ static struct {
     u32 n;
     _Atomic int check;
     void (*any_watch[2])(u64 first, u64 last); /* pend_set_any_watch's: uma.c's and the mirror's sync */
-} g_pending_pages = {{0}, 0, -1, NULL};
+} g_pending_pages = {{0}, 0, -1, {NULL}};
 
 /* page p's count, 0 when no leaf holds it */
 static u32 leaf_count(_Atomic(PendLeaf*) const* leaf, u64 p) {
