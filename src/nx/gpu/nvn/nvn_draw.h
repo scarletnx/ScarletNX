@@ -82,6 +82,7 @@ enum {
     NVN_COUNT_XL_GMMU,
     NVN_COUNT_XL_NONE,
     NVN_COUNT_XL_KEPT,
+    NVN_COUNT_VF_IDS, /* the vertex format ids given (a format not in the table) */
     NVN_COUNTS
 };
 /* the file's state, g_nvn.draw (gpu/nvn/nvn_state.h): the device's window origin and depth mode, for every queue (set

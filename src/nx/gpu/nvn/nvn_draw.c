@@ -33,6 +33,7 @@
 #include "nx/runtime/platform/tracy.h"
 #include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
 
@@ -531,6 +532,39 @@ static void make_programs(NvnDraw* d) {
     keep(&d->ds.prog, &p, sizeof p, &d->ds.gen[DS_PROGRAMS]);
     keep(&d->ds.xfb, &d->xfb, sizeof d->xfb, &d->ds.gen[DS_XFB]);
 }
+/* nvn_binds: the id of a vertex format f (its id 0), the same for the same bytes (DsVertexFormat.id). The formats
+   met are kept in a table of the thread's, in sets by their hash: a set that is full takes the new format in place of
+   its oldest, which gets a new id when it comes again. Ids are never given twice */
+#define VF_ID_SETS 256
+#define VF_ID_WAYS 4
+static _Atomic u32 g_vf_id_next;
+static _Thread_local struct {
+    DsVertexFormat f[VF_ID_SETS][VF_ID_WAYS];
+    u8 oldest[VF_ID_SETS];
+} *t_vf_ids;
+static u32 vformat_id(const DsVertexFormat* f) {
+    if (!t_vf_ids && !(t_vf_ids = calloc(1, sizeof *t_vf_ids))) return 0;
+    const u32 set = (u32)(snx_fnv1a(SNX_FNV_BASIS, f, sizeof *f) >> 32) % VF_ID_SETS;
+    DsVertexFormat* ways = t_vf_ids->f[set];
+    for (u32 w = 0; w < VF_ID_WAYS; w++) {
+        if (!ways[w].id) break;
+        DsVertexFormat k = ways[w];
+        k.id = 0;
+        if (!memcmp(&k, f, sizeof k)) return ways[w].id;
+    }
+    u32 w = 0;
+    while (w < VF_ID_WAYS && ways[w].id) w++;
+    if (w == VF_ID_WAYS) {
+        w = t_vf_ids->oldest[set];
+        t_vf_ids->oldest[set] = (u8)((w + 1) % VF_ID_WAYS);
+    }
+    u32 id = atomic_fetch_add_explicit(&g_vf_id_next, 1, memory_order_relaxed) + 1;
+    if (!id) id = atomic_fetch_add_explicit(&g_vf_id_next, 1, memory_order_relaxed) + 1; /* past the wrap: not 0 */
+    ways[w] = *f;
+    ways[w].id = id;
+    atomic_fetch_add_explicit(&g_nvn.draw.count[NVN_COUNT_VF_IDS], 1, memory_order_relaxed);
+    return id;
+}
 static void make_vertex_format(NvnDraw* d) {
     DsVertexFormat f;
     memset(&f, 0, sizeof f); /* every byte: keep compares the bytes */
@@ -557,6 +591,7 @@ static void make_vertex_format(NvnDraw* d) {
         f.divisor[i] = d->stream[i].divisor;
         if (d->stream[i].divisor) f.instanced |= 1u << i;
     }
+    if (g_settings.nvn_binds) f.id = vformat_id(&f);
     keep(&d->ds.vfmt, &f, sizeof f, &d->ds.gen[DS_VFORMAT]);
 }
 static void make_blend(NvnDraw* d) {
@@ -930,8 +965,9 @@ void nvn_draw_stats_log(u64 presents) {
         d[NVN_COUNT_BASE_ONLY]);
     if (g_settings.nvn_binds)
         LOG("nvn: binds translated a present at the bind (nvn_binds): %.1f by the pools' index, %.1f by the GMMU, %.1f "
-            "not one run; %.1f translations kept\n",
-            d[NVN_COUNT_XL_POOL], d[NVN_COUNT_XL_GMMU], d[NVN_COUNT_XL_NONE], d[NVN_COUNT_XL_KEPT]);
+            "not one run; %.1f translations kept; %.1f vertex format ids given\n",
+            d[NVN_COUNT_XL_POOL], d[NVN_COUNT_XL_GMMU], d[NVN_COUNT_XL_NONE], d[NVN_COUNT_XL_KEPT],
+            d[NVN_COUNT_VF_IDS]);
 }
 /* An indirect draw's arguments stay in guest memory, which the GPU reads when it draws (DrawCall.indirect): NVN's
    DrawArraysIndirect and DrawElementsIndirect records have Vulkan's indirect command layouts, {count, instances, first,

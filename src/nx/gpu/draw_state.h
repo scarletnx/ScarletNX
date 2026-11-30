@@ -183,6 +183,9 @@ typedef struct {
     u32 instanced;           /* the streams stepped per instance */
     u16 stride[DS_STREAMS];  /* bytes */
     u32 divisor[DS_STREAMS]; /* instances per element of an instanced stream, 0 as asked (taken as 1) */
+    /* the format's id, as a front end that gives them makes it at the bind (NVN's, with nvn_binds): the same bytes
+       above have the same id, and an id is never given to other bytes. 0 for none */
+    u32 id;
 } DsVertexFormat;
 
 /* Blending and the color write, struct of arrays over the targets */
