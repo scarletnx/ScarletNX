@@ -1914,7 +1914,9 @@ enum { SLOT_KEPT, SLOT_PLACE, SLOT_INLINE, SLOT_LOOKUP, SLOT_TABLE_KEPT, SLOT_TA
        /* the events a kept slot read in place met: its stamps asked again for a new submission, a barrier, a write
           in place over its pages; ended by its region or a blk bit on its pages, by its region gone at the restamp,
           and every slot of a table ended by a change of the mappings */
-       SLOT_EV_SUB, SLOT_EV_BAR, SLOT_EV_WRITE, SLOT_EV_REGION, SLOT_EV_GONE, SLOT_EV_MAP, SLOT_N };
+       SLOT_EV_SUB, SLOT_EV_BAR, SLOT_EV_WRITE, SLOT_EV_REGION, SLOT_EV_GONE, SLOT_EV_MAP,
+       SLOT_TX_KEPT, SLOT_TX_RESOLVED, /* the fragment key's texture slots: kept, and looked up (draw_slots=3) */
+       SLOT_N };
 static u64 g_slot_n[SLOT_N];
 static alignas(64) typeof(g_slot_n) w_g_slot_n;
 static u64 g_slot_total[SLOT_N]; /* since the start: the statistics line zeroes g_slot_n */
@@ -2207,7 +2209,8 @@ void vk_render_stats_log(void) {
             "%llu staged; vertex streams and index buffers %llu kept, %llu read in place, %llu looked up at the draw; "
             "read-only storage %llu kept, %llu read in place, %llu looked up at the draw; %llu slots found wrong "
             "(draw_state_check); kept slots' stamps asked again for a submission %llu, a barrier %llu, a write in place "
-            "%llu; slots ended by their region or pages %llu, a region gone %llu, the mappings %llu\n",
+            "%llu; slots ended by their region or pages %llu, a region gone %llu, the mappings %llu; the fragment key's "
+            "texture slots %llu kept, %llu looked up\n",
             (unsigned long long)presents, (unsigned long long)n[SLOT_KEPT], (unsigned long long)n[SLOT_PLACE],
             (unsigned long long)n[SLOT_INLINE], (unsigned long long)n[SLOT_LOOKUP],
             (unsigned long long)n[SLOT_TABLE_KEPT], (unsigned long long)n[SLOT_TABLE_SAME],
@@ -2217,7 +2220,8 @@ void vk_render_stats_log(void) {
             (unsigned long long)n[SLOT_ST_LOOKUP], (unsigned long long)n[SLOT_WRONG],
             (unsigned long long)n[SLOT_EV_SUB], (unsigned long long)n[SLOT_EV_BAR], (unsigned long long)n[SLOT_EV_WRITE],
             (unsigned long long)n[SLOT_EV_REGION], (unsigned long long)n[SLOT_EV_GONE],
-            (unsigned long long)n[SLOT_EV_MAP]);
+            (unsigned long long)n[SLOT_EV_MAP], (unsigned long long)n[SLOT_TX_KEPT],
+            (unsigned long long)n[SLOT_TX_RESOLVED]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -3279,6 +3283,58 @@ static void fs_key_check(const FsLast* kept, const TexRes* res, int nt, const Fs
                !memcmp(kept->res[i].tsc, res[i].tsc, sizeof res[i].tsc);
     if (!same) draw_differs("fragment key or texture kept from the draw before");
 }
+/* draw_slots=3 (docs/dev/draw-path-rewrite.md, step 5): the fragment program's texture slots. Each keeps the handle it
+   resolved, the draw state and pools it was of, and what it resolved to. Where the draw's fragment key is made again
+   (another handle in another slot, a result added or a GPU-side write elsewhere), a slot with the same handle takes
+   its texture with no lookup while no event moved over it: the memo's way still names it, and the texture events
+   (tex_events_gen over its headers and memory) are those its last check read, in the same present and epoch, with the
+   same surface bucket and write generation. Only plain textures: a target or a texture over one is looked up */
+static struct {
+    const DsState* ds;
+    u64 tex_pool, smp_pool;
+    u32 handle;
+    TexRes res;
+} g_tex_slots[RC_SLOTS][SH_MAXTEX];
+static void slot_wrong(const char* what);
+static int tex_slot_holds(const DsState* ds, u32 handle, const TexRes* r) {
+    const Surf* t = r->t;
+    if (!t || !r->memo || r->over || t->is_rt || t->host || !g_settings.texture_events || rdep_meets(t) || jn_meets(t))
+        return 0;
+    const TexMemo* m = &g_tex_memo[t_rc].set[(r->memo - 1) / TEX_MEMO_WAYS][(r->memo - 1) % TEX_MEMO_WAYS];
+    const u64 tic_at = ds->bind.tex_pool + (handle & 0xFFFFF) * 32ull,
+              tsc_at = ds->bind.smp_pool + ((handle >> 20) & 0xFFF) * 32ull;
+    if (m->t != t || m->handle != handle || m->ds != gpu_ds_canonical(ds) || m->tic_base != ds->bind.tex_pool ||
+        m->tsc_base != ds->bind.smp_pool || m->rt || m->over || !m->e_ok)
+        return 0;
+    tex_events_watch();
+    u32 egen;
+    return tex_events_gen(m->t, tic_at, tsc_at, &egen) && m->egen == egen && m->e_present == g_vk_present &&
+           m->e_epoch == vk_ww_epoch() && m->surf_epoch == vk_surf_epoch_at(m->t_gva) && m->t->quiet &&
+           m->t->upload_valid && m->t->wgen == m->e_wgen;
+}
+/* slot i's texture of handle into x: its slot where that holds, else tex_resolve */
+static void tex_slot_resolve(const DsState* ds, int i, u32 handle, TexRes* x) {
+    __typeof__(g_tex_slots[0][0])* e = &g_tex_slots[t_rc][i];
+    const DsBindings* b = &ds->bind;
+    if (e->handle == handle && e->ds == gpu_ds_canonical(ds) && e->tex_pool == b->tex_pool &&
+        e->smp_pool == b->smp_pool && (handle & 0xFFFFF) <= b->tex_max && ((handle >> 20) & 0xFFF) <= b->smp_max &&
+        tex_slot_holds(ds, handle, &e->res)) {
+        *x = e->res;
+        CNT(g_slot_n)[SLOT_TX_KEPT]++;
+        g_stats.n.tex[VK_TEX_KEPT]++;
+        if (g_settings.draw_state_check) { /* resolved again in full: the same texture and headers */
+            TexRes full;
+            tex_resolve(ds, handle, &full);
+            if (full.t != x->t || memcmp(full.tic, x->tic, sizeof full.tic) || memcmp(full.tsc, x->tsc, sizeof full.tsc))
+                slot_wrong("texture slot");
+        }
+        return;
+    }
+    tex_resolve(ds, handle, x);
+    CNT(g_slot_n)[SLOT_TX_RESOLVED]++;
+    *e = (__typeof__(*e)){.ds = gpu_ds_canonical(ds), .tex_pool = b->tex_pool, .smp_pool = b->smp_pool,
+                          .handle = handle, .res = *x};
+}
 /* resolves the textures of s0, the fragment program, into res (SH_MAXTEX entries, for stage_set), and fills fk with
    the variant they and the targets (rt_int, rt_sint) key. last_out: the generic outputs the stage before rasterization
    writes */
@@ -3334,7 +3390,10 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
     }
     for (int i = 0; i < nt; i++) {
         const ShTex* st = &s0->si.tex[i];
-        tex_resolve(ds, handles[i], &res[i]);
+        if (g_settings.draw_slots >= 3 && g_settings.draw_batches != 2)
+            tex_slot_resolve(ds, i, handles[i], &res[i]);
+        else
+            tex_resolve(ds, handles[i], &res[i]);
         if (!(st->flags & (SNX_TEX_INDEXED | 1)) && vk_tic_unnormalized(res[i].tic) == 1) fk->rect |= 1ull << i;
         /* a texture only a TXQ names: a 2D query until the header says what it is (a 3D query answers its depth,
            which a 2D slot can't bind) */
@@ -5584,6 +5643,10 @@ static int cb_slot(const DsState* ds, int stage, int i, u32 sz, CbSlot* e, u64* 
     if ((sl->valid[stage] & bit) && e->a == a && e->in == in.bytes && e->gen == gen && e->sz == sz &&
         (e->kind != CBS_PLACE || slot_in_place_holds(&e->life, sz))) {
         CNT(g_slot_n)[SLOT_KEPT]++;
+        if (e->kind == CBS_INLINE) { /* counted as cb_get counts a block it keeps */
+            g_stats.n.cb[VK_CB_INLINE_KEPT]++;
+            g_stats.n.inl[inline_kind(in, sz)][0]++;
+        }
         if (g_settings.draw_state_check && e->kind == CBS_PLACE) slot_check("constant buffer", a, sz, e->buf, e->off);
         *dev = e->dev;
         return 2;
