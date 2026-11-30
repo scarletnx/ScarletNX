@@ -1903,6 +1903,14 @@ static u64 g_cb_copied_ns;
 static alignas(64) typeof(g_cb_copied_ns) w_g_cb_copied_ns;
 static u64 g_cb_padded; /* constant buffers by address padded with zeros past a short binding (cb_pad) */
 static alignas(64) typeof(g_cb_padded) w_g_cb_padded;
+/* draw_slots (cb_table_slots): the banks a draw took from their slots, looked up in place, staged as inline blocks, looked up the old way (not
+   kept), and the tables a stage took whole, made the same as their set's last, and staged; with draw_state_check, the
+   slots found wrong */
+enum { SLOT_KEPT, SLOT_PLACE, SLOT_INLINE, SLOT_LOOKUP, SLOT_TABLE_KEPT, SLOT_TABLE_SAME, SLOT_TABLE_STAGED,
+       SLOT_WRONG, SLOT_N };
+static u64 g_slot_n[SLOT_N];
+static alignas(64) typeof(g_slot_n) w_g_slot_n;
+static u64 g_slot_total[SLOT_N]; /* since the start: the statistics line zeroes g_slot_n */
 /* with cb_bda, the stages' constant buffer tables staged, and those the same as the stage's last in the frame (cb_table) */
 static u64 g_cb_tables_staged, g_cb_tables_kept, g_cb_tables_memo; /* memo: taken with no lookup */
 static u64 g_cb_banks_memo; /* banks of the other tables whose entries came from the last table */
@@ -2179,6 +2187,21 @@ void vk_render_stats_log(void) {
         g_stats.heap_buffer_hits = h.buffer_hits;
         g_stats.heap_image_calls = h.image_driver_calls;
         g_stats.heap_image_hits = h.image_hits;
+    }
+    if (g_settings.draw_slots) {
+        u64 n[SLOT_N];
+        for (u32 k = 0; k < SLOT_N; k++) {
+            n[k] = g_slot_n[k] + w_g_slot_n[k];
+            g_slot_total[k] += n[k];
+            g_slot_n[k] = w_g_slot_n[k] = 0;
+        }
+        LOG("vulkan: draw slots in the last %llu presents: constant buffers %llu kept, %llu read in place, %llu inline "
+            "blocks staged, %llu looked up at the draw; tables %llu taken whole, %llu the same as their set's last, "
+            "%llu staged; %llu slots found wrong (draw_state_check)\n",
+            (unsigned long long)presents, (unsigned long long)n[SLOT_KEPT], (unsigned long long)n[SLOT_PLACE],
+            (unsigned long long)n[SLOT_INLINE], (unsigned long long)n[SLOT_LOOKUP],
+            (unsigned long long)n[SLOT_TABLE_KEPT], (unsigned long long)n[SLOT_TABLE_SAME],
+            (unsigned long long)n[SLOT_TABLE_STAGED], (unsigned long long)n[SLOT_WRONG]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -5463,6 +5486,189 @@ static int cb_table(const DsState* ds, int stage, const VkSh* s, int set) {
     }
     return 1;
 }
+/* draw_slots (docs/dev/draw-path-rewrite.md, option A): the constant buffer slots of each graphics stage. A slot keeps
+   the input it resolved (the guest address and size, or the inline block, its generation and size) and the device
+   address its stage's table names for it, and a bit says it holds. Events clear the bits (slots_events): the clock of
+   uma.c's events (vk_uma_slot_clock) ends every slot read in place, and a new frame every inline block's copy, whose
+   ring part lives through its frame. A draw takes a slot whose bit is set and whose input is the same with no lookup,
+   and looks up only the others, each alone. In place, the GPU reads guest memory itself when it runs the draw, as the
+   console's GPU does: a CPU write is no event, and no copy is made. A bank that is read neither way (a result pending
+   over it, a range in no region, the buffer cache's copy) is looked up at each draw (cb_get), as before */
+enum { CBS_PLACE = 1, CBS_INLINE };
+typedef struct {
+    u64 a, gen, dev, off;
+    /* read in place: its region (vk_uma_hold_check), and the region clock and the count of writes in place it saw */
+    VkUmaHold hold;
+    u64 rclock, writes;
+    const u8* in;
+    VkBuffer buf;
+    u32 sz, kind;
+} CbSlot;
+static struct {
+    CbSlot cb[DS_GFX_STAGES][18];
+    u32 valid[DS_GFX_STAGES], inl[DS_GFX_STAGES]; /* the slots that hold, and which of them are inline blocks */
+    u64 clock, frame; /* vk_uma_slot_clock() and vk_frame_id() + 1 when the bits last took the events */
+    struct {
+        u64 at, frame;
+        u32 stage, banks;
+    } table[5]; /* each set's last table: made in that frame of the stage's slots, while all of them held */
+} g_slots[RC_SLOTS];
+void vk_render_slot_counts(u64 n[8]) {
+    for (u32 k = 0; k < 8 && k < SLOT_N; k++) n[k] = g_slot_total[k] + g_slot_n[k] + w_g_slot_n[k];
+}
+static void slot_wrong(const char* what) {
+    CNT(g_slot_n)[SLOT_WRONG]++;
+    draw_differs(what);
+}
+/* the events since the last draw: the bits of the slots they end are cleared */
+static void slots_events(void) {
+    __typeof__(g_slots[0])* sl = &g_slots[t_rc];
+    const u64 clock = vk_uma_slot_clock(), frame = vk_frame_id() + 1;
+    if (sl->clock != clock || !clock) {
+        for (u32 st = 0; st < DS_GFX_STAGES; st++) sl->valid[st] &= sl->inl[st];
+        sl->clock = clock;
+    }
+    if (sl->frame != frame) {
+        for (u32 st = 0; st < DS_GFX_STAGES; st++) sl->valid[st] &= ~sl->inl[st];
+        sl->frame = frame;
+    }
+}
+/* draw_state_check=1, for a slot read in place that a draw keeps: every check that would keep the range off guest
+   memory in place asked again (vk_buf_fast_why: a result of any kind, the mirror's writes, a storage image, a release,
+   bytes the GPU owns, the region), then the range read in place again with no memo, at the same buffer and offset,
+   with no barrier that the kept slot left out */
+static void slot_check(const char* what, u64 a, u64 len, VkBuffer buf, u64 off) {
+    u64 cpu = 0, o;
+    VkBuffer b;
+    char line[160];
+    const char* why = vk_buf_fast_why(a, len, buf, off);
+    if (why) {
+        snprintf(line, sizeof line, "%s slot, over %s", what, why);
+        slot_wrong(line);
+        return;
+    }
+    const u64 barriers = vk_uma_barrier_count();
+    if (gmmu_run(a, len, &cpu) < len || !vk_uma_read_cpu(cpu, len, 1, 1, &b, &o) || b != buf || o != off) {
+        snprintf(line, sizeof line, "%s slot, which is not read in place there now", what);
+        slot_wrong(line);
+    }
+    if (vk_uma_barrier_count() != barriers) {
+        snprintf(line, sizeof line, "%s slot, which left out a barrier", what);
+        slot_wrong(line);
+    }
+}
+/* A slot read in place holds past the events of other ranges: a write in place elsewhere (only one over its own pages
+   since the last barrier needs the barrier that its read takes, uma.c's order), and a change of another region or of
+   other pages' blk bits. Each kind is counted, and the slot asks its own pages only when its count moved */
+static int slot_in_place_holds(VkUmaHold* h, u64* rclock, u64* writes, u64 len) {
+    const u64 w = vk_uma_writes(), r = vk_uma_region_clock();
+    if (*writes != w) {
+        if (vk_uma_written_since_barrier(h->cpu, len)) return 0;
+        *writes = w;
+    }
+    if (*rclock != r) {
+        if (!vk_uma_hold_check(h, len)) return 0;
+        *rclock = r;
+    }
+    return 1;
+}
+/* bank i of the stage as its slot e has it, looked up again where it does not hold: its device address. 2 for a slot
+   that held, 1 for one looked up again, 0 for a lookup that failed */
+static int cb_slot(const DsState* ds, int stage, int i, u32 sz, CbSlot* e, u64* dev) {
+    __typeof__(g_slots[0])* sl = &g_slots[t_rc];
+    const DsCbBlock in = ds_cb_inline(ds, stage, (u32)i);
+    const u64 a = in.bytes ? 0 : ds->bind.cb_addr[stage][i], gen = in.bytes ? ds_cb_inline_gen(ds, stage, (u32)i) : 0;
+    const u32 bit = 1u << i;
+    if ((sl->valid[stage] & bit) && e->a == a && e->in == in.bytes && e->gen == gen && e->sz == sz &&
+        (e->kind != CBS_PLACE || slot_in_place_holds(&e->hold, &e->rclock, &e->writes, sz))) {
+        CNT(g_slot_n)[SLOT_KEPT]++;
+        if (g_settings.draw_state_check && e->kind == CBS_PLACE) slot_check("constant buffer", a, sz, e->buf, e->off);
+        *dev = e->dev;
+        return 2;
+    }
+    sl->valid[stage] &= ~bit;
+    sl->inl[stage] &= ~bit;
+    VkBuffer b;
+    u64 o;
+    /* the clock before the read: an event during it (its own barrier too) leaves the slot to the next draw */
+    const u64 clock = sl->clock, writes = vk_uma_writes(), rclock = vk_uma_region_clock();
+    VkUmaHold hold;
+    if (a && clock && g_settings.draw_batches != 2 && vk_uma() && !vk_uma_imports_dear() &&
+        vk_uma_read_at(a, sz, 16, &b, &o, &hold)) {
+        *e = (CbSlot){.a = a, .sz = sz, .kind = CBS_PLACE, .buf = b, .off = o, .hold = hold, .rclock = rclock,
+                      .writes = writes, .dev = vk_buffer_address(b) + o};
+        if (vk_uma_slot_clock() == clock) sl->valid[stage] |= bit;
+        CNT(g_slot_n)[SLOT_PLACE]++;
+        *dev = e->dev;
+        return 1;
+    }
+    if (!cb_get(ds, stage, i, sz, 0, &b, &o)) return 0;
+    *dev = vk_buffer_address(b) + o;
+    if (in.bytes) { /* in this frame's ring (cb_get's CB_FRAME entry) */
+        *e = (CbSlot){.in = in.bytes, .gen = gen, .sz = sz, .kind = CBS_INLINE, .dev = *dev};
+        sl->valid[stage] |= bit;
+        sl->inl[stage] |= bit;
+        CNT(g_slot_n)[SLOT_INLINE]++;
+    } else {
+        e->kind = 0;
+        CNT(g_slot_n)[SLOT_LOOKUP]++;
+    }
+    return 1;
+}
+/* cb_table with draw_slots: each bank from its slot, and the set's last table taken whole while every slot held */
+static int cb_table_slots(const DsState* ds, int stage, const VkSh* s, int set) {
+    const u32 banks = s->si.cbuf_mask & 0x3FFFFu;
+    if ((u32)set >= 5 || (u32)stage >= DS_GFX_STAGES) return cb_table(ds, stage, s, set);
+    if (!banks) {
+        g_cb_table[t_rc][set] = 0;
+        return 1;
+    }
+    __typeof__(g_slots[0])* sl = &g_slots[t_rc];
+    slots_events();
+    const u64 frame = vk_frame_id() + 1;
+    u32 held = banks;
+    u8 t[SH_CB_TABLE_BYTES] = {0};
+    const u32 bytes = (32 - snx_clz32(banks)) * SH_CB_TABLE_ENTRY;
+    for (u32 m = banks; m; m &= m - 1) {
+        const int i = (int)snx_ctz32(m);
+        const u32 sz = cb_range(ds, stage, s, i);
+        u64 dev;
+        const int got = cb_slot(ds, stage, i, sz, &sl->cb[stage][i], &dev);
+        if (!got) return 0;
+        if (got != 2) held &= ~(1u << i);
+        snx_st_le64(t + i * SH_CB_TABLE_ENTRY, dev);
+        snx_st_le32(t + i * SH_CB_TABLE_ENTRY + 8, sz);
+    }
+    /* every bank's slot held: the set's last table, if this stage made it in this frame of the same slots, names the
+       same addresses */
+    __typeof__(sl->table[0])* last = &sl->table[set];
+    if (held == banks && last->frame == frame &&
+        last->stage == (u32)stage && last->banks == banks && !g_settings.draw_state_check) {
+        g_cb_table[t_rc][set] = last->at;
+        CNT(g_slot_n)[SLOT_TABLE_KEPT]++;
+        return 1;
+    }
+    __typeof__(g_cb_table_last[0][0])* prev = &g_cb_table_last[t_rc][set];
+    if (prev->frame == vk_frame_id() && prev->bytes == bytes && !memcmp(prev->t, t, bytes)) {
+        g_cb_table[t_rc][set] = prev->at;
+        CNT(g_slot_n)[SLOT_TABLE_SAME]++;
+    } else {
+        VkBuffer tb;
+        u64 to;
+        u8* p = vk_stage(bytes, 16, &tb, &to);
+        if (!p) return 0;
+        memcpy(p, t, bytes);
+        memcpy(prev->t, t, bytes);
+        prev->bytes = bytes;
+        prev->frame = vk_frame_id();
+        prev->at = g_cb_table[t_rc][set] = vk_buffer_address(tb) + to;
+        prev->key.ok = 0; /* cb_table's memo: not this table's */
+        CNT(g_slot_n)[SLOT_TABLE_STAGED]++;
+    }
+    *last = (__typeof__(*last)){.at = prev->at, .frame = frame, .stage = (u32)stage, .banks = banks};
+    if ((sl->valid[stage] & banks) != banks) last->frame = 0; /* a bank looked up at each draw: no table kept */
+    return 1;
+}
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
                                   const ScreenSlots* screen, const XfbBind* xfb) {
@@ -5475,7 +5681,8 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     SNX_ZONE_TV(zcb, "shader: stage set constants", s->si.cbuf_mask,
                  "stage %d, cb mask %08x, hash %016llx", stage, s->si.cbuf_mask, (unsigned long long)s->hash);
     if ((u32)shader_vk_set(s->stage) < 2) memset(g_cb_dyn[t_rc][shader_vk_set(s->stage)], 0, sizeof g_cb_dyn[t_rc][0]);
-    if (s->si.cb_bda && !cb_table(ds, stage, s, shader_vk_set(s->stage))) return VK_NULL_HANDLE;
+    if (s->si.cb_bda && !(g_settings.draw_slots ? cb_table_slots : cb_table)(ds, stage, s, shader_vk_set(s->stage)))
+        return VK_NULL_HANDLE;
     for (u32 banks = s->si.cb_bda ? 0 : s->si.cbuf_mask & 0x3FFFFu; banks;
          banks &= banks - 1) { /* the banks the program has */
         const int i = (int)snx_ctz32(banks);

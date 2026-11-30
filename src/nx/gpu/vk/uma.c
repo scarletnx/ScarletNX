@@ -1894,6 +1894,10 @@ static void read_in(const Rgn* r, u64 cpu, u64 len, int ordered, VkBuffer* buf, 
     note_read(cpu, len);
 }
 int vk_uma_read(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
+    VkUmaHold h;
+    return vk_uma_read_at(gva, len, align, buf, off, &h);
+}
+int vk_uma_read_at(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h) {
     if (!len) return 0;
     /* a region whose pages are other pages now goes first, in the old chain's bind (drop_dead) */
     if (atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) {
@@ -1934,8 +1938,25 @@ int vk_uma_read(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     }
     t_us.fast_hits++;
     read_in(r, cpu, len, 1, buf, off);
+    *h = (VkUmaHold){.cpu = cpu, .gen = r->gen, .bgen = r->bgen, .rid = rid};
     return 1;
 }
+int vk_uma_hold_check(VkUmaHold* h, u64 len) {
+    const Rgn* r = h->rid && h->rid <= g_uma.nrg ? &g_uma.rg[h->rid] : NULL; /* the slots in use are 1 to nrg */
+    if (!r || !r->live || r->gen != h->gen) return 0;
+    if (r->bgen != h->bgen) {
+        if (rg_blk(r, h->cpu, len)) return 0;
+        h->bgen = r->bgen;
+    }
+    return 1;
+}
+u64 vk_uma_region_clock(void) { return g_uma.clock; }
+/* each part only grows, so the sum stays the same while every part does, and moves when one does */
+u64 vk_uma_slot_clock(void) {
+    if (atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) return 0;
+    return g_uma.barrier_no + vk_submit_number() + vk_buf_map_gen() + 1;
+}
+int vk_uma_written_since_barrier(u64 cpu, u64 len) { return st_since(UMA_WSEQ, cpu, len, g_uma.barrier_no); }
 int vk_uma_read_cpu(u64 cpu, u64 len, u64 align, int ordered, VkBuffer* buf, u64* off) {
     if (!len || atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) return 0;
     const u32 rid = rid_at(cpu);

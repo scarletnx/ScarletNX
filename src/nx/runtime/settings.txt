@@ -1586,6 +1586,17 @@ setting Draw state check
     help compared too. A texture the quick check finds unchanged is checked the full way too, and the log counts where
     help the full check found a change. The buffers and images of a draw past the count it has of each, which a draw
     help leaves unwritten, hold a pattern, so a read past a count shows. Slow: for checking what a draw keeps
+setting Draw slots
+    key draw_slots
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = the draw path of docs/dev/draw-path-rewrite.md, option A: each binding slot of a draw keeps the host
+    help object it resolved to, and events (a new submission, a barrier, a change of the GPU's mappings or of a region
+    help of guest memory) end it. A draw tests the slots and resolves only those that an event ended or whose input
+    help changed. Constant buffers are read in place by their device addresses (as vk_cb_bda), with no copy. With
+    help draw_state_check, each kept slot is resolved again and compared. 0 = the draw path with its memos
 setting Pool map shadow
     key pool_map_shadow
     int 0 1

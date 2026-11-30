@@ -841,7 +841,7 @@ void vk_pipeline_init(void) {
        with descriptor sets (buffers and heaps have their own ways: cb_sizes, vk_cb_addr_mask) */
     g_spirv_translate.cb_bda = g_vk.cb_bda && g_spirv_translate.cb_windows && !g_vk.has_descriptor_buffers &&
                                !g_vk.has_descriptor_heap_support;
-    if (g_settings.constant_buffers_by_device_address)
+    if (g_settings.constant_buffers_by_device_address || g_settings.draw_slots)
         LOG("vulkan: constant buffers by device address: %s\n",
             g_spirv_translate.cb_bda ? "on"
             : !g_vk.cb_bda           ? "off, the device has no bufferDeviceAddress or 64-bit integers, or the programs are SM86"
