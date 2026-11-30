@@ -421,6 +421,8 @@ uint64_t vk_descriptor_heaps_forgets(void);
    moves on at each forget of an object with that counter (vk_descriptor_heaps_forget_buffer, _view) */
 uint32_t vk_descriptor_object_index(uint64_t object);
 uint32_t vk_descriptor_object_gen(uint32_t index);
+/* a buffer view goes: what names it by handle and generation ends (the sets that last, record.c) */
+void vk_descriptor_forget_buffer_view(VkBufferView view);
 
 /* Any legacy descriptor or push command invalidates heap state across both bind points. */
 void vk_descriptor_heaps_invalidate(void);

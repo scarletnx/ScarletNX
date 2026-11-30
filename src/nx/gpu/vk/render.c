@@ -2103,6 +2103,12 @@ void vk_render_stats_log(void) {
         (unsigned long long)g_dset_new_kind[1], (unsigned long long)g_dset_earlier[1]);
     memset(g_dset_new_kind, 0, sizeof g_dset_new_kind);
     memset(g_dset_earlier, 0, sizeof g_dset_earlier);
+    u64 lasting[5];
+    vk_rec_lasting_stats(lasting);
+    LOG("vulkan: descriptor sets that last in the last %llu presents: %llu found again (%llu of those looked at their "
+        "objects), %llu made, %llu ended by an object that went, %llu with no free entry\n",
+        (unsigned long long)presents, (unsigned long long)lasting[0], (unsigned long long)lasting[4],
+        (unsigned long long)lasting[1], (unsigned long long)lasting[2], (unsigned long long)lasting[3]);
     char line[1024];
     size_t at = 0;
     for (u32 st = 0; st < 2 * DS_GFX_STAGES; st++)
@@ -4651,7 +4657,14 @@ static VkDescriptorSet desc_set_cached_(VkDescriptorSetLayout layout, DescWrites
     }
     u64 hash[2];
     vk_hash128(key, words * sizeof *key, hash);
-    VkDescriptorSet set = VK_NULL_HANDLE;
+    /* with sets, the renderer thread's last from frame to frame (vk_rec_lasting_find), as the tables do: asked first,
+       as most sets are one of them. The frame's cache keeps the rest, and the worker's (draw_batches=2) */
+    const int lasting = t_rc == 0 && !g_vk.has_descriptor_buffers && !vk_heaps();
+    VkDescriptorSet set = lasting ? vk_rec_lasting_find(layout, hash) : VK_NULL_HANDLE;
+    if (set) {
+        CNT(g_vk_dset_reused)++;
+        goto found;
+    }
     DescSetEntry* bucket = cache[t_rc][hash[0] >> 50];
     /* this thread's own entries, which only it writes */
 #define DSE(i, f) atomic_load_explicit(&bucket[i].f, memory_order_relaxed)
@@ -4683,12 +4696,15 @@ static VkDescriptorSet desc_set_cached_(VkDescriptorSetLayout layout, DescWrites
            stream writes into the frame's part only */
         set = g_vk.has_descriptor_buffers && !vk_heaps() && t_rc == 0
                   ? vk_descriptors_write_lasting(layout, d->n, d->w, d->cb_addr, hash)
-              : (g_vk.has_descriptor_buffers || vk_heaps())
-                  ? vk_descriptors_write(layout, d->n, d->w, d->cb_addr)
-                  : vk_rec_new_set(layout, d->n, d->w);
+              : (g_vk.has_descriptor_buffers || vk_heaps()) ? vk_descriptors_write(layout, d->n, d->w, d->cb_addr)
+              : lasting                                       ? vk_rec_lasting_make(layout, d->n, d->w, hash)
+                                                              : VK_NULL_HANDLE;
+        /* a set that lasts is found there, but by the worker (dset_peer) */
+        const int put = !set || !lasting || g_settings.draw_batches == 2;
+        if (!set && !g_vk.has_descriptor_buffers && !vk_heaps()) set = vk_rec_new_set(layout, d->n, d->w);
         if (!set) return VK_NULL_HANDLE;
         CNT(g_vk_dset_new)++;
-        dset_put(e, hash[0], hash[1], frame, set);
+        if (put) dset_put(e, hash[0], hash[1], frame, set);
         /* the statistics of new sets, with draw_timing alone: a hash of the key and a table of 256 KiB for each new
            set, about 1,800 a present in one game's world */
         if (g_settings.draw_timing) {
@@ -4696,6 +4712,7 @@ static VkDescriptorSet desc_set_cached_(VkDescriptorSetLayout layout, DescWrites
             dset_offset_note(key, words, d->w, d->n, frame); /* last: it zeroes the key's offsets */
         }
     }
+found:
     if (keep) {
         g_dset[t_rc].last[stage].frame = frame;
         g_dset[t_rc].last[stage].heaps = heaps;
