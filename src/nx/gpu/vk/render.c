@@ -2295,6 +2295,7 @@ void vk_render_stats_log(void) {
     fs_count_log(n, w, presents);
     vk_pool_map_log(presents);
     vk_tex_events_log(presents);
+    vk_tic_state_log(presents);
     vk_pool_gpu_log(presents);
     if ((g_settings.writer_barriers || g_spirv_translate.pool_map) && g_vk.has_unified_layouts) {
         static VkWriterCounts was;
@@ -2777,6 +2778,7 @@ static struct {
     u64 why[5], why_was[5];
 } g_tex_ev;
 static void tex_events_gva(u64 gva, u64 n) { addr_gens_bump(ADDR_GENS_WRITE, gva, n); }
+int vk_tex_events_on(void) { return addr_gens_tex_events(); }
 /* the sum of the generations of t's memory: the GPU side's writes, draws and surfaces there (ADDR_GENS_WRITE), the
    results pending (ADDR_GENS_GPU) and the CPU's writes taken in (ADDR_GENS_CPU). 0 where they tell nothing (memory in
    more than one run, more granules than a read adds up, or the write tracking can't say) */
@@ -6393,6 +6395,275 @@ static void tex_part_count(u32 k) {
     _Atomic u64* c = &g_tex_part_n[t_rc != 0][k];
     atomic_store_explicit(c, atomic_load_explicit(c, memory_order_relaxed) + 1, memory_order_relaxed);
 }
+/* The state of each TIC index (tic_state, docs/dev/named-draws.md step 4, items 1 to 4). It keeps the work of a plain
+   slot that the pool map serves: the texture, its view and sampler, and the headers that the resolve read. A slot whose
+   state holds, is not hot and samples no target of its own draw (a cold slot) takes the map with no resolve, view or
+   sampler. It still does what the full path does to the command stream and the draw's block: the layout use, the
+   take and its touch, the own bits and the counts. Renderer thread only (t_rc 0), with the pool map on.
+
+   A state holds while the stamps of its own memory stay as the full path left them. They are read before the work
+   that makes the state (tic_pre), and the global ones are checked first, as TexRecent does. Where one moved, the
+   state asks its own ranges:
+   - the surface table at the texture's address (vk_surf_epoch_at, as the memo asks): no Surf made or freed there;
+   - the results added (g_pend_any): the generations by GPU address of the headers and the texture, else no result
+     pending over them now (pend_hit, as tex_memo_unpended asks);
+   - the storage images added: none pending over the texture's memory (as the memo asks);
+   - the GPU-side writes (gpu_mem_generation): none to the headers or the texture since its stamp (write_pages.c, as
+     tex_recent_ranges asks);
+   - the targets taken (vk_rt_take_gen): no draw or write into a surface over the texture's memory (ADDR_GENS_WRITE,
+     the texture events, which tic_state turns on);
+   - the CPU's write epoch and the present: the headers in memory the same words, and the texture's own check
+     (vk_tex_recheck) gives the same Surf. That check also touches the texture once a present (the LRU);
+   - the texture's image and lowest level (vk_tex_coarser changes them), and a target's layout still defined.
+   A hot state takes the full path at each slot until the next present, when it is made again. */
+enum {
+    TIC_HOT_TARGET, /* a target of the slot's own draw: not marked on the state */
+    TIC_HOT_SCALED, /* a surface at another scale */
+    TIC_HOT_CLASS,  /* a class that sets a bit of FsKey: integer, unnormalized, a min or max sampler */
+    TIC_HOT_UNKEPT, /* over a target, or not kept by the memo */
+    TIC_HOT_OWN,    /* the full path did not give the map: a view of another surface, a layout, the null view */
+    TIC_HOT_QUIET,  /* a texture checked in full at each lookup (tex_quiet_now) */
+    TIC_HOT_SPLIT,  /* over a target that the other half of a split writes: not marked on the state */
+    TIC_HOT_N
+};
+enum {
+    TIC_MADE_NEW,
+    TIC_MADE_KEY,     /* another handle, pools, limits or way of sampling */
+    TIC_MADE_SURFACE, /* the surface table at its address */
+    TIC_MADE_PENDING, /* a result pending over its headers or texture */
+    TIC_MADE_IMAGE,   /* a storage image pending over its texture */
+    TIC_MADE_GPU,     /* a GPU-side write to its headers or texture */
+    TIC_MADE_DRAWN,   /* a draw or write into a surface over its texture */
+    TIC_MADE_HEADERS, /* its headers in memory changed */
+    TIC_MADE_CHECK,   /* its texture's check gave another texture, or fs_key resolved another */
+    TIC_MADE_IMG,     /* its image, lowest level or scale changed, or a target's layout is undefined */
+    TIC_MADE_TAKE,    /* the map's record does not hold its view and sampler */
+    TIC_MADE_HOT,     /* hot in an earlier present */
+    TIC_MADE_N
+};
+#define TIC_COLD        (-1)
+#define TIC_PAGE_SHIFT  8
+#define TIC_PAGE        (1u << TIC_PAGE_SHIFT)
+#define TIC_PAGES       ((1u << 20) >> TIC_PAGE_SHIFT)
+typedef struct {
+    u64 gw, adds, img_adds, take, present;
+    u32 ww;
+} TicNow;
+typedef struct {
+    Surf* t;
+    VkImageView view;
+    VkSampler smp;
+    VkImage img;
+    u64 tex_pool, smp_pool;
+    u64 gva, size; /* the texture's range, also kept for the next make's stamps where the state does not hold */
+    TicNow at;     /* the global stamps it was checked with last (img_adds plus one, 0 for none) */
+    u32 handle, how, tex_max, smp_max, lod;
+    u32 tic[8], tsc[8];
+    u32 bucket, pgen, wgen;
+    u8 ok, pgen_ok, wgen_ok;
+    u8 hot; /* the reason plus one, 0 for none */
+    u64 hot_present;
+} TicState;
+/* the stamps read before a make: the global ones, and the sums over the range of the state's last texture */
+typedef struct {
+    TicNow now;
+    u64 gva, size;
+    u32 pgen, wgen;
+    u8 pgen_ok, wgen_ok;
+} TicPre;
+typedef struct {
+    u64 cold, hot[TIC_HOT_N], made[TIC_MADE_N], checked, differ;
+} TicCounts;
+static struct {
+    TicState* page[TIC_PAGES];
+    TicCounts n, was;
+} g_tic;
+
+static TicState* tic_state_at(u32 index) {
+    TicState** p = &g_tic.page[(index & 0xFFFFFu) >> TIC_PAGE_SHIFT];
+    if (!*p && !(*p = calloc(TIC_PAGE, sizeof **p))) return NULL;
+    return &(*p)[index & (TIC_PAGE - 1)];
+}
+static TicNow tic_now(void) {
+    return (TicNow){.gw = gpu_mem_generation(),
+                    .adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + vk_uma_writes(),
+                    .img_adds = vk_gfx_image_adds() + 1,
+                    .take = vk_rt_take_gen(),
+                    .present = g_vk_present,
+                    .ww = vk_ww_epoch()};
+}
+/* the generations by GPU address of the results pending over the headers and [gva, gva + size) */
+static int tic_pgen(u64 tic_at, u64 tsc_at, u64 gva, u64 size, u32* g) {
+    u32 a = 0, b = 0, c = 0;
+    if (atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed) ||
+        !addr_gens_read(ADDR_GENS_GPU, tic_at, 32, &a) || !addr_gens_read(ADDR_GENS_GPU, tsc_at, 32, &b) ||
+        !addr_gens_read(ADDR_GENS_GPU, gva, size, &c))
+        return 0;
+    *g = a + b + c;
+    return 1;
+}
+static TicPre tic_pre(const TicState* st, u64 tic_at, u64 tsc_at) {
+    TicPre p = {.now = tic_now()};
+    if (st->size) {
+        p.gva = st->gva;
+        p.size = st->size;
+        p.pgen_ok = (u8)tic_pgen(tic_at, tsc_at, p.gva, p.size, &p.pgen);
+        p.wgen_ok = (u8)addr_gens_read(ADDR_GENS_WRITE, p.gva, p.size, &p.wgen);
+    }
+    return p;
+}
+static int tic_scaled(const Surf* t) { return t->sw != t->w || t->sh != t->h; }
+/* whether st's work still holds for the slot (TIC_COLD, with the map's slot of its view in *slot), else why not: a hot
+   reason (below TIC_HOT_N), or TIC_HOT_N plus the reason to make it again. fr: what fs_key resolved for the slot */
+static int tic_check(TicState* st, const DsState* ds, u32 handle, u32 how, const TexRes* fr, Surf** rt, Surf* zt,
+                     u32 n, u32 cls, int shadow, u32* slot) {
+    const DsBindings* b = &ds->bind;
+    if (!st->ok && !st->hot) return TIC_HOT_N + TIC_MADE_NEW;
+    if (st->handle != handle || st->how != how || st->tex_pool != b->tex_pool || st->smp_pool != b->smp_pool ||
+        st->tex_max != b->tex_max || st->smp_max != b->smp_max)
+        return TIC_HOT_N + TIC_MADE_KEY;
+    if (st->hot) return st->hot_present == g_vk_present ? st->hot - 1 : TIC_HOT_N + TIC_MADE_HOT;
+    const TicNow now = tic_now(); /* before the checks: a write during them moves the stamps again */
+    const u64 tic_at = b->tex_pool + (handle & 0xFFFFFu) * 32ull,
+              tsc_at = b->smp_pool + ((handle >> 20) & 0xFFFu) * 32ull;
+    /* no Surf made or freed at the texture's address: st->t is still the one the table holds */
+    if (vk_surf_epoch_at(st->gva) != st->bucket) return TIC_HOT_N + TIC_MADE_SURFACE;
+    if (fr && fr->t != st->t) return TIC_HOT_N + TIC_MADE_CHECK;
+    if (now.adds != st->at.adds) {
+        u32 g = 0;
+        const int gens = tic_pgen(tic_at, tsc_at, st->gva, st->size, &g);
+        if (!gens || !st->pgen_ok || g != st->pgen) {
+            if (pend_hit(&g_pend_any, tic_at, 32) || pend_hit(&g_pend_any, tsc_at, 32) ||
+                pend_hit(&g_pend_any, st->gva, st->size))
+                return TIC_HOT_N + TIC_MADE_PENDING;
+            st->pgen = g;
+            st->pgen_ok = (u8)gens;
+        }
+        st->at.adds = now.adds;
+    }
+    if (now.img_adds != st->at.img_adds) {
+        if (atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed) &&
+            vk_gfx_image_pending_besides(st->gva, st->size, st->t))
+            return TIC_HOT_N + TIC_MADE_IMAGE;
+        st->at.img_adds = now.img_adds;
+    }
+    if (now.gw != st->at.gw) {
+        if (gpu_mem_dirty_since(st->at.gw, tic_at, 32) || gpu_mem_dirty_since(st->at.gw, tsc_at, 32) ||
+            gpu_mem_dirty_since(st->at.gw, st->gva, st->size))
+            return TIC_HOT_N + TIC_MADE_GPU;
+        st->at.gw = now.gw;
+    }
+    if (now.take != st->at.take && !st->t->is_rt) {
+        u32 g = 0;
+        if (!st->wgen_ok || !addr_gens_read(ADDR_GENS_WRITE, st->gva, st->size, &g) || g != st->wgen)
+            return TIC_HOT_N + TIC_MADE_DRAWN;
+        st->at.take = now.take;
+    }
+    if (now.ww != st->at.ww || now.present != st->at.present) {
+        u32 w[16];
+        vk_gmem_words(tic_at, w, 8);
+        vk_gmem_words(tsc_at, w + 8, 8);
+        if (memcmp(w, st->tic, sizeof st->tic) || memcmp(w + 8, st->tsc, sizeof st->tsc))
+            return TIC_HOT_N + TIC_MADE_HEADERS;
+        if (!st->t->is_rt && vk_tex_recheck(st->t) != st->t) return TIC_HOT_N + TIC_MADE_CHECK;
+        st->at.ww = now.ww;
+        st->at.present = now.present;
+    } else if (!st->t->is_rt && !tex_quiet_now(st->t, now.ww) && vk_tex_recheck(st->t) != st->t)
+        return TIC_HOT_N + TIC_MADE_CHECK; /* as TexRecent: a texture not quiet now is checked at each lookup */
+    Surf* t = st->t;
+    if (t->img != st->img || t->lod_floor != st->lod || tic_scaled(t) ||
+        (t->is_rt && vk_surf_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED))
+        return TIC_HOT_N + TIC_MADE_IMG;
+    if (is_target(t, rt, zt, n)) return TIC_HOT_TARGET;
+    if (rdep_meets(t) || jn_meets(t)) return TIC_HOT_SPLIT;
+    if (!vk_pool_gpu_take(handle, cls, shadow, st->view, st->smp, slot)) return TIC_HOT_N + TIC_MADE_TAKE;
+    return TIC_COLD;
+}
+/* the full path's work of a slot, kept in st: map is whether it gave the map (VK_POOL_GPU_MAP), t the texture whose
+   own view it bound. A slot that sampled a target of its own draw leaves st as it was */
+static void tic_make(TicState* st, const TicPre* pre, const DsState* ds, u32 handle, u32 how, const TexRes* x, Surf* t,
+                     VkImageView view, VkSampler smp, int map, int target) {
+    if (target) return;
+    const DsBindings* b = &ds->bind;
+    st->handle = handle;
+    st->how = how;
+    st->tex_pool = b->tex_pool;
+    st->smp_pool = b->smp_pool;
+    st->tex_max = b->tex_max;
+    st->smp_max = b->smp_max;
+    st->ok = 0;
+    st->hot_present = g_vk_present;
+    if (!map || !t) {
+        st->hot = TIC_HOT_OWN + 1;
+        return;
+    }
+    st->t = t;
+    st->view = view;
+    st->smp = smp;
+    st->img = t->img;
+    st->lod = t->lod_floor;
+    memcpy(st->tic, x->tic, sizeof st->tic);
+    memcpy(st->tsc, x->tsc, sizeof st->tsc);
+    st->gva = t->gva;
+    st->size = vk_surf_guest_size(t);
+    st->bucket = vk_surf_epoch_at(t->gva);
+    st->at = pre->now;
+    st->at.img_adds = 0; /* the first check asks for the storage images, as the memo's does */
+    /* the sums count only where they were read over this texture's range, before the work */
+    const int same = pre->size && pre->gva == st->gva && pre->size == st->size;
+    st->pgen = pre->pgen;
+    st->pgen_ok = (u8)(same && pre->pgen_ok);
+    st->wgen = pre->wgen;
+    st->wgen_ok = (u8)(same && pre->wgen_ok);
+    st->hot = tic_scaled(t)                                                    ? TIC_HOT_SCALED + 1
+              : t->f.is_int || vk_tic_unnormalized(x->tic) || (how >> 17 & 1) ? TIC_HOT_CLASS + 1
+              : x->over || !x->memo                                            ? TIC_HOT_UNKEPT + 1
+              : !t->is_rt && !tex_quiet_now(t, vk_ww_epoch())                  ? TIC_HOT_QUIET + 1
+                                                                               : 0;
+    st->ok = !st->hot;
+}
+/* draw_state_check=1: a cold slot made in full too, against what its state gave (was, and the map's slot) */
+static void tic_compare(const TicState* was, u32 was_slot, int took, const Surf* t, VkImageView view, VkSampler smp,
+                        u32 slot, int stage, int i, u32 handle) {
+    g_tic.n.checked++;
+    const char* why = !took               ? "no slot through the map"
+                      : t != was->t       ? "another texture"
+                      : view != was->view ? "another view"
+                      : smp != was->smp   ? "another sampler"
+                      : slot != was_slot  ? "another slot of the texture table"
+                                          : NULL;
+    if (!why) return;
+    g_tic.n.differ++;
+    WARN_LIMIT(16,
+               "vulkan: draw_state_check: tic_state: slot %d of a stage %d program (handle %08x) took its TIC's state, "
+               "and the full path gives %s\n",
+               i, stage, handle, why);
+}
+void vk_tic_state_log(u64 presents) {
+    if (!g_settings.tic_state || !presents) return;
+    const TicCounts* c = &g_tic.n;
+    const TicCounts* w = &g_tic.was;
+    const double p = (double)presents;
+    u64 hot = 0;
+    for (u32 k = 0; k < TIC_HOT_N; k++) hot += c->hot[k] - w->hot[k];
+    double h[TIC_HOT_N], m[TIC_MADE_N];
+    for (u32 k = 0; k < TIC_HOT_N; k++) h[k] = (double)(c->hot[k] - w->hot[k]) / p;
+    for (u32 k = 0; k < TIC_MADE_N; k++) m[k] = (double)(c->made[k] - w->made[k]) / p;
+    LOG("vulkan: tic state, a present: %.1f cold slots, %.1f hot (%.1f a target of the draw, %.1f scaled, %.1f a class "
+        "of the fragment key, %.1f not kept by the memo, %.1f the full path gave no map, %.1f not quiet, %.1f a "
+        "split's other half)\n",
+        (double)(c->cold - w->cold) / p, (double)hot / p, h[TIC_HOT_TARGET], h[TIC_HOT_SCALED], h[TIC_HOT_CLASS],
+        h[TIC_HOT_UNKEPT], h[TIC_HOT_OWN], h[TIC_HOT_QUIET], h[TIC_HOT_SPLIT]);
+    LOG("vulkan: tic state, made again a present: %.1f new, %.1f another key, %.1f the surface table, %.1f results "
+        "pending, %.1f a storage image, %.1f a GPU write, %.1f a target drawn over it, %.1f the headers, %.1f the "
+        "texture's check, %.1f its image or level, %.1f the take refused, %.1f hot in an earlier present; the check: "
+        "%.1f compared, %.2f different\n",
+        m[TIC_MADE_NEW], m[TIC_MADE_KEY], m[TIC_MADE_SURFACE], m[TIC_MADE_PENDING], m[TIC_MADE_IMAGE],
+        m[TIC_MADE_GPU], m[TIC_MADE_DRAWN], m[TIC_MADE_HEADERS], m[TIC_MADE_CHECK], m[TIC_MADE_IMG],
+        m[TIC_MADE_TAKE], m[TIC_MADE_HOT], (double)(c->checked - w->checked) / p,
+        (double)(c->differ - w->differ) / p);
+    g_tic.was = g_tic.n;
+}
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
                                   const ScreenSlots* screen, const XfbBind* xfb);
@@ -7805,6 +8076,14 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         tp->own_set = tp->own_clr = 0;
         tp->ntake = tp->nwhy = 0;
     }
+    /* tic_state: the plain slots of a mapped program may take their TIC's state (TicState), on the renderer thread,
+       outside the captures and the pre-draw saves, where the slots sample in GENERAL as the map needs. Not in a
+       split (draw_batches=2), where the other thread changes the surface table between a state's stamps */
+    const int tic_on = g_settings.tic_state && mapped && !t_rc && !vk_share_on() && g_map_draw.state == 1 &&
+                       !gpu_spec() && !g_predraw[t_rc].phase && !g_predraw[t_rc].probe && !g_capture_draw.images &&
+                       !g_settings.pool_map_shadow &&
+                       (images->sampled_general || g_vk.has_unified_layouts) /* the slot's layout is GENERAL */ &&
+                       !ds->bind.smp_mode;
     for (int i = 0; i < nt; i++) {
         ShTex* st = &s->si.tex[i];
         if (st->flags & SNX_TEX_INDEXED) continue;
@@ -7825,10 +8104,79 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
             g_tic_seen[t_rc][handle & 0xFFFFFu] = tic_stamp();
             g_stats.n.slot[VK_SLOT_TICS]++;
         }
+        VkImageViewType want = vk_tex_view_type(st);
+        int num = st->flags & 1                                    ? 1
+                  : st->shadow || !((s->si.tex_int_mask >> i) & 1) ? 0
+                  : ((s->si.tex_sint_mask >> i) & 1)               ? 2
+                                                                   : 1;
+        /* tic_state: a cold slot takes its TIC's state and the map, with what the full path does to the command
+           stream and the draw's block. Under draw_state_check it is made in full too and compared (tic_chk). A
+           state that does not hold is made again from this slot's full path, with the stamps read before it, and
+           its own resolve after them (tic_mk) */
+        TicState* tic = NULL;
+        TicState tic_was;
+        TicPre tic_pre_now;
+        u32 tic_how = 0, tic_slot = 0;
+        int tic_mk = 0, tic_chk = 0;
+        if (tic_on && !predrawn && shader_map_plain(&s->si.tex[i]) && !(st->flags & 3) &&
+            !(s->si.tex_dc_color_mask >> i & 1) && (handle & 0xFFFFFu) <= ds->bind.tex_max &&
+            ((handle >> 20) & 0xFFFu) <= ds->bind.smp_max && (tic = tic_state_at(handle))) {
+            const u32 cls = shader_map_class(st);
+            tic_how = (u32)want | (u32)num << 8 | (u32)(st->shadow != 0) << 16 |
+                      (u32)(s->si.tex_minmax_mask >> i & 1) << 17 | cls << 20;
+            const TexRes* fr = res && res[i].have && res[i].handle == handle ? &res[i] : NULL;
+            const int why = tic_check(tic, ds, handle, tic_how, fr, rt, zt, n, cls, st->shadow != 0, &tic_slot);
+            if (why == TIC_COLD && !state_check()) {
+                g_tic.n.cold++;
+                Surf* t = tic->t;
+                const VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
+                if (t->is_rt) note_read(t); /* as a target's lookup notes its read (TexRecent) */
+                if (g_draw_depth == 1) bp_sampled(t);
+                if (part_keep) {
+                    tp->bp[tp->nbp++] = t;
+                    tp->bp[tp->nbp++] = t;
+                }
+                if (st->shadow && !g_settings.shadows) shadow_map_sampled(t);
+                if (!g_spirv_translate.pool_map || !vk_surf_read_covered(t))
+                    vk_surf_use(vk_cmd(), t, layout, VK_SAMPLED_STAGES, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                if (part_keep) {
+                    tp->use[tp->nuse] = t;
+                    tp->slot[tp->nuse] = (u32)i;
+                    tp->use_img[tp->nuse] = t->img;
+                    tp->use_lod[tp->nuse] = t->lod_floor;
+                    tp->use_layout[tp->nuse++] = layout;
+                }
+                tlayouts[i] = layout;
+                tsamplers[i] = tic->smp;
+                vk_table_touch(tic_slot); /* no frame in flight's slot goes back to the free stack */
+                g_map_draw.own[own_at] &= ~(1ull << i);
+                own_clr |= 1ull << i;
+                tviews[i] = VK_NULL_HANDLE; /* no word: the map gives the slot */
+                vk_pool_gpu_count(VK_POOL_GPU_MAP);
+                if (part_keep) {
+                    tp->take[tp->ntake++] = tic_slot;
+                    tp->why[tp->nwhy++] = VK_POOL_GPU_MAP;
+                }
+                continue;
+            }
+            if (why == TIC_COLD) {
+                g_tic.n.cold++;
+                tic_chk = 1;
+                tic_was = *tic;
+            } else if (why < TIC_HOT_N)
+                g_tic.n.hot[why]++;
+            else {
+                g_tic.n.made[why - TIC_HOT_N]++;
+                tic_mk = 1;
+                tic_pre_now = tic_pre(tic, ds->bind.tex_pool + (handle & 0xFFFFFu) * 32ull,
+                                      ds->bind.smp_pool + ((handle >> 20) & 0xFFFu) * 32ull);
+            }
+        }
         /* what fs_key resolved, unless it is a render target or a copy of one: a crop of the same target at
-           another size, for another stage, replaces it. Other textures stay until the next present */
+           another size, for another stage, replaces it. Other textures stay until the next present. A TIC state
+           made from this slot resolves after its stamps (tic_mk) */
         TexRes own, *x = predrawn ? &g_predraw[t_rc].tex[predraw_k] : res ? &res[i] : NULL;
-        if (!predrawn && (!x || !x->have || x->handle != handle || (x->t && x->t->is_rt))) {
+        if (!predrawn && (tic_mk || !x || !x->have || x->handle != handle || (x->t && x->t->is_rt))) {
             x = &own;
             if (tex_ix_on())
                 tex_ix_resolve(ds, handle, x);
@@ -7866,11 +8214,6 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                       "vulkan: a raw surface load's header %08x %08x %08x names no texture of 4-, 8- or 16-byte color "
                       "texels stored as they are: it reads zeros\n",
                       x->tic[0], x->tic[2], x->tic[4]);
-        VkImageViewType want = vk_tex_view_type(st);
-        int num = st->flags & 1                                    ? 1
-                  : st->shadow || !((s->si.tex_int_mask >> i) & 1) ? 0
-                  : ((s->si.tex_sint_mask >> i) & 1)               ? 2
-                                                                   : 1;
         VkImageView view = VK_NULL_HANDLE;
         int own_view = 0; /* view is one tex_bind_view made of the resolve's texture (pool_shadow) */
         VkImageLayout layout = images->sampled_general ? VK_IMAGE_LAYOUT_GENERAL : VK_LAYOUT(SHADER_READ_ONLY_OPTIMAL);
@@ -8043,7 +8386,13 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                                 : !own_view || predrawn || layout != VK_IMAGE_LAYOUT_GENERAL ? VK_POOL_GPU_VIEW
                                                                                             : VK_POOL_GPU_MAP;
                 u32 slot = 0;
-                if (why == VK_POOL_GPU_MAP && vk_pool_gpu_take(handle, cls, orig->shadow != 0, view, smp, &slot)) {
+                const int took =
+                    why == VK_POOL_GPU_MAP && vk_pool_gpu_take(handle, cls, orig->shadow != 0, view, smp, &slot);
+                if (tic_chk) tic_compare(&tic_was, tic_slot, took, t, view, smp, slot, stage, i, handle);
+                if (tic_mk)
+                    tic_make(tic, &tic_pre_now, ds, handle, tic_how, x, t, view, smp, why == VK_POOL_GPU_MAP,
+                             x->t && is_target(x->t, rt, zt, n));
+                if (took) {
                     vk_table_touch(slot); /* no frame in flight's slot goes back to the free stack */
                     g_map_draw.own[own_at] &= ~(1ull << i);
                     own_clr |= 1ull << i;

@@ -51,7 +51,7 @@ u64 addr_gens_log_head(void);
 u64 addr_gens_log_drain(u64 tail, void (*fn)(u32 slot, u32 kind, void* ctx), void* ctx);
 /* the slots of the granules of [a, a + size) into out: how many, 0 where there are more than cap (or none) */
 u32 addr_gens_slots(u64 a, u64 size, u32* out, u32 cap);
-/* item 7b's events are counted in ADDR_GENS_WRITE: the tex_events or tex_events_shadow setting is on */
+/* item 7b's events are counted in ADDR_GENS_WRITE: the tex_events, tex_events_shadow or tic_state setting is on */
 int addr_gens_tex_events(void);
 /* the count of the space's reads (addr_gens_read): a writer whose last bump came after the last read can leave out
    the next bump of the same range, as no reader took a sum between them */
