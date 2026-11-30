@@ -366,6 +366,16 @@ typedef struct {
         u32 size; /* bytes, a signed count as the guest gives it */
         u32 on;   /* enabled, with a layout to capture into */
     } xfb[4];
+    /* The binds' guest (CPU) addresses, as a front end that translates them at the bind gives them (NVN's, with
+       nvn_binds: option B of docs/dev/draw-path-rewrite.md): each constant buffer slot in guest memory over its
+       bytes, each vertex stream over its size, and the index buffer over the draw's indices. 0 where the front end
+       gave none, or where the bytes are not one run of guest memory. They hold while gpu_map_gen() is gen (0: none) */
+    struct {
+        u64 cb[DS_GFX_STAGES][DS_CBUFS];
+        u64 vb[DS_STREAMS];
+        u64 ix, ix_addr, ix_len; /* the index buffer's translation, of [ix_addr, ix_addr + ix_len) */
+        u32 gen, pad;
+    } cpu;
 } DsBindings;
 
 /* Constant buffer blocks a front end gives inline (DsBindings.cb_inline): each graphics stage's two, and the 3D

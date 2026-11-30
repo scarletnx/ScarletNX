@@ -24,6 +24,7 @@
   * [The expected cost](#the-expected-cost-1)
   * [Steps, each with its test](#steps-each-with-its-test-1)
   * [Risk](#risk-1)
+  * [Where option B stands](#where-option-b-stands)
 * [Option C: a cache of translated recordings](#option-c-a-cache-of-translated-recordings)
   * [Architecture](#architecture-2)
   * [Prior art](#prior-art-2)
@@ -322,6 +323,23 @@ High. It splits the draw path into an NVN path and a Maxwell path, and moves the
 the faults of order that the split runs met (parallel-draw-batches.md, "Two faults of order") come back as a design
 question at each event. It also only helps NVN games. It gains over option A only where the GPU thread has room, and
 only after option A is complete.
+
+### Where option B stands
+
+Built on option A (`draw_slots=3`), on branch `rewrite/nvn-binds`, each step behind its own setting:
+
+1. **The pool index and the buffer binds at the bind** (`nvn_binds`). The NVN front end translates each constant
+   buffer slot, vertex stream and the index buffer of each draw to its guest address on the GPU thread
+   (`nvn_draw.c` `binds_cpu`), from an index of the game's memory pools (`guest_pools.c` `gpu_pool_cpu`: each pool
+   whose GPU range is one run of guest memory, made again when a pool is made or gone or the mappings change). The
+   translations go in the record (`DsBindings.cpu`), with the generation of the GPU's mappings they hold for
+   (`gpu_map_gen`, which `vk_buf_mapping_changed` moves). A renderer slot that reads guest memory in place takes the
+   address and walks no page table (`vk_uma_read_cpu_at`); a translation of other mappings is made again there.
+   Game-0f645a44's open world, 600 presents: about 7.5 million walks of the GMMU on the renderer thread taken by the
+   bind's address, 0.5 million reads with none; on the GPU thread about 11,000 translations a present by the index,
+   none by the GMMU, about 150 not one run. The shadow (`nvn_binds=1`, `draw_state_check=1`) found 0 differences in 6.6
+   million reads a window. The renderer thread's draw went from about 2,466 to 2,437 ns (the constants of a stage set
+   164 to 156, the vertex buffers 186 to 158), one run each: a small part, as the slots already kept most addresses.
 
 ## Option C: a cache of translated recordings
 
