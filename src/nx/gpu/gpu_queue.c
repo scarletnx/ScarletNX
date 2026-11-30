@@ -45,6 +45,9 @@ typedef struct {
 #define GQ_RING      (8u << 20)
 #define GQ_ALIGN     32u     /* the header's size: the room left at the ring's end always takes a filler record */
 #define GQ_SLEEP_NS  1000000 /* a sleeper looks again after this, whatever woke it */
+#ifndef GQ_PARK_PAUSE
+#define GQ_PARK_PAUSE() ((void)0) /* tests/gpu_queue_records.c holds the renderer thread there */
+#endif
 /* written[]: for each slot of pages, the highest fence that wrote one of them. Two pages in one slot share it, so a
    read can wait longer than it needs, never less */
 #define GQ_SLOT_BITS 16
@@ -73,10 +76,14 @@ static struct {
     _Atomic u64 keep;
     _Atomic u32 progress;          /* moves with each record done: the front end sleeps on it */
     _Atomic int putter_sleeps;
-    /* the change between the two (gq_mode): the front end clears split, and the renderer thread, once out of the
-       record it runs, sets parked and takes no record until split is set again. One side takes the records at a
-       time, so they run in their order */
-    _Atomic int split, parked;
+    /* the change between the two (gq_mode): the front end clears split and then counts the change in off, and the
+       renderer thread, once out of the record it runs, stores in parked the count it saw with split clear, and takes no
+       record until split is set again. The front end waits for parked to reach its own count. A flag in place of
+       the count was set by a renderer thread that had read split clear just before the front end set it again: it
+       then took records, and the next change found the flag set and ran records beside it. One side takes the
+       records at a time, so they run in their order */
+    _Atomic int split;
+    _Atomic u32 off, parked;
     u64 next_at;          /* the taker's: where the record after the one it runs starts (gq_peek_call) */
     _Atomic u64 presents; /* the renderer's presents (gq_present), for gq_auto */
     _Atomic u64 run_ns;   /* the renderer thread's time in records, for gq_auto */
@@ -347,11 +354,14 @@ static void gq_thread(void* arg) {
     SNX_THREAD_NAME("GPU renderer");
     t_gq_taker = 1;
     for (;;) {
+        /* the count first: split was cleared before it moved, so split read clear after it is this change's */
+        const u32 off = atomic_load_explicit(&g_gq.off, memory_order_seq_cst);
         if (!atomic_load_explicit(&g_gq.split, memory_order_seq_cst)) {
             /* the front end runs the records on its thread: it waits for parked, after this thread's last record */
             u32 w = atomic_load_explicit(&g_gq.work, memory_order_seq_cst);
-            if (!atomic_load_explicit(&g_gq.parked, memory_order_relaxed)) {
-                atomic_store_explicit(&g_gq.parked, 1, memory_order_seq_cst);
+            GQ_PARK_PAUSE(); /* a test's: the front end may set split again here */
+            if (atomic_load_explicit(&g_gq.parked, memory_order_relaxed) != off) {
+                atomic_store_explicit(&g_gq.parked, off, memory_order_seq_cst);
                 atomic_fetch_add_explicit(&g_gq.progress, 1, memory_order_seq_cst);
                 plat_wake_word(&g_gq.progress);
             }
@@ -456,12 +466,14 @@ static void gq_mode(int on) {
     if (!g_gq.started || on == g_gq.on) return;
     if (!on) {
         atomic_store_explicit(&g_gq.split, 0, memory_order_seq_cst);
+        const u32 off = atomic_load_explicit(&g_gq.off, memory_order_relaxed) + 1; /* the front end alone moves it */
+        atomic_store_explicit(&g_gq.off, off, memory_order_seq_cst);
         atomic_fetch_add_explicit(&g_gq.work, 1, memory_order_seq_cst);
         plat_wake_word(&g_gq.work);
-        while (!atomic_load_explicit(&g_gq.parked, memory_order_seq_cst)) {
+        while (atomic_load_explicit(&g_gq.parked, memory_order_seq_cst) != off) {
             u32 w = atomic_load_explicit(&g_gq.progress, memory_order_seq_cst);
             atomic_store_explicit(&g_gq.putter_sleeps, 1, memory_order_seq_cst);
-            if (!atomic_load_explicit(&g_gq.parked, memory_order_seq_cst))
+            if (atomic_load_explicit(&g_gq.parked, memory_order_seq_cst) != off)
                 plat_wait_word(&g_gq.progress, w, GQ_SLEEP_NS);
             atomic_store_explicit(&g_gq.putter_sleeps, 0, memory_order_relaxed);
         }
@@ -470,7 +482,6 @@ static void gq_mode(int on) {
         return;
     }
     gq_drain(); /* nothing: on this thread each record ran as it was queued */
-    atomic_store_explicit(&g_gq.parked, 0, memory_order_seq_cst);
     atomic_store_explicit(&g_gq.split, 1, memory_order_seq_cst);
     g_gq.on = 1;
     atomic_fetch_add_explicit(&g_gq.work, 1, memory_order_seq_cst);
