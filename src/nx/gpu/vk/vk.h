@@ -1009,6 +1009,8 @@ VkDescriptorSet vk_desc_alloc(VkDescriptorSetLayout layout);
    set a frame's pool can't hold goes to the frame's next pool, made for VK_POOL_ARRAY_SETS of them, or for
    VK_POOL_ARRAY_SETS_MORE when a set with the arrays is what didn't fit */
 VkDescriptorPool vk_desc_pool_new(u32 array_sets);
+/* vk_desc_pool_new's pool with flags (VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT for sets that last: record.c) */
+VkDescriptorPool vk_desc_pool_make(u32 array_sets, VkDescriptorPoolCreateFlags flags);
 #define VK_POOL_ARRAY_SETS             64
 #define VK_POOL_ARRAY_SETS_MORE        256
 #define VK_POOL_ARRAY_SETS_FOR(layout) (vk_dslayout_arrays(layout) ? VK_POOL_ARRAY_SETS_MORE : VK_POOL_ARRAY_SETS)
@@ -1129,6 +1131,16 @@ VkResult vk_rec_present_result(void);
 /* a new descriptor set of layout with those writes, for commands of the frame's command buffer only: allocated and
    written on the recording thread, a stand-in handle until then (vk_lock) */
 VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w);
+/* Descriptor sets that last from frame to frame, by the hash of their writes (render.c desc_set_cached): the
+   renderer thread's alone, with the recording thread, for layouts with no texture arrays. _find gives the one an
+   earlier draw made, whose objects are all still there, else VK_NULL_HANDLE. _make makes one, else VK_NULL_HANDLE:
+   then a set of the frame's (vk_rec_new_set) */
+VkDescriptorSet vk_rec_lasting_find(VkDescriptorSetLayout layout, const u64 hash[2]);
+VkDescriptorSet vk_rec_lasting_make(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w,
+                                    const u64 hash[2]);
+/* the counts of the sets that last since the last call: found again, made, ended by a forget, no free entry, and the
+   finds that looked at the objects (one went since the entry's last look) */
+void vk_rec_lasting_stats(u64 out[5]);
 void vk_rec_frame_reset(u32 slot); /* the slot's new sets are done with: its pools are reset in order */
 u32 vk_rec_frame_sets(u32 slot);   /* new sets made in the slot since its reset */
 void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe);

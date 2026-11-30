@@ -18,6 +18,7 @@
 #include "nx/gpu/vk/ledger.h"
 #include "nx/gpu/vk/resource_stats.h"
 #include "nx/gpu/vk/descriptors.h"
+#include "nx/gpu/vk/descriptor_heaps.h"
 #include "nx/gpu/vk/texture_arrays.h"
 #include "nx/gpu/vk/uma_budget.h"
 #include "nx/runtime/platform/plat.h"
@@ -246,7 +247,10 @@ static void dead_free(Frame* f) {
         Dead* d = &f->dead[i];
         if (d->v1) vk_image_view_destroy(g_vk.dev, d->v1, NULL);
         if (d->v2) vk_image_view_destroy(g_vk.dev, d->v2, NULL);
-        if (d->view) vkDestroyBufferView(g_vk.dev, d->view, NULL);
+        if (d->view) { /* the sets that last (record.c) name it by handle: before a new view can get it */
+            vk_descriptor_forget_buffer_view(d->view);
+            vkDestroyBufferView(g_vk.dev, d->view, NULL);
+        }
         if (d->img) vk_image_destroy(d->img, d->mem);
         if (d->buf) {
             vk_mem_untrack(d->mem);
@@ -1807,7 +1811,8 @@ u32 vk_frame_slot(void) { return g_cur; }
 u32 vk_frame_cbs(void) { return g_fr[g_cur].ncb; }
 
 static _Atomic u32 g_desc_pools; /* the pools that exist: the GPU, recording and compute threads make them */
-VkDescriptorPool vk_desc_pool_new(u32 array_sets) {
+VkDescriptorPool vk_desc_pool_new(u32 array_sets) { return vk_desc_pool_make(array_sets, 0); }
+VkDescriptorPool vk_desc_pool_make(u32 array_sets, VkDescriptorPoolCreateFlags flags) {
     /* a thousand sets of the stage layout (gpu/vk/pipeline.c): a frame chains more pools when it needs them */
     static _Atomic u32
         said[3]; /* the line of each kind of pool once: compute's, a frame's, a frame's for more arrays */
@@ -1826,6 +1831,7 @@ VkDescriptorPool vk_desc_pool_new(u32 array_sets) {
             sz[4].descriptorCount, sz[5].descriptorCount, sz[6].descriptorCount);
     }
     ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    ci.flags = flags;
     ci.maxSets = 1024;
     ci.poolSizeCount = types;
     ci.pPoolSizes = sz;
