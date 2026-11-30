@@ -270,27 +270,46 @@ static int vkr_start(void) {
 /* ------------------------------------------------------------ the front end's calls */
 /* a new epoch: the caches that trust what they checked in this one (buffers, constant buffers, shaders) check again */
 static void vkr_mem_may_have_changed(void) { vk_ww_new_epoch(); }
-static void vkr_draw_texture(const DsState* ds, const DrawTexture* t) {
-    vk_lock();
-    vk_render_draw_texture(ds, t);
+/* The draw records' hold of vk_lock, kept from one record to the next while the renderer thread runs them in a row
+   (vkr_record_end): a take and a let go of the lock for each draw were about 3% of that thread in one game's world.
+   Held: the hold the last record kept, which the next record takes as its own (rec_lock). It is let go when the next
+   record is not a draw record, when the ring has no next one, or when another thread waits for the lock
+   (vk_lock_keep) */
+static _Thread_local int t_rec_held;
+static void rec_lock(void) {
+    if (t_rec_held)
+        t_rec_held = 0;
+    else
+        vk_lock();
+}
+static void rec_unlock(void) { t_rec_held = 1; } /* vkr_record_end lets go or keeps it */
+static void vkr_record_end(int more) {
+    if (!t_rec_held) return;
+    if (more && vk_lock_keep()) return;
+    t_rec_held = 0;
     vk_unlock();
+}
+static void vkr_draw_texture(const DsState* ds, const DrawTexture* t) {
+    rec_lock();
+    vk_render_draw_texture(ds, t);
+    rec_unlock();
 }
 static void vkr_discard(const DsState* ds, u32 targets) {
-    vk_lock();
+    rec_lock();
     vk_render_discard(ds, targets);
-    vk_unlock();
+    rec_unlock();
 }
 static void vkr_clear(const DsState* ds, const DrawClear* c, const DrawOwner* o) {
-    vk_lock();
+    rec_lock();
     vk_render_clear(ds, c, o);
-    vk_unlock();
+    rec_unlock();
 }
 static void vkr_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
-    vk_lock();
+    rec_lock();
     g_draw_marks[DM_LOCKED] = DRAW_MARK();
     vk_render_draw(ds, dc, o);
     g_draw_marks[DM_UNLOCKING] = DRAW_MARK();
-    vk_unlock();
+    rec_unlock();
     g_draw_marks[DM_UNLOCKED] = DRAW_MARK();
 }
 static u32 vkr_host_program(int stage, const u32* spirv, size_t words, const ShaderInfo* si) {
@@ -305,9 +324,9 @@ static void vkr_samples_reset(u32 owner) {
     vk_unlock();
 }
 static int vkr_xfb_control(u32 owner_id, u64 control, u32 what, u32 stride, DrawOwner* owner) {
-    vk_lock();
+    rec_lock();
     int result = vk_render_xfb_control(owner_id, control, what, stride, owner);
-    vk_unlock();
+    rec_unlock();
     return result;
 }
 static void vkr_samples_enable(u32 owner, int on) {
@@ -2005,6 +2024,7 @@ const Renderer vk_renderer = {
     .host_program = vkr_host_program,
     .discard = vkr_discard,
     .draw = vkr_draw,
+    .record_end = vkr_record_end,
     .xfb_control = vkr_xfb_control,
     .method_barrier = vkr_method_barrier,
     .blit = vkr_blit,

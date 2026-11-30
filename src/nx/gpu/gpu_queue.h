@@ -63,6 +63,12 @@ void gq_name(GqFn fn, const char* name, const char* const* subs, u32 nsubs);
 void gq_seq(u64* all, u64* cb); /* the records run so far, and the constant buffer writes of them */
 /* the next record's payload while the taker runs one, when it is a call of fn (another thread may ask): NULL else */
 const void* gq_peek_call(GqFn fn, u64* bytes);
+/* the renderer thread, while it runs a record: whether the next one is in the ring already and a call of fn, which
+   that thread runs next. 0 on another thread. No count */
+int gq_next_is_call(GqFn fn);
+/* fn runs on the renderer thread each time it stops taking records (the ring empty, or gpu_split off): what a record
+   kept for the next one (gq_next_is_call) is let go there */
+void gq_on_run_end(void (*fn)(void));
 /* the payloads of up to max calls of fn that follow the record the taker runs, while it runs that one: their count */
 u32 gq_peek_calls(GqFn fn, const void** args, u64* sizes, u32 max);
 /* the records after the one the taker runs stay in the ring until gq_keep_end, for a worker that reads them after the

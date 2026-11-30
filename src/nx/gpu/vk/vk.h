@@ -391,6 +391,11 @@ int vk_trylock(void);    /* vk_lock unless another thread holds it: 1 when taken
 u32 vk_lock_owner(void); /* the thread (plat_tid) holding vk_lock, 0 when none */
 void vk_lock_log(void);  /* the contended waits since the last report, by where the holder took it */
 int vk_lock_held(void);  /* this thread holds vk_lock */
+/* The outermost hold kept past its end, as if let go and taken again at once: what the outermost vk_unlock does
+   before it lets go is done, and the lock stays this thread's. 0 when it can't be kept, and nothing is done: a hold
+   inside another, a thread that waits for the lock, or events that vk_release_events must signal with no lock held.
+   The caller then lets go with vk_unlock */
+int vk_lock_keep(void);
 void vk_lock_lend(int on);
 /* the share lock of split runs (draw_batches=2, share_wrap.h): on while a run is split, and each call's take */
 void vk_share_active(int on);
@@ -3178,6 +3183,7 @@ u32 vk_release_value_at_least(u32 id);
 /* the event slots the syncpoint increments this thread performed under vk_lock reached, signaled (nvdrv.c's
    syncpt_events): the outermost vk_unlock's, after the lock goes */
 void vk_release_events(void);
+int vk_release_events_due(void); /* this thread has events for vk_release_events to signal */
 /* renderer.h render_predicate and render_predicate_drop. A predicate is its slot + 1 (query.c), with VK_PRED_EQUAL for
    a draw when the count is zero */
 #define VK_PRED_EQUAL 0x80000000u
