@@ -57,7 +57,7 @@ OwnState g_own = {.lk = PMUTEX_INIT, .trap_lk = PMUTEX_INIT};
 static _Atomic u64 g_own_adds; /* own_adds */
 /* this thread lets go of the producer's lock in a landing that goes on without it (land_pages, land_start) */
 static _Thread_local int t_own_window;
-#define OWN_REGION_SHIFT 22 /* the 4 MB regions of g_own.region */
+#define OWN_REGION_SHIFT 16 /* the 64 KiB regions of g_own.region (OwnState.region) */
 static void cover_nl(const Own* o, u32 d) {
     if (!g_own.region || o->hi <= o->lo) return;
     for (u64 r = o->lo >> OWN_REGION_SHIFT, e = (o->hi - 1) >> OWN_REGION_SHIFT; r <= e && r < g_own.nregion; r++)

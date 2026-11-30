@@ -208,12 +208,14 @@ typedef struct {
     Own* ent; /* the entries, sorted by lo, apart, under lk */
     _Atomic u32 nown; /* how many: changed under lk with atomic_store_explicit, and read without it (own_any) */
     u32 capown;
-    /* The entries on each 4 MB region of guest memory, changed with them under lk and read without it: the GPU thread
-       reads guest memory through copy_runs, which asked under the lock whether any entry was on each run it read, and
-       with storage buffers kept on the GPU there almost always is one somewhere. Those lock round trips were about 2%
-       of the GPU thread in one game's underground scene. A count of 0 answers for the region without the lock; a
-       reader racing an entry being made finds it or not, as one taking the lock first or second would. NULL: the lock
-       always */
+    /* The entries on each 64 KiB region of guest memory, changed with them under lk and read without it: the GPU
+       thread reads guest memory through copy_runs, which asked under the lock whether any entry was on each run it
+       read, and with storage buffers kept on the GPU there almost always is one somewhere. Those lock round trips were
+       about 2% of the GPU thread in one game's underground scene. A count of 0 answers for the region without the
+       lock; a reader racing an entry being made finds it or not, as one taking the lock first or second would. NULL:
+       the lock always. With 4 MiB regions, a run of game-0f645a44's world took the lock in own_hash about 2,230 times
+       a present, and 98% of those found no entry; with 64 KiB regions, 580 times. 2 M regions for the 128 GiB address
+       space, 8 MiB */
     _Atomic u32* region;
     u64 nregion;
     /* The shadows by page, under trap_lk: leaves of 1 << OWN_SHADOW_LEAF_SHIFT pages, each entry a page's slot + 1 (0 for
