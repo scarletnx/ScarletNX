@@ -8022,6 +8022,7 @@ static int check_finish_lets_go(void) {
 #include "vulkan_descriptor_heaps.inc"
 #include "vulkan_link_presents.inc"
 #include "vulkan_cb_address.inc"
+#include "vulkan_cb_slots.inc"
 #include "vulkan_descriptor_memo.inc"
 #include "vulkan_sample_raster.inc"
 #include "vulkan_mixed_coverage.inc"
@@ -8987,6 +8988,8 @@ static int run_headless(int argc, char** argv) {
             result = check_heap_shader_objects();
         else if (!strcmp(name, "cb_address"))
             result = check_cb_address();
+        else if (!strcmp(name, "cb_slots"))
+            result = check_cb_slots();
         else if (!strcmp(name, "indirect_dispatch"))
             result = check_indirect_dispatch_once();
         else if (!strcmp(name, "compute_owned"))
@@ -9441,6 +9444,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_link_optimized_after_presents());
     CHECK(!check_blend_one_pipeline());
     CHECK(!check_cb_address());
+    CHECK(!check_cb_slots());
     CHECK(!check_descriptor_memo());
     CHECK(!check_fragment_barrier_backend());
     CHECK(!check_capture_cap());
