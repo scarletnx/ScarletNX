@@ -142,7 +142,7 @@ static int check_cb_slots(void) {
     u64 ro;
     const int place = vk_uma() && !vk_uma_imports_dear() && vk_buf_get_input(b1, 256, 4, &rb, &ro) &&
                       vk_uma_read(b1, 0x200, 16, &rb, &ro);
-    u64 before[8], after[8];
+    u64 before[14], after[14];
     vk_render_slot_counts(before);
     int bad = cbs_draw(channel, state, c0, b1, b2);
     vk_render_end();
@@ -191,5 +191,61 @@ static int check_cb_slots(void) {
            "submission, %llu read in place, %llu looked up at the draw\n",
            place ? "guest memory in a region" : "guest memory copied (no slot kept)", (unsigned long long)kept, (unsigned long long)(after[1] - before[1]),
            (unsigned long long)(after[3] - before[3]));
+    return 0;
+}
+
+/* The events that end a slot read in place (draw_slots=2, gpu/vk/render.c in_slot_try), on one slot of the tests:
+   kept while nothing moved; a write in place over its pages ends it (its read needs the barrier the write's order
+   asks), one over other pages does not; a new submission ends it (the stamps of reads in place are by submission); the
+   pages mapped again end it (the region goes). Each read again binds guest memory at the same offset in the window */
+static int check_slot_events(void) {
+    if (g_settings.draw_slots < 2 || !vk_uma() || vk_uma_imports_dear()) {
+        puts("SKIP slot events: draw_slots is under 2, or guest memory is not read in place here");
+        return 0;
+    }
+    const u64 gpu = 0x8f1000000ull, cpu = HEAP_BASE + 0x12e00000, at = gpu + 0x4000, len = 0x400;
+    VkBuffer b, wb;
+    u64 o, wo;
+    CHECK(mem_map(cpu, 0x200000, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(gpu, cpu, 0x200000);
+    memset(GP(cpu), 0x5a, 0x10000);
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    vk_render_end();
+    CHECK(vk_buf_get_input(at, 256, 4, &b, &o)); /* a draw reads it in place: a region over the window */
+    vk_finish();
+    int got[8], k = 0;
+    got[k++] = vk_render_slot_probe(at, len, &b, &o); /* 1: read */
+    got[k++] = vk_render_slot_probe(at, len, &b, &o); /* 2: kept */
+    CHECK(vk_uma_write(gpu + 0x8000, 0x100, 4, 1, &wb, &wo)); /* a write in place elsewhere */
+    rec_CmdFillBuffer(vk_cmd(), wb, wo, 0x100, 0x11111111u);
+    vk_uma_writes_commit();
+    got[k++] = vk_render_slot_probe(at, len, &b, &o); /* 2: kept */
+    CHECK(vk_uma_write(at + 0x100, 0x100, 4, 1, &wb, &wo)); /* a write in place over its pages */
+    rec_CmdFillBuffer(vk_cmd(), wb, wo, 0x100, 0x22222222u);
+    vk_uma_writes_commit();
+    got[k++] = vk_render_slot_probe(at, len, &b, &o); /* 1: read again, after a barrier */
+    got[k++] = vk_render_slot_probe(at, len, &b, &o); /* 2: kept */
+    vk_finish();
+    got[k++] = vk_render_slot_probe(at, len, &b, &o); /* 1: a new submission */
+    vk_unlock();
+    CHECK(mem_unmap(cpu, 0x200000) == 0 && mem_map(cpu, 0x200000, MS_NORMAL, PERM_RW) == 0);
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    const int after_map = vk_render_slot_probe(at, len, &b, &o); /* not kept: 1 or 0 (no region yet) */
+    vk_finish();
+    vk_unlock();
+    static const int want[6] = {1, 2, 2, 1, 2, 1};
+    int wrong = after_map == 2;
+    for (int i = 0; i < k; i++)
+        if (got[i] != want[i]) {
+            fprintf(stderr, "slot events: probe %d gave %d, expected %d\n", i, got[i], want[i]);
+            wrong = 1;
+        }
+    if (after_map == 2) fprintf(stderr, "slot events: the slot held past the pages mapped again\n");
+    CHECK(!wrong);
+    CHECK(mem_unmap(cpu, 0x200000) == 0);
+    printf("PASS slot events: kept while nothing moved and past a write in place elsewhere; ended by a write in place "
+           "over its pages, a new submission and the pages mapped again\n");
     return 0;
 }
