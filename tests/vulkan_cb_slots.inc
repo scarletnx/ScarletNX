@@ -1,0 +1,195 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright 2026 the ScarletNX contributors */
+/* Constant buffer slots (draw_slots, gpu/vk/render.c cb_table_slots): a slot keeps the device address of a bank, and
+   events end it. A fragment program stores c[1][0], c[1][4] and c[2][0] through a global store (STG) to the result
+   buffer that c[0][0x130] names. The CPU writes banks 0 and 1 between two submissions at the same addresses, so the
+   slots' inputs stay the same and only the bytes change: the second submission's draw must read the new bytes, as the
+   console's GPU reads the memory when it runs a draw. Then two draws in one submission, bank 0 at another address with
+   another result buffer: the second draw keeps the slots of banks 1 and 2 (the count of kept slots grows). Then bank 1
+   at another address: the third draw reads its bytes. No extracted shaders or game data are used */
+#define CBS_SIDE 4
+#define CBS_WORDS 3u
+
+static int cbs_program(u64 address) {
+    const u64 ops[] = {cba_mov_c(6, 0, 0x130), cba_mov_c(7, 0, 0x134), cba_mov_c(10, 1, 0x0),  cba_stg(0, 10),
+                       cba_mov_c(10, 1, 0x4),  cba_stg(1, 10),          cba_mov_c(10, 2, 0x0), cba_stg(2, 10),
+                       0xE30000000007000Full};
+    const u32 n = sizeof ops / sizeof *ops;
+    u64 code[40] = {0};
+    u32 at = 10;
+    code[3] = 0xff; /* screen-linear RGBA input */
+    code[9] = 15;
+    for (u32 i = 0; i < n; i++) {
+        if (!(i % 3)) code[at++] = 0x001f8000fc0007e0ull;
+        code[at++] = ops[i];
+    }
+    CHECK(at <= sizeof code / sizeof *code);
+    u8 bytes[sizeof code];
+    for (u32 i = 0; i < at; i++) snx_st_le64(bytes + i * 8, code[i]);
+    CHECK(!gmem_write(address, bytes, (u64)at * 8));
+    return 0;
+}
+
+/* the guest's mapping of the GPU window: the banks are written as the guest's CPU writes them, through its own
+   memory, not the runtime's writes of the front end (gmem_write), whose pages a read in place does not take */
+static u64 g_cbs_gpu, g_cbs_cpu;
+static void cbs_words(u64 gva, const u32* words, u32 n) {
+    for (u32 i = 0; i < n; i++) snx_st_le32(GP(g_cbs_cpu + (gva - g_cbs_gpu)) + 4 * i, words[i]);
+}
+/* bank 0 at c0 names the result buffer at results; bank 1 at b1 holds v0 and v1 */
+/* and the guest's queue submission after the writes, which starts an epoch of write tracking (as LIFE_CPU does) */
+static void cbs_banks(u64 c0, u64 results, u64 b1, u32 v0, u32 v1) {
+    const u32 desc[3] = {(u32)results, (u32)(results >> 32), CBS_WORDS * 4};
+    cbs_words(c0 + 0x130, desc, 3);
+    const u32 words[2] = {v0, v1};
+    cbs_words(b1, words, 2);
+    vk_ww_new_epoch();
+}
+
+static int cbs_draw(GpuChannel* channel, DsState* state, u64 c0, u64 b1, u64 b2) {
+    const u64 at[3] = {c0, b1, b2};
+    for (u32 bank = 0; bank < 3; bank++) {
+        state->bind.cb_addr[ST_FS][bank] = at[bank];
+        state->bind.cb_size[ST_FS][bank] = 0x200;
+    }
+    state->gen[DS_BIND] = ds_generation_next();
+    u64 drawn = vk_drawn(), skipped = g_vk_skipped;
+    DrawCall draw = {.topology = 4, .count = 3, .instances = 1};
+    vk_render_draw(state, &draw, &channel->owner);
+    if (vk_drawn() != drawn + 1 || g_vk_skipped != skipped) {
+        fprintf(stderr, "constant buffer slots: a draw was skipped\n");
+        return 1;
+    }
+    (void)channel;
+    return 0;
+}
+
+static int cbs_expect(const char* what, const u8* got, u32 v0, u32 v1, u32 v2) {
+    const u32 want[CBS_WORDS] = {v0, v1, v2};
+    int wrong = 0;
+    for (u32 k = 0; k < CBS_WORDS; k++) {
+        const u32 v = snx_ld_le32(got + 4 * k);
+        if (v == want[k]) continue;
+        fprintf(stderr, "constant buffer slots: %s: word %u read %#x, expected %#x\n", what, k, v, want[k]);
+        wrong = 1;
+    }
+    return wrong;
+}
+
+static int check_cb_slots(void) {
+    if (!g_settings.draw_slots || !g_spirv_translate.cb_bda) {
+        puts("SKIP constant buffer slots: draw_slots is off, or constant buffers are not read by device address here");
+        return 0;
+    }
+    if (!g_vk.feat.fragmentStoresAndAtomics) {
+        puts("SKIP constant buffer slots: the device has no stores in fragment programs");
+        return 0;
+    }
+    const u64 gpu = 0x8ef000000ull, cpu = HEAP_BASE + 0x12c00000;
+    const u64 fs = 0x1000, stream = gpu + 0x8000, target = gpu + 0x50000;
+    const u64 c0 = gpu + 0x3000, c0b = gpu + 0x3800, b1 = gpu + 0x10000, b1b = gpu + 0x11000, b2 = gpu + 0x12000;
+    const u64 res[4] = {gpu + 0x48000, gpu + 0x48100, gpu + 0x48200, gpu + 0x48300};
+    /* a whole 2 MiB window, which a region of guest memory in place takes whole (uma.c) */
+    CHECK(mem_map(cpu, 0x200000, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(gpu, cpu, 0x200000);
+    g_renderer->mem_may_have_changed();
+    g_cbs_gpu = gpu;
+    g_cbs_cpu = cpu;
+    GpuChannel* channel = calloc(1, sizeof *channel);
+    CHECK(channel);
+    channel->id = 161;
+    const u64 vertex[] = {0xefd9ff800807ff00ull, 0xeff1ff800707ff00ull, 0xe30000000007000full};
+    const float position[12] = {-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1};
+    CHECK(!gmem_write(stream, position, sizeof position));
+    CHECK(mesh_program(gpu, vertex, sizeof vertex / sizeof *vertex, 0));
+    CHECK(!cbs_program(gpu + fs));
+    static u8 unset[0x400];
+    memset(unset, 0xa5, sizeof unset);
+    CHECK(!gmem_write(res[0], unset, sizeof unset));
+    cbs_banks(c0, res[0], b1, 0x11110000, 0x11110004);
+    const u32 w2 = 0x22220000;
+    cbs_words(b2, &w2, 1);
+    u32* r = channel->r3d;
+    r[0x582] = (u32)(gpu >> 32);
+    r[0x583] = (u32)gpu;
+    r[0x810] = r[0x850] = 1;
+    r[0x851] = fs;
+    r[0x64b] = 1;
+    r[0x286] = 0x6420;
+    r[0x3fd] = r[0x3fe] = CBS_SIDE << 16;
+    r[0x680] = 0x1111;
+    r[MAXWELL3D_RASTERIZE_ENABLE] = 1;
+    all_samples(r);
+    const float transform[6] = {CBS_SIDE / 2, CBS_SIDE / 2, 0.5f, CBS_SIDE / 2, CBS_SIDE / 2, 0.5f};
+    memcpy(r + 0x280, transform, sizeof transform);
+    r[0x458] = 1u << 21 | 7u << 27;
+    r[0x700] = 0x1000 | 16;
+    r[0x701] = (u32)(stream >> 32);
+    r[0x702] = (u32)stream;
+    r[0x7c0] = (u32)((stream + sizeof position - 1) >> 32);
+    r[0x7c1] = (u32)(stream + sizeof position - 1);
+    g_renderer->method_barrier(5);
+    vk_lock();
+    rt_clear_format(channel, target, CBS_SIDE, CBS_SIDE, 0, 0, 0xc0); /* RGBA32F */
+    channel->r3d_dirty = ~0u;
+    mx_draw_state_sync(channel);
+    DsState* state = &channel->ds;
+    state->blend.en[0] = 0;
+    state->blend.mask[0] = 15;
+    /* a draw's read of the window in place makes the region over it (as check_uma_texture_region does), which the
+       slots read in: where guest memory is copied, or no region is made, slots are looked up at each draw */
+    VkBuffer rb;
+    u64 ro;
+    const int place = vk_uma() && !vk_uma_imports_dear() && vk_buf_get_input(b1, 256, 4, &rb, &ro) &&
+                      vk_uma_read(b1, 0x200, 16, &rb, &ro);
+    u64 before[8], after[8];
+    vk_render_slot_counts(before);
+    int bad = cbs_draw(channel, state, c0, b1, b2);
+    vk_render_end();
+    vk_finish();
+    vk_unlock();
+    /* the CPU writes banks 0 and 1 at the same addresses between the submissions */
+    CHECK(!bad);
+    cbs_banks(c0, res[1], b1, 0x33330000, 0x33330004);
+    vk_lock();
+    bad = cbs_draw(channel, state, c0, b1, b2);
+    vk_render_end();
+    vk_finish();
+    vk_unlock();
+    CHECK(!bad);
+    /* two draws in one submission: bank 0 elsewhere for the second, with its own result buffer */
+    cbs_banks(c0b, res[2], b1, 0x33330000, 0x33330004);
+    vk_lock();
+    bad = cbs_draw(channel, state, c0, b1, b2) || cbs_draw(channel, state, c0b, b1, b2);
+    vk_render_end();
+    vk_finish();
+    vk_unlock();
+    CHECK(!bad);
+    vk_render_slot_counts(after);
+    const u64 kept = after[0] - before[0];
+    /* bank 1 at another address */
+    cbs_banks(c0, res[3], b1b, 0x44440000, 0x44440004);
+    vk_lock();
+    bad = cbs_draw(channel, state, c0, b1b, b2);
+    vk_render_end();
+    vk_finish();
+    vk_unlock();
+    CHECK(!bad);
+    const u8* base = GP(cpu);
+    int wrong = cbs_expect("the first submission", base + (res[0] - gpu), 0x11110000, 0x11110004, w2) +
+                cbs_expect("the second, after the CPU's writes", base + (res[1] - gpu), 0x33330000, 0x33330004, w2) +
+                cbs_expect("the second draw of one submission", base + (res[2] - gpu), 0x33330000, 0x33330004, w2) +
+                cbs_expect("bank 1 at another address", base + (res[3] - gpu), 0x44440000, 0x44440004, w2);
+    vk_render_slot_counts(after);
+    if (place && !kept) fprintf(stderr, "constant buffer slots: the second draw of a submission kept no slot\n");
+    if (after[7] != before[7])
+        fprintf(stderr, "constant buffer slots: draw_state_check found %llu slots wrong\n",
+                (unsigned long long)(after[7] - before[7]));
+    CHECK(!wrong && (kept || !place) && after[7] == before[7]);
+    free(channel);
+    printf("PASS constant buffer slots: the CPU's writes between submissions read, %s, %llu slots kept in a "
+           "submission, %llu read in place, %llu looked up at the draw\n",
+           place ? "guest memory in a region" : "guest memory copied (no slot kept)", (unsigned long long)kept, (unsigned long long)(after[1] - before[1]),
+           (unsigned long long)(after[3] - before[3]));
+    return 0;
+}

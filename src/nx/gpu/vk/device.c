@@ -2039,7 +2039,9 @@ static bool choose_device(SnxVkChoice* c, void* user) {
     /* SM86 programs' global memory by device address (ShCaps.gbuf_address, with the texture table): the buffers its
        bindings come from and their memory get device addresses. vk_pipeline_init decides with the other caps */
     g_vk.has_gbuf_address = g_shader_sm86 && q12.bufferDeviceAddress && g_vk.feat.shaderInt64;
-    g_vk.cb_bda = g_settings.constant_buffers_by_device_address && !g_shader_sm86 && q12.bufferDeviceAddress &&
+    /* draw_slots reads them by address too: a slot keeps a bank's address, which no set holds */
+    g_vk.cb_bda = (g_settings.constant_buffers_by_device_address || g_settings.draw_slots) && !g_shader_sm86 &&
+                  q12.bufferDeviceAddress &&
                   g_vk.feat.shaderInt64;
     g_vk.has_table_features =
         g_shader_sm86 && q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&

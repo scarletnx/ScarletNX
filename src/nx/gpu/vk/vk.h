@@ -684,6 +684,30 @@ int vk_uma_pending_cpu(u64 cpu, u64 len);                /* the same by guest ad
    other check: no page of it has newer bytes elsewhere (blk), and the barrier and the stamps of a read in place are
    recorded. 1 with the region's buffer and offset; 0 for buffer.c's chain (vk_lock held) */
 int vk_uma_read(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
+/* What a read in place was given, for a draw's slot that keeps it (render.c's draw_slots): the guest address of its
+   first byte, and its region with the region's generations then */
+typedef struct {
+    u64 cpu, gen, bgen;
+    u32 rid;
+} VkUmaHold;
+int vk_uma_read_at(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h);
+/* whether what the read of len bytes that h names gave holds past a move of vk_uma_region_clock: its region the same,
+   and no page of the range with a blk bit (a newer copy elsewhere). h takes the region's new blk generation */
+int vk_uma_hold_check(VkUmaHold* h, u64 len);
+/* moves when a region is made or goes, or a page of one gains a blk bit: a kept read asks vk_uma_hold_check then */
+u64 vk_uma_region_clock(void);
+/* The clock of the events that end every read in place that a draw's slot keeps (render.c's draw_slots): a barrier (the
+   read's stamp and its order after writes in place), the submission being recorded (its stamps of reads in place) and a
+   change of the GPU's mappings. While it holds, the same range reads the same buffer and offset, with every stamp
+   already made, but for a write in place over it since (vk_uma_written_since_barrier), after which the read needs a
+   barrier, and for a change of its region (vk_uma_hold_check). 0 while a region that went is still left (the fast path
+   refuses then): no slot holds (vk_lock held) */
+u64 vk_uma_slot_clock(void);
+/* a write in place reached a page of guest memory [cpu, cpu + len) since the last barrier: a read there needs one */
+int vk_uma_written_since_barrier(u64 cpu, u64 len);
+/* draw_slots' counts since the start (render.c's SLOT_*: kept, read in place, inline, looked up, tables taken whole,
+   the same as the last, staged, found wrong), for the tests */
+void vk_render_slot_counts(u64 n[8]);
 /* the same by guest CPU address, for a range that a load or a copy reads once (owned.c): no memo, and the fast path's
    counts left alone. ordered 0 for a read recorded ahead of the submission's work (vk_cmd_upload), where no write in
    place is pending over the range: no barrier then */
