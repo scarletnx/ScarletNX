@@ -277,7 +277,7 @@ swaps, views) are most of what step 2 needs. Two are missing:
 - **Results pending over a texture.** A result added over a valid record's texture clears it (`tex_memo_unpended`'s
   event).
 
-This gives a CPU write the same guarantee as the buffers that the mirror serves with `gpu_mirror_sync=3`: it reaches
+This gives a CPU write the same guarantee as the buffers that the mirror serves with `gpu_mirror_sync` at 3: it reaches
 the draws of the next submission. Today's recheck takes in the scans of its own range at the draw (`vk_ww_take`),
 which can see a write earlier. A guest that writes a texture and submits a draw that reads it submits after the
 write, so the sync of that submission sees it.
@@ -295,7 +295,7 @@ The steps on this route:
    the draw takes today's slot, as it does now.
 3. The fragment key's texture bits from the records' flags, so `fs_key` also skips the resolve of a kept slot.
 
-Step 1 is in (`pool_map_skip=1`, in `pool_map_gpu.c`). A record that a slot took through the map, or learned, is
+Step 1 is in (`pool_map_skip` at 1, in `pool_map_gpu.c`). A record that a slot took through the map, or learned, is
 valid for its view class. Its claim also needs the same number kind and the same TSC index, because a view is made
 from both headers (`vk_tex_bind_view`), and a clean page, because a page that the draw changed is not in the draw's
 map. The events come from the GPU address watch, `vk_surf_wrote`, `vk_rt_drawn`, `surf_changed`, the storage images,

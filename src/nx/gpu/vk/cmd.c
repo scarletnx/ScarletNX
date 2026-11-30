@@ -1375,7 +1375,7 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
        sample their textures and its frame's staging and descriptor sets hold what they read */
     vk_astc_stream_submit();
     vk_render_end();
-    vk_mirror_submit_sync(); /* gpu_mirror_sync: the held pages written since the last submit, copied on the GPU */
+    vk_mirror_submit_sync(); /* the mirror sync: the held pages written since the last submit, copied on the GPU */
     g_rec_unsafe++;
     Frame* f = &g_fr[g_cur];
     VkCommandBuffer cb = vk_cmd(); /* a submit with nothing recorded still has to wait and signal */
