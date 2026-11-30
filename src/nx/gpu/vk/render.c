@@ -1907,7 +1907,7 @@ static alignas(64) typeof(g_cb_padded) w_g_cb_padded;
    kept), and the tables a stage took whole, made the same as their set's last, and staged; with draw_state_check, the
    slots found wrong */
 enum { SLOT_KEPT, SLOT_PLACE, SLOT_INLINE, SLOT_LOOKUP, SLOT_TABLE_KEPT, SLOT_TABLE_SAME, SLOT_TABLE_STAGED,
-       SLOT_WRONG, SLOT_N };
+       SLOT_WRONG, SLOT_IN_KEPT, SLOT_IN_PLACE, SLOT_IN_LOOKUP, SLOT_ST_KEPT, SLOT_ST_PLACE, SLOT_ST_LOOKUP, SLOT_N };
 static u64 g_slot_n[SLOT_N];
 static alignas(64) typeof(g_slot_n) w_g_slot_n;
 static u64 g_slot_total[SLOT_N]; /* since the start: the statistics line zeroes g_slot_n */
@@ -2197,11 +2197,16 @@ void vk_render_stats_log(void) {
         }
         LOG("vulkan: draw slots in the last %llu presents: constant buffers %llu kept, %llu read in place, %llu inline "
             "blocks staged, %llu looked up at the draw; tables %llu taken whole, %llu the same as their set's last, "
-            "%llu staged; %llu slots found wrong (draw_state_check)\n",
+            "%llu staged; vertex streams and index buffers %llu kept, %llu read in place, %llu looked up at the draw; "
+            "read-only storage %llu kept, %llu read in place, %llu looked up at the draw; %llu slots found wrong "
+            "(draw_state_check)\n",
             (unsigned long long)presents, (unsigned long long)n[SLOT_KEPT], (unsigned long long)n[SLOT_PLACE],
             (unsigned long long)n[SLOT_INLINE], (unsigned long long)n[SLOT_LOOKUP],
             (unsigned long long)n[SLOT_TABLE_KEPT], (unsigned long long)n[SLOT_TABLE_SAME],
-            (unsigned long long)n[SLOT_TABLE_STAGED], (unsigned long long)n[SLOT_WRONG]);
+            (unsigned long long)n[SLOT_TABLE_STAGED], (unsigned long long)n[SLOT_IN_KEPT],
+            (unsigned long long)n[SLOT_IN_PLACE], (unsigned long long)n[SLOT_IN_LOOKUP],
+            (unsigned long long)n[SLOT_ST_KEPT], (unsigned long long)n[SLOT_ST_PLACE],
+            (unsigned long long)n[SLOT_ST_LOOKUP], (unsigned long long)n[SLOT_WRONG]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -5513,8 +5518,8 @@ static struct {
         u32 stage, banks;
     } table[5]; /* each set's last table: made in that frame of the stage's slots, while all of them held */
 } g_slots[RC_SLOTS];
-void vk_render_slot_counts(u64 n[8]) {
-    for (u32 k = 0; k < 8 && k < SLOT_N; k++) n[k] = g_slot_total[k] + g_slot_n[k] + w_g_slot_n[k];
+void vk_render_slot_counts(u64 n[14]) {
+    for (u32 k = 0; k < 14 && k < SLOT_N; k++) n[k] = g_slot_total[k] + g_slot_n[k] + w_g_slot_n[k];
 }
 static void slot_wrong(const char* what) {
     CNT(g_slot_n)[SLOT_WRONG]++;
@@ -5572,6 +5577,21 @@ static int slot_in_place_holds(VkUmaHold* h, u64* rclock, u64* writes, u64 len) 
     }
     return 1;
 }
+/* After a read in place of slot bit, with clock the slots' clock before it and maps the mapping generation: the slot
+   holds from now on. The read's own barrier (order, after a write in place over its pages) moves the clock, and it
+   ends every other slot of the table, whose reads came before the barrier: the table takes the new clock with this
+   slot alone. Only this thread barriers and submits; a change of the mappings during the read (another thread)
+   leaves the slot to the next draw */
+static void slot_read_clock(u64* valid, u64* tclock, u64 clock, u32 maps, u64 bit) {
+    const u64 now = vk_uma_slot_clock();
+    if (now == clock) {
+        *valid |= bit;
+        return;
+    }
+    if (!now || vk_buf_map_gen() != maps) return;
+    *valid = bit;
+    *tclock = now;
+}
 /* bank i of the stage as its slot e has it, looked up again where it does not hold: its device address. 2 for a slot
    that held, 1 for one looked up again, 0 for a lookup that failed */
 static int cb_slot(const DsState* ds, int stage, int i, u32 sz, CbSlot* e, u64* dev) {
@@ -5592,12 +5612,18 @@ static int cb_slot(const DsState* ds, int stage, int i, u32 sz, CbSlot* e, u64* 
     u64 o;
     /* the clock before the read: an event during it (its own barrier too) leaves the slot to the next draw */
     const u64 clock = sl->clock, writes = vk_uma_writes(), rclock = vk_uma_region_clock();
+    const u32 maps = vk_buf_map_gen();
     VkUmaHold hold;
     if (a && clock && g_settings.draw_batches != 2 && vk_uma() && !vk_uma_imports_dear() &&
         vk_uma_read_at(a, sz, 16, &b, &o, &hold)) {
         *e = (CbSlot){.a = a, .sz = sz, .kind = CBS_PLACE, .buf = b, .off = o, .hold = hold, .rclock = rclock,
                       .writes = writes, .dev = vk_buffer_address(b) + o};
-        if (vk_uma_slot_clock() == clock) sl->valid[stage] |= bit;
+        u64 one = sl->valid[stage];
+        const u64 was = sl->clock;
+        slot_read_clock(&one, &sl->clock, clock, maps, bit);
+        if (sl->clock != was) /* the read's own barrier ended the other slots read in place */
+            for (u32 st = 0; st < DS_GFX_STAGES; st++) sl->valid[st] &= sl->inl[st];
+        if (one & bit) sl->valid[stage] |= bit;
         CNT(g_slot_n)[SLOT_PLACE]++;
         *dev = e->dev;
         return 1;
@@ -5668,6 +5694,83 @@ static int cb_table_slots(const DsState* ds, int stage, const VkSh* s, int set) 
     *last = (__typeof__(*last)){.at = prev->at, .frame = frame, .stage = (u32)stage, .banks = banks};
     if ((sl->valid[stage] & banks) != banks) last->frame = 0; /* a bank looked up at each draw: no table kept */
     return 1;
+}
+/* draw_slots=2: the slots of a draw's other bindings read in place: its vertex streams (by binding), its index buffer,
+   and each stage's read-only storage buffers. Each keeps its range, the buffer and offset it was read at and what
+   holds it, as a constant buffer slot read in place does (the clock of uma.c's events, the region's generations, the
+   writes in place). A slot holds a range at least as long as the draw asks of it, at the same address and alignment */
+typedef struct {
+    u64 gva, len, off, rclock, writes;
+    VkBuffer buf;
+    VkUmaHold hold;
+} InSlot;
+#define IN_SLOT_INDEX 32
+typedef struct {
+    InSlot s[IN_SLOT_INDEX + 1];
+    u64 valid, clock;
+} InSlots;
+static InSlots g_in_slots[RC_SLOTS];                 /* the vertex streams and the index buffer */
+static InSlots g_st_slots[RC_SLOTS][DS_GFX_STAGES]; /* each stage's read-only storage buffers */
+/* slot i of sl for len bytes at gva, at an offset that is a multiple of align: kept, or read in place again. 0 where it
+   is not read in place (a result pending over it, a range in no region, guest memory copied): the caller looks it up
+   the old way. k: the count of kept slots, and k + 1 of those read in place */
+static int in_slot_try(InSlots* sl, u32 i, u64 gva, u64 len, u64 align, const char* what, u32 k, VkBuffer* buf,
+                       u64* off) {
+    if (!gva || !len || len > 0xFFFFFFFFull || g_settings.draw_batches == 2 || !vk_uma() || vk_uma_imports_dear())
+        return 0;
+    const u64 clock = vk_uma_slot_clock();
+    if (sl->clock != clock || !clock) {
+        sl->valid = 0;
+        sl->clock = clock;
+    }
+    InSlot* e = &sl->s[i];
+    const u64 bit = 1ull << i;
+    if ((sl->valid & bit) && e->gva == gva && len <= e->len && !(e->off % align) &&
+        slot_in_place_holds(&e->hold, &e->rclock, &e->writes, e->len)) {
+        CNT(g_slot_n)[k]++;
+        if (g_settings.draw_state_check) slot_check(what, gva, e->len, e->buf, e->off);
+        *buf = e->buf;
+        *off = e->off;
+        return 1;
+    }
+    sl->valid &= ~bit;
+    if (!clock) return 0;
+    const u64 writes = vk_uma_writes(), rclock = vk_uma_region_clock();
+    VkUmaHold hold;
+    const u32 maps = vk_buf_map_gen();
+    if (!vk_uma_read_at(gva, len, align, buf, off, &hold)) return 0;
+    *e = (InSlot){.gva = gva, .len = len, .off = *off, .rclock = rclock, .writes = writes, .buf = *buf, .hold = hold};
+    slot_read_clock(&sl->valid, &sl->clock, clock, maps, bit);
+    CNT(g_slot_n)[k + 1]++;
+    return 1;
+}
+/* the tests' slot (tests/vulkan_cb_slots.inc's check_slot_events): 2 where it held, 1 where it was read in place
+   again, 0 where it is not read in place */
+static InSlots g_test_slots;
+int vk_render_slot_probe(u64 gva, u64 len, VkBuffer* buf, u64* off) {
+    const u64 kept = CNT(g_slot_n)[SLOT_IN_KEPT];
+    if (!in_slot_try(&g_test_slots, 0, gva, len, 4, "test", SLOT_IN_KEPT, buf, off)) return 0;
+    return CNT(g_slot_n)[SLOT_IN_KEPT] != kept ? 2 : 1;
+}
+/* a vertex stream's binding: its slot, else vin_get */
+static int vin_slot_get(u32 binding, u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
+    if (binding < IN_SLOT_INDEX &&
+        in_slot_try(&g_in_slots[t_rc], binding, gva, len, align, "vertex stream", SLOT_IN_KEPT, buf, off))
+        return 1;
+    CNT(g_slot_n)[SLOT_IN_LOOKUP]++;
+    return vin_get(gva, len, align, buf, off);
+}
+/* a draw's indices, bytes of them at at of the index buffer the guest bound at ia, its last byte at end: the slot of the
+   whole buffer (up to 16 MiB), which the draws that read other indices of it keep, else vin_get of the draw's own */
+static int index_slot_get(u64 ia, u64 end, u64 at, u64 bytes, u64 align, VkBuffer* buf, u64* off) {
+    const u64 whole = end >= ia ? end - ia + 1 : 0;
+    if (whole && whole <= (16u << 20) && at + bytes <= whole &&
+        in_slot_try(&g_in_slots[t_rc], IN_SLOT_INDEX, ia, whole, align, "index buffer", SLOT_IN_KEPT, buf, off)) {
+        *off += at;
+        return 1;
+    }
+    CNT(g_slot_n)[SLOT_IN_LOOKUP]++;
+    return vin_get(ia + at, bytes, align, buf, off);
 }
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
@@ -5797,7 +5900,17 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                                 : NULL;
         StorageRecent now = {0};
         int hit = 0;
-        if (sr) {
+        /* draw_slots=2: a read-only binding's slot, read in place, in place of the counts StorageRecent compares */
+        if (g_settings.draw_slots >= 2 && !gb->aliased && addr && !gb->writable && !gb->bare &&
+            (u32)stage < DS_GFX_STAGES) {
+            if (in_slot_try(&g_st_slots[t_rc][stage], (u32)i, addr, size, sa, "read-only storage buffer",
+                            SLOT_ST_KEPT, &b, &o)) {
+                hit = 1;
+                sr = NULL;
+            } else
+                CNT(g_slot_n)[SLOT_ST_LOOKUP]++;
+        }
+        if (sr && !hit) {
             now = (StorageRecent){.addr = addr,
                                   .align = sa,
                                   .sub = vk_submit_number(),
@@ -5813,7 +5926,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                                   .surf_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed)};
             hit = sr->b && storage_recent_same(sr, &now);
         }
-        if (hit) {
+        if (hit && sr) {
             b = sr->b;
             o = sr->o;
             vk_pages_read(addr, size); /* the page cache's order of this read before a later write */
@@ -10080,11 +10193,13 @@ resolved:
            whole (the record's length stays the stream's own) */
         const u64 lead = k->fetch ? vq[q].gva & 3 : 0;
         const u64 gva = vq[q].gva - lead, glen = k->fetch ? ((vq[q].gva + vq[q].len + 3) & ~3ull) - gva : vq[q].len;
-        if (!grouped && nvq - q > 1 && !vin_kept(gva, glen)) {
+        const int slots = g_settings.draw_slots >= 2 && g_settings.draw_batches != 2;
+        if (!slots && !grouped && nvq - q > 1 && !vin_kept(gva, glen)) {
             vk_share_lock();
             grouped = 1;
         }
-        if (!vin_get(gva, glen, 4, &vbuf[vq[q].b], &voff[vq[q].b])) {
+        if (!(slots ? vin_slot_get(vq[q].b, gva, glen, 4, &vbuf[vq[q].b], &voff[vq[q].b])
+                    : vin_get(gva, glen, 4, &vbuf[vq[q].b], &voff[vq[q].b]))) {
             if (grouped) vk_share_unlock();
             draw_skip("a vertex buffer could not be bound");
             return;
@@ -10455,7 +10570,8 @@ resolved:
                 if (late_depth) vk_depth_shadow_cancel();
                 return;
             }
-        } else if (!vin_get(ia + (u64)first * isz, bytes, isz, &ibuf, &ioff)) {
+        } else if (!(g_settings.draw_slots >= 2 ? index_slot_get(ia, ds->index.end, (u64)first * isz, bytes, isz, &ibuf, &ioff)
+                                                : vin_get(ia + (u64)first * isz, bytes, isz, &ibuf, &ioff))) {
             draw_images_discard(&images);
             if (late_depth) vk_depth_shadow_cancel();
             return;

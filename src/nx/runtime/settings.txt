@@ -1588,15 +1588,16 @@ setting Draw state check
     help leaves unwritten, hold a pattern, so a read past a count shows. Slow: for checking what a draw keeps
 setting Draw slots
     key draw_slots
-    int 0 1
+    int 0 2
     default 0
     startup
-    words Off|On
+    words Off|Constants|Inputs
     help 1 = the draw path of docs/dev/draw-path-rewrite.md, option A: each binding slot of a draw keeps the host
     help object it resolved to, and events (a new submission, a barrier, a change of the GPU's mappings or of a region
     help of guest memory) end it. A draw tests the slots and resolves only those that an event ended or whose input
-    help changed. Constant buffers are read in place by their device addresses (as vk_cb_bda), with no copy. With
-    help draw_state_check, each kept slot is resolved again and compared. 0 = the draw path with its memos
+    help changed. Constant buffers are read in place by their device addresses (as vk_cb_bda), with no copy. 2 = the
+    help vertex streams, the index buffer and the read-only storage buffers in slots too. With draw_state_check, each
+    help kept slot is resolved again and compared. 0 = the draw path with its memos
 setting Pool map shadow
     key pool_map_shadow
     int 0 1

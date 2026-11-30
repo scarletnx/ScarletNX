@@ -381,16 +381,18 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     add_test(NAME vulkan_headless_draw_slots COMMAND snx-test-vulkan -H --vk-descriptors-mode=0 --vk-cb-windows=1
         --draw-slots=1 --vk-validation=1)
     add_test(NAME vulkan_headless_draw_slots_uma COMMAND snx-test-vulkan -H --vk-descriptors-mode=0 --vk-cb-windows=1
-        --draw-slots=1 --vk-memory=2 --uma-copies=1 --vk-validation=1)
+        --draw-slots=2 --vk-memory=2 --uma-copies=1 --vk-validation=1)
     add_test(NAME vulkan_headless_draw_slots_check COMMAND snx-test-vulkan -H --vk-descriptors-mode=0
-        --vk-cb-windows=1 --draw-slots=1 --vk-memory=2 --uma-copies=1 --draw-state-check=1)
+        --vk-cb-windows=1 --draw-slots=2 --vk-memory=2 --uma-copies=1 --draw-state-check=1)
     set_tests_properties(vulkan_headless_draw_slots vulkan_headless_draw_slots_uma PROPERTIES TIMEOUT 120
         SKIP_RETURN_CODE 77
         ENVIRONMENT "SNX_TEST_NVN_CASE=cb_slots;LP_PERF=no_rast_linear;VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR;SKIP constant buffer slots")
+    set_tests_properties(vulkan_headless_draw_slots_uma PROPERTIES FAIL_REGULAR_EXPRESSION
+        "vulkan validation:;failed: VK_ERROR;SKIP constant buffer slots;SKIP slot events")
     set_tests_properties(vulkan_headless_draw_slots_check PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
         ENVIRONMENT "SNX_TEST_NVN_CASE=cb_slots;LP_PERF=no_rast_linear"
-        FAIL_REGULAR_EXPRESSION "failed: VK_ERROR;SKIP constant buffer slots;draw_state_check=1: a draw")
+        FAIL_REGULAR_EXPRESSION "failed: VK_ERROR;SKIP constant buffer slots;SKIP slot events;draw_state_check=1: a draw")
     # every check again with graphics descriptors in heaps (vk_descriptors_mode=2), which the default, Automatic, takes
     # only on a GPU that shares the system's memory: a discrete GPU runs the default with sets. A device without
     # VK_EXT_descriptor_heap skips it, as the buffers' tests do without VK_EXT_descriptor_buffer

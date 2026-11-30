@@ -8995,7 +8995,7 @@ static int run_headless(int argc, char** argv) {
         else if (!strcmp(name, "cb_address"))
             result = check_cb_address();
         else if (!strcmp(name, "cb_slots"))
-            result = check_cb_slots();
+            result = check_cb_slots() || check_slot_events();
         else if (!strcmp(name, "indirect_dispatch"))
             result = check_indirect_dispatch_once();
         else if (!strcmp(name, "compute_owned"))
@@ -9450,6 +9450,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_blend_one_pipeline());
     CHECK(!check_cb_address());
     CHECK(!check_cb_slots());
+    CHECK(!check_slot_events());
     CHECK(!check_descriptor_memo());
     CHECK(!check_fragment_barrier_backend());
     CHECK(!check_capture_cap());
