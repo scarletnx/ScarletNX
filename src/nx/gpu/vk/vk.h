@@ -596,6 +596,11 @@ int vk_image_sparse_move_end(VkImage img, DevMem a, DevMem to);
 /* the sparse binds waiting in the batch go to the queue now: a batch binds a range once, and a move's binds go after
    them */
 void vk_sparse_batch_flush(void);
+/* the last sparse batch that the GPU did, and until batch is done (given to the queue first if it is still in the
+   batch that collects the binds): 0 when the device was lost. A bind that goes to the queue directly
+   (vk_host_bind_sparse) over a range that a batch still to come unbinds must wait for that batch */
+u64 vk_sparse_batch_done(void);
+int vk_sparse_batch_wait(u64 batch);
 u64 vk_image_sparse_level_bytes(VkImage img, u32 levels);
 void vk_sparse_stats(u64* binds, u64* bind_ns); /* statistics: sparse binds, and the host's wait for them */
 /* statistics: the blocks and mip tails with memory now of an image of either kind above, 0 for another image */
@@ -1184,7 +1189,7 @@ VkDescriptorSet vk_rec_lasting_make(VkDescriptorSetLayout layout, u32 n, const V
 void vk_rec_lasting_stats(u64 out[5]);
 void vk_rec_frame_reset(u32 slot); /* the slot's new sets are done with: its pools are reset in order */
 u32 vk_rec_frame_sets(u32 slot);   /* new sets made in the slot since its reset */
-/* A run of draws that render.c holds back to record as one indirect draw (draw_merge, docs/dev/gpu-draw-path.md step
+/* A run of draws that render.c holds back to record as one indirect draw (docs/dev/gpu-draw-path.md step
    5): set while one is pending. It is one for the ring, not one for each thread, as each thread that records holds
    vk_lock: the next command of any thread (a pass's end on another, a submit) records the run first (rec_run_end), so
    the run's draws keep their place. A thread's own run went into a command buffer that another had ended */
@@ -1937,9 +1942,6 @@ u32 vk_surf_epoch_at(u64 gva); /* the same, for the surfaces of gva's bucket of 
 /* a change of the table at gva that no surface of the table made: a copy of a target freed (texture.c rt_copy), which
    a texture memo can hold */
 void vk_surf_changed(u64 gva);
-/* the renderer's watch on GPU-side writes by GPU address (gpu_set_gva_watch): tex_events_shadow's and pool_map_skip's
-   events (render.c) */
-void vk_tex_events_gva(u64 gva, u64 n);
 /* the surfaces of gva's bucket of the table: vk_surf_first, then vk_surf_next until NULL */
 Surf* vk_surf_first(u64 gva);
 Surf* vk_surf_next(const Surf* s);
@@ -3082,7 +3084,7 @@ u64 vk_mirror_idle(u32 presents);
 /* once every few presents: the granules no binding took for long give their memory back when the device's memory is
    short. And how many did so far */
 void vk_mirror_trim(void);
-/* gpu_mirror_sync (docs/dev/gpu-draw-path.md, step 1): a draw's binding of guest range [gva, gva + len) held in the
+/* The GPU mirror sync (docs/dev/gpu-draw-path.md, step 1): a draw's binding of guest range [gva, gva + len) held in the
    mirror (vk_lock held); the runtime's write of guest memory [cpu, cpu + n), any
    thread (uma.c's write watch); the copies of the held pages written since the last sync, recorded before a submit;
    the counts since the last report */
@@ -3090,23 +3092,27 @@ void vk_mirror_track(u64 gva, u64 len);
 /* docs/dev/gpu-draw-path.md steps 2 and 3: a draw's read-only range of kind 0 (a constant bank), 1 (vertices or
    indices) or 2 (storage) held in the mirror, and where ask, whether the mirror serves it at its guest CPU address
    *cpu, a multiple of align; the mirror's device address (with the sync on); a range it served that a GPU result over it takes back (counted); the count of the runtime's
-   writes over held pages, a stamp for the memos of bindings; with gpu_mirror_sync=2, a range it serves compared on
+   writes over held pages, a stamp for the memos of bindings; with draw_state_check=1, a range it serves compared on
    the GPU with the bytes its lookup bound (b at o), at its place in the stream */
 int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
 /* vk_mirror_read of a constant bank (align 4, kind 0, asked), with vk_uma_pending's refusal, through the memo of
-   served banks when mirror_memo is on */
+   served banks */
 int vk_mirror_bank(u64 gva, u64 len, u64* cpu);
 /* whether the mirror serves len bytes at gva for a read of kind (0 a constant bank, 1 vertices or indices, 2 storage)
    at its CPU address *cpu, a multiple of 4, with no write in place pending over it: the memo's answer where it holds
-   (mirror_memo) */
+   */
 int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu);
 u64 vk_mirror_address(void);
 /* gmmu_table.c (docs/dev/gpu-draw-path.md step 7f, A1 and A2): the GPU's copy of the GPU MMU's table, made again over
-   a change of a mapping (under vk_lock); with gpu_resolve_check, a bank's record of the CPU's answer (the mirror's
+   a change of a mapping (under vk_lock); with draw_state_check=1, a bank's record of the CPU's answer (the mirror's
    address it served, or its copy's), each submission's resolve and compare of them, and its line in the log */
 void vk_gmmu_table_changed(u64 gva, u64 size);
 void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block);
-/* gpu_resolve: the dispatch that writes the banks' addresses into the draws' blocks, in the upload command buffer up */
+/* 1 where the GPU resolve runs: the mirror sync is on (it sends the records at each submission) and the table is made.
+   A draw leaves a bank's word in its block for the GPU only then, or the program reads the bank at address 0 */
+int vk_gmmu_resolve_on(void);
+int vk_mirror_sync_on(void); /* mirror.c: the mirror sync is on, made at the first ask */
+/* the GPU resolve: the dispatch that writes the banks' addresses into the draws' blocks, in the upload command buffer up */
 void vk_gmmu_resolve_blocks(VkCommandBuffer up);
 void vk_gmmu_log_write(u64 cpu, u64 n); /* a write of guest memory into the write log, with its bytes now */
 /* mirror.c: fn for each run of held pages that the game's CPU wrote since the sync, or since the last scan of this

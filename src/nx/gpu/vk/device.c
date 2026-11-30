@@ -2039,16 +2039,14 @@ static bool choose_device(SnxVkChoice* c, void* user) {
     /* the texture table of SM86 programs (table.c): one set that the renderer writes while draws that bind it are
        pending, with slots that hold nothing yet. vk_pipeline_init decides with the limits and the other caps */
     /* SM86 programs' global memory by device address (ShCaps.gbuf_address, with the texture table): the buffers its
-       bindings come from and their memory get device addresses. vk_pipeline_init decides with the other caps */
-    g_vk.has_gbuf_address = (g_shader_sm86 || g_settings.constant_banks_by_address || g_settings.maxwell_vertex_fetch) &&
-                            q12.bufferDeviceAddress && g_vk.feat.shaderInt64; /* and Maxwell programs' constant banks
-                                                                               (cb_address) and vertex fetch */
+       bindings come from and their memory get device addresses, and Maxwell programs' constant banks by address and
+       vertex fetch. vk_pipeline_init decides with the other caps */
+    g_vk.has_gbuf_address = q12.bufferDeviceAddress && g_vk.feat.shaderInt64;
     /* draw_slots reads them by address too: a slot keeps a bank's address, which no set holds */
     g_vk.cb_bda = (g_settings.constant_buffers_by_device_address || g_settings.draw_slots) && !g_shader_sm86 &&
                   q12.bufferDeviceAddress &&
                   g_vk.feat.shaderInt64;
-    g_vk.has_table_features = (g_shader_sm86 || g_settings.maxwell_texture_table) &&
-                              q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
+    g_vk.has_table_features = q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
                               q12.descriptorBindingUpdateUnusedWhilePending &&
                               g_vk.feat.shaderSampledImageArrayDynamicIndexing;
     VkPhysicalDeviceVulkan12Features f12 = {

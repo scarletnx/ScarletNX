@@ -1397,47 +1397,6 @@ setting Vulkan pipeline cache
     help 1 = the GPU driver's compiled pipelines are kept between runs (shader_cache/vk_pipelines.bin), and so are its
     help shader objects' binaries (vk_shaders.bin). 0 = they are neither read nor written: every pipeline and shader
     help object is compiled again, as in a first run, to measure that
-setting GPU mirror sync
-    key gpu_mirror_sync
-    int 0 3
-    default 0
-    startup
-    words Off|Sync|Check|Bind
-    help 1 = the pages that the draws' constant banks, vertices, indices and read-only storage read are also kept in the
-    help GPU mirror of guest memory: at each submit the CPU stages the held pages that were written since the last
-    help one, and the GPU copies them into the mirror in one indirect copy (docs/dev/gpu-draw-path.md, step 1). The
-    help draws still read their own copies, so nothing on the screen changes. 2 = also the vertices, indices and
-    help read-only storage that the mirror holds as new as a lookup does are found, and an eighth of them are compared
-    help on the GPU with the bytes their lookup bound, at their place in the stream. The log counts the words that
-    help differ every 600 presents. Slow: for checking the mirror. 3 = the draws bind the mirror for those ranges in
-    help place of a lookup (step 2). Needs sparse buffers and VK_KHR_copy_memory_indirect
-setting Mirror memo
-    key mirror_memo
-    int 0 2
-    default 1
-    startup
-    words Off|On|Check
-    help 1 = a constant bank that the GPU mirror served keeps that answer while nothing that the check reads changed,
-    help and the draws of the present that read it again take it with no check (docs/dev/gpu-draw-path.md step 7f).
-    help 2 = the check runs too, and the log counts the answers that differ
-setting GPU resolve
-    key gpu_resolve
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = the draws read the banks that they read by address at the addresses that a pass on the GPU writes into
-    help their blocks, before the draws of each submission (docs/dev/gpu-draw-path.md step 7f, B). Needs
-    help gpu_mirror_sync=3 and cb_address=1
-setting GPU resolve check
-    key gpu_resolve_check
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = a copy of the GPU MMU's table in memory the GPU reads, and at each submit a pass on the GPU that turns
-    help each bank a draw read by address into the mirror's address through it, and counts the answers that differ
-    help from the CPU's (docs/dev/gpu-draw-path.md, step 7f). The draws read what they read with 0. For checking
 setting GPU mirror past limit
     key vk_mirror_past_limit
     int 0 1
@@ -1667,18 +1626,6 @@ setting Tex ix
     help draw_state_check, each texture taken from an entry is resolved again and compared. 2 = also an index from
     help the entries' guest granules, which the log of the events clears, in place of a read of each entry's
     help generations at its check (with draw_state_check, both, and compared). 0 = option A's slots
-setting Pool map skip
-    key pool_map_skip
-    int 0 1
-    default 0
-    startup
-    words Off|Shadow
-    help 1 = with the pool map, a record that a draw's slot took or learned is valid until a write over its texture or
-    help header clears it (a CPU write at a new write epoch, a GPU-side write, a surface made or freed, a result
-    help pending, its view destroyed, a change of the GPU's page tables). Each slot still runs as before, and the log
-    help counts every 600 presents the claims that its outcome agreed with and those it did not, by cause. With
-    help draw_state_check=1 it names the first wrong ones. Nothing on the screen changes. For checking the events that
-    help a draw's skip of its valid textures will take (docs/dev/draw-cost.md, item 7b)
 setting Pool map shadow
     key pool_map_shadow
     int 0 1
@@ -1719,7 +1666,7 @@ setting Pool map
     startup
     words Off|On
     help 1 = a game's textures, where the GPU has unified image layouts and reads an Ounce game's global memory or a
-    help Switch game's constant banks by address (cb_address=1), come to each draw through a map of the game's texture and sampler pools on the GPU, which the draws
+    help Switch game's constant banks by address, come to each draw through a map of the game's texture and sampler pools on the GPU, which the draws
     help that sampled them before taught: a draw writes no word for a texture the map holds, and leaves out the read
     help barriers that the barriers at the writer cover (writer_barriers, on with it). The log counts the textures
     help through the map, and why the others are not, every 600 presents. For measuring the step to bindless textures
@@ -2076,107 +2023,6 @@ setting Constant buffers by device address
     help 1 = with descriptor sets and constant buffer windows, a Maxwell graphics program reads its constant buffers
     help by their device addresses, from a table of each stage's banks that a draw writes, and a draw binds no
     help descriptor for them. It needs bufferDeviceAddress and 64-bit integers. 0 = descriptors or windows
-setting Constant banks by address
-    key cb_address
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = a vertex or fragment program (SM86 or Maxwell) reads its constant banks by device address, from a base in
-    help its per-draw block, in place of uniform buffers (docs/dev/gpu-draw-path.md, step 3). A bank that the GPU mirror
-    help serves takes the mirror's address of its guest bytes (gpu_mirror_sync=3), and no copy. Every other bank takes
-    help the address of its copy, as it does now. Needs constant buffer windows, bufferDeviceAddress and
-    help shaderInt64. A Maxwell program also needs a push of 240 bytes, and no descriptor heaps
-setting Merge draws
-    key draw_merge
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = draws in a row that record nothing between them but their own blocks become one indirect draw
-    help (docs/dev/gpu-draw-path.md, step 5). A vertex program finds its block by DrawIndex, and passes the block's
-    help place to the fragment program. For SM86 and Maxwell programs with cb_address=1, and a device with
-    help shaderDrawParameters and multiDrawIndirect
-setting Kept resolve
-    key draw_kept_resolve
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = a draw of the same state as the draw before it (its groups but the bindings, vertex buffers, indices
-    help and inline blocks, its stamps and its fragment textures) takes that draw's resolve, its shaders, targets,
-    help textures and pipeline, in place of its own (docs/dev/draw-templates.md, phase 1). With draw_state_check=1
-    help each one is compared with the draw's own resolve
-setting Kept entry resolves
-    key draw_kept_entries
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = each draw table entry keeps its last resolve, and a later draw of the entry takes it, also with draws of
-    help other state between them, where the groups whose generations moved have the same bytes and the stamps, the
-    help bindings and the fragment textures hold (docs/dev/draw-templates.md). It needs draw_kept_resolve=1. With
-    help draw_state_check=1 each one is compared with the draw's own resolve
-setting Continuation inputs
-    key draw_cont_inputs
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = a continuation draw (draw_cont=1) can also change its vertex buffers, indices, vertex format, dynamic
-    help state and viewports. It binds them again, and sets the dynamic state again. Where the vertex format moved, the
-    help draw's entry must have the draw before's pipeline and shaders. With draw_state_check=1 each such draw takes the
-    help full setup, which is compared with the short setup's results
-setting Continuation textures
-    key draw_cont_textures
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = a continuation draw (draw_cont=1) can also read other fragment textures than the draw before. It resolves
-    help them again, and makes the fragment set again, where they key the same fragment program and no target of the
-    help draw is among them. With draw_state_check=1 each such draw takes the full setup, which is compared with the
-    help short setup's results
-setting Draw continuations
-    key draw_cont
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = a draw that comes right after a draw of the same slot, records nothing between them, and changes only
-    help its constant buffers, inline blocks and draw numbers takes a short setup (docs/dev/draw-templates.md, change
-    help 4). It takes the draw before's pipeline, sets, vertex buffers and pass, which stay bound. It looks up again
-    help only its banks' addresses and its indices, and writes its block. It needs draw_kept_resolve=1 and
-    help cb_address=1. With draw_state_check=1 each such draw takes the full setup, which is compared with the
-    help short setup's results
-setting Tex part mapped
-    key tex_part_mapped
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = a stage set's textures part, kept from the stage's last set when its inputs are the same, is also kept
-    help for a program that reads the pool map, where no slot of the part learned its record. The pool map's
-    help generation is in the key, and the kept part does again what its takes did. With draw_state_check=1 each
-    help kept part is made again in full and compared
-setting Maxwell texture table
-    key maxwell_texture_table
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = a Maxwell vertex or fragment program reads its plain textures through the texture table, as SM86 programs
-    help do: one word a texture in the draw's words, in place of a descriptor in its stage's set. A program with an
-    help integer texture or a pre-draw capture keeps its descriptors
-setting Maxwell vertex fetch
-    key maxwell_vertex_fetch
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = a Maxwell vertex program fetches its own attributes by device address from the words of its record, as
-    help SM86 programs do, in place of vertex input. Then a change of vertex buffers or vertex formats ends no draw run.
-    help It needs maxwell_texture_table=1, bufferDeviceAddress, shaderInt64 and draw parameters
 setting Constant buffer windows
     key vk_cb_windows
     int 0 2

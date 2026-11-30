@@ -2,6 +2,12 @@
 <!-- Copyright 2026 the ScarletNX contributors -->
 # A draw path that reads guest memory on the GPU (design, not built)
 
+The settings that this page names to turn its steps on are gone. The mirror sync that binds, the GPU resolve, the
+constant banks by address, the draw runs, the kept resolve, the continuation draws and their inputs, the kept texture
+parts of mapped programs, and the Maxwell texture table and vertex fetch are now the only path. `draw_state_check=1`
+runs the compares that their check modes ran. The kept entry resolves, the texture rebind of continuation draws and
+the pool map skip shadow gave no gain, and their code is gone.
+
 ## Index
 
 * [The problem](#the-problem)
@@ -12,6 +18,14 @@
 * [The gain](#the-gain)
 * [Steps and gates](#steps-and-gates)
 * [Measurements before step 1](#measurements-before-step-1)
+* [Measurements of step 1](#measurements-of-step-1)
+* [Measurements of step 2](#measurements-of-step-2)
+* [Measurements of step 3 (SM86)](#measurements-of-step-3-sm86)
+* [Measurements of step 3 (Maxwell)](#measurements-of-step-3-maxwell)
+* [Measurements of step 4](#measurements-of-step-4)
+* [Measurements of step 5](#measurements-of-step-5)
+* [Measurements of step 5 (Maxwell)](#measurements-of-step-5-maxwell)
+* [Measurements of step 6](#measurements-of-step-6)
 * [Out of scope](#out-of-scope)
 
 ## The problem
@@ -130,20 +144,20 @@ resolve mark come on top. Each number here is an estimate from the phase timers,
 Each step keeps `draw_state_check=1` as clean as the base, keeps the picture of the scene, and shows its gain in the
 phase line of `draw_timing=1` and in the renderer thread's ms a present.
 
-1. **The sync at each submit, on the GPU** (`gpu_mirror_sync=1`), with the current lookups still on. A draw's
+1. **The sync at each submit, on the GPU** (`gpu_mirror_sync` at 1), with the current lookups still on. A draw's
    binding marks its pages as held, and the first copy of a page comes from staging too. The queued writes of the
    front end (`gq_run`'s `GQ_WRITE` and `GQ_WRITE_CB`) reach the write watch, so their pages go with the next sync. A
-   check mode (`gpu_mirror_sync=2`) compares the mirror with the guest bytes, for an eighth of the bindings, in a
+   check mode (`gpu_mirror_sync` at 2) compares the mirror with the guest bytes, for an eighth of the bindings, in a
    compute pass at the binding's place in the stream, and counts the words that differ. Gate: no difference in the
    world scene. Step 2 must put a queued write into the mirror before a draw of the same submit that reads its pages,
    or keep the lookup for that draw.
-2. **Bindings from the mirror** for the vertex, index and read-only storage ranges (`gpu_mirror_sync=3`). A draw
+2. **Bindings from the mirror** for the vertex, index and read-only storage ranges (`gpu_mirror_sync` at 3). A draw
    binds the mirror at the guest CPU address where each page of the range was copied by an earlier submit's sync,
    the runtime has not written it since, the tracking tells of no CPU write since that sync, and no GPU result over
    it waits to land. Other ranges keep their lookup, a queued write of the same submit among them (the write watch
    marks its pages). The check mode compares the mirror with the bytes that the lookup bound. Gate: no difference
    in the world, and the vertex buffer and storage phases drop.
-3. **Constant banks by address** in the translator and the draw block (`cb_address=1`). An SM86 vertex or fragment
+3. **Constant banks by address** in the translator and the draw block (`cb_address` at 1). An SM86 vertex or fragment
    program reads each bank below `uniform_cbufs` from a 64-bit base in the per-draw block (`SH_DRAW_CB_BASE`), and
    the bank's size there bounds the reads. A bank that the mirror serves takes the mirror's address of its bytes.
    Every other bank (inline, written in the submit, under a GPU result) takes the address of today's copy, so the
@@ -154,7 +168,7 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    mirror keeps a bit for each page that a result of `g_pend_blk` covers. The watch of the pending pages sets it at
    each add and each landing, and each sync sets it again from the results that are left. A read of the mirror
    refuses those pages, with no lookup in the draw. Only the writes in place (UMA) keep their check.
-5. **The merge** (`draw_merge=1`). Done for SM86. The push of an SM86 draw is only where its block starts, so its
+5. **The merge** (`draw_merge` at 1). Done for SM86. The push of an SM86 draw is only where its block starts, so its
    vertex program finds its block at the push plus `DrawIndex` blocks, and gives that place to the fragment program in
    a flat varying (generic 24, `SH_DRAW_INDEX_LOCATION`). A program whose SPH uses that generic keeps the push. A draw
    that records nothing after the draw before it, of the same kind, whose block is the next one, joins the run of
@@ -183,7 +197,7 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    thread in the Switch 2 world (the measurements of step 6). A batch worker of step 9 that sets up half the draws
    at that cost still leaves the renderer thread most of a present, so this step comes first.
 
-   Cut so far: where the GPU mirror serves a draw's constant banks, vertices and indices (`gpu_mirror_sync=3`), the
+   Cut so far: where the GPU mirror serves a draw's constant banks, vertices and indices (`gpu_mirror_sync` at 3), the
    draw no longer prefetches the buffer cache's entries for them, which no lookup then read (the buffer cache served
    4,200 of 3.4 million constant banks in 600 presents). The setup to the binds went from 1,335 to about 1,250 ns a
    draw, and the world from about 46.0 to 47.6 frames a second. Tried and dropped: a memo of the mirror's answer for
@@ -412,8 +426,8 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      binds, 600 to 900 removed, about 60 frames a second or more, if the renderer thread stays the limit. The CPU
      still resolves each draw's pipeline and writes its record.
 
-     Part (1), measured on 2026-11-29 in the Switch 2 world (`draw_batches=0`, `gpu_mirror_sync=3`, `cb_address=1`,
-     `draw_merge=1`), a present of about 7,270 draws:
+     Part (1), measured on 2026-11-29 in the Switch 2 world (`draw_batches=0`, `gpu_mirror_sync` at 3, `cb_address` at 1,
+     `draw_merge` at 1), a present of about 7,270 draws:
      - Draws that the mirror refuses nothing: about 2,550. Inline banks are on about 4,200 draws, but they are no
        refusal for the path: `cb_get` copies them into the upload ring and the draw block takes that copy's address.
        The other refusals are on at most about 1,410 draws (a bank the CPU wrote 410, one the runtime wrote 300, a
@@ -460,10 +474,10 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
        buffer, applies the log's writes before the draw in order, and writes the slot's address. The mirror itself
        changes only at the sync, as now, so the draws before a write read the old bytes.
      - **The compare (A4).** First the CPU keeps its path, and the resolve writes its addresses beside the CPU's.
-       A compare on the GPU counts the banks whose bytes differ, as `gpu_mirror_sync=2` counts the mirror's. Gate: no
+       A compare on the GPU counts the banks whose bytes differ, as `gpu_mirror_sync` at 2 counts the mirror's. Gate: no
        difference in the world in 8 runs.
 
-       Done (A1 to A3 with the compare, `gpu_resolve_check=1`, `vk/gmmu_table.c` and `gmmu_resolve.comp`). The
+       Done (A1 to A3 with the compare, `gpu_resolve_check` at 1, `vk/gmmu_table.c` and `gmmu_resolve.comp`). The
        compare composes each word of a copied bank from the mirror and the log, and compares it with the CPU's copy. A
        present in the world: 34,000 served banks at the same address, 1,570 copied banks composed the same, 0 that
        differ. The same in the load windows of 3 runs in a row (cut from 8 runs, by choice). What the runs found, in
@@ -497,11 +511,11 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
        ms. The composed written banks save the 0.2 ms of copies, less the log of whole CPU-written pages.
 
        79% of a present's banks are banks that an earlier draw of the same present read. So the first part of B is a
-       memo of served banks (`mirror_memo=1`, `vk_mirror_bank` in `vk/mirror.c`). A served bank keeps its answer
+       memo of served banks (`mirror_memo` at 1, `vk_mirror_bank` in `vk/mirror.c`). A served bank keeps its answer
        while nothing that the check reads changed: the GPU MMU table (`gmmu_changes`), the owners (`own_adds`), the
        writes in place (`vk_uma_writes`), the write tracking's epoch, and its granule's sync clock and its pages'
        synced, dirty and pending bits. In the race scene it serves 25,800 of 35,500 banks a present, and
-       `mirror_memo=2`, which runs the check as well, found 0 answers that differ. It cut the renderer thread by 0.27
+       `mirror_memo` at 2, which runs the check as well, found 0 answers that differ. It cut the renderer thread by 0.27
        to 0.40 ms a present (1.4% to 1.7% a record), about 1 fps, in one run a side. That is less than the per-bank
        cycle counts gave (0.9 ms): their timers over-stated the check. The flag in the table would now cover only the
        9,800 banks that the memo misses, about 0.1 ms.
@@ -607,10 +621,10 @@ Measured on 2026-11-28 in world runs (`draw_batches=0`) on the RTX 4090. Each co
 - **A sync from imports.** A run that made imports for the sync ran at about 5 fps, and copied 87 MB a present. The
   draws then found the imports and read them in place over PCIe, and the write tracking does not watch an import's
   pages, so each sync copied every held page.
-- **The cost of the sync from staging** (`gpu_mirror_sync=1`): 36 to 39 fps, against about 41 for the base. The
+- **The cost of the sync from staging** (`gpu_mirror_sync` at 1): 36 to 39 fps, against about 41 for the base. The
   draws make about 61,000 bindings a present. The sync runs 21 times in 0.83 ms of the renderer thread, and stages
   3.3 MB in 389 copies (742 pages that the CPU wrote). The mirror holds 137 MB in 262 granules.
-- **The check** (`gpu_mirror_sync=2`, about 30 fps): about 1,160 compares a present, and 0.2 to 0.5 of them differ.
+- **The check** (`gpu_mirror_sync` at 2, about 30 fps): about 1,160 compares a present, and 0.2 to 0.5 of them differ.
   The check records each compare, and reads the write tracking again after its submit is done. Each binding that
   differed, 4 on the title screen and 1 in the world, was over a page that the CPU wrote before the binding's setup,
   but that the tracking took in only at a later epoch. No difference was over a page that the sync left out. Step 2
@@ -644,9 +658,9 @@ Measured on 2026-11-28 in world runs (`draw_batches=0`, `draw_timing=1`) on the 
 
 ## Measurements of step 3 (SM86)
 
-Measured on 2026-11-28 in world runs (`draw_batches=0`, `gpu_mirror_sync=3`) on the RTX 4090. The times are ns a draw.
+Measured on 2026-11-28 in world runs (`draw_batches=0`, `gpu_mirror_sync` at 3) on the RTX 4090. The times are ns a draw.
 
-| Phase | Step 2 | `cb_address=1` |
+| Phase | Step 2 | `cb_address` at 1 |
 | --- | --- | --- |
 | setup to the binds | 1,603 | 1,391 |
 | constants, a stage set | 206 to 218 | 134 to 138 |
@@ -667,10 +681,10 @@ Measured on 2026-11-28 in world runs (`draw_batches=0`, `gpu_mirror_sync=3`) on 
 
 A Maxwell vertex or fragment program reads its uniform banks by address the same way. Its draw takes a per-draw block
 for the sizes and the bases, and the push gives where the block starts (`SH_PUSH_BLOCK_AT`). Measured on 2026-11-28 in
-the world of the Switch 1 version of one game (`draw_batches=0`, `gpu_mirror_sync=3`, `gpu_split=0` from the copy's
-`.ini`), about 5,900 draws a present, on the RTX 4090. The times are ns a draw. One run with `cb_address=0`, two with 1.
+the world of the Switch 1 version of one game (`draw_batches=0`, `gpu_mirror_sync` at 3, `gpu_split=0` from the copy's
+`.ini`), about 5,900 draws a present, on the RTX 4090. The times are ns a draw. One run with `cb_address` at 0, two with 1.
 
-| Phase | `cb_address=0` | `cb_address=1` |
+| Phase | `cb_address` at 0 | `cb_address` at 1 |
 | --- | --- | --- |
 | resolve | 897 | 845 to 868 |
 | setup to the binds | 1,647 | 1,446 to 1,491 |
@@ -685,13 +699,13 @@ the world of the Switch 1 version of one game (`draw_batches=0`, `gpu_mirror_syn
   pages that the runtime wrote since the sync, and 876 are on pages that the CPU wrote since it.
 - **The corpus** of that world (1,076 programs) translates with `--cb-address` and with no option, all of them, and
   `spirv-val` finds no fault.
-- **Another game's** house scene ran its 60 s with `cb_address=1` and the mirror served 834 of its 866 banks a present.
+- **Another game's** house scene ran its 60 s with `cb_address` at 1 and the mirror served 834 of its 866 banks a present.
 
 ## Measurements of step 4
 
 The per-draw checks of a served range were `vk_buf_pending`, `vk_uma_pending`, `vk_compute_pending` and `pend_hit`
 over `g_pend_any`. A probe timed them in the world of the Switch 2 version of one game (`draw_batches=0`,
-`gpu_mirror_sync=3`, `cb_address=1`), at about 40 fps. One read of the clock costs 15 ns on this host, and the numbers
+`gpu_mirror_sync` at 3, `cb_address` at 1), at about 40 fps. One read of the clock costs 15 ns on this host, and the numbers
 below are net of it.
 
 | Part | Calls a present | ns a call |
@@ -713,15 +727,15 @@ After the change, one run of 90 s for each side in the same world:
 | the last 20 s, fps | 42.0 to 44.0 | 42.7 to 44.7 |
 | vertex or index ranges refused under a result, a present | 1,482 | 1,074 |
 
-- `gpu_mirror_sync=2` compares each binding that the mirror serves with its lookup. In this world and in another
+- `gpu_mirror_sync` at 2 compares each binding that the mirror serves with its lookup. In this world and in another
   game's house scene, 0 of the last 4,096 compares differed.
 - Fewer ranges are refused, and the compares stay clean. The cause is not examined yet. The old check read the
   results' GPU pages, and the bits read the guest pages that the mirror holds.
 
 ## Measurements of step 5
 
-Two pairs of runs of 150 s in the world of the Switch 2 version of one game (`draw_batches=0`, `gpu_mirror_sync=3`,
-`cb_address=1`) on the RTX 4090. The times are ns a draw, from the second pair. The fps are of the world, after the
+Two pairs of runs of 150 s in the world of the Switch 2 version of one game (`draw_batches=0`, `gpu_mirror_sync` at 3,
+`cb_address` at 1) on the RTX 4090. The times are ns a draw, from the second pair. The fps are of the world, after the
 load.
 
 | | step 4 | step 5 |
@@ -740,8 +754,8 @@ load.
 
 ## Measurements of step 5 (Maxwell)
 
-One pair of runs of 150 s in the world of the Switch 1 version of one game (`draw_batches=0`, `gpu_mirror_sync=3`,
-`cb_address=1`, `gpu_split=0` from the copy's `.ini`) on the RTX 4090. The times are ns a draw.
+One pair of runs of 150 s in the world of the Switch 1 version of one game (`draw_batches=0`, `gpu_mirror_sync` at 3,
+`cb_address` at 1, `gpu_split=0` from the copy's `.ini`) on the RTX 4090. The times are ns a draw.
 
 | | merge off | merge on |
 | --- | --- | --- |
