@@ -87,7 +87,20 @@ static void lock_site_note(uintptr_t at, int gpu, u64 ns) {
         return;
     }
 }
+/* vk_lock_keep's answers: kept, and not (the renderer thread's to write, with no locked add) */
+static _Atomic u64 g_keep_n[2];
+static u64 g_keep_read[2]; /* what vk_lock_log read last */
 void vk_lock_log(void) {
+    u64 keep[2];
+    for (u32 k = 0; k < 2; k++) {
+        const u64 now = atomic_load_explicit(&g_keep_n[k], memory_order_relaxed);
+        keep[k] = now - g_keep_read[k];
+        g_keep_read[k] = now;
+    }
+    if (keep[0] + keep[1])
+        LOG("vulkan: vk_lock kept from a draw record to the next %llu times in the last 600 presents, let go %llu "
+            "times there\n",
+            (unsigned long long)keep[0], (unsigned long long)keep[1]);
     for (u32 i = 0; i < LOCK_SITES; i++) {
         uintptr_t at = atomic_load_explicit(&g_lock_site[i].at, memory_order_relaxed);
         if (!at) break;
@@ -272,6 +285,22 @@ void vk_unlock(void) {
        pause, part-way through the work that records them */
     if (t_vkdepth == 1 && !t_vkpaused && vk_own_held_any()) vk_own_release_held();
     if (!--t_vkdepth) vk_let_go();
+}
+static int lock_keep(void) {
+    if (t_vkdepth != 1 || t_vkpaused || atomic_load_explicit(&g_vk_waiting, memory_order_seq_cst) ||
+        vk_release_events_due())
+        return 0;
+    if (own_owed_any()) vk_rt_watch_owed();
+    if (vk_own_later_any()) vk_own_release_later();
+    if (vk_own_held_any()) vk_own_release_held();
+    /* a release those made: its events are signaled with no lock held */
+    return !vk_release_events_due();
+}
+int vk_lock_keep(void) {
+    const int kept = lock_keep();
+    _Atomic u64* c = &g_keep_n[!kept];
+    atomic_store_explicit(c, atomic_load_explicit(c, memory_order_relaxed) + 1, memory_order_relaxed);
+    return kept;
 }
 int vk_trylock(void) {
     if (!t_vkdepth && !pm_trylock(&g_vklock)) return 0;

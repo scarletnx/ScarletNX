@@ -78,6 +78,9 @@ typedef struct Renderer {
     /* NVN capture control: Begin 0, End 1, Pause 2, Resume 3. Save/import the GPU byte counters without a host read. */
     int (*xfb_control)(u32 owner, u64 control, u32 what, u32 stride, DrawOwner* o);
     void (*draw_texture)(const DsState* ds, const DrawTexture* t);
+    /* the end of a record of one of the calls above (clear, draw, xfb_control, draw_texture, discard): more when the
+       same thread runs another such record next, so what the renderer took for this one can stay for it. NULL: none */
+    void (*record_end)(int more);
     /* A program given as SPIR-V (the GL layer's, compiled from GLSL), which a draw names in DsPrograms.code[] as
        DS_HOST_PROGRAM | id: a vertex (ST_VS) or fragment (ST_FS) module whose resources take shader.h's bindings
        (SNX_VKB_) in its stage's descriptor set, as si describes them (the constant buffers and texture slots it reads,
