@@ -180,9 +180,11 @@ static void pair_links(void) {
     ok = snx_native_arm_object(c[1], &object[1], &size[1], &blocks);
     CHECK(!ok, "the second back end's object");
     if (!object[0] || !object[1]) goto done;
-    /* each object defines its entry, global and hidden */
+    /* each object defines its entry, global and hidden. Only the hosts whose back end writes ELF say it this way: a
+       COFF object has no hidden visibility to read, and its link below is what catches a local entry there */
     for (int i = 0; i < 2; ++i) {
         unsigned bind = 0, vis = 0;
+        if (memcmp(object[i], "\177ELF", 4)) continue;
         CHECK(elf_defines(object[i], size[i], entry[i], &bind, &vis), "object %d defines %s", i, entry[i]);
         CHECK(bind == 1 && vis == 2, "object %d: %s is GLOBAL (bind %u) and HIDDEN (visibility %u)", i, entry[i], bind,
               vis);
