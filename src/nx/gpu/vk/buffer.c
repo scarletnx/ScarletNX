@@ -1042,6 +1042,23 @@ static void land_out(GfxOut* o, GfxOut* rest) {
 /* the results deferred inside a publish of the mirror, after it: their landing lands the mirror's pages first (the
    trap's owner), and then their changed bytes, so the draw's bytes win, as when they land with no publish. Not inside
    a landing, whose changed runs (g_chg) they would take: that landing calls it when it ends */
+/* a result kept in its owner: its bytes stay there, written, so what is built from them takes the new ones */
+static void land_kept(GfxOut* o) {
+    out_pages(o, -1);
+    gpu_mem_written_shader(o->addr, o->size);
+    vk_own_res_unref(o->keep);
+    out_block_free(o);
+}
+/* o waits for the end of the mirror's publish, after the results that wait already */
+static void defer_add(GfxOut* o) {
+    if (g_defer_tail)
+        g_defer_tail->next = o;
+    else
+        g_defer = o;
+    g_defer_tail = o;
+    o->next = NULL;
+    g_defer_n++;
+}
 void vk_buf_land_deferred(void) {
     if (!g_defer || t_buffer.out_landing) return;
     t_buffer.out_landing++;
@@ -1050,7 +1067,10 @@ void vk_buf_land_deferred(void) {
         g_defer = o->next;
         if (!g_defer) g_defer_tail = NULL;
         o->next = NULL;
-        land_out(o, g_defer);
+        if (o->keep)
+            land_kept(o);
+        else
+            land_out(o, g_defer);
     }
     t_buffer.out_landing--;
 }
@@ -1084,11 +1104,11 @@ void vk_buf_frame_done(u64 frame) {
     while (done) {
         GfxOut* o = done;
         done = o->next;
-        if (o->keep) { /* its bytes stay in their owner, written: what is built from them takes the new ones */
-            out_pages(o, -1);
-            gpu_mem_written_shader(o->addr, o->size);
-            vk_own_res_unref(o->keep);
-            out_block_free(o);
+        if (o->keep) { /* behind a result that waits, it waits too, so that the older bytes do not land over its own */
+            if (g_defer)
+                defer_add(o);
+            else
+                land_kept(o);
             continue;
         }
         if (o->mem != invalidated) {
@@ -1105,20 +1125,16 @@ void vk_buf_frame_done(u64 frame) {
         /* Inside a publish of the mirror (its submit lands the frames done), over pages the publish took and has not
            published yet: landing now finished the GPU's work (vk_mirror_mem_need cannot publish them again), and
            the publish then gave the pages to the mirror with its bytes, which the CPU's next touch landed over these.
-           It lands after the publish, over the mirror's pages (land_deferred). Its pages stay pending until then */
-        if (vk_mirror_publishing() && vk_mirror_pending(o->addr, o->size)) {
+           It lands after the publish, over the mirror's pages (land_deferred). Its pages stay pending until then.
+           Once one result waits, each later one waits behind it, so that they land in the order of their frames: a
+           later result that landed first had its bytes over the overlap replaced by the older result's */
+        if (g_defer || (vk_mirror_publishing() && vk_mirror_pending(o->addr, o->size))) {
             u8* copy = malloc(o->size);
             if (!copy) fatal("Out of memory keeping a graphics storage result");
             memcpy(copy, o->ptr, o->size);
             o->ptr = copy;
             o->ptr_alloc = 1;
-            if (g_defer_tail)
-                g_defer_tail->next = o;
-            else
-                g_defer = o;
-            g_defer_tail = o;
-            o->next = NULL;
-            g_defer_n++;
+            defer_add(o);
             continue;
         }
         land_out(o, done);
