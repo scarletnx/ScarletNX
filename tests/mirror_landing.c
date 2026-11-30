@@ -182,7 +182,7 @@ u8* vk_stream_upload(u64 size, u64 align, VkBuffer* buf, u64* off) { return (voi
 void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore signal) { (void)wait, (void)wait_stage, (void)signal; }
 int vk_uma(void) { return 0; }
 int vk_uma_storage_copied(void) { return 0; }
-/* gpu_mirror_sync's calls: the sync is off here (its setting is 0) */
+/* the mirror sync's calls: the sync is off here (no VK_KHR_copy_memory_indirect) */
 u64 vk_submit_number(void) { return 0; }
 void gpu_set_write_watch(void (*fn)(u64 cpu, u64 n)) { (void)fn; }
 u64 mem_mapped_run(u64 addr, u64 size) { return (void)addr, size; }

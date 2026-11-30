@@ -317,7 +317,6 @@ static void surf_changed(u64 gva) {
     atomic_fetch_add_explicit(&g_surf_bucket_epoch[hkey(gva)], 1, memory_order_release);
     /* item 7b's events: a surface made or freed changes no texel, its draws do (vk_rt_drawn), so its first byte alone */
     if (g_settings.texture_events_shadow && !(gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, gva, 1);
-    if (!(gva >> 63)) vk_pool_gpu_event(gva, 1, POOL_SKIP_EV_SURFACE);
 }
 void vk_surf_changed(u64 gva) { surf_changed(gva); }
 /* The memo of vk_rt_note_read for draw_batches=2, one for each draw thread. A second read of a surface in the same
@@ -1552,7 +1551,6 @@ static void take_changed(Surf* s) {
 void vk_surf_wrote(Surf* s) {
     /* item 7b's events: its pixels changed, by a draw or a copy, blit or pack into it */
     if (g_settings.texture_events_shadow && !(s->gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
-    if (!(s->gva >> 63)) vk_pool_gpu_event(s->gva, rt_bytes(s), POOL_SKIP_EV_GPU);
     vk_shared_note(3);
     take_changed(s);
     s->wgen_prev = s->wgen;
@@ -3764,7 +3762,6 @@ static u32 rt_own_runs(const Surf* s, u64 size, u64 run[][2], u32 max) {
 void vk_rt_drawn(Surf* s) {
     /* item 7b's events: what a texture over the target's memory should show changed */
     if (g_settings.texture_events_shadow && !(s->gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
-    if (!(s->gva >> 63)) vk_pool_gpu_event(s->gva, rt_bytes(s), POOL_SKIP_EV_GPU);
     take_changed(s);
     linear_note(s);
     s->draw_wseq = s->wseq;

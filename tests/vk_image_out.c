@@ -14,7 +14,6 @@
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/pending_pages.h"
-#include "nx/gpu/vk/pool_map.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/log.h"
 #include <stdarg.h>
@@ -73,7 +72,6 @@ int gpu_mem_dirty_since(u64 since, u64 a, u64 sz) {
     return g.dirty && since < g.gen;
 }
 void vk_lock(void) {}
-void vk_pool_gpu_event(u64 gva, u64 n, u32 why) { (void)gva, (void)n, (void)why; }
 void vk_unlock(void) {}
 VkCommandBuffer vk_cmd(void) { return VK_NULL_HANDLE; }
 u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, DevMem* mem) {

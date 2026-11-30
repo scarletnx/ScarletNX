@@ -11,7 +11,7 @@
    - A bank the CPU refused, and took a copy of: the composed words must be the copy's. The copy path keeps the banks
      that the record marks (Rec.flags), and the resolve does not compare them.
    The counts go to host memory.
-   Step B (gpu_resolve=1, MODE_BLOCKS): a second dispatch, in the upload command buffer before the draws, writes each
+   Step B (MODE_BLOCKS): a second dispatch, in the upload command buffer before the draws, writes each
    bank's address into its word of the draw's block (Rec.block): the mirror's address that it resolves for a bank the
    mirror served, the copy's for one the CPU copied. CMake compiles it into SPIR-V at build time (cmake/glsl.cmake). */
 #extension GL_EXT_buffer_reference : require
