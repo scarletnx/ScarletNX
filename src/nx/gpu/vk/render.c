@@ -262,6 +262,10 @@ static _Thread_local struct { /* each thread's own (draw_batches=2): the log rea
        draw, 0 where it didn't come there */
     u64 m_vb, m_st, m_sets;
     u64 vb, st, sets, rest, nparts;
+    /* packet_draws: the same parts, and the resolve before and the binds after, of [0] the other full setups and [1]
+       the packet draws (pkt: this draw took the packet sets) */
+    int pkt;
+    u64 pn[2], pt[2][6];
     /* the binds' parts (class 0): marks after the pipeline and sets, after the vertex buffers and dynamic state, after
        the push constants, after the draw command; their sums, and the rest to the end */
     u64 bm[4], bsum[5], bn;
@@ -10592,7 +10596,7 @@ static void pk_log(double tick_ns) {
     g_pk.timed = 0;
     g_pk.present = g_vk_present;
 }
-static void pkt_log(void);
+static void pkt_log(double tick_ns);
 static void vk_render_prep_log(void) {
     u64 kicks, cancels;
 
@@ -10721,6 +10725,17 @@ static void vk_render_prep_log(void) {
                 g_ph.ss_n ? (double)g_ph.ss[1] * tick_ns / (double)g_ph.ss_n : 0,
                 g_ph.ss_n ? (double)g_ph.ss[2] * tick_ns / (double)g_ph.ss_n : 0,
                 g_ph.ss_n ? (double)g_ph.ss[3] * tick_ns / (double)g_ph.ss_n : 0);
+        for (int k = 0; tick_ns && g_settings.packet_draws && k < 2; k++)
+            if (g_ph.pn[k]) {
+                const double e = tick_ns / (double)g_ph.pn[k];
+                const u64* q = g_ph.pt[k];
+                LOG("vulkan: %s: %llu, ns a draw: resolve %.0f, vertex buffers %.0f, storage %.0f, stage sets %.0f, "
+                    "the rest to the binds %.0f, binds and record %.0f\n",
+                    k ? "packet draws" : "the other full setups", (unsigned long long)g_ph.pn[k], (double)q[0] * e,
+                    (double)q[1] * e, (double)q[2] * e, (double)q[3] * e, (double)q[4] * e, (double)q[5] * e);
+            }
+        memset(g_ph.pn, 0, sizeof g_ph.pn);
+        memset(g_ph.pt, 0, sizeof g_ph.pt);
         LOG("vulkan: draws in a row, runs of 1, 2-3, 4-7, 8+ (draws in them): the same pipeline and sets in a pass "
             "%llu (%llu), %llu (%llu), %llu (%llu), %llu (%llu); the same pipeline in a pass %llu (%llu), %llu (%llu), "
             "%llu (%llu), %llu (%llu)\n",
@@ -10792,7 +10807,7 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)mc[11], (unsigned long long)mc[12]);
         }
         g_cba = (typeof(g_cba)){0};
-        pkt_log();
+        pkt_log(tick_ns);
         memset(g_ph.lk, 0, sizeof g_ph.lk);
         g_ph.lk_n = 0;
         memset(g_ph.bsum, 0, sizeof g_ph.bsum);
@@ -10882,6 +10897,9 @@ enum { PKT_K_WHY, PKT_K_SETS, PKT_K_TEX, PKT_K_WORDS_VS, PKT_K_WORDS_FS, PKT_K_F
 static struct {
     u64 gated, drawn, drawn_gbuf, why[PKT_R_N], tmpl[PKT_T_N], made, checked, differs;
     u64 keep_no[PKT_K_N], none_new, none_why[PKT_R_N];
+    /* draw_timing=1: the ticks of a packet draw's packet_sets by part (the gate to the cold slot checks, the records,
+       their places in the windows, the banks, the slots' work, the global buffers, the end) */
+    u64 part[7];
     u64 present; /* g_vk_present at the window's start */
 } g_pkt;
 /* the inputs of a packet draw, from render_draw_main */
@@ -11073,6 +11091,7 @@ static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescrip
                        int shadow) {
     g_pkt_shadow.on = 0;
     g_pkt.gated++;
+    const u64 m0 = ph_now();
     if (why >= 0) return pkt_no(why);
     const int held = pkt_holds(t, p);
     if (held >= 0) {
@@ -11104,6 +11123,7 @@ static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescrip
         if (is_target(tt, p->rt, p->zt, p->n) || rdep_meets(tt) || jn_meets(tt)) return pkt_no(PKT_R_SLOT);
         cls[i] = shader_map_class(sl);
     }
+    const u64 m1 = ph_now();
     /* the records: the vertex record from the draw, and a fragment record with global memory from the draw's
        global buffer words and the template's texture words. Their global buffer words come after the takes below */
     const VkSh* const st[2] = {vs, fs};
@@ -11160,6 +11180,7 @@ static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescrip
     }
     /* the records' places in the template's windows. A record with global memory is new for each draw: its bytes are
        taken here, before the banks and the takes, and written after its slots are taken */
+    const u64 m2 = ph_now();
     u16 at[2] = {0, t->fs_at};
     u8* fill[2] = {NULL, NULL};
     if (rn) {
@@ -11170,6 +11191,7 @@ static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescrip
         const int why_at = pkt_words_place(1, t, frec, fn, 1, &fill[1], &at[1]);
         if (why_at >= 0) return pkt_no(why_at);
     }
+    const u64 m3 = ph_now();
     /* the banks by address, as stage_set_ takes them for each stage */
     for (int v = 0; v < 2; v++) {
         memset(g_cb_dyn[t_rc][v], 0, sizeof g_cb_dyn[t_rc][0]);
@@ -11182,6 +11204,7 @@ static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescrip
             if (!cb_address(ds, stage_of[v], i, sz, cs && cs <= 65536 ? cs : 65536, v)) return pkt_no(PKT_R_LATE);
         }
     }
+    const u64 m4 = ph_now();
     /* the cold slots' work, as stage_set_ does it for each */
     for (int i = 0; i < nt; i++) {
         const ShTex* sl = &fs->si.tex[i];
@@ -11204,6 +11227,7 @@ static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescrip
         g_map_draw.own[1] &= ~(1ull << i);
         vk_pool_gpu_count(VK_POOL_GPU_MAP);
     }
+    const u64 m5 = ph_now();
     /* each global buffer slot as the stage set takes it (stage_gbuf): its address and length into the record */
     const int ordered = !g_settings.nvn_storage_ordering;
     u32* const rs[2] = {rec, frec};
@@ -11214,6 +11238,7 @@ static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescrip
             if (!stage_gbuf(p->storage, stage_of[v], i, 1, ordered, &b, &o, &range)) return pkt_no(PKT_R_LATE);
             gbuf_record(rs[v], i, b, o, range);
         }
+    const u64 m6 = ph_now();
     if (fill[0]) pkt_words_fill(0, fill[0], rec, rn);
     if (fill[1]) pkt_words_fill(1, fill[1], frec, fn);
     /* the places of the records, and the windows the sets bind as the stages' windows now */
@@ -11228,6 +11253,10 @@ static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescrip
     *fset = t->fset;
     g_pkt.drawn++;
     g_pkt.drawn_gbuf += gb[0] || gb[1];
+    if (g_settings.draw_timing) {
+        const u64 m[8] = {m0, m1, m2, m3, m4, m5, m6, ph_now()};
+        for (int i = 0; i < 7; i++) g_pkt.part[i] += m[i + 1] - m[i];
+    }
     return 1;
 }
 /* the FNV-1a hash of n record words */
@@ -11383,7 +11412,7 @@ static void packet_compare(const VkSh* vs, const VkSh* fs, int zt_ro, u32 fb, co
                what, word, got, want, (unsigned long long)(vs ? vs->hash : 0), (unsigned long long)(fs ? fs->hash : 0));
 }
 /* the window's line, after the packet probe's */
-static void pkt_log(void) {
+static void pkt_log(double tick_ns) {
     if (!g_settings.packet_draws) return;
     const u64 presents = (u64)g_vk_present - g_pkt.present;
     const double p = presents ? (double)presents : 1;
@@ -11416,6 +11445,14 @@ static void pkt_log(void) {
             (double)(k[PKT_K_WHY] - r[PKT_R_BANKS] - r[PKT_R_SLOT] - r[PKT_R_FRAGMENT] - r[PKT_R_KIND]) / p,
             (double)k[PKT_K_SETS] / p, (double)k[PKT_K_TEX] / p, (double)k[PKT_K_WORDS_VS] / p,
             (double)k[PKT_K_WORDS_FS] / p, (double)k[PKT_K_FS_GBUF] / p, (double)g_pkt.none_new / p);
+        const u64* q = g_pkt.part;
+        if (g_pkt.drawn && tick_ns > 0) {
+            const double e = tick_ns / (double)g_pkt.drawn;
+            LOG("vulkan:   packet_sets of a packet draw, ns: the gate and the cold slot checks %.0f, the records %.0f, "
+                "their places %.0f, the banks %.0f, the slots' work %.0f, the global buffers %.0f, the end %.0f\n",
+                (double)q[0] * e, (double)q[1] * e, (double)q[2] * e, (double)q[3] * e, (double)q[4] * e,
+                (double)q[5] * e, (double)q[6] * e);
+        }
     }
     g_pkt = (typeof(g_pkt)){.present = g_vk_present};
 }
@@ -11431,6 +11468,7 @@ static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner*
         g_ph.at[0] = ph_now();
         g_ph.at[1] = g_ph.at[2] = 0;
         g_ph.m_vb = g_ph.m_st = g_ph.m_sets = 0;
+        g_ph.pkt = 0;
         memset(g_ph.rm, 0, sizeof g_ph.rm);
         memset(g_ph.bm, 0, sizeof g_ph.bm);
         g_ph.cls = 0;
@@ -11481,6 +11519,13 @@ static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner*
             g_ph.st += g_ph.m_st - g_ph.m_vb;
             g_ph.sets += g_ph.m_sets - g_ph.m_st;
             g_ph.rest += g_ph.at[2] - g_ph.m_sets;
+            if (g_settings.packet_draws) {
+                const int k = g_ph.pkt;
+                const u64 part[6] = {g_ph.at[1] - g_ph.at[0], g_ph.m_vb - g_ph.at[1], g_ph.m_st - g_ph.m_vb,
+                                     g_ph.m_sets - g_ph.m_st, g_ph.at[2] - g_ph.m_sets, ended - g_ph.at[2]};
+                g_ph.pn[k]++;
+                for (int i = 0; i < 6; i++) g_ph.pt[k][i] += part[i];
+            }
         }
     }
     const char* why = g_skip_why;
@@ -13340,7 +13385,7 @@ resolved:
                             &images, NULL, NULL);
         if (!bset[b]) bset_ok = 0;
     }
-    if (!ahead && g_draw_depth == 1) g_ph.m_sets = ph_now();
+    if (!ahead && g_draw_depth == 1) g_ph.m_sets = ph_now(), g_ph.pkt = packet;
     if (!vset || (fs && !fset) || !bset_ok) {
         draw_images_discard(&images);
         if (late_depth) vk_depth_shadow_cancel();
