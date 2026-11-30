@@ -265,15 +265,17 @@ static _Thread_local struct { /* each thread's own (draw_batches=2): the log rea
     /* the binds' parts (class 0): marks after the pipeline and sets, after the vertex buffers and dynamic state, after
        the push constants, after the draw command; their sums, and the rest to the end */
     u64 bm[4], bsum[5], bn;
-    /* the resolve's marks (the memo looked in, the targets read, the pipeline's targets read) and their sums from
-       at[0]: to the memo, the memo and the shaders, the targets and the fragment key, the pipeline key */
-    u64 rm[3], rsum[4], rn, fsk; /* fsk: the fragment key's own (fs_key), its textures' resolves in it */
     /* the key table's lookups by their end (a hit, a stale entry, no entry) and the keys made in full: ticks, count */
     u64 fkt[4], fkn[4];
     /* the lookup gate: ticks inside the stage sets of the guest's draws (in_sets) in each of cb_get, tex_resolve,
        tex_bind_view, tex_bind_sampler, desc_set_cached, and the pass's begin; the draws counted */
     int in_sets;
     u64 lk[7], lk_n; /* lk[6]: desc_set_cached's key build alone */
+    /* the resolve's parts (class 0): marks after the entry's find and the kept resolve's check, after the shaders,
+       before and after fs_key; their sums, and the rest (the fragment variant, the pipeline key) to the setup. in_fk:
+       inside fs_key, whose tex_resolve ticks go to fk_tex */
+    u64 rm[4], rsum[5], rn, fk_tex;
+    int in_fk;
     /* the stage sets' parts, over all stage sets of the guest's draws: constants, storage, textures, the set */
     u64 ss_m[3], ss_n, ss[4];
     /* D2's runs: draws in a row with the same pipeline and sets in one pass (strict), and with the same pipeline in
@@ -3281,7 +3283,7 @@ static void tex_resolve_(const DsState* ds, u32 handle, TexRes* x) {
                                            : TEX_RECENT_TEXTURE};
 }
 static void tex_resolve(const DsState* ds, u32 handle, TexRes* x) {
-    const u64 t0 = g_ph.in_sets ? ph_now() : 0;
+    const u64 t0 = g_ph.in_sets || g_ph.in_fk ? ph_now() : 0;
     x->slot = 0;
     tex_resolve_(ds, handle, x);
     if (rdep_meets(x->t)) { /* over a target the renderer thread's half writes: that half whole first */
@@ -3292,7 +3294,7 @@ static void tex_resolve(const DsState* ds, u32 handle, TexRes* x) {
         jn_flush();
         tex_resolve_(ds, handle, x);
     }
-    if (t0) g_ph.lk[1] += ph_now() - t0;
+    if (t0) *(g_ph.in_sets ? &g_ph.lk[1] : &g_ph.fk_tex) += ph_now() - t0;
 }
 
 int vk_tic_unnormalized(const u32* tic) {
@@ -10494,6 +10496,17 @@ static void vk_render_prep_log(void) {
                     (double)g_ph.resolve[c] * tick_ns / n, (double)g_ph.setup[c] * tick_ns / n,
                     (double)g_ph.binds[c] * tick_ns / n, (double)g_ph.join[c] * tick_ns / n);
             }
+        if (tick_ns && g_ph.rn) {
+            const double rn = (double)g_ph.rn;
+            LOG("vulkan: the resolve, ns a draw resolved there (%llu draws with a fragment key): the entry's find and "
+                "the kept resolve's check %.0f, the shaders %.0f, the targets and the blend %.0f, fs_key %.0f (its "
+                "tex_resolve %.0f), the fragment variant and the pipeline key %.0f\n",
+                (unsigned long long)g_ph.rn, (double)g_ph.rsum[0] * tick_ns / rn, (double)g_ph.rsum[1] * tick_ns / rn,
+                (double)g_ph.rsum[2] * tick_ns / rn, (double)g_ph.rsum[3] * tick_ns / rn,
+                (double)g_ph.fk_tex * tick_ns / rn, (double)g_ph.rsum[4] * tick_ns / rn);
+        }
+        memset(g_ph.rsum, 0, sizeof g_ph.rsum);
+        g_ph.rn = g_ph.fk_tex = 0;
         u64 part[2][2];
         for (u32 w = 0; w < 2; w++)
             for (u32 k = 0; k < 2; k++) {
@@ -10607,13 +10620,6 @@ static void vk_render_prep_log(void) {
         g_ph.lk_n = 0;
         memset(g_ph.bsum, 0, sizeof g_ph.bsum);
         g_ph.bn = 0;
-        if (g_ph.rn && tick_ns)
-            LOG("vulkan: the resolve, ns a draw resolved there: to the memo %.0f, the memo and the shaders %.0f, the "
-                "targets and the fragment key %.0f (fs_key %.0f), the pipeline key and the rest %.0f\n",
-                (double)g_ph.rsum[0] * tick_ns / (double)g_ph.rn, (double)g_ph.rsum[1] * tick_ns / (double)g_ph.rn,
-                (double)g_ph.rsum[2] * tick_ns / (double)g_ph.rn, (double)g_ph.fsk * tick_ns / (double)g_ph.rn,
-                (double)g_ph.rsum[3] * tick_ns / (double)g_ph.rn);
-        g_ph.fsk = 0;
         if (g_ph.fkn[0] + g_ph.fkn[1] + g_ph.fkn[2] && tick_ns) {
             double ns[4];
             for (int k = 0; k < 4; k++) ns[k] = g_ph.fkn[k] ? (double)g_ph.fkt[k] * tick_ns / (double)g_ph.fkn[k] : 0;
@@ -10624,8 +10630,6 @@ static void vk_render_prep_log(void) {
         }
         memset(g_ph.fkt, 0, sizeof g_ph.fkt);
         memset(g_ph.fkn, 0, sizeof g_ph.fkn);
-        memset(g_ph.rsum, 0, sizeof g_ph.rsum);
-        g_ph.rn = 0;
         g_ph.vb = g_ph.st = g_ph.sets = g_ph.rest = g_ph.nparts = g_ph.ss_n = 0;
         memset(g_ph.ss, 0, sizeof g_ph.ss);
         memset(g_ph.hist, 0, sizeof g_ph.hist);
@@ -10682,8 +10686,8 @@ static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner*
         g_ph.at[0] = ph_now();
         g_ph.at[1] = g_ph.at[2] = 0;
         g_ph.m_vb = g_ph.m_st = g_ph.m_sets = 0;
-        memset(g_ph.bm, 0, sizeof g_ph.bm);
         memset(g_ph.rm, 0, sizeof g_ph.rm);
+        memset(g_ph.bm, 0, sizeof g_ph.bm);
         g_ph.cls = 0;
     }
     if (top && !t_rc) g_draw_marks[DM_RENDER] = g_ph.at[0];
@@ -10709,16 +10713,15 @@ static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner*
         const int c = g_ph.cls;
         g_ph.n[c]++;
         g_ph.resolve[c] += g_ph.at[1] - g_ph.at[0];
-        if (!c && g_ph.rm[0] && g_ph.rm[1] && g_ph.rm[2]) {
-            g_ph.rn++;
-            g_ph.rsum[0] += g_ph.rm[0] - g_ph.at[0];
-            g_ph.rsum[1] += g_ph.rm[1] - g_ph.rm[0];
-            g_ph.rsum[2] += g_ph.rm[2] - g_ph.rm[1];
-            g_ph.rsum[3] += g_ph.at[1] - g_ph.rm[2];
-        }
         g_ph.setup[c] += g_ph.at[2] - g_ph.at[1];
         g_ph.binds[c] += ended - g_ph.at[2];
         g_ph.join[c] += ph_now() - ended;
+        if (!c && g_ph.rm[0] && g_ph.rm[1] && g_ph.rm[2] && g_ph.rm[3]) {
+            g_ph.rn++;
+            g_ph.rsum[0] += g_ph.rm[0] - g_ph.at[0];
+            for (int k = 1; k < 4; k++) g_ph.rsum[k] += g_ph.rm[k] - g_ph.rm[k - 1];
+            g_ph.rsum[4] += g_ph.at[1] - g_ph.rm[3];
+        }
         if (!c && g_ph.bm[0] && g_ph.bm[1] && g_ph.bm[2] && g_ph.bm[3]) {
             g_ph.bn++;
             g_ph.bsum[0] += g_ph.bm[0] - g_ph.at[2];
@@ -11717,7 +11720,6 @@ retry:
     }
     DrawKey key;
     int have_key = 0;
-    if (!ahead && g_draw_depth == 1) g_ph.rm[0] = ph_now();
     const u32 last0 = g_draw[t_rc].last; /* the last draw's entry, which the kept resolve is of */
     u32 found = own ? draw_find(ds, draw_topo, mesh_path, epoch, check, &key, &have_key) : 0;
     DrawKept* ke = found ? &g_draw[t_rc].e[found] : NULL;
@@ -11752,6 +11754,7 @@ retry:
         else
             g_kr[t_rc].valid = 0;
     }
+    if (!ahead && g_draw_depth == 1) g_ph.rm[0] = ph_now();
     if (!kept) AHEAD_FAIL("a draw that keeps no earlier draw's state");
     if (!kept && !ahead && g_draw_depth == 1 && !t_rc) g_bp.miss = 1;
     if (kept && check) CNT(g_vk_draw_checked)++;
@@ -11969,9 +11972,10 @@ retry:
             int num = vk_tex_num(fres[0].tic, fres[0].t);
             fk = (FsKey){.tm = num != 0, .ts = num == 2, .rm = sh.rt_int, .rs = sh.rt_sint};
         } else {
-            const u64 tk0 = !ahead && g_draw_depth == 1 ? ph_now() : 0;
+            const int timed = !ahead && g_draw_depth == 1 && g_settings.draw_timing;
+            if (timed) g_ph.rm[2] = ph_now(), g_ph.in_fk = 1;
             fs_key(ds, sh.fs0, fres, last->si.out_mask, sh.rt_int, sh.rt_sint, &fk);
-            if (tk0) g_ph.fsk += ph_now() - tk0;
+            if (timed) g_ph.rm[3] = ph_now(), g_ph.in_fk = 0;
             /* the fragment key's slots that a pool map would leave to the draw's own path (VK_SLOT_DC_COLOR) */
             g_stats.n.slot[VK_SLOT_DC_COLOR] += snx_popcount64(fk.dm);
             g_stats.n.slot[VK_SLOT_MINMAX] += snx_popcount64(fk.minmax & ((1u << SH_MINMAX_SLOTS) - 1u));
@@ -12128,7 +12132,6 @@ retry:
     /* the pipeline key and its vertex bindings: the kept ones when the targets' formats and the empty attributes are the
        same too */
     TargetFormats tf;
-    if (!ahead && g_draw_depth == 1) g_ph.rm[2] = ph_now();
     target_formats(rt, zt, n, &tf);
     if (kept && (memcmp(&tf, &ke->tf, sizeof tf) ||
                  attributes_empty(&ds->vbuf, &ds->vfmt, sh.vs->si.in_mask) != ke->plan.empty))
