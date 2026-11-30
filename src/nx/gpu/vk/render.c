@@ -273,7 +273,7 @@ static _Thread_local struct { /* each thread's own (draw_batches=2): the log rea
     /* the lookup gate: ticks inside the stage sets of the guest's draws (in_sets) in each of cb_get, tex_resolve,
        tex_bind_view, tex_bind_sampler, desc_set_cached, and the pass's begin; the draws counted */
     int in_sets;
-    u64 lk[6], lk_n;
+    u64 lk[7], lk_n; /* lk[6]: desc_set_cached's key build alone */
     /* the stage sets' parts, over all stage sets of the guest's draws: constants, storage, textures, the set */
     u64 ss_m[3], ss_n, ss[4];
     /* D2's runs: draws in a row with the same pipeline and sets in one pass (strict), and with the same pipeline in
@@ -1922,6 +1922,7 @@ enum { SLOT_KEPT, SLOT_PLACE, SLOT_INLINE, SLOT_LOOKUP, SLOT_TABLE_KEPT, SLOT_TA
        SLOT_FK_TABLE, SLOT_FK_MADE, SLOT_FK_STALE,
        /* the kept shaders' fold seals: held with no read, and the words read (an event, or no seal yet) */
        SLOT_SEAL_KEPT, SLOT_SEAL_READ,
+       SLOT_SET_FIELDS, SLOT_SET_KEYED, /* the stage sets found by their writes' fields, and by their key */
        SLOT_N };
 static u64 g_slot_n[SLOT_N];
 static alignas(64) typeof(g_slot_n) w_g_slot_n;
@@ -2217,7 +2218,7 @@ void vk_render_stats_log(void) {
             "(draw_state_check); kept slots' stamps asked again for a submission %llu, a barrier %llu, a write in place "
             "%llu; slots ended by their region or pages %llu, a region gone %llu, the mappings %llu; the fragment key's "
             "texture slots %llu kept, %llu looked up; fragment keys %llu from the table, %llu made, %llu entries "
-            "stale; fold seals %llu held, %llu words read\n",
+            "stale; fold seals %llu held, %llu words read; stage sets %llu by their writes' fields, %llu by their key\n",
             (unsigned long long)presents, (unsigned long long)n[SLOT_KEPT], (unsigned long long)n[SLOT_PLACE],
             (unsigned long long)n[SLOT_INLINE], (unsigned long long)n[SLOT_LOOKUP],
             (unsigned long long)n[SLOT_TABLE_KEPT], (unsigned long long)n[SLOT_TABLE_SAME],
@@ -2230,7 +2231,8 @@ void vk_render_stats_log(void) {
             (unsigned long long)n[SLOT_EV_MAP], (unsigned long long)n[SLOT_TX_KEPT],
             (unsigned long long)n[SLOT_TX_RESOLVED], (unsigned long long)n[SLOT_FK_TABLE],
             (unsigned long long)n[SLOT_FK_MADE], (unsigned long long)n[SLOT_FK_STALE],
-            (unsigned long long)n[SLOT_SEAL_KEPT], (unsigned long long)n[SLOT_SEAL_READ]);
+            (unsigned long long)n[SLOT_SEAL_KEPT], (unsigned long long)n[SLOT_SEAL_READ],
+            (unsigned long long)n[SLOT_SET_FIELDS], (unsigned long long)n[SLOT_SET_KEYED]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -4963,6 +4965,53 @@ static void dset_offset_note(u64* key, size_t words, const VkWriteDescriptorSet*
     else
         seen[slot].h = hash[1], seen[slot].frame = frame;
 }
+/* draw_slots=3: the stage's last set by its writes' fields, with no key built (desc_set_cached_'s key took about 38 ns
+   of a draw in one game's world). The fields of each write as they were when the set was found: binding, type,
+   count, and each element's buffer, offset and range or sampler, view and layout */
+#define DFIELD_WORDS (4 * (SNX_VKB_END + 2 * SNX_TEX_ARRAY) + 8)
+static struct {
+    VkDescriptorSetLayout layout;
+    VkDescriptorSet set;
+    u64 frame, heaps, cb_addr;
+    u32 n, ok;
+    u64 w[DFIELD_WORDS];
+} g_dfield[RC_SLOTS][2 * DS_GFX_STAGES];
+/* whether the writes' fields are f's (put 0) or put them into f (put 1): 0 where they differ or don't fit */
+static int dfield_walk(u64* f, u32* n, const VkWriteDescriptorSet* w, u32 nw, int put) {
+    u32 at = 0;
+    for (u32 i = 0; i < nw; i++) {
+        const u64 head = (u64)w[i].dstBinding << 32 | (u64)w[i].descriptorType << 8 | w[i].dstArrayElement;
+        if (at + 2 + 3 * (u64)w[i].descriptorCount > DFIELD_WORDS) return 0;
+        if (put) {
+            f[at] = head;
+            f[at + 1] = w[i].descriptorCount;
+        } else if (at + 2 > *n || f[at] != head || f[at + 1] != w[i].descriptorCount)
+            return 0;
+        at += 2;
+        for (u32 j = 0; j < w[i].descriptorCount; j++, at += 3) {
+            u64 e[3];
+            if (w[i].pBufferInfo)
+                e[0] = (u64)(uintptr_t)w[i].pBufferInfo[j].buffer, e[1] = w[i].pBufferInfo[j].offset,
+                e[2] = w[i].pBufferInfo[j].range;
+            else if (w[i].pImageInfo)
+                e[0] = (u64)(uintptr_t)w[i].pImageInfo[j].sampler, e[1] = (u64)(uintptr_t)w[i].pImageInfo[j].imageView,
+                e[2] = (u64)w[i].pImageInfo[j].imageLayout | 1ull << 40;
+            else if (w[i].pTexelBufferView)
+                e[0] = (u64)(uintptr_t)w[i].pTexelBufferView[j], e[1] = 2, e[2] = 0;
+            else
+                return 0;
+            if (put)
+                f[at] = e[0], f[at + 1] = e[1], f[at + 2] = e[2];
+            else if (at + 3 > *n || f[at] != e[0] || f[at + 1] != e[1] || f[at + 2] != e[2])
+                return 0;
+        }
+    }
+    if (put)
+        *n = at;
+    else if (at != *n)
+        return 0;
+    return 1;
+}
 static VkDescriptorSet desc_set_cached_(VkDescriptorSetLayout layout, DescWrites* d, int stage) {
     /* Two ways share one cache line on 64-bit hosts. A collision need not discard a live descriptor set.
        Both ways remain scoped to the frame whose pools and resources keep the sets alive, and to the forgets of
@@ -4972,8 +5021,28 @@ static VkDescriptorSet desc_set_cached_(VkDescriptorSetLayout layout, DescWrites
     static DescSetEntry cache[RC_SLOTS][1u << 14][2]; /* by the slot of the thread that makes the draw */
     /* Two indexed image arrays and otherwise at most one element per write. Serialize only initialized fields,
        then hash them with the SIMD dispatcher instead of two serial multiply chains for every descriptor. */
+    /* draw_slots=3: the stage's last set where every write's fields are the same, with no key built */
+    const int fields = g_settings.draw_slots >= 3 && !vk_heaps() && !g_vk.has_descriptor_buffers &&
+                       (u32)stage < 2 * DS_GFX_STAGES;
+    const u64 fmode = vk_heaps() ? 2 : g_vk.has_descriptor_buffers ? 1 : 0;
+    const u64 fframe = (((vk_frame_id() + 1) << 2) | fmode) ^ vk_descriptor_heaps_forgets() * VK_FIB_MULT;
+    __typeof__(g_dfield[0][0])* df = fields ? &g_dfield[t_rc][stage] : NULL;
+    VkDescriptorSet by_fields = VK_NULL_HANDLE;
+    if (df && df->ok && df->layout == layout && df->frame == fframe && df->cb_addr == d->cb_addr &&
+        dfield_walk(df->w, &df->n, d->w, d->n, 0)) {
+        by_fields = df->set;
+        CNT(g_slot_n)[SLOT_SET_FIELDS]++;
+        if (!g_settings.draw_state_check) {
+            CNT(g_vk_dset_reused)++;
+            g_stats.n.sets_last++;
+            return by_fields;
+        }
+    } else if (df)
+        CNT(g_slot_n)[SLOT_SET_KEYED]++;
     u64 key[VK_DESCRIPTOR_KEY_WORDS(SNX_VKB_END, SNX_VKB_END + 2 * SNX_TEX_ARRAY) + 1];
+    const u64 tk = g_ph.in_sets ? ph_now() : 0;
     size_t words = vk_descriptor_key(key, layout, d->w, d->n);
+    if (tk) g_ph.lk[6] += ph_now() - tk; /* the key's build alone */
     key[words++] = d->cb_addr; /* the same writes give a table of other words where other slots go by address */
     const u64 mode = vk_heaps() ? 2 : g_vk.has_descriptor_buffers ? 1 : 0;
     u64 frame = (((vk_frame_id() + 1) << 2) | mode) ^ vk_descriptor_heaps_forgets() * VK_FIB_MULT;
@@ -5054,7 +5123,24 @@ found:
 }
 static VkDescriptorSet desc_set_cached(VkDescriptorSetLayout layout, DescWrites* d, int stage) {
     const u64 t0 = g_ph.in_sets ? ph_now() : 0;
+    const VkDescriptorSet had = (u32)stage < 2 * DS_GFX_STAGES && g_dfield[t_rc][stage].ok ? g_dfield[t_rc][stage].set
+                                                                                         : VK_NULL_HANDLE;
+    const u64 fields0 = CNT(g_slot_n)[SLOT_SET_FIELDS];
     VkDescriptorSet r = desc_set_cached_(layout, d, stage);
+    /* the fields of the writes the set was found for, unless they matched (then they are the stored ones) */
+    if (g_settings.draw_slots >= 3 && !vk_heaps() && !g_vk.has_descriptor_buffers && (u32)stage < 2 * DS_GFX_STAGES) {
+        __typeof__(g_dfield[0][0])* df = &g_dfield[t_rc][stage];
+        const int matched = CNT(g_slot_n)[SLOT_SET_FIELDS] != fields0;
+        if (matched && g_settings.draw_state_check && r != had) slot_wrong("stage set by its writes' fields");
+        if (!matched || r != df->set) {
+            const u64 mode = vk_heaps() ? 2 : g_vk.has_descriptor_buffers ? 1 : 0;
+            df->ok = r && dfield_walk(df->w, &df->n, d->w, d->n, 1);
+            df->layout = layout;
+            df->set = r;
+            df->cb_addr = d->cb_addr;
+            df->frame = (((vk_frame_id() + 1) << 2) | mode) ^ vk_descriptor_heaps_forgets() * VK_FIB_MULT;
+        }
+    }
     if (t0) g_ph.lk[4] += ph_now() - t0;
     return r;
 }
@@ -8979,9 +9065,10 @@ static void vk_render_prep_log(void) {
         if (tick_ns && g_ph.lk_n) {
             const double n = (double)g_ph.lk_n;
             LOG("vulkan: lookup gate, ns a draw: in the stage sets cb_get %.0f, tex_resolve %.0f, tex_bind_view %.0f, "
-                "tex_bind_sampler %.0f, desc_set_cached %.0f; the pass's begin %.0f\n",
+                "tex_bind_sampler %.0f, desc_set_cached %.0f (its key's build %.0f); the pass's begin %.0f\n",
                 (double)g_ph.lk[0] * tick_ns / n, (double)g_ph.lk[1] * tick_ns / n, (double)g_ph.lk[2] * tick_ns / n,
-                (double)g_ph.lk[3] * tick_ns / n, (double)g_ph.lk[4] * tick_ns / n, (double)g_ph.lk[5] * tick_ns / n);
+                (double)g_ph.lk[3] * tick_ns / n, (double)g_ph.lk[4] * tick_ns / n, (double)g_ph.lk[6] * tick_ns / n,
+                (double)g_ph.lk[5] * tick_ns / n);
         }
         memset(g_ph.lk, 0, sizeof g_ph.lk);
         g_ph.lk_n = 0;
