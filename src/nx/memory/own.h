@@ -135,6 +135,7 @@ void own_acquire(u64 addr, u64 size);
 void own_drop(u64 addr, u64 size);
 /* landings so far (each a wait for the GPU: the statistics count them), and whether own_init found traps */
 u64 own_landings(void);
+u64 own_gen(void); /* moves each time some pages become owned by the GPU: a holder of a read asks its own pages then */
 /* the same by what asked for them: the runtime's own access (own_acquire, own_stage), a read of the game's CPU code
    that faulted on an owned page, or a write of it */
 enum { OWN_BY_RUNTIME, OWN_BY_READ, OWN_BY_WRITE, OWN_BY_N };
@@ -242,6 +243,7 @@ typedef struct {
 #define OWN_INFLIGHT_MAX 32
     u64 inflight[OWN_INFLIGHT_MAX][2];
     _Atomic u32 ninflight;
+    _Atomic u64 gen; /* moves each time pages become owned (cover_nl), under lk; read without it (own_gen) */
 } OwnState;
 extern OwnState g_own;
 /* whether anything is owned: the common case's test, without a lock */
