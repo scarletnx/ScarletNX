@@ -1645,6 +1645,15 @@ setting Texture events
     help the same as at its last check, and no event moved over its headers or its memory since (the GPU side's
     help writes, results added or landed, a change of the targets over it, surfaces made or freed, a write into the
     help texture). 0 = each kept texture is checked at each draw (docs/dev/draw-cost.md, item 7b)
+setting Texture recent ranges
+    key tex_recent_ranges
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = the renderer's last answer for each texture handle holds over a GPU write elsewhere: it asks whether the
+    help GPU wrote the handle's headers or its texture since, in place of any GPU write in memory, and it keeps two
+    help answers where one handle pushed the other out. For measuring the step (docs/dev/named-draws.md, step 0e)
 setting Pool map
     key pool_map
     int 0 1
