@@ -2344,8 +2344,11 @@ int MG_ARM_API(object)(MG_ARM* c, unsigned char** object, size_t* size, size_t* 
         if (m->own != (size_t)-1) {
             char own[sizeof m->name + 1];
             snprintf(own, sizeof own, "X%s", m->name);
-            /* the object's own: only its blocks jump there */
-            snx_xelf_symbol(o, own, SNX_ELF_TEXT, at + m->own, m->size - m->own, SNX_ELF_LOCAL | SNX_ELF_FUNC);
+            /* the block's entry past its checks, which a block that ends in the state its caller checked jumps to:
+               named for the blocks that jump there, which are not always in its own object (nx/loader/module_arm.c
+               makes a game's blocks as many objects, each in reach of its branches), so hidden, not local */
+            snx_xelf_symbol(o, own, SNX_ELF_TEXT, at + m->own, m->size - m->own,
+                            SNX_ELF_GLOBAL | SNX_ELF_HIDDEN | SNX_ELF_FUNC);
         }
         for (size_t k = m->rel0; k < m->rel0 + m->nrel; ++k)
             snx_xelf_reloc(o, SNX_ELF_TEXT, at + c->rels[k].at, c->rels[k].sym, c->rels[k].type, c->rels[k].addend);
