@@ -189,6 +189,18 @@ u64 mem_mapped_run(u64 addr, u64 size) { return (void)addr, size; }
 u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* off) { return (void)size, (void)align, (void)buf, (void)off, NULL; }
 u64 vk_buffer_address(VkBuffer b) { return (void)b, 0; }
 void rec_CmdCopyMemoryIndirectKHR(VkCommandBuffer cb, const VkCopyMemoryIndirectInfoKHR* info) { (void)cb, (void)info; }
+/* the GPU resolve, its write log and the bank memo's clocks: nothing resolves or logs here, and no clock moves */
+_Atomic int g_vk_share_on;
+u64 gmmu_changes(void) { return 0; }
+u64 own_adds(void) { return 0; }
+u64 vk_uma_writes(void) { return 0; }
+int vk_uma_pending(u64 gva, u64 len) { return (void)gva, (void)len, 0; }
+void vk_buf_land_deferred(void) {}
+VkCommandBuffer vk_cmd_upload(int gpu) { return (void)gpu, VK_NULL_HANDLE; }
+void vk_gmmu_log(double presents) { (void)presents; }
+void vk_gmmu_log_write(u64 cpu, u64 n) { (void)cpu, (void)n; }
+void vk_gmmu_resolve_blocks(VkCommandBuffer up) { (void)up; }
+void vk_gmmu_resolve_submit(void) {}
 [[noreturn]] void vk_lost_stop(const char* msg) {
     fprintf(stderr, "mirror_landing: %s\n", msg);
     exit(1);
