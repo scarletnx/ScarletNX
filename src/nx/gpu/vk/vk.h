@@ -1494,6 +1494,10 @@ typedef struct Surf {
     u64 draw_wseq; /* render targets: wseq at its last draw or clear (vk_rt_drawn), 0 before one */
     int in_drawn;  /* in surface.c's list of drawn targets, entered at drawn_from */
     int take_seen; /* render targets: vk_rt_drawn_in gave it to a texture's search since its last write */
+    /* the texture events: addr_gens_reads(ADDR_GENS_WRITE) at its last bump, and whether it had one. A draw into it
+       bumps again only after a read since (ev_bump) */
+    u32 ev_reads;
+    u8 ev_bumped;
     int in_linear; /* a pitch-linear target in surface.c's list of those drawn since the last release */
     int in_bl;     /* a block linear target in surface.c's other list of those */
     u32 cpu_asked; /* the present, plus one, at which a CPU access last had it published (vk_rt_watch_hit): 0 never */
