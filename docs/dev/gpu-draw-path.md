@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Copyright 2026 the ScarletNX contributors -->
-# A draw path that reads guest memory on the GPU (design, not built)
+# A draw path that reads guest memory on the GPU (design, built in part)
 
 The settings that this page names to turn its steps on are gone. The mirror sync that binds, the GPU resolve, the
 constant banks by address, the draw runs, the kept resolve, the continuation draws and their inputs, the kept texture
@@ -26,6 +26,7 @@ the pool map skip shadow gave no gain, and their code is gone.
 * [Measurements of step 5](#measurements-of-step-5)
 * [Measurements of step 5 (Maxwell)](#measurements-of-step-5-maxwell)
 * [Measurements of step 6](#measurements-of-step-6)
+* [Tried and dropped](#tried-and-dropped)
 * [Out of scope](#out-of-scope)
 
 ## The problem
@@ -817,6 +818,32 @@ each run, the first reason that a draw did not join the run before it, and the r
   launch description while the renderer thread is behind. The list of recent writes (`GQ_RECENT`, 16,384) had lost
   writes each time: with 11,409 constant buffer writes a present and the renderer thread more than a present behind,
   `gq_read` cannot find the write over the bytes, and waits for every write over their pages. Step 8.
+
+## Tried and dropped
+
+These changes were built or probed on the way, and either gained nothing or broke the picture. They are listed here so
+that nobody builds them again without a new reason. The numbers are from the probe's own timers or counts, in the
+scene that the step names. The commit gives the full record.
+
+| Try | What it gave | Why it went | Commit |
+| --- | --- | --- | --- |
+| The mirror sync copies from the imports of guest memory | 87 MB copied a present. The draws then read the imports in place over PCIe | The write tracking does not watch an import's pages, so each sync copied every held page. The sync stages now | f0a1518c6 |
+| The first step 2 decision, a check for each page | About 550 cycles a binding, no time off the setup | One pass now marks and checks a word of pages at a time | afdef4359 |
+| Maxwell banks by address alone (step 3) | Setup 1,647 to about 1,470 ns a draw, but binds and record 371 to 591 ns | The sum stayed the same. The merge of step 5 removes the cost of the binds | 63d551753 |
+| A memo of the mirror's answer for each range | 43% kept, no time saved | A kept answer missed the cache as the lookup did | 2b81adb07 |
+| The draws that repeat the last frame's | 80% same state, 11% same place, under 1% same banks | A memo across frames has nothing to keep | 2b81adb07 |
+| The storage stamps read once a stage, not once a slot | Storage part 100 to 107 ns against 100 | No gain | 14eaaee7f |
+| A memo of each draw's vertex streams as the mirror served them | 61% kept, but the vertex part rose from about 306 to 356 ns | Its stamps, its miss and the owned check cost more than the lookups it skipped | 670ef7999 |
+| Step 7a, first form: copy a page held for the first time before the draws | 0 pages held anew in 600 presents, and about 954 refusals a present stayed | The refusals were pages that each sync left out for GPU owners. 8097dd67b copies those | fc5fa9c25 |
+| Held mirror blocks in place of page bits | About 4 ns a lookup, at most 11, so about 40 ns a draw, and more bytes at each sync | Too small | 9dd6a18bb |
+| A GPU table of the GPU MMU's runs for the banks, as a CPU cut | 20 to 30 ns a draw of the 110 ns that the banks cost | Too small while the CPU still checks each bank. The table came back in 7f for the GPU's own resolve | 99b88e2c2 |
+| A cache of the mirror's device address | Nothing | No gain | 99232cb26 |
+| A fetch of only the program's attributes | About 5 ns a draw | It flickered in 2 of 3 runs, for a cause not found | 99232cb26 |
+| The GPU copy of a binding's original bytes, first form | The finishes moved to the CPU's read back, shorter but twice as many | It flickered: the mirror's harvest could land after the draw's result and over it. 1b61d756d and fbc1b1f21 fixed the order | 7e57f5dbb |
+| A memo of the served checks (7f) | 45% hit, but a hit cost 26 ns against 29 to 43 ns for a check, and the checks took 2.4 ms a present against 1.9 | Slower | 8fbe7cf46 |
+| Early copies of the pages that the CPU wrote since the sync | 1,329 of 1,338 tries a present failed, 8 banks served | The banks share pages. They need versions on the GPU (7f) | f93c762cc |
+| `vk_submit_every=4096` | Periodic submits 13.1 to 0.5 a present, but the setup of a full draw went up | No gain, the default stays | 18fc1f926 |
+| The first copies of 8097dd67b over runs with GPU owners | One game's vertices went wild with no frame limit, and the device was lost | `own_stage` leaves the owned bytes in staging as they were, and the copy marked them synced, so the mirror served stale bytes until the owner landed. A run with owned bytes now waits for the regular sync. Two probes did not fix it: no first copies at all (correct, but loses the step) and a new staging of the bytes at the submit (the GPU faulted at the harvest compare) | 7f565660f |
 
 ## Out of scope
 
