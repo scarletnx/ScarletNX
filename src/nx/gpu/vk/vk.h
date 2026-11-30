@@ -711,7 +711,7 @@ int vk_uma_written_since_barrier(u64 cpu, u64 len);
 /* draw_slots' counts since the start (render.c's SLOT_*: constant buffers kept, read in place, inline, looked up; tables
    taken whole, the same as the last, staged; slots found wrong; vertex streams and index buffers kept, read in place,
    looked up; read-only storage kept, read in place, looked up), for the tests */
-void vk_render_slot_counts(u64 n[30]);
+void vk_render_slot_counts(u64 n[40]);
 enum { VK_SLOT_N_TEST_WRONG = 7, VK_SLOT_N_TEST_SEAL_KEPT = 25 }; /* rows of vk_render_slot_counts the tests read */
 /* a slot of the tests read in place (draw_slots=2's): 2 where it held, 1 where it was read again, 0 where it is not read
    in place (vk_lock held) */
