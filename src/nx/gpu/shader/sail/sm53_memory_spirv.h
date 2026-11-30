@@ -22,13 +22,23 @@
 [[maybe_unused]] static SgV sg_LocalPointer(SgG* g, SgV index) {
     return sg53_ptr(spv_emit_function_element_pointer(&g->c->emit, g->t->local_element_pointer, g->t->local_array, sg_u32(g, index)));
 }
+/* a global buffer's word: by device address (gbuf_addr) a pointer of type gbuf_phys, which Load and Store take
+   through shader_gbuf_load and _store */
+[[maybe_unused]] static SgV sg53_gbuf_ptr(SgG* g, u32 id) { return g->c->gbuf_addr ? sg_vt(id, g->c->gbuf_phys) : sg53_ptr(id); }
+[[maybe_unused]] static int sg53_is_gbuf_addr(SgG* g, SgV p) { return g->c->gbuf_phys && p.ty == g->c->gbuf_phys; }
 [[maybe_unused]] static SgV sg_GbufPointer(SgG* g, int64_t slot, SgV word) {
-    DirectCtx* c = g->c;
-    u32 index = shader_gbuf_word_index(c, g->t->stage, (u32)slot, sg_u32(g, word));
-    return sg53_ptr(spv_emit_storage_access_u32(&c->emit, c->gbuf_pointer, c->gbuf[slot], c->zero, index));
+    return sg53_gbuf_ptr(g, shader_gbuf_pointer(g->c, g->t->stage, (u32)slot, sg_u32(g, word)));
 }
-[[maybe_unused]] static SgV sg_Load(SgG* g, SgV p) { return sg_v(spv_emit_load(&g->c->emit, g->c->u32_type, p.id), SGT_U32); }
-[[maybe_unused]] static void sg_Store(SgG* g, SgV p, SgV v) { spv_emit_store(&g->c->emit, p.id, sg_u32(g, v)); }
+[[maybe_unused]] static SgV sg_Load(SgG* g, SgV p) {
+    return sg_v(sg53_is_gbuf_addr(g, p) ? shader_gbuf_load(g->c, p.id) : spv_emit_load(&g->c->emit, g->c->u32_type, p.id),
+                SGT_U32);
+}
+[[maybe_unused]] static void sg_Store(SgG* g, SgV p, SgV v) {
+    if (sg53_is_gbuf_addr(g, p))
+        shader_gbuf_store(g->c, p.id, sg_u32(g, v));
+    else
+        spv_emit_store(&g->c->emit, p.id, sg_u32(g, v));
+}
 [[maybe_unused]] static SgV sg_AtomicLoad(SgG* g, SgV p) { return sg_v(spv_emit_atomic_load_u32(&g->c->emit, g->c->u32_type, p.id), SGT_U32); }
 [[maybe_unused]] static SgV sg_AtomicLoadShared(SgG* g, SgV p) {
     return sg_v(spv_emit_atomic_load_shared_u32(&g->c->emit, g->c->u32_type, p.id), SGT_U32);
@@ -106,7 +116,7 @@
     u32 atomic_old_var = g->t->atomic_old_var, pointer = p.id, value = sg_u32(g, v);
     u32 header = spv_emit_id(&c->emit), body = spv_emit_id(&c->emit);
     u32 cont = spv_emit_id(&c->emit), merge = spv_emit_id(&c->emit);
-    spv_emit_store(&c->emit, atomic_old_var, spv_emit_load(&c->emit, c->u32_type, pointer));
+    spv_emit_store(&c->emit, atomic_old_var, sg_Load(g, p).id);
     spv_emit_branch(&c->emit, header);
     spv_emit_label(&c->emit, header);
     spv_emit_loop_merge(&c->emit, merge, cont);
@@ -142,7 +152,8 @@
     shader_global_dynamic(g->c, g->t->stage, g->w, g->op, g->t->gbuf_off, g->t->ngbuf);
 }
 [[maybe_unused]] static SgV sg_GlobalAtomicPointer(SgG* g, int64_t slot) {
-    return sg53_ptr(shader_global_atomic_pointer(g->c, g->t->stage, (u32)slot, g->t->gbuf_off[slot], g->a, g->w, &g->out[0]));
+    return sg53_gbuf_ptr(g, shader_global_atomic_pointer(g->c, g->t->stage, (u32)slot, g->t->gbuf_off[slot], g->a, g->w,
+                                                         &g->out[0]));
 }
 [[maybe_unused]] static SgV sg_AtomicOffset(SgG* g) { return sg_v(g->out[0], SGT_U32); }
 [[maybe_unused]] static void sg_LogWritten(SgG* g, int64_t slot, SgV offset, int64_t bytes) {

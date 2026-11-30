@@ -2349,6 +2349,13 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     for (u32 i = 0; i < 18 && g_spirv_translate.cb_bda && stage != ST_CS; i++)
         if (cbuf_used[i]) cb_bda = 1;
     if (cb_bda) needs_i64 = 1;
+    /* gbuf_address: a vertex or fragment program reads its global buffers by device address, from each slot's address
+       and length in its record (SH_RECORD_GBUF), as sm86_translate.c's gbuf_by_address has it: with the texture table
+       and the constant buffers in windows. A compute program, the shared memory in a buffer (SH_SHARED_SPILL, which
+       only a compute program has) and the stores of transform feedback keep their storage buffers */
+    const int gbuf_addr = ngbuf && g_spirv_translate.gbuf_address && g_spirv_translate.tex_table &&
+                          g_spirv_translate.cb_windows && (stage == ST_VS || stage == ST_FS);
+    if (gbuf_addr) needs_i64 = 1;
     if (needs_i64) spv_emit_capability(&c->emit, SPV_CAPABILITY_INT64);
     if ((needs_instance || needs_draw_params || fetch_mask) && g_spirv_translate.draw_parameters && stage == ST_VS)
         spv_emit_draw_parameters_capability(&c->emit);
@@ -2867,6 +2874,15 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             interfaces[count++] = c->tbl_words;
         }
         c->tbl_word0 = SH_RECORD_FETCH_TEX(snx_popcount64(fetch_mask));
+    } else if (g_spirv_translate.gbuf_address && shader_vk_set(stage) < 2)
+        c->tbl_word0 = SH_RECORD_GBUF; /* after the global buffers' words, which render.c's stage_set_ writes first */
+    if (gbuf_addr) { /* the record is in the draw's words */
+        if (!c->tbl_words) {
+            c->tbl_words = spv_emit_uniform_vec4_array(&c->emit, vec4_u32, c->u32_type, c->u32_type,
+                                                       shader_vk_set(stage), SNX_VKB_TEXWORDS, 4096, &c->tbl_words_ptr);
+            interfaces[count++] = c->tbl_words;
+        }
+        c->cba_fs = stage == ST_FS; /* the words' offset is y of SH_PUSH_TEX_WORDS */
     }
     for (int i = 0; i < texture_count; i++) {
         u32 scalar = (textures[i].flags & 1)            ? c->u32_type
@@ -2954,7 +2970,13 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
            (buffer.c's alias_in_place), and the atlas binds them all to one buffer. A store through one and a load
            through another must meet, so none is assumed apart from the others (SPIR-V's Aliased). One buffer alone
            aliases nothing */
-        for (int i = 0; i < ngbuf; i++) {
+        /* by address (gbuf_addr): no storage buffer, each slot's words in the record (shader_gbuf_pointer). The atlas's
+           table (SNX_VKB_SMAP) stays */
+        if (gbuf_addr) {
+            c->gbuf_addr = 1;
+            c->gbuf_u64 = u64_type;
+        }
+        for (int i = 0; i < ngbuf && !gbuf_addr; i++) {
             c->gbuf[i] = spv_emit_storage_buffer(&c->emit, gbuf_struct, shader_vk_set(stage), SNX_VKB_SSBO + (u32)i);
             if (ngbuf >= 2) spv_emit_decorate(&c->emit, c->gbuf[i], SPV_DECORATION_ALIASED, NULL, 0);
             interfaces[count++] = c->gbuf[i];
@@ -3047,7 +3069,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     const int own_push = (stage == ST_FS && ((target & 15) || capture_output || needs_point_coord || needs_texel_scale || needs_frag_y ||
                             needs_frag_ndc || predraw)) ||
         position_fix || needs_instance || base_vertex || (point_size && !point_size_used);
-    if (own_push || cb_window || cb_bda || cba_banks || table_prog || dx || fetch_mask) {
+    if (own_push || cb_window || cb_bda || cba_banks || table_prog || dx || fetch_mask || gbuf_addr) {
         u32 members[10], offsets[10], n = 0;
         if (!own_push) {
         } else if (stage == ST_FS && (needs_frag_ndc || capture_output || needs_texel_scale || predraw)) {
@@ -3072,7 +3094,8 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         u32 cbb_member = n, cbb_u64 = cb_bda ? spv_emit_type_int64(&c->emit, 0) : 0;
         if (cb_bda) members[n] = cbb_u64, offsets[n++] = SH_PUSH_CB_TABLE + 8 * (u32)shader_vk_set(stage);
         const u32 words_member = n;
-        if (cba_banks || table_prog || dx || fetch_mask) members[n] = vec4_u32, offsets[n++] = SH_PUSH_TEX_WORDS;
+        if (cba_banks || table_prog || dx || fetch_mask || gbuf_addr)
+            members[n] = vec4_u32, offsets[n++] = SH_PUSH_TEX_WORDS;
         for (u32 k = 0; k < n; k++) c->push_off[k] = offsets[k];
         u32 structure = spv_emit_type_struct(&c->emit, members, offsets, n);
         spv_emit_decorate(&c->emit, structure, SPV_DECORATION_BLOCK, NULL, 0);
@@ -3085,7 +3108,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             c->cbw_banks = (1u << (g_spirv_translate.uniform_cbufs < 18 ? g_spirv_translate.uniform_cbufs : 18)) - 1u;
             si->cb_window = 1;
         }
-        if (cba_banks || table_prog || dx || fetch_mask) {
+        if (cba_banks || table_prog || dx || fetch_mask || gbuf_addr) {
             c->cbw_push = push;
             c->cbw_pointer = spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, c->u32_type);
             c->words_member = words_member;
@@ -3736,6 +3759,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     next.img_sint_mask = si->img_sint_mask;
     memcpy(next.img, image_info.img, (size_t)image_info.nimg * sizeof image_info.img[0]);
     next.ngbuf = ngbuf;
+    next.gbuf_address = (u32)gbuf_addr; /* the slots by device address, in the record */
     next.gbuf_wmask = gbuf_wmask;
     next.gbuf_rmask = gbuf_rmask;
     for (int slot = 0; slot < ngbuf; slot++)

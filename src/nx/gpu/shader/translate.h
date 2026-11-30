@@ -111,6 +111,11 @@ typedef struct {
     u32 swapped;                   /* 1 + the slot whose sampler is an array element for this instruction */
     u32 image[8], image_type[8];
     u32 gbuf[16], gbuf_pointer, smap, subgroup_lane_input;
+    /* gbuf_address (ShCaps.gbuf_address): 1 where a vertex or fragment program reads its global buffers by device
+       address, from each slot's address and length in its record (SH_RECORD_GBUF), as sm86_translate.c's
+       gbuf_by_address has it. gbuf[] are then 0. gbuf_u64 is the 64-bit type, and gbuf_phys the pointer type of a word
+       there (0 until a pointer is made): a pointer of that type is loaded and stored by shader_gbuf_load and _store */
+    u32 gbuf_addr, gbuf_u64, gbuf_phys;
     /* a compute program's write log (write_log.c, 0 for none), and its part for each global buffer + 1 (0: none): every
        store and atomic records the bytes it writes there */
     u32 wlog;
@@ -350,6 +355,10 @@ u32 shader_cbuf_word(DirectCtx* c, u64 w);
 u32 shader_cbuf_read(DirectCtx* c, u64 w);
 u32 shader_cbuf_read_dynamic(DirectCtx* c, u32 bank, u32 address);
 u32 shader_gbuf_word_index(DirectCtx* c, int stage, u32 slot, u32 word);
+u32 shader_record_word(DirectCtx* c, u32 k);
+u32 shader_gbuf_pointer(DirectCtx* c, int stage, u32 slot, u32 word);
+u32 shader_gbuf_load(DirectCtx* c, u32 pointer);
+void shader_gbuf_store(DirectCtx* c, u32 pointer, u32 value);
 u32 shader_global_atomic_pointer(DirectCtx* c, int stage, u32 slot, u32 base_off, u32 a, u64 w, u32* offset);
 u32 shader_shared_atomic_index(DirectCtx* c, u32 a, u64 w, u32 shared_words);
 void shader_global_dynamic(DirectCtx* c, int stage, u64 w, int op, const u32* gbuf_off, int ngbuf);

@@ -899,20 +899,21 @@ void vk_pipeline_init(void) {
             : no                        ? no
                                         : why);
     }
-    /* SM86 programs' global memory by device address, in the texture table's records: where the device gives
-       addresses (has_gbuf_address) and has memory of its own. The buffers come from the GPU mirror, the ring, or the
-       imports of guest memory that a discrete GPU reads in place (vk_uma_choose), which take addresses
-       (guest_addresses in uma.c) */
+    /* SM86 and Maxwell programs' global memory by device address, in the texture table's records: where the device
+       gives addresses (has_gbuf_address) and has memory of its own. The buffers come from the GPU mirror, the ring, or
+       the imports of guest memory that a discrete GPU reads in place (vk_uma_choose), which take addresses
+       (guest_addresses in uma.c). The vertex and fragment programs take it (sm86_translate.c's gbuf_by_address,
+       spirv_translate.c's gbuf_addr): the other stages and compute keep their storage buffer descriptors */
     g_spirv_translate.gbuf_address = 0;
-    if (g_shader_sm86) {
+    {
         const char* no = !g_spirv_translate.tex_table ? "no texture table"
                          : !g_vk.has_gbuf_address     ? "the device has no buffer device address or 64-bit integers"
                          : g_vk.mem_model == VK_MEM_UMA ? "the device shares the system's memory"
                          : !vk_table_scratch_init()   ? "no scratch memory"
                                                       : NULL;
         g_spirv_translate.gbuf_address = !no;
-        LOG("vulkan: SM86 global memory %s%s\n", no ? "through storage buffer descriptors, as " : "by device address",
-            no ? no : "");
+        LOG("vulkan: %s global memory of vertex and fragment programs %s%s\n", g_shader_sm86 ? "SM86" : "Maxwell",
+            no ? "through storage buffer descriptors, as " : "by device address", no ? no : "");
     }
     /* plain textures through the pool map (pool_map_gpu.c), by device address, with the barriers at the writer that
        unified image layouts let a draw rely on. An SM86 program reads the map as its global memory, a Maxwell program

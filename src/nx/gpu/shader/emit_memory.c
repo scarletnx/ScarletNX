@@ -258,6 +258,60 @@ u32 shader_gbuf_word_index(DirectCtx* c, int stage, u32 slot, u32 word) {
     return spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, no_map, word, mapped);
 }
 
+/* word k of the stage's record in the draw's words: their window offset in 16-byte units is x (the vertex stage's) or
+   y (the fragment stage's) of the push block's member at SH_PUSH_TEX_WORDS, as shader_direct_table_element reads it */
+u32 shader_record_word(DirectCtx* c, u32 k) {
+    const u32 at = shader_push_read(c, c->cbw_push, c->words_member, c->cba_fs ? 1 : 0, c->u32_type);
+    return spv_emit_uniform_component(&c->emit, c->tbl_words_ptr, c->tbl_words, c->zero,
+                                      spv_emit_iadd_u32(&c->emit, c->u32_type, at, shader_u32(c, k / 4)),
+                                      shader_u32(c, k & 3), c->u32_type);
+}
+/* the 64-bit value of two record words, low first */
+static u32 record_pair64(DirectCtx* c, u32 k) {
+    const u32 t64 = c->gbuf_u64;
+    const u32 low = SPV(&c->emit, SPV_OP_U_CONVERT, t64, shader_record_word(c, k));
+    const u32 high = SPV(&c->emit, SPV_OP_U_CONVERT, t64, shader_record_word(c, k + 1));
+    return SPV(&c->emit, SPV_OP_BITWISE_OR, t64, low,
+               SPV(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, t64, high, spv_emit_constant64(&c->emit, t64, 32)));
+}
+/* The pointer to word (an index into the slot, before the atlas's table, SNX_VKB_SMAP) of global buffer slot: in its
+   storage buffer, or with gbuf_addr at the slot's address in the record, as sm86_translate.c's gbuf_pointer makes it.
+   Robustness doesn't cover addresses: an index at or past the slot's length takes the record's scratch word, where a
+   store is dropped, and a load through it reads 0 (shader_gbuf_load), as a descriptor's did */
+u32 shader_gbuf_pointer(DirectCtx* c, int stage, u32 slot, u32 word) {
+    const u32 index = shader_gbuf_word_index(c, stage, slot, word);
+    if (!c->gbuf_addr) return spv_emit_storage_access_u32(&c->emit, c->gbuf_pointer, c->gbuf[slot], c->zero, index);
+    const u32 t64 = c->gbuf_u64, rec = 4u * slot;
+    const u32 words = spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, shader_record_word(c, rec + 2),
+                                      shader_u32(c, 2));
+    const u32 inside = spv_emit_binary(&c->emit, SPV_OP_U_LESS_THAN, c->bool_type, index, words);
+    const u32 offset = SPV(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, t64, SPV(&c->emit, SPV_OP_U_CONVERT, t64, index),
+                           spv_emit_constant64(&c->emit, t64, 2));
+    const u32 address = SPV(&c->emit, SPV_OP_I_ADD, t64, record_pair64(c, rec), offset);
+    const u32 at =
+        spv_emit_ternary(&c->emit, SPV_OP_SELECT, t64, inside, address, record_pair64(c, SH_RECORD_SCRATCH));
+    const u32 pointer = spv_emit_address_pointer(&c->emit, c->u32_type, at);
+    c->gbuf_phys = spv_emit_type_pointer(&c->emit, SPV_STORAGE_PHYSICAL_STORAGE_BUFFER, c->u32_type);
+    return pointer;
+}
+/* a load of a global buffer's word: by address Volatile, for the coherence a descriptor's buffer had, and with the
+   alignment it must name. The scratch word reads 0, as robustness gave the descriptor's: it holds what the last
+   dropped store left (sm86_translate.c's mem_word_load) */
+u32 shader_gbuf_load(DirectCtx* c, u32 pointer) {
+    if (!c->gbuf_addr) return spv_emit_load(&c->emit, c->u32_type, pointer);
+    const u32 t64 = c->gbuf_u64;
+    const u32 past = spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, spv_emit_pointer_address(&c->emit, t64, pointer),
+                                     record_pair64(c, SH_RECORD_SCRATCH));
+    return spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, past, c->zero,
+                            spv_emit_load_aligned(&c->emit, c->u32_type, pointer, 4, 1));
+}
+void shader_gbuf_store(DirectCtx* c, u32 pointer, u32 value) {
+    if (c->gbuf_addr)
+        spv_emit_store_aligned(&c->emit, pointer, value, 4, 1);
+    else
+        spv_emit_store(&c->emit, pointer, value);
+}
+
 /* a compute program's store or atomic of bytes bytes at byte offset into global buffer slot, recorded in its write
    log (write_log.c): the renderer lands those bytes and no others */
 void shader_log_written(DirectCtx* c, int stage, u32 slot, u32 offset, u32 bytes) {
@@ -273,8 +327,7 @@ u32 shader_global_atomic_pointer(DirectCtx* c, int stage, u32 slot, u32 base_off
     address = spv_emit_binary(&c->emit, SPV_OP_I_SUB, c->u32_type, address, base);
     *offset = address;
     u32 word = spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, address, shader_u32(c, 2));
-    return spv_emit_storage_access_u32(&c->emit, c->gbuf_pointer, c->gbuf[slot], c->zero,
-                                       shader_gbuf_word_index(c, stage, slot, word));
+    return shader_gbuf_pointer(c, stage, slot, word);
 }
 
 u32 shader_shared_atomic_index(DirectCtx* c, u32 a, u64 w, u32 shared_words) {
@@ -350,12 +403,11 @@ void shader_global_dynamic(DirectCtx* c, int stage, u64 w, int op, const u32* gb
                 &c->emit, c->u32_type,
                 spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, relative, shader_u32(c, 2)),
                 shader_u32(c, k));
-            u32 ptr = spv_emit_storage_access_u32(&c->emit, c->gbuf_pointer, c->gbuf[slot], c->zero,
-                                                  shader_gbuf_word_index(c, stage, (u32)slot, word));
+            u32 ptr = shader_gbuf_pointer(c, stage, (u32)slot, word);
             if (op == O_STG)
-                spv_emit_store(&c->emit, ptr, data[k]);
+                shader_gbuf_store(c, ptr, data[k]);
             else
-                reg_write(c, d + k, spv_emit_load(&c->emit, c->u32_type, ptr));
+                reg_write(c, d + k, shader_gbuf_load(c, ptr));
         }
         spv_emit_branch(&c->emit, merge_label);
         spv_emit_label(&c->emit, merge_label);
