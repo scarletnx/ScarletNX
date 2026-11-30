@@ -1654,6 +1654,17 @@ setting Texture recent ranges
     help 1 = the renderer's last answer for each texture handle holds over a GPU write elsewhere: it asks whether the
     help GPU wrote the handle's headers or its texture since, in place of any GPU write in memory, and it keeps two
     help answers where one handle pushed the other out. For measuring the step (docs/dev/named-draws.md, step 0e)
+setting TIC state
+    key tic_state
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = with pool_map, the renderer keeps the work of each texture header of the pool (its texture, view and
+    help sampler) while the stamps of that texture's own memory and headers stay the same. A slot of such a header
+    help that samples no target of its draw takes the pool map with no lookup of its own. With draw_state_check=1
+    help each such slot is also made in full, and the log counts the ones that differ. For measuring the step
+    help (docs/dev/named-draws.md, step 4)
 setting Pool map
     key pool_map
     int 0 1

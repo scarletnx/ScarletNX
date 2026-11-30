@@ -41,7 +41,7 @@ void addr_gens_bump_all(int space);
 /* the sum of the slots of the granules of [a, a + size) and of all into *gen: 1, or 0 where the range has more than
    ADDR_GENS_READ_MAX granules (or none): then the sum tells nothing */
 int addr_gens_read(int space, u64 a, u64 size, u32* gen);
-/* item 7b's events are counted in ADDR_GENS_WRITE: the tex_events or tex_events_shadow setting is on */
+/* item 7b's events are counted in ADDR_GENS_WRITE: the tex_events, tex_events_shadow or tic_state setting is on */
 int addr_gens_tex_events(void);
 /* the count of the space's reads (addr_gens_read): a writer whose last bump came after the last read can leave out
    the next bump of the same range, as no reader took a sum between them */

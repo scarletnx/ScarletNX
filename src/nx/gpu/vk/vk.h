@@ -1926,6 +1926,11 @@ int vk_rt_drawn_fresh(Surf* s);          /* no guest-memory write has replaced t
 int vk_rt_drawn_fresh_in(Surf* s, u64 at, u64 size);
 /* the counts of item 7b's events in shadow (render.c, tex_events_shadow), with the render statistics */
 void vk_tex_events_log(u64 presents);
+/* whether the writers bump the texture events by address (ADDR_GENS_WRITE): tex_events, tex_events_shadow or
+   tic_state on */
+int vk_tex_events_on(void);
+/* the counts of the state of each TIC (render.c, tic_state), with the render statistics */
+void vk_tic_state_log(u64 presents);
 /* a storage image surface published after a dispatch wrote it (compute.c): its texels are guest memory's now, and a
    texture over that memory takes them on the GPU as it takes a drawn target's (texture.c tex_take_drawn) */
 void vk_surf_stored(Surf* s);
