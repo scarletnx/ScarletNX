@@ -85,7 +85,7 @@ static int check_cb_slots(void) {
         puts("SKIP constant buffer slots: the device has no stores in fragment programs");
         return 0;
     }
-    const u64 gpu = 0x8ef000000ull, cpu = HEAP_BASE + 0x12c00000;
+    const u64 gpu = 0x8ef000000ull, cpu = HEAP_BASE + 0x13800000;
     const u64 fs = 0x1000, stream = gpu + 0x8000, target = gpu + 0x50000;
     const u64 c0 = gpu + 0x3000, c0b = gpu + 0x3800, b1 = gpu + 0x10000, b1b = gpu + 0x11000, b2 = gpu + 0x12000;
     const u64 res[4] = {gpu + 0x48000, gpu + 0x48100, gpu + 0x48200, gpu + 0x48300};
@@ -187,6 +187,7 @@ static int check_cb_slots(void) {
                 (unsigned long long)(after[7] - before[7]));
     CHECK(!wrong && (kept || !place) && after[7] == before[7]);
     free(channel);
+    CHECK(mem_unmap(cpu, 0x200000) == 0); /* the window back for the checks after this one */
     printf("PASS constant buffer slots: the CPU's writes between submissions read, %s, %llu slots kept in a "
            "submission, %llu read in place, %llu looked up at the draw\n",
            place ? "guest memory in a region" : "guest memory copied (no slot kept)", (unsigned long long)kept, (unsigned long long)(after[1] - before[1]),
