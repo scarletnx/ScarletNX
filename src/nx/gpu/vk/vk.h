@@ -738,6 +738,7 @@ int vk_buf_get_storage(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
    refused them, or there is no unified memory */
 enum { VK_SREAD_IN_PLACE, VK_SREAD_PENDING, VK_SREAD_ASKED, VK_SREAD_DEAR, VK_SREAD_REFUSED, VK_SREAD_OFF, VK_SREAD_N };
 void vk_buf_storage_counts(u64 counts[2][VK_SREAD_N]);
+void vk_buf_storage_in_place(u64 len); /* one bound in place by its slot (render.c), counted the same */
 void vk_uma_check_diff(const char* what, u64 gva, u64 len);
 u64 vk_uma_check_diffs(void);
 /* the writes in place added so far, which the page model leaves out of vk_buf_adds and g_pend_any.adds (but not out

@@ -5028,6 +5028,12 @@ static void storage_count(u64 len, int got) {
     g_storage_slot[vk_render_slot()].n[0][k]++;
     g_storage_slot[vk_render_slot()].n[1][k] += len;
 }
+/* a draw's read-only storage of len bytes that its slot (render.c's draw_slots) bound in place, counted as a lookup
+   that bound it in place is */
+void vk_buf_storage_in_place(u64 len) {
+    g_storage_slot[vk_render_slot()].n[0][VK_SREAD_IN_PLACE]++;
+    g_storage_slot[vk_render_slot()].n[1][VK_SREAD_IN_PLACE] += len;
+}
 /* A draw's read-only storage buffer of its own size. Where imports are dear (vk_uma_imports_dear) it took the chain as
    vertices do, and so its own buffer, which each write in place on its pages made patch_dirty copy again on the CPU:
    about 18 MB a present in one game's race, nearly all of it written in place and held in a region. It is bound in
