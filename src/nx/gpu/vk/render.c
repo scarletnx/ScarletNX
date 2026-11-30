@@ -6092,6 +6092,14 @@ void vk_tic_state_log(u64 presents) {
         (double)(fc->kr - fw->kr) / p, (double)(fc->checked - fw->checked) / p, (double)(fc->differ - fw->differ) / p);
     g_fs_cold.was = g_fs_cold.n;
 }
+/* the record words of global buffer slot i read by address (SH_RECORD_GBUF): its device address and length. No
+   buffer: length 0, each access takes the scratch words */
+static void gbuf_record(u32* rec, int i, VkBuffer b, u64 o, u64 range) {
+    const u64 at = b ? vk_buffer_address(b) + o : 0;
+    rec[4 * i] = (u32)at;
+    rec[4 * i + 1] = (u32)(at >> 32);
+    rec[4 * i + 2] = b ? (u32)range : 0;
+}
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
                                   const ScreenSlots* screen, const XfbBind* xfb);
@@ -7086,6 +7094,92 @@ static int index_slot_get(const DsState* ds, u64 ia, u64 end, u64 at, u64 bytes,
     CNT(g_slot_n)[SLOT_IN_LOOKUP]++;
     return vin_get(ia + at, bytes, align, buf, off);
 }
+/* global buffer slot i of a stage's draw storage, as its stage set binds it: the buffer, offset and range in *bo, *oo
+   and *ro, or 0. addressed: the program reads it by device address (ShaderInfo.gbuf_address). The full setup and a
+   packet draw (packet_sets) take each slot here */
+static int stage_gbuf(const VkDrawStorage* draw, int stage, int i, int addressed, int ordered, VkBuffer* bo, u64* oo,
+                      u64* ro) {
+    const VkDrawGbuf* gb = &draw->b[stage][i];
+    u64 addr = gb->addr;
+    u32 size = gb->size;
+    /* an earlier draw's result is read in place. By address a slot takes any word: a range in the GPU mirror at an
+       offset no descriptor binds is bound in place, where it was copied out and ended the rendering pass */
+    u64 sa = addressed ? 4 : g_vk.props.limits.minStorageBufferOffsetAlignment;
+    VkBuffer b;
+    u64 o;
+    /* no address: a null buffer where the device has them, which reads zero, else a staging copy of zeros */
+    /* the in-place storage path, as its last lookup found it while nothing it asks about moved */
+    StorageRecent* sr = !gb->aliased && addr && !gb->writable && !gb->bare && (u32)stage < DS_GFX_STAGES &&
+                                !g_settings.draw_state_check
+                            ? &g_storage_recent[t_rc][stage][i]
+                            : NULL;
+    StorageRecent now = {0};
+    int hit = 0;
+    /* draw_slots=2: a read-only binding's slot, read in place, in place of the counts StorageRecent compares */
+    if (g_settings.draw_slots >= 2 && !gb->aliased && addr && !gb->writable && !gb->bare &&
+        (u32)stage < DS_GFX_STAGES) {
+        if (in_slot_try(&g_st_slots[t_rc][stage], (u32)i, addr, 0, size, sa, "read-only storage buffer",
+                        SLOT_ST_KEPT, &b, &o)) {
+            vk_buf_storage_in_place(size); /* in place, as vk_buf_get_storage counts it */
+            hit = 1;
+            sr = NULL;
+        } else
+            CNT(g_slot_n)[SLOT_ST_LOOKUP]++;
+    }
+    if (sr && !hit) {
+        now = (StorageRecent){.addr = addr,
+                              .align = sa,
+                              .sub = vk_submit_number(),
+                              .gw = gpu_mem_generation(),
+                              .adds = cb_adds(),
+                              .cs_adds = vk_compute_adds(),
+                              .gfx_adds = vk_buf_adds(),
+                              .img_adds = vk_gfx_image_adds(),
+                              .mirror_gen = vk_mirror_write_gen(),
+                              .pages_written = vk_pages_written(),
+                              .sync_wrote = vk_mirror_sync_wrote(),
+                              .size = size,
+                              .epoch = vk_ww_epoch(),
+                              .surf_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed)};
+        hit = sr->b && storage_recent_same(sr, &now);
+    }
+    if (hit && sr) {
+        b = sr->b;
+        o = sr->o;
+        vk_pages_read(addr, size); /* the page cache's order of this read before a later write */
+    }
+    u64 mcpu = 0;
+    const int served = !hit && !gb->aliased && !gb->writable && !gb->bare && mirror_read(addr, size, sa, 2, &mcpu);
+    if (served && !g_settings.draw_state_check) {
+        b = vk_mirror_buffer();
+        o = mcpu;
+    }
+    int ok = hit || (served && !g_settings.draw_state_check) ? 1
+             : gb->aliased                                      ? (b = gb->buf, o = gb->off, 1)
+             : addr && gb->writable && addressed && !draw_writes_by_descriptor(draw)
+                 ? vk_buf_copy_writable_word(addr, size, &b, &o, ordered)
+             : addr && gb->writable  ? vk_buf_copy_writable(addr, size, &b, &o, ordered)
+             : addr && gb->bare      ? vk_buf_get_window(addr, size, addressed ? 4 : 0, &b, &o)
+             : addr                  ? vk_buf_get_storage(addr, size, sa, &b, &o)
+             : vk_null_descriptors() ? (b = VK_NULL_HANDLE, o = 0, 1)
+                                     : vk_buf_copy(0, size, &b, &o);
+    if (!ok) return 0;
+    if (served && g_settings.draw_state_check) vk_mirror_compare(mcpu, size, b, o, 2);
+    if (sr && !hit) {
+        /* the stamps read before the lookup: a write during it moves them, and the next looks again. A binding
+           that orders or notes its reads isn't kept (above) */
+        const u32 kind = vk_buf_kind();
+        *sr = now;
+        sr->b = (served && !g_settings.draw_state_check) || kind == 1 || kind == 2 || kind == 32 || kind == 64
+                    ? b
+                    : VK_NULL_HANDLE;
+        sr->o = o;
+    }
+    *bo = b;
+    *oo = o;
+    *ro = !b ? VK_WHOLE_SIZE : gb->aliased ? gb->range : size;
+    return 1;
+}
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
                                   const ScreenSlots* screen, const XfbBind* xfb) {
@@ -7185,8 +7279,9 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
        gbuf_address takes its slots' addresses there, at any offset, where a descriptor was bound. A vertex program
        that fetches its own attributes has the words of those it reads after the global buffers' (SH_RECORD_ATTR,
        fetch_records), and its texture words after those */
-    /* a Maxwell program has a record only where its vertex program fetches (ShCaps.vertex_fetch), and its other
-       stages' texture words start at 0 */
+    /* with gbuf_address (SM86 and Maxwell alike) each vertex and fragment program's texture words come after the
+       global buffers' words, also in a program with none. Else a Maxwell program has a record only where its vertex
+       program fetches (ShCaps.vertex_fetch), and its other stages' texture words start at 0 */
     const int recorded = (g_spirv_translate.gbuf_address ||
                           (g_spirv_translate.vertex_fetch && s->si.vertex_fetch && s->stage == ST_VS)) &&
                          shader_vk_set(s->stage) < 2;
@@ -7210,88 +7305,11 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         rec_n = tex_at;
     }
     for (int i = 0; i < s->si.ngbuf && i < 16; i++) {
-        const VkDrawGbuf* gb = &draw->b[stage][i];
-        u64 addr = gb->addr;
-        u32 size = gb->size;
-        /* an earlier draw's result is read in place. By address a slot takes any word: a range in the GPU mirror at an
-           offset no descriptor binds is bound in place, where it was copied out and ended the rendering pass */
-        u64 sa = addressed ? 4 : g_vk.props.limits.minStorageBufferOffsetAlignment;
         VkBuffer b;
-        u64 o;
-        /* no address: a null buffer where the device has them, which reads zero, else a staging copy of zeros */
-        /* the in-place storage path, as its last lookup found it while nothing it asks about moved */
-        StorageRecent* sr = !gb->aliased && addr && !gb->writable && !gb->bare && (u32)stage < DS_GFX_STAGES &&
-                                    !g_settings.draw_state_check
-                                ? &g_storage_recent[t_rc][stage][i]
-                                : NULL;
-        StorageRecent now = {0};
-        int hit = 0;
-        /* draw_slots=2: a read-only binding's slot, read in place, in place of the counts StorageRecent compares */
-        if (g_settings.draw_slots >= 2 && !gb->aliased && addr && !gb->writable && !gb->bare &&
-            (u32)stage < DS_GFX_STAGES) {
-            if (in_slot_try(&g_st_slots[t_rc][stage], (u32)i, addr, 0, size, sa, "read-only storage buffer",
-                            SLOT_ST_KEPT, &b, &o)) {
-                vk_buf_storage_in_place(size); /* in place, as vk_buf_get_storage counts it */
-                hit = 1;
-                sr = NULL;
-            } else
-                CNT(g_slot_n)[SLOT_ST_LOOKUP]++;
-        }
-        if (sr && !hit) {
-            now = (StorageRecent){.addr = addr,
-                                  .align = sa,
-                                  .sub = vk_submit_number(),
-                                  .gw = gpu_mem_generation(),
-                                  .adds = cb_adds(),
-                                  .cs_adds = vk_compute_adds(),
-                                  .gfx_adds = vk_buf_adds(),
-                                  .img_adds = vk_gfx_image_adds(),
-                                  .mirror_gen = vk_mirror_write_gen(),
-                                  .pages_written = vk_pages_written(),
-                                  .sync_wrote = vk_mirror_sync_wrote(),
-                                  .size = size,
-                                  .epoch = vk_ww_epoch(),
-                                  .surf_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed)};
-            hit = sr->b && storage_recent_same(sr, &now);
-        }
-        if (hit && sr) {
-            b = sr->b;
-            o = sr->o;
-            vk_pages_read(addr, size); /* the page cache's order of this read before a later write */
-        }
-        u64 mcpu = 0;
-        const int served = !hit && !gb->aliased && !gb->writable && !gb->bare && mirror_read(addr, size, sa, 2, &mcpu);
-        if (served && !g_settings.draw_state_check) {
-            b = vk_mirror_buffer();
-            o = mcpu;
-        }
-        int ok = hit || (served && !g_settings.draw_state_check) ? 1
-                 : gb->aliased                                      ? (b = gb->buf, o = gb->off, 1)
-                 : addr && gb->writable && addressed && !draw_writes_by_descriptor(draw)
-                     ? vk_buf_copy_writable_word(addr, size, &b, &o, ordered)
-                 : addr && gb->writable  ? vk_buf_copy_writable(addr, size, &b, &o, ordered)
-                 : addr && gb->bare      ? vk_buf_get_window(addr, size, addressed ? 4 : 0, &b, &o)
-                 : addr                  ? vk_buf_get_storage(addr, size, sa, &b, &o)
-                 : vk_null_descriptors() ? (b = VK_NULL_HANDLE, o = 0, 1)
-                                         : vk_buf_copy(0, size, &b, &o);
-        if (!ok) return VK_NULL_HANDLE;
-        if (served && g_settings.draw_state_check) vk_mirror_compare(mcpu, size, b, o, 2);
-        if (sr && !hit) {
-            /* the stamps read before the lookup: a write during it moves them, and the next looks again. A binding
-               that orders or notes its reads isn't kept (above) */
-            const u32 kind = vk_buf_kind();
-            *sr = now;
-            sr->b = (served && !g_settings.draw_state_check) || kind == 1 || kind == 2 || kind == 32 || kind == 64
-                        ? b
-                        : VK_NULL_HANDLE;
-            sr->o = o;
-        }
-        u64 range = !b ? VK_WHOLE_SIZE : gb->aliased ? gb->range : size;
-        if (addressed) { /* no buffer: length 0, each access takes the scratch words */
-            const u64 at = b ? vk_buffer_address(b) + o : 0;
-            rec[4 * i] = (u32)at;
-            rec[4 * i + 1] = (u32)(at >> 32);
-            rec[4 * i + 2] = b ? (u32)range : 0;
+        u64 o, range;
+        if (!stage_gbuf(draw, stage, i, addressed, ordered, &b, &o, &range)) return VK_NULL_HANDLE;
+        if (addressed) {
+            gbuf_record(rec, i, b, o, range);
             continue;
         }
         dw_buffer(&d, set, SNX_VKB_SSBO + i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, b, o, range);
@@ -8424,7 +8442,10 @@ typedef struct {
    record words', the frame constants'), and no bank, storage buffer, image or texture descriptor of the draw: the
    template is made only for programs that read each bank by address, no global memory and no image, and whose
    texture slots are all cold. It holds in its submission and frame, at its resolution scale, for the same programs
-   and block window. The draw writes its own vertex record, bank words and slots' work (packet_sets) */
+   and block window. The draw writes its own vertex record, bank words and slots' work (packet_sets). With
+   packet_draws=3 (slice 5.3) a program can also read global memory by device address: the draw takes each slot
+   itself (stage_gbuf) and writes its words into the record, and the template holds while each such stage binds the
+   same storage map (SNX_VKB_SMAP), the only storage descriptor of its set */
 typedef struct {
     int ok;
     u64 submit, frame;
@@ -8439,6 +8460,10 @@ typedef struct {
     u16 fs_at;             /* the fragment record's place in its window (16-byte units) */
     u32 fs_n;              /* its words, and their FNV-1a hash, for the check */
     u64 fs_hash;
+    VkBuffer smap_b[2]; /* packet_draws=3: the storage map that the set of each stage with global memory binds */
+    u64 smap_o[2];
+    u64 smap_n[2];
+    u32 fs_tex[SH_MAXTEX]; /* a fragment record with global memory: the texture words after SH_RECORD_GBUF */
 } PacketTmpl;
 typedef struct {
     DrawKey key;           /* owner, topology and the groups' hashes */
@@ -10838,7 +10863,9 @@ enum {
     PKT_R_IMAGES,   /* storage images, or slots sampled at the own pixel */
     PKT_R_FETCH,    /* the vertex program does not fetch its attributes */
     PKT_R_BANKS,    /* a bank not by address, vertex textures, root tables or global writes (cont_stages) */
-    PKT_R_STORAGE,  /* a program reads global memory */
+    PKT_R_STORAGE,  /* a program reads global memory (packet_draws below 3) */
+    PKT_R_GBUF_DESC, /* packet_draws=3: a program reads global memory by descriptor (no gbuf_address) */
+    PKT_R_GBUF_TABLE, /* packet_draws=3: a slot of a pointer table (SNX_VKB_MBASE) or of the aliased draws' map */
     PKT_R_FRAGMENT, /* no fragment program, one with blend, capture or depth reads, or slots without the map */
     PKT_R_MAP,      /* no pool map for the draw */
     PKT_R_SLOT,     /* a texture slot that is not cold */
@@ -10846,9 +10873,9 @@ enum {
     PKT_R_LATE,     /* a bank or a take failed after the checks: the full path does the draw again */
     PKT_R_N
 };
-enum { PKT_T_NONE, PKT_T_TIME, PKT_T_PROGRAMS, PKT_T_BLOCK, PKT_T_WORDS, PKT_T_N };
+enum { PKT_T_NONE, PKT_T_TIME, PKT_T_PROGRAMS, PKT_T_BLOCK, PKT_T_WORDS, PKT_T_SMAP, PKT_T_N };
 static struct {
-    u64 gated, drawn, why[PKT_R_N], tmpl[PKT_T_N], made, checked, differs;
+    u64 gated, drawn, drawn_gbuf, why[PKT_R_N], tmpl[PKT_T_N], made, checked, differs;
     u64 present; /* g_vk_present at the window's start */
 } g_pkt;
 /* the inputs of a packet draw, from render_draw_main */
@@ -10873,6 +10900,15 @@ static int pkt_has_record(const VkSh* s) {
     const int table = s->si.tex_table && g_spirv_translate.tex_table && set < 2;
     return addressed || fetch || (table && s->si.ntex > 0);
 }
+/* whether stage_set_ writes the global buffers of s into its record (by device address), not as descriptors */
+static int pkt_addressed(const VkSh* s) {
+    const int recorded = (g_spirv_translate.gbuf_address ||
+                          (g_spirv_translate.vertex_fetch && s->si.vertex_fetch && s->stage == ST_VS)) &&
+                         shader_vk_set(s->stage) < 2;
+    return recorded && s->si.gbuf_address;
+}
+/* packet_draws=3: whether the packet draw takes the global memory of s itself (stage_gbuf) */
+static int pkt_gbuf(const VkSh* s) { return s && s->si.ngbuf && g_settings.packet_draws == 3; }
 /* the vertex record as stage_set_ makes it for a program with no global buffers and no textures: zero global
    buffer words, the scratch word's address, then the attributes' words (SH_RECORD_ATTR). Its count of words, 0 for
    a program with no record */
@@ -10907,7 +10943,20 @@ static int pkt_static(const PktDraw* p, int other, int images) {
     if (!p->fetch || !p->vs || p->vs->stage != ST_VS) return PKT_R_FETCH;
     if (!cont_stages(p->vs, p->fs)) return PKT_R_BANKS;
     const VkSh* fs = p->fs;
-    if (p->vs->si.ngbuf || (fs && fs->si.ngbuf)) return PKT_R_STORAGE;
+    if (p->vs->si.ngbuf || (fs && fs->si.ngbuf)) {
+        if (g_settings.packet_draws != 3) return PKT_R_STORAGE;
+        /* each slot in the record, by address, with no descriptor of its own: no pointer table's bases (staged for
+           each draw at SNX_VKB_MBASE) and no aliased binding (a storage map staged for each draw) */
+        const VkSh* const st[2] = {p->vs, fs};
+        const int stage_of[2] = {p->vs_bind, 4};
+        for (int v = 0; v < 2; v++) {
+            if (!st[v] || !st[v]->si.ngbuf) continue;
+            if (!pkt_addressed(st[v])) return PKT_R_GBUF_DESC;
+            for (int i = 0; i < st[v]->si.ngbuf && i < 16; i++)
+                if (SH_GBUF_TABLE(st[v]->si.gbuf_cbuf_off[i]) || p->storage->b[stage_of[v]][i].aliased)
+                    return PKT_R_GBUF_TABLE;
+        }
+    }
     if (!fs || fs->si.advanced_blend || fs->si.late_depth || fs->si.predraw_slots) return PKT_R_FRAGMENT;
     const int nt = fs->si.ntex > SH_MAXTEX ? SH_MAXTEX : fs->si.ntex;
     if (!nt) return -1;
@@ -10941,6 +10990,13 @@ static int pkt_holds(const PacketTmpl* t, const PktDraw* p) {
     if (t->block_b != g_draw_block[t_rc].b || t->block_base != g_draw_block[t_rc].base ||
         t->block_range != g_draw_block[t_rc].range)
         return PKT_T_BLOCK;
+    const VkSh* const st[2] = {p->vs, p->fs};
+    const int stage_of[2] = {p->vs_bind, 4};
+    for (int v = 0; v < 2; v++)
+        if (pkt_gbuf(st[v]) && (t->smap_b[v] != p->storage->map_buf[stage_of[v]] ||
+                                t->smap_o[v] != p->storage->map_off[stage_of[v]] ||
+                                t->smap_n[v] != p->storage->map_size[stage_of[v]]))
+            return PKT_T_SMAP;
     return -1;
 }
 /* draw_state_check=1: what the packet path would give, made with no effect, for packet_compare */
@@ -10948,6 +11004,8 @@ static struct {
     int on;
     const PacketTmpl* t;
     u32 rec_n, rec[SH_RECORD_FETCH_MAX + SH_MAXTEX];
+    u32 frec_n, frec[SH_RECORD_GBUF + SH_MAXTEX]; /* a fragment record with global memory */
+    u8 gbuf[2];                                    /* the stages whose global buffer words the draw writes */
     u32 mask[2];
     u16 sizes[2][18];
     u64 own[2];
@@ -10955,6 +11013,50 @@ static struct {
 static int pkt_no(int why) {
     g_pkt.why[why]++;
     return 0;
+}
+/* The place of stage v's record (0 vertex, 1 fragment) in the words window of t, in *at (16-byte units), or why not
+   (PKT_R_*). fresh: its global buffer words are not known yet, so its bytes are only taken, at *fill, for
+   pkt_words_fill. Else the words are written, or the bytes of the same words in this frame are taken again */
+static int pkt_words_place(int v, const PacketTmpl* t, const u32* rec, u32 rn, int fresh, u8** fill, u16* at) {
+    const u32 bytes = (rn * 4 + 15) & ~15u;
+    const u64 frame = vk_frame_id() + 1;
+    typeof(g_table_words[0][0])* const tw = &g_table_words[t_rc][v];
+    if (fresh || tw->frame != frame || tw->n != rn || memcmp(tw->words, rec, rn * 4)) {
+        VkBuffer b;
+        u64 o;
+        u8* data = vk_stage_upload_own(bytes, 16, VK_UPLOAD_WORDS + (u32)v, &b, &o);
+        if (!data) return PKT_R_LATE;
+        memset(data, 0, bytes);
+        if (fresh)
+            *fill = data;
+        else {
+            memcpy(data, rec, rn * 4);
+            snx_le32_array(data, rn);
+            memcpy(tw->words, rec, rn * 4);
+        }
+        /* fresh: no words to take again until pkt_words_fill writes them */
+        tw->frame = fresh ? 0 : frame;
+        tw->n = rn;
+        tw->b = b;
+        tw->o = o;
+    }
+    const CbWindow* const w = &t->words[v];
+    if (tw->b != w->b || w->frame != frame || tw->o < w->base || tw->o + bytes > w->base + w->range ||
+        ((tw->o - w->base) & 15)) {
+        g_pkt.tmpl[PKT_T_WORDS]++;
+        return PKT_R_TMPL;
+    }
+    *at = (u16)((tw->o - w->base) >> 4);
+    return -1;
+}
+/* the words of a record that pkt_words_place took fresh bytes for, as table_words keeps them */
+static void pkt_words_fill(int v, u8* data, const u32* rec, u32 rn) {
+    memcpy(data, rec, rn * 4);
+    snx_le32_array(data, rn);
+    typeof(g_table_words[0][0])* const tw = &g_table_words[t_rc][v];
+    tw->frame = vk_frame_id() + 1;
+    tw->n = rn;
+    memcpy(tw->words, rec, rn * 4);
 }
 /* The packet draw's work in place of the vertex and fragment stage sets, with its sets in *vset and *fset: 1, or 0
    for the full path. shadow (draw_state_check=1): only what packet_compare compares, with no effect, and 0 */
@@ -10993,17 +11095,44 @@ static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescrip
         if (is_target(tt, p->rt, p->zt, p->n) || rdep_meets(tt) || jn_meets(tt)) return pkt_no(PKT_R_SLOT);
         cls[i] = shader_map_class(sl);
     }
-    /* the vertex record, in the words window that the template's vertex set binds */
-    u32 rec[SH_RECORD_FETCH_MAX + SH_MAXTEX];
+    /* the records: the vertex record from the draw, and a fragment record with global memory from the draw's
+       global buffer words and the template's texture words. Their global buffer words come after the takes below */
+    const VkSh* const st[2] = {vs, fs};
+    const int stage_of[2] = {p->vs_bind, 4};
+    const int gb[2] = {pkt_gbuf(vs), pkt_gbuf(fs)};
+    u32 rec[SH_RECORD_FETCH_MAX + SH_MAXTEX], frec[SH_RECORD_GBUF + SH_MAXTEX];
     const u32 rn = pkt_vs_record(vs, p->storage, rec);
     if (!rn != !t->rec[0]) return pkt_no(PKT_R_FETCH); /* not the template's kind of record: cannot be */
+    u32 fn = 0;
+    if (gb[1]) {
+        /* a fragment program with global memory has a record (pkt_addressed): its texture words after SH_RECORD_GBUF */
+        if (!t->rec[1] || t->fs_n < SH_RECORD_GBUF || t->fs_n > SH_RECORD_GBUF + SH_MAXTEX) {
+            g_pkt.tmpl[PKT_T_WORDS]++;
+            return pkt_no(PKT_R_TMPL);
+        }
+        fn = t->fs_n;
+        memset(frec, 0, SH_RECORD_GBUF * sizeof *frec);
+        const u64 scratch = vk_table_scratch();
+        frec[SH_RECORD_SCRATCH] = (u32)scratch;
+        frec[SH_RECORD_SCRATCH + 1] = (u32)(scratch >> 32);
+        memcpy(frec + SH_RECORD_GBUF, t->fs_tex, (fn - SH_RECORD_GBUF) * sizeof *frec);
+    }
     if (shadow) {
         g_pkt_shadow.on = 1;
         g_pkt_shadow.t = t;
         g_pkt_shadow.rec_n = rn;
         memcpy(g_pkt_shadow.rec, rec, rn * sizeof *rec);
-        const VkSh* const st[2] = {vs, fs};
-        const int stage_of[2] = {p->vs_bind, 4};
+        g_pkt_shadow.frec_n = fn;
+        memcpy(g_pkt_shadow.frec, frec, fn * sizeof *frec);
+        u32* const rs[2] = {g_pkt_shadow.rec, g_pkt_shadow.frec};
+        for (int v = 0; v < 2; v++) {
+            g_pkt_shadow.gbuf[v] = (u8)gb[v];
+            /* each slot's length word as stage_gbuf gives it, with no take: the address words are not known */
+            for (int i = 0; gb[v] && i < st[v]->si.ngbuf && i < 16; i++) {
+                const VkDrawGbuf* g = &p->storage->b[stage_of[v]][i];
+                rs[v][4 * i + 2] = g->addr || !vk_null_descriptors() ? g->size : 0;
+            }
+        }
         for (int v = 0; v < 2; v++) {
             g_pkt_shadow.mask[v] = 0;
             for (u32 banks = st[v]->si.cbuf_mask & 0x3FFFFu; banks; banks &= banks - 1) {
@@ -11020,36 +11149,19 @@ static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescrip
         for (int i = 0; i < nt; i++) g_pkt_shadow.own[1] &= ~(1ull << i);
         return 0;
     }
-    u16 vs_at = 0;
+    /* the records' places in the template's windows. A record with global memory is new for each draw: its bytes are
+       taken here, before the banks and the takes, and written after its slots are taken */
+    u16 at[2] = {0, t->fs_at};
+    u8* fill[2] = {NULL, NULL};
     if (rn) {
-        const u32 bytes = (rn * 4 + 15) & ~15u;
-        const u64 frame = vk_frame_id() + 1;
-        typeof(g_table_words[0][0])* const tw = &g_table_words[t_rc][0];
-        if (tw->frame != frame || tw->n != rn || memcmp(tw->words, rec, rn * 4)) {
-            VkBuffer b;
-            u64 o;
-            u8* data = vk_stage_upload_own(bytes, 16, VK_UPLOAD_WORDS, &b, &o);
-            if (!data) return pkt_no(PKT_R_LATE);
-            memset(data, 0, bytes);
-            memcpy(data, rec, rn * 4);
-            snx_le32_array(data, rn);
-            tw->frame = frame;
-            tw->n = rn;
-            memcpy(tw->words, rec, rn * 4);
-            tw->b = b;
-            tw->o = o;
-        }
-        const CbWindow* const w = &t->words[0];
-        if (tw->b != w->b || w->frame != frame || tw->o < w->base || tw->o + bytes > w->base + w->range ||
-            ((tw->o - w->base) & 15)) {
-            g_pkt.tmpl[PKT_T_WORDS]++;
-            return pkt_no(PKT_R_TMPL);
-        }
-        vs_at = (u16)((tw->o - w->base) >> 4);
+        const int why_at = pkt_words_place(0, t, rec, rn, gb[0], &fill[0], &at[0]);
+        if (why_at >= 0) return pkt_no(why_at);
+    }
+    if (gb[1]) {
+        const int why_at = pkt_words_place(1, t, frec, fn, 1, &fill[1], &at[1]);
+        if (why_at >= 0) return pkt_no(why_at);
     }
     /* the banks by address, as stage_set_ takes them for each stage */
-    const VkSh* const st[2] = {vs, fs};
-    const int stage_of[2] = {p->vs_bind, 4};
     for (int v = 0; v < 2; v++) {
         memset(g_cb_dyn[t_rc][v], 0, sizeof g_cb_dyn[t_rc][0]);
         g_cb_base_mask[t_rc][v] = 0;
@@ -11083,10 +11195,22 @@ static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescrip
         g_map_draw.own[1] &= ~(1ull << i);
         vk_pool_gpu_count(VK_POOL_GPU_MAP);
     }
+    /* each global buffer slot as the stage set takes it (stage_gbuf): its address and length into the record */
+    const int ordered = !g_settings.nvn_storage_ordering;
+    u32* const rs[2] = {rec, frec};
+    for (int v = 0; v < 2; v++)
+        for (int i = 0; gb[v] && i < st[v]->si.ngbuf && i < 16; i++) {
+            VkBuffer b;
+            u64 o, range;
+            if (!stage_gbuf(p->storage, stage_of[v], i, 1, ordered, &b, &o, &range)) return pkt_no(PKT_R_LATE);
+            gbuf_record(rs[v], i, b, o, range);
+        }
+    if (fill[0]) pkt_words_fill(0, fill[0], rec, rn);
+    if (fill[1]) pkt_words_fill(1, fill[1], frec, fn);
     /* the places of the records, and the windows the sets bind as the stages' windows now */
     for (int v = 0; v < 2; v++)
         if (t->rec[v]) {
-            g_cb_offsets[t_rc][v][CB_WINDOW_WORDS] = v ? t->fs_at : vs_at;
+            g_cb_offsets[t_rc][v][CB_WINDOW_WORDS] = at[v];
             g_cb_windows[t_rc][v][CB_WINDOW_WORDS] = t->words[v];
         }
     g_stage_tex_set[t_rc][0] = t->tex[0];
@@ -11094,6 +11218,7 @@ static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescrip
     *vset = t->vset;
     *fset = t->fset;
     g_pkt.drawn++;
+    g_pkt.drawn_gbuf += gb[0] || gb[1];
     return 1;
 }
 /* the FNV-1a hash of n record words */
@@ -11137,6 +11262,19 @@ static void packet_keep(PacketTmpl* t, const PktDraw* p, int why, VkDescriptorSe
     t->fs_at = g_cb_offsets[t_rc][1][CB_WINDOW_WORDS];
     t->fs_n = t->rec[1] ? g_table_words[t_rc][1].n : 0;
     t->fs_hash = t->rec[1] ? pkt_words_hash(g_table_words[t_rc][1].words, t->fs_n) : 0;
+    /* packet_draws=3: the storage map of each stage with global memory, and the fragment record's texture words */
+    const int stage_of[2] = {p->vs_bind, 4};
+    for (int v = 0; v < 2; v++) {
+        const int g = pkt_gbuf(st[v]);
+        t->smap_b[v] = g ? p->storage->map_buf[stage_of[v]] : VK_NULL_HANDLE;
+        t->smap_o[v] = g ? p->storage->map_off[stage_of[v]] : 0;
+        t->smap_n[v] = g ? p->storage->map_size[stage_of[v]] : 0;
+    }
+    if (pkt_gbuf(p->fs)) {
+        if (!t->rec[1] || t->fs_n < SH_RECORD_GBUF || t->fs_n > SH_RECORD_GBUF + SH_MAXTEX) return;
+        memcpy(t->fs_tex, g_table_words[t_rc][1].words + SH_RECORD_GBUF,
+               (t->fs_n - SH_RECORD_GBUF) * sizeof *t->fs_tex);
+    }
     t->ok = 1;
     g_pkt.made++;
 }
@@ -11157,7 +11295,11 @@ static void packet_compare(const VkSh* vs, const VkSh* fs, int zt_ro, u32 fb, co
     else if (g_pkt_shadow.rec_n && tv->n != g_pkt_shadow.rec_n) {
         what = "vertex record length";
         got = g_pkt_shadow.rec_n, want = tv->n;
-    } else if (t->rec[1] && (tf->n != t->fs_n || pkt_words_hash(tf->words, tf->n) != t->fs_hash)) {
+    } else if (g_pkt_shadow.gbuf[1] && tf->n != g_pkt_shadow.frec_n) {
+        what = "fragment record length";
+        got = g_pkt_shadow.frec_n, want = tf->n;
+    } else if (!g_pkt_shadow.gbuf[1] && t->rec[1] &&
+               (tf->n != t->fs_n || pkt_words_hash(tf->words, tf->n) != t->fs_hash)) {
         what = "fragment record";
         got = t->fs_n, want = tf->n;
     } else if (zt_ro || fb || scaled[0] || scaled[1])
@@ -11169,10 +11311,19 @@ static void packet_compare(const VkSh* vs, const VkSh* fs, int zt_ro, u32 fb, co
         what = "vertex texture set";
     else if (g_stage_tex_set[t_rc][1] != t->tex[1] && (!g_stage_tex_set[t_rc][1] || !t->tex[1]))
         what = "fragment texture set";
-    for (u32 i = 0; !what && i < g_pkt_shadow.rec_n; i++)
-        if (tv->words[i] != g_pkt_shadow.rec[i]) {
-            what = "vertex record word";
-            word = i, got = g_pkt_shadow.rec[i], want = tv->words[i];
+    /* the records word by word. A global buffer slot's address words come from stage_gbuf, which the full setup also
+       calls, and are not known with no take: its length word is compared */
+    const u32* const full[2] = {tv->words, tf->words};
+    const u32* const shad[2] = {g_pkt_shadow.rec, g_pkt_shadow.frec};
+    const u32 shad_n[2] = {g_pkt_shadow.rec_n, g_pkt_shadow.gbuf[1] ? g_pkt_shadow.frec_n : 0};
+    for (int v = 0; v < 2 && !what; v++)
+        for (u32 i = 0; !what && i < shad_n[v]; i++) {
+            const int slot = g_pkt_shadow.gbuf[v] && i < SH_RECORD_SCRATCH;
+            if ((slot && (i & 3) < 2) || full[v][i] == shad[v][i]) continue;
+            what = slot && (i & 3) == 2 ? (v ? "fragment global buffer length" : "vertex global buffer length")
+                   : v                  ? "fragment record word"
+                                        : "vertex record word";
+            word = i, got = shad[v][i], want = full[v][i];
         }
     for (int v = 0; v < 2 && !what; v++) {
         if (g_cb_base_mask[t_rc][v] != g_pkt_shadow.mask[v]) {
@@ -11207,18 +11358,20 @@ static void pkt_log(void) {
     const double p = presents ? (double)presents : 1;
     const u64* w = g_pkt.why;
     const u64* t = g_pkt.tmpl;
-    LOG("vulkan: packet draws over the last %llu presents: %.1f a present of %.1f full setups; refused a present: "
-        "%.1f a kind of draw, %.1f the descriptor model or a split, %.1f storage images or own-pixel slots, %.1f no "
-        "fetch, %.1f banks not by address, %.1f global memory, %.1f the fragment program, %.1f no pool map, %.1f a "
+    LOG("vulkan: packet draws over the last %llu presents: %.1f a present of %.1f full setups (%.1f with global "
+        "memory); refused a present: %.1f a kind of draw, %.1f the descriptor model or a split, %.1f storage images "
+        "or own-pixel slots, %.1f no fetch, %.1f banks not by address, %.1f global memory, %.1f global memory by "
+        "descriptor, %.1f a pointer table or an aliased binding, %.1f the fragment program, %.1f no pool map, %.1f a "
         "slot not cold, %.1f the template, %.1f a late failure; templates: %.1f made, did not hold %.1f none, %.1f "
         "another submission, frame or scale, %.1f other programs, %.1f another block window, %.1f a record outside "
-        "its window; check: %llu compared, %llu different\n",
-        (unsigned long long)presents, (double)g_pkt.drawn / p, (double)g_pkt.gated / p, (double)w[PKT_R_KIND] / p,
-        (double)w[PKT_R_SETS] / p, (double)w[PKT_R_IMAGES] / p, (double)w[PKT_R_FETCH] / p,
-        (double)w[PKT_R_BANKS] / p, (double)w[PKT_R_STORAGE] / p, (double)w[PKT_R_FRAGMENT] / p,
-        (double)w[PKT_R_MAP] / p, (double)w[PKT_R_SLOT] / p, (double)w[PKT_R_TMPL] / p, (double)w[PKT_R_LATE] / p,
-        (double)g_pkt.made / p, (double)t[PKT_T_NONE] / p, (double)t[PKT_T_TIME] / p, (double)t[PKT_T_PROGRAMS] / p,
-        (double)t[PKT_T_BLOCK] / p, (double)t[PKT_T_WORDS] / p, (unsigned long long)g_pkt.checked,
+        "its window, %.1f another storage map; check: %llu compared, %llu different\n",
+        (unsigned long long)presents, (double)g_pkt.drawn / p, (double)g_pkt.gated / p, (double)g_pkt.drawn_gbuf / p,
+        (double)w[PKT_R_KIND] / p, (double)w[PKT_R_SETS] / p, (double)w[PKT_R_IMAGES] / p, (double)w[PKT_R_FETCH] / p,
+        (double)w[PKT_R_BANKS] / p, (double)w[PKT_R_STORAGE] / p, (double)w[PKT_R_GBUF_DESC] / p,
+        (double)w[PKT_R_GBUF_TABLE] / p, (double)w[PKT_R_FRAGMENT] / p, (double)w[PKT_R_MAP] / p,
+        (double)w[PKT_R_SLOT] / p, (double)w[PKT_R_TMPL] / p, (double)w[PKT_R_LATE] / p, (double)g_pkt.made / p,
+        (double)t[PKT_T_NONE] / p, (double)t[PKT_T_TIME] / p, (double)t[PKT_T_PROGRAMS] / p, (double)t[PKT_T_BLOCK] / p,
+        (double)t[PKT_T_WORDS] / p, (double)t[PKT_T_SMAP] / p, (unsigned long long)g_pkt.checked,
         (unsigned long long)g_pkt.differs);
     g_pkt = (typeof(g_pkt)){.present = g_vk_present};
 }
