@@ -33,11 +33,12 @@
 #define BLOCK_LIMIT 65536
 /* the most blocks one block goes on to: a32_next and thumb_next queue its branch's target and what follows it */
 #define SUCCESSORS  2
-/* A unit's object is at most half of what the machine's calls reach (B and BL: 128 MiB on arm64), where the island
-   of veneers the linker puts after the unit's code is in reach of all of it (object/link_elf.c, snx_elf_layout). A
-   unit's size is cut by what its instructions are expected to make in the host's code, which the back end makes at
-   about 110 bytes of a 32-bit instruction (one game's 4.4 M instructions came to 461 MiB); 256 leaves room for the
-   block that beats the average, and an object that still came out over the half is said, not silently truncated */
+/* A unit's object is at most half of what the machine's calls reach (B and BL: 128 MiB on arm64, 32 on ppc64),
+   where the island of veneers the linker puts after the unit's code is in reach of all of it (object/link_elf.c,
+   snx_elf_layout). A unit's size is cut by what its instructions are expected to make in the host's code: measured at
+   about 110 bytes of a 32-bit instruction on arm64 (one game's 4.4 M instructions came to 461 MiB) and about 296 on
+   ppc64 (a census program's 65,536 instructions came to 18.5 MiB). The estimate is not a promise, so a unit over the
+   half is kept, and only one over the whole reach, which cannot link, is said */
 #define UNIT_BYTES_AN_INSTRUCTION 256
 
 typedef struct {
@@ -314,10 +315,13 @@ static int flush_unit(Finder* f) {
     f->units[f->unit_count++] = (Unit){object, size, blocks};
     f->pending_blocks = 0;
     f->pending_instr = 0;
-    if (size > f->ceiling)
-        snx_error("a code unit of %zu blocks came to %.1f MiB, more than the %.1f MiB its branches reach from the "
-                  "island of veneers after it: the block that came out this large is the one to look at",
-                  blocks, (double)size / 1048576.0, (double)f->ceiling / 1048576.0);
+    /* over half of the reach is only a unit larger than the estimate aimed for, which still links: the island of
+       veneers after it is inside the branch reach. Over the whole reach it cannot, and the linker would say so of
+       some relocation rather than of the block that made the object this large */
+    if (size > 2 * f->ceiling)
+        snx_error("a code unit of %zu blocks came to %.1f MiB, more than the %.1f MiB a branch reaches: the block "
+                  "that came out this large is the one to look at",
+                  blocks, (double)size / 1048576.0, (double)(2 * f->ceiling) / 1048576.0);
     return 0;
 }
 
@@ -577,13 +581,16 @@ int snx_build_module_arm(SnxProgram* loaded, const SnxCodegenOptions* options, c
     }
     qsort(d.blocks, d.count, sizeof(*d.blocks), compare_block);
     if (!options->quiet) printf("AArch32: %lu blocks found (%.1f s)\n", (unsigned long)d.count, snx_seconds() - start);
+    /* this line is parsed by tests/recompile_census.c:503-510, whose kind is the run of letters, digits and spaces
+       after the count: nothing may follow the kind on it, so the units are a line of their own */
+    if (!options->quiet) printf("%s back end: %zu of %zu AArch32 blocks\n", snx_native_name(), d.count, d.count);
     if (!options->quiet) {
         size_t largest = 0;
         for (i = 0; i < d.unit_count; ++i)
             if (d.units[i].size > largest) largest = d.units[i].size;
-        /* each unit is one object, whose branches reach from the island of veneers after it (a / b) */
-        printf("%s back end: %zu of %zu AArch32 blocks in %zu code units, the largest %.1f MB\n", snx_native_name(),
-               d.count, d.count, d.unit_count, (double)largest / 1000000.0);
+        /* each unit is one object, whose branches reach from the island of veneers after it */
+        printf("%s back end: %zu code units, the largest %.1f MB\n", snx_native_name(), d.unit_count,
+               (double)largest / 1000000.0);
     }
     start = snx_seconds();
     keys = (SnxU32*)snx_alloc((d.count + 1) * sizeof(*keys));
