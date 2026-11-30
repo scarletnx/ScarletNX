@@ -15,8 +15,31 @@ Status: a design for review. Nothing is built. The probes of steps 0 and 0b are 
 The sections A to E below are the first form of the design. The section on A and B as one step, and its table of
 further cuts, replace them where they differ.
 
+## Roadmap (2026-11-30)
+
+The renderer thread sets the frame rate on the test route: about 17.5 ms a present at 52 fps (`pool_map=0`). The
+steps in order, with the gain that each measured or that its probe estimates:
+
+| # | Step | State | Gain a present |
+| --- | --- | --- | --- |
+| 0 | Probes 0 to 0e: where the textures' time goes | done | none (measurements) |
+| 1 | `tex_recent_ranges`: a handle's last answer holds over GPU writes elsewhere | done, off | measured: none visible (estimated 0.25 ms, under the spread of the windows) |
+| 2 | `tex_events`: a kept texture with no write over its memory gets no check | built, off; check passed before the bump fix (0 wrong claims) | first 7.4 ms slower (a bump of each target at each draw); with the fix 1 ms faster in the mean, inside the spread |
+| 3 | The writers push marks to the surfaces (an index from memory to surfaces) | designed | the read of step 2 becomes one compare; the gain comes with step 4 |
+| 4 | A and B (`tic_state`): cold slots get no resolve, view or sampler, and `fs_key` is skipped | designed | estimated 1 to 1.5 ms |
+| 5 | C: the GPU expands the cold draws | designed | estimated about 3.5 ms |
+| 6 | Targets marked at each pass | designed | at most 0.2 ms |
+| 7 | Cheaper submits (after the mirror works with `vk_submit_every=0`) | blocked | up to 1.2 ms |
+| 8 | D: state found by content ID | designed | about 0.65 ms |
+| 9 | E: runs across pipeline changes | an idea | not measured |
+
+Together the estimates are about 7 ms, so the renderer thread could come near 10.5 ms a present. The game also waits
+for a syncpoint in each frame, so the frame rate gain is less than that. Step 1 shows how far an estimate can miss:
+a step counts only with its A/B.
+
 ## Index
 
+* [Roadmap (2026-11-30)](#roadmap-2026-11-30)
 * [The problem](#the-problem)
 * [Why caches in front of the full path did not help](#why-caches-in-front-of-the-full-path-did-not-help)
 * [The design](#the-design)
@@ -490,6 +513,22 @@ presents in play, and the two windows of the off side differ by 11 fps:
 Against the near window (off 2), the memo lookups fall by 32% and the renderer thread by 0.84 ms. One window a side
 does not prove the gain. A longer A/B on one save comes before the default changes.
 
+The longer pair (one save, the same route, 100 s a side, five windows of 600 presents in play after 45 s each):
+
+| Side | fps (mean of 5) | Renderer thread, ms a present (mean, range) | Memo lookups a window |
+| --- | --- | --- | --- |
+| off | 52.4 | 17.49 (16.16 to 18.16) | 1,120,000 to 1,268,000 |
+| on | 50.7 | 18.30 (17.45 to 19.01) | 895,000 |
+
+With the setting on, about 340,000 entries a window held over a GPU write elsewhere, and 400 to 1,600 were dropped
+by a write to their own ranges. The memo lookups fell by 28%, about 600 a present. At 420 ns each that is about
+0.25 ms a present, which is less than the spread of the windows on one side. The renderer thread came out 0.8 ms
+slower, within that spread. So the pair shows no gain, and the setting stays off.
+
+- 1,490 memo lookups a present remain. Two ways and the range check removed less than a third of the misses, not the
+  91% that step 0e counted for those causes. The causes of the misses that remain are not measured.
+- A cut of the memo hit itself (the recheck, 212 ns) or the design below removes more than this step can.
+
 ### The next step: writers mark, draws compare
 
 `TexRecent` and the memo still prove at each draw that a texture is current. The proof reads the state of the
@@ -505,6 +544,142 @@ turns the direction around:
 - `tex_events_shadow` already reads the generations by address at each kept texture and counts the claims that the
   check contradicts. Its run gives the claims, the misses (which must be 0) and why a texture has no answer. Then
   the writers push the generations in place of the draw that reads them.
+
+### What the shadow run of the texture events measured (2026-11-30)
+
+One run with `tex_events_shadow=1` and `pool_map=0`, on the same save and route. The run ended at 45 s, so the
+data comes from the window at 45 s (600 presents in play, 37.6 fps with the shadow's own cost):
+
+| A kept texture at its check | A present |
+| --- | --- |
+| The events claimed it current | 1,463.7 |
+| of which: the check changed it (missed events) | 0.00 |
+| Not claimed: the check changed it | 0.0 |
+| Not claimed: the check found it the same (a needless check) | 228.1 |
+| No generations to tell: too many granules | 80.8 |
+| No generations to tell: the first check of the memo's way | 18.6 |
+
+The window before it (at 29 s) had the same shape: 736 claimed, 0 missed, 113 needless and 62 with no answer. So:
+
+- The events claim 82% of the checks, and no claim was wrong. No check in the window found a change.
+- 13% are needless: a generation over the texture's memory moved, but its texels did not. The granules are larger
+  than the writes.
+- 6% have no answer, mostly textures over more granules than the read takes.
+
+### The design: writers mark the surfaces
+
+The shadow reads the generations at the draw (`tex_texel_gens` walks the runs of the texture's memory), so it costs
+more than it saves. The design moves the work to the writers:
+
+1. **An index from memory to surfaces.** The surface table finds a surface by its first address only (`hkey`). A
+   second index holds each surface's whole range, for example a list for each 2 MB region of GPU addresses. It
+   changes when a surface is made or freed.
+2. **A generation for each surface (`Surf.ev_gen`).** Each writer moves the generation of each surface that its
+   range touches, through the index:
+   - the GPU's writes, where `gpu_mem` publishes them;
+   - the CPU's writes, where the runtime takes the pages of a write tracking epoch (once for each epoch, not at a
+     draw);
+   - the results added (`g_pend_any`) and the writes in place;
+   - a target drawn or taken over the surface (`wgen`, `takes`).
+
+   The cost is at the writes, and it does not grow with the draws.
+3. **The draw compares.** A memo hit compares the generation that it kept with `t->ev_gen` and the bucket's
+   surface epoch. If they are the same, the hit gives the texture with no recheck, no header check and no pending
+   check (318 of its 419 ns). Only a moved generation runs the full check.
+4. **The headers.** A write to a TIC or TSC page moves the generation of the pool through the same index. The pool
+   map already drops its records on such a write (`vk_pool_gpu_gen`).
+5. **The TIC follows.** The pool map's record keeps the `ev_gen` of its surface. A slot whose record and surface
+   agree is cold (A and B): no resolve, no view, no sampler.
+
+The gate is the same as for each step: a setting (`texture_events`, 0 or 1) while it is measured, and with
+`draw_state_check=1`, the full check runs too and the two answers are compared. The gain to expect is the memo
+hit's checks for the 1,490 lookups a present that remain (about 0.47 ms), and the recheck of each `TexRecent` hit
+that the global stamps now drop. More comes after, when A and B use the marks.
+
+The risk is a writer that the index does not see: a write through a path that neither `gpu_mem` nor the write
+tracking publishes. `draw_state_check` names each claim that the full check contradicts, as the shadow did.
+
+### Step 2: `tex_events` (2026-11-30)
+
+The setting `tex_events` (0 off, 1 on, default 0) is the pull form of the design: at a memo hit,
+`tex_recheck_judged` reads the generations by address of the texture (`tex_texel_gens`). If they did not move since
+the last check, the hit gives the texture with no `vk_tex_recheck`. The writers bump the generations of targets and
+surfaces when either `tex_events` or `tex_events_shadow` is on.
+
+The check run (`tex_events=1`, `draw_state_check=1`, 100 s) checked each claim in full too. The windows had 1,160 to
+20,800 claims a present (`draw_state_check` stops the hits of `TexRecent`, so more go to the memo), and 0 were wrong.
+"Too many granules" (34 to 1,204 a present) are the textures that no generation covers.
+
+The first A/B pair ended early (38 s off, 32 s on). Each side has one window in play, and the window of the on side
+starts in the load. So it does not compare: 53.5 fps and 14.31 ms off, 49.5 fps and 15.48 ms on.
+
+The full pair (one save, the same route, 100 s a side, the windows in play after 40 s):
+
+| Side | Windows | fps (mean) | Renderer thread, ms a present (mean, range) | Memo lookups a window |
+| --- | --- | --- | --- | --- |
+| off | 7 | 52.3 | 17.33 (15.65 to 18.96) | 1,114,000 to 1,265,000 |
+| on | 4 | 38.1 | 24.70 (22.47 to 25.54) | 1,107,000 to 1,253,000 |
+
+The pull form costs about 7.4 ms a present, so it stays off. The shadow run (37.6 fps) had the same cost, and the
+shadow skips no check. So the cost is the generations themselves: the read of `tex_texel_gens` at about 2,000 memo
+hits a present (the CPU runs of the texture and a sum over its granules), or the bumps of the GPU writes through the
+watch (`tex_events_gva`), or both. The cost is not measured by part.
+
+So:
+
+- The events are correct (0 wrong claims in all runs), but a read at the draw costs far more than the check that it
+  replaces. Step 3 (the writers push to the surfaces, and a draw compares one number) is the form to build, not a
+  faster pull.
+- Before step 3, a probe times the bumps on the writers' side and the read on the draw's side. If the bumps of the
+  GPU watch cost most of the 7.4 ms, step 3 must bump less often, for example once for each surface and submission
+  in place of each write.
+
+The probe (not committed) ran with `tex_events=1`, 100 s. Three windows of 600 presents at 34.6 to 35.6 fps, with
+the renderer thread at 27.5 to 28.3 ms a present, had:
+
+| Part, a present | Count | ns each | ms a present |
+| --- | --- | --- | --- |
+| The bumps of the GPU watch (`tex_events_gva`) | 1,290 | 25 | 0.03 |
+| The read of `tex_texel_gens`, whole | 1,860 | 366 | 0.68 |
+| of which: the generations by GPU address | 1,860 | 32 | |
+| of which: the runs and host pointers | 1,780 | 76 | |
+| of which: `vk_ww_take` | 1,780 | 154 | |
+| of which: `vk_ww_gen` | 1,780 | 26 | |
+
+So the read and the watch's bumps are about 0.7 ms (with the probe's clock), not the 7.4 to 10 ms that the setting
+costs. The write scans were the same on both sides of the pair (1,000 leaves a present, 2.7 ms on the scanner). With
+the setting on, the renderer thread ran 12% more records a present (8,391 against 7,502), and it took 50% more
+time. The cause is not found. Parts that the probe did not time:
+
+- the bumps of each target's whole range at each draw or copy into it (`vk_rt_drawn`, `vk_surf_wrote`, about 32
+  atomic adds for an 8 MB target);
+- the watch on the front end, which runs `gmmu_aliases` for each write by guest address under the publish lock
+  (`g_wlk`);
+- the work that a claim moves: a claim skips `tex_check`, so it does not set `q_present`, and the next `TexRecent`
+  hit of the texture runs `vk_tex_recheck` again.
+
+The next probe runs `draw_timing=1` on both sides to find which phase of the renderer thread grows, and times the
+target bumps.
+
+The pair with `draw_timing=1` found the cause. With `tex_events=1`, "the commits after it" (the end of a draw's
+record) grew from 71 to 1,488 ns a draw. There, `vk_rt_drawn` and `vk_surf_wrote` bumped the whole range of each
+target at each draw into it: 41,676 bumps a present of 57.8 granules each, at 248 ns, 10.3 ms a present.
+
+The fix (`ev_bump` in `surface.c`): a bump that comes after the target's last bump, with no read of the generations
+between them, changes nothing that a reader can see. The last bump is still newer than each sum that a reader kept.
+So `addr_gens_read` counts the reads of its space (`addr_gens_reads`), and a target bumps again only when the count
+moved since its last bump. The run with the fix (`tex_events=1`, `draw_timing=1`, 100 s), against the off side of
+the pair, in the windows after 38 s:
+
+| Side | Windows | fps (mean) | Renderer thread, ms a present (mean, range) | Target bumps a present | Commits after a draw |
+| --- | --- | --- | --- | --- | --- |
+| off | 8 | 50.4 | 17.95 (14.68 to 19.51) | | 71 ns |
+| on, with the fix | 7 | 52.7 | 16.98 (15.28 to 18.04) | 3,000 at 237 ns (0.71 ms) | 340 ns |
+
+The events claimed 1,400 to 1,430 kept textures a present current, with 0 missed. The on side is 1 ms faster in the
+mean, but the ranges of the two sides overlap. The bumps that remain (0.71 ms) and the reads (0.68 ms) cost about as
+much as the checks that the claims skip. So step 3 still matters: a target that marks its surfaces once for each
+pass, and a draw that compares one number, remove both. The fix has no run with `draw_state_check=1` yet.
 
 ### Further cuts after A and B
 

@@ -43,4 +43,7 @@ void addr_gens_bump_all(int space);
 int addr_gens_read(int space, u64 a, u64 size, u32* gen);
 /* item 7b's events are counted in ADDR_GENS_WRITE: the tex_events or tex_events_shadow setting is on */
 int addr_gens_tex_events(void);
+/* the count of the space's reads (addr_gens_read): a writer whose last bump came after the last read can leave out
+   the next bump of the same range, as no reader took a sum between them */
+u32 addr_gens_reads(int space);
 #endif
