@@ -50,6 +50,7 @@ keeps audits and measurements as they were taken.
 - [A draw-level fast path](dev/draw-fast-path.md): what a draw keeps from the draw before, the phases of a draw, and part D's measured ceilings
 - [Parallel draw preparation](dev/parallel-draw-prep.md): the next draw resolved on a second thread (built behind `draw_prep`), and why it lost time
 - [Parallel draw batches](dev/parallel-draw-batches.md): a design for setting up whole batches of draws on worker threads
+- [A rewrite of the draw path](dev/draw-path-rewrite.md): what repeats from draw to draw and frame to frame, and three designs that keep each binding valid by events in place of checks at each draw
 - [Contributing](../CONTRIBUTING.md): game data, checks, commits and pull requests
 
 ## Guest platforms
