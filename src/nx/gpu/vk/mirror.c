@@ -203,8 +203,10 @@ static Gran* gran_bind(u64 g) {
     VkBindSparseInfo bi = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 2, .pBufferBinds = bb};
     int ok = vk_host_bind_sparse(&g_mir_bound, &bi);
     if (!ok) fatal("vulkan: could not bind memory into the GPU mirror");
-    vk_render_end();
-    rec_CmdFillBuffer(vk_cmd(), g_mir.mask, g * MIR_MASK_G, MIR_MASK_G, 0);
+    /* the mask's new granule cleared in the upload command buffer, which the submission runs before the frame's: no
+       command of the submission used the granule before this bind. A draw's setup can come here after its pass began
+       (a continuation draw's bank lookup), and an end of the pass here left that draw to record with no pass open */
+    rec_CmdFillBuffer(vk_cmd_upload(0), g_mir.mask, g * MIR_MASK_G, MIR_MASK_G, 0);
     g_mir.bound++;
     vk_ledger_heap(VK_OWN_MIRROR, (i64)MIR_G); /* its shadow */
     return r;
