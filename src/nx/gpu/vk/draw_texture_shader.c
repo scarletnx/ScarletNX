@@ -48,7 +48,7 @@ VkSh* vk_draw_texture_vertex(void) {
     u32 position = spv_emit_position_output(&e, vec4), uv = spv_emit_output_vec4(&e, vec4, 0);
     /* the generic of the block's place, never written: the translated fragment program declares its input there with
        draw_index (VUID-RuntimeSpirv-OpEntryPoint-08743), and reads push.x after this program, which has no mark */
-    u32 place = spv_emit_output_vec4(&e, u32_type, SH_DRAW_INDEX_LOCATION);
+    u32 place = spv_emit_output_vec4(&e, f32, SH_DRAW_INDEX_LOCATION);
     u32 interfaces[] = {push, vertex, position, uv, place};
     u32 void_type = spv_emit_type_void(&e), fn_type = spv_emit_type_function_void(&e, void_type);
     u32 fn = spv_emit_id(&e);
