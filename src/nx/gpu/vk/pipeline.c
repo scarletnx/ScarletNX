@@ -836,6 +836,16 @@ void vk_pipeline_init(void) {
             snx_vk_cb_windows_say(line, sizeof line, &wd, SH_PUSH_BYTES_WINDOWS, g_settings.constant_buffer_windows);
         LOG("%s\n", line);
     }
+    /* Maxwell graphics programs' constant buffers by device address (ShCaps.cb_bda): in the push block's windows' place,
+       with descriptor sets (buffers and heaps have their own ways: cb_sizes, vk_cb_addr_mask) */
+    g_spirv_translate.cb_bda = g_vk.cb_bda && g_spirv_translate.cb_windows && !g_vk.has_descriptor_buffers &&
+                               !g_vk.has_descriptor_heap_support;
+    if (g_settings.constant_buffers_by_device_address)
+        LOG("vulkan: constant buffers by device address: %s\n",
+            g_spirv_translate.cb_bda ? "on"
+            : !g_vk.cb_bda           ? "off, the device has no bufferDeviceAddress or 64-bit integers, or the programs are SM86"
+            : !g_spirv_translate.cb_windows ? "off, the push block has no room for the tables (no windows)"
+                                            : "off, descriptor buffers or heaps hold the sets");
     /* SM86 banks shorter than their reads in windows too, with their sizes in the per-draw block: where descriptor
        buffers or heaps hold the sets, which have no dynamic uniform buffers for them */
     g_spirv_translate.cb_sizes = g_shader_sm86 && g_spirv_translate.cb_windows &&
@@ -3777,7 +3787,8 @@ static void pf_key(char* out, size_t n, size_t* guest) {
                   arrays,
                   (u32)g_spirv_translate.split_sets,
                   (u32)g_spirv_translate.cb_windows | (u32)g_spirv_translate.cb_sizes << 1 |
-                      (u32)g_spirv_translate.cb_address << 2 | (u32)g_spirv_translate.draw_index << 3,
+                      (u32)g_spirv_translate.cb_address << 2 | (u32)g_spirv_translate.draw_index << 3 |
+                      (u32)g_spirv_translate.cb_bda << 4,
                   (u32)g_spirv_translate.tex_table | (u32)g_spirv_translate.pool_map << 1,
                   (u32)g_spirv_translate.gbuf_address,
                   (u32)g_spirv_translate.vertex_fetch,

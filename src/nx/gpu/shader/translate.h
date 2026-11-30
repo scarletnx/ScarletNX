@@ -74,6 +74,9 @@ typedef struct {
     /* with pool_map: 1 where the plain slots read the draw's pool map by device address (shader_map_plain), as
        sm86_translate.c's map_slots, but where the draw's own bits (SH_DRAW_MAP_WORDS_VS or _FS) give their words */
     u32 tbl_map;
+    /* with cb_bda (ShCaps.cb_bda): each used bank's address (u64), guest size and the address of a zero word, loaded
+       in the function's first block from its stage's table, and the u64 type. cbb_u64 is 0 when the program doesn't */
+    u32 cbb_base[18], cbb_size[18], cbb_zero[18], cbb_u64;
     /* the last stage before rasterization takes its position's x and y from pixels (SNX_SH_WINDOW_XY), and gives
        it a viewport swizzle (the key's SNX_SH_SWIZZLE and its fields, else 0), in shader_vertex_position_fix */
     int window_xy;

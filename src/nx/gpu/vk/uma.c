@@ -1087,7 +1087,7 @@ static u32 imp_find(u64 cpu) {
 }
 /* whether the buffers over guest memory and their memory take device addresses: descriptor buffers name them by
    address, and SM86 programs read global memory by address (gbuf_address) */
-static int guest_addresses(void) { return g_vk.has_descriptor_buffers || g_vk.has_gbuf_address; }
+static int guest_addresses(void) { return g_vk.has_descriptor_buffers || g_vk.has_gbuf_address || g_vk.cb_bda; }
 /* what a buffer over guest memory is bound as: what the staging ring's buffers are (cmd.c), as callers bind either,
    written in place and published into too */
 static VkBufferUsageFlags guest_usage(void) {

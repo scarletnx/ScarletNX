@@ -323,6 +323,8 @@ typedef struct {
     u32 spec;          /* the specialization constants the module declares: bit SH_SPEC_ of each */
     /* the program adds each bank's window offset from push constants to its constant buffer reads (cb_windows) */
     u32 cb_window;
+    /* the program reads its constant buffers through its stage's table of addresses (ShCaps.cb_bda) */
+    u32 cb_bda;
     /* and it reads 0 past each windowed bank's guest size, from its per-draw block (ShCaps.cb_sizes): 1, or 2 where it
        reads those banks by device address from their bases in the block, not through windows (ShCaps.cb_address) */
     u32 cb_sizes;
@@ -506,6 +508,12 @@ static inline void shader_query_hint_unpack(const u32 words[SH_QUERY_WORDS], u8 
 #define SH_PUSH_CB_WINDOW    128
 #define SH_PUSH_CB_WINDOW_FS 176
 #define SH_PUSH_BYTES_WINDOWS 224
+/* With cb_bda, in place of the windows' offsets: the device address of each graphics stage's constant buffer table, a
+   u64 at this byte plus 8 times the stage's set (shader_vk_set). The table has SH_CB_TABLE_ENTRY bytes for each bank:
+   the bank's address (u64), its guest size in bytes (u32) and a zero word, which a read past the size reads */
+#define SH_PUSH_CB_TABLE        128
+#define SH_CB_TABLE_ENTRY       16
+#define SH_CB_TABLE_BYTES       (18 * SH_CB_TABLE_ENTRY)
 /* With tex_table: the window offsets (16-byte units) of the vertex and fragment programs' texture words, x and y of the
    uvec4 at this byte, and the push block's size */
 #define SH_PUSH_TEX_WORDS       224
@@ -643,6 +651,10 @@ typedef struct {
        each bank's offset into its window comes from push constants (SH_PUSH_CB_WINDOW), so a draw that writes new
        constants keeps its buffer set (vk/render.c stage_set_) */
     unsigned cb_windows : 1;
+    /* with cb_windows, a Maxwell graphics program reads its constant buffers by device address: its stage's table
+       (SH_PUSH_CB_TABLE) holds each bank's address and guest size, and a read past the size gives 0, as the console's
+       GPU does. No descriptor is bound for a bank, and a draw binds no constant buffer (vk/render.c cb_table) */
+    unsigned cb_bda : 1;
     /* with cb_windows, an SM86 vertex or fragment program reads 0 past each windowed bank's guest size, which the
        per-draw block gives (SH_DRAW_CB_SIZES): a bank that the guest binds shorter than the program can read takes a
        window too, where its window holds the ring's next bytes past it. Descriptor buffers and heaps take it: they have
