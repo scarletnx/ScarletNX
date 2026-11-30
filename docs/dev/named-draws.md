@@ -28,8 +28,12 @@ steps in order, with the gain that each measured or that its probe estimates:
 | 3a | Read marks for each 2 MiB region: a target bumps again only after a read of its range | built, no setting; check passed | commits after a draw 340 → 100 ns (off: 71 ns); fps not conclusive (2 windows a side) |
 | 3b | `tex_event_epochs`: the CPU part of the read kept inside a write epoch | tried, check passed, not kept | about 0.07 ms a present: only 24 % of the reads in play are in an epoch that already took the texture in (3 epochs a present) |
 | 3 | The writers push marks to the surfaces (an index from memory to surfaces) | designed, set aside; the probe of the take (2026-11-30) found little left | at most about 0.3 ms a present with the scanner order (0.2 ms of real takes on the renderer thread); step 4 goes first |
-| 4 | A and B (`tic_state`): cold slots get no resolve, view or sampler, and `fs_key` is skipped | slice 1 built (items 1 to 4), on by default with `pool_map`; check passed, 74 % of the map's slots cold. Slice 2 (`fs_cold`, items 5 and 6) built, checked in the load only | alone and `tex_events` alone: no gain against `pool_map=1`; the two together: 2.0 ms a present faster than `pool_map=1`, 0.85 ms faster than main (ranges overlap); a repeat is next | estimated 1 to 1.5 ms |
-| 5 | C: the GPU expands the cold draws | designed | estimated about 3.5 ms |
+| 4 | A and B (`tic_state`): cold slots get no resolve, view or sampler, and `fs_key` is skipped | slice 1 built (items 1 to 4), on by default with `pool_map`; check passed, 74 % of the map's slots cold. Slice 2 (`fs_cold`, items 5 and 6) built, off: it cost 2.8 ms because its cold slots let memo ways age out. Fixed: 16.99 ms on against 16.68 to 17.06 off, inside the spread; shelved, off | alone and `tex_events` alone: no gain against `pool_map=1`; the two together: 2.0 ms a present faster than `pool_map=1`, 0.85 ms faster than main (ranges overlap); a repeat is next | estimated 1 to 1.5 ms |
+| 5 | C: the GPU expands the cold draws | slice 5.1 built (the stage sets from a template), check passed; 1,030 packet draws a present, global memory refuses 3,438; pair: 0.24 ms, inside the spread. Slice 5.3 (global memory by address) built, with Maxwell for parity, not run. Then 5.2 | estimate from the probe: about 2 to 3 ms a present |
+| 5b | Another key: two states for each TIC, one for each shape (`tic_how`) | after step 5 | estimate: about 0.4 ms a present now (871 slots made again); up to about 0.7 to 0.9 ms more with step 5 |
+| 5c | The other leaks before a packet: targets drawn over a texture, the surface table, textures that the memo does not keep | from the probe (2026-11-30) | part of the 1,200 slots a present; measured after 5b |
+| 5d | Continuation draws as packets: the GPU looks up their banks and indices, and writes their blocks | designed (2026-11-30), a probe first; after 5.2 | 4,040 draws a present at 595 ns, 2.4 ms; estimate 1.4 to 1.8 ms |
+| 11 | The landings that finish the GPU: inside a landing the mirror cannot publish, and each touch finishes the GPU | built (`land_mirror`, held landings), check and validation passed, on by default since 2026-12-01; finishes inside a landing 1,400 to 1,800 a window → 0; landing 2.0 to 2.6 → 0.4 ms a present | up to about 2 ms a present in that state, about 0.4 ms more with 11c |
 | 6 | Targets marked at each pass | dropped from the queue (2026-11-30): no later step needs it | at most 0.2 ms |
 | 7 | Cheaper submits (after the mirror works with `vk_submit_every=0`) | blocked | up to 1.2 ms |
 | 8 | D: state found by content ID | designed | about 0.65 ms |
@@ -87,7 +91,6 @@ a step counts only with its A/B.
 ## Index
 
 * [Roadmap (2026-11-30)](#roadmap-2026-11-30)
-  * [Step 10: the game's syncpoint wait (ideas)](#step-10-the-games-syncpoint-wait-ideas)
 * [The problem](#the-problem)
 * [Why caches in front of the full path did not help](#why-caches-in-front-of-the-full-path-did-not-help)
 * [The design](#the-design)
@@ -101,25 +104,8 @@ a step counts only with its A/B.
 * [Steps and gates](#steps-and-gates)
   * [Step 0: the probes (2026-11-30)](#step-0-the-probes-2026-11-30)
 * [A and B as one step: the work of a TIC, not of a slot](#a-and-b-as-one-step-the-work-of-a-tic-not-of-a-slot)
-  * [What the CPU does for each slot now](#what-the-cpu-does-for-each-slot-now)
   * [What step 0b measured (2026-11-30)](#what-step-0b-measured-2026-11-30)
-  * [The design](#the-design-1)
-  * [The gain](#the-gain)
-  * [Step 4, slice 1: `tic_state` (2026-11-30, built, not committed)](#step-4-slice-1-tic_state-2026-11-30-built-not-committed)
-  * [Step 4, slice 2: `fs_cold` (2026-11-30, built, not committed)](#step-4-slice-2-fs_cold-2026-11-30-built-not-committed)
-  * [What step 0c measured (2026-11-30)](#what-step-0c-measured-2026-11-30)
-  * [What step 0d measured (2026-11-30)](#what-step-0d-measured-2026-11-30)
-  * [What step 0e measured (2026-11-30)](#what-step-0e-measured-2026-11-30)
-  * [Step 1: `tex_recent_ranges` (2026-11-30)](#step-1-tex_recent_ranges-2026-11-30)
-  * [The next step: writers mark, draws compare](#the-next-step-writers-mark-draws-compare)
-  * [What the shadow run of the texture events measured (2026-11-30)](#what-the-shadow-run-of-the-texture-events-measured-2026-11-30)
-  * [The design: writers mark the surfaces](#the-design-writers-mark-the-surfaces)
-  * [Step 2: `tex_events` (2026-11-30)](#step-2-tex_events-2026-11-30)
-  * [Step 3a: read marks for each region (2026-11-30)](#step-3a-read-marks-for-each-region-2026-11-30)
-  * [Step 3b: the CPU part of the read once for each epoch (2026-11-30, not kept)](#step-3b-the-cpu-part-of-the-read-once-for-each-epoch-2026-11-30-not-kept)
-  * [What the probe of the take measured (2026-11-30)](#what-the-probe-of-the-take-measured-2026-11-30)
   * [Further cuts after A and B](#further-cuts-after-a-and-b)
-  * [Risks of this step](#risks-of-this-step)
 * [Risks](#risks)
 
 ## The problem
@@ -353,7 +339,705 @@ slots that the map serves. A alone does not do that: `fs_key`'s resolves (about 
 fragment stage set, which reads them from `fres` now. A and B must come as one step, in which a slot that the map
 serves and that cannot be a render target gets no resolve, view, sampler or note on the CPU.
 
-## A and B as one step: the work of a TIC, not of a slot
+## Step 5: the probe of the packets (2026-11-30)
+
+The setting `probe_packets` (0 or 1, default 0) counts, for each draw of the full path, how far it can go toward a
+packet, and times the parts of the draws that can. One run with all new settings on, `fs_cold=1` and
+`draw_timing=1`. The window at 72 s (49.1 fps, the renderer thread 19.36 ms a present, with the probe and the
+timers) had, a present:
+
+| Draws of the full path | A present | Lost at this item, a present |
+| --- | --- | --- |
+| All | 4,405 | |
+| Each texture slot cold, or no textures | 3,075 (70 %) | 752 a TIC state made again, 472 not kept by the memo, 74 a target of the draw, 31 not quiet |
+| The vertex program fetches its attributes | 3,075 (all) | 0: no draw needs slice 3d |
+| The mirror serves the streams and the index range | 3,029 | 44 a stream, 2 the index range |
+
+The window at 60 s had the same shape (2,967 a present of 4,228). The draws that can become packets spent, in ns a
+draw:
+
+| Part | ns a draw |
+| --- | --- |
+| Vertex buffers | 167 |
+| Storage | 86 |
+| Constants (the stage sets' constants part) | 323 |
+| Indices to the pass (also the pipeline get and the layout uses) | 91 |
+| Binds and record (of them, vertex input and buffers 94) | 415 |
+| The setup and binds, whole | 1,576 |
+
+So:
+
+- The gate of slice 3d is open: each cold draw fetches its attributes, so no draw needs its vertex buffers bound.
+- The parts that move to the GPU pass are the vertex buffers, the storage, the constants, most of the index part
+  and part of the binds: about 800 to 1,000 ns of the 1,576. For 3,029 draws, that is about 2.4 to 3 ms a present.
+  The packet write and the run's indirect call stay on the CPU, so the net estimate is about 2 to 3 ms, below the
+  3.5 ms of the first estimate.
+- The largest loss before a packet is the TIC states made again (752 a present) and the textures that the memo does
+  not keep (472). A cut there adds draws to the packets, up to about 1,200 a present more.
+
+### Step 5: the design of the packets (2026-11-30)
+
+The packet path starts at `resolved:` in `render_draw_main`. The resolve and the pipeline get stay as they are. A
+draw whose texture slots are all cold, whose vertex program fetches, and whose ranges the mirror serves skips
+`draw_vbufs`, `draw_storage_read`, `stage_set_` and the set binds. It writes a packet in their place.
+
+**The packet.** A head of 64 bytes:
+
+- the index of the entry's template, the places of the block and of the vertex record in their windows;
+- the value of `cont_pc0`, the place of the copies of the inline banks;
+- the counts of banks and streams, and flags.
+
+After the head, 16 bytes for each range: the mirror address, the size in words, the stage and bank (or the stream),
+and a served bit. A draw with about 5 banks and 2 streams has a packet of about 150 to 200 bytes. The served test
+(`vk_mirror_served`, its memo) gives the mirror offset, so the packet holds addresses, not GPU virtual addresses.
+
+**The template (`PacketTmpl`, in the kept resolve's `DrawKept`).** The last full setup of the entry makes it: the
+block image (pc, map and size words), the vertex record image (gbuf, scratch and texture words), the fetch formats
+and divisors, the window IDs and the run's push.
+
+**The GPU pass.** A new `MODE_PACKETS` of `vk/gmmu_resolve.comp`, which `vk_gmmu_resolve_blocks` (`gmmu_table.c`)
+dispatches after `MODE_BLOCKS`. One workgroup of 64 lanes does one packet. It copies the template's block, writes
+the bank bases and then the size words, writes `pc0` and the place of the words, and writes the record and attribute
+words where the streams moved. The pass reads no MMU table for packets: the memo's offset is correct when the draw
+is set up, and a walk at the start of the submission can see a mapping that changed after the draw.
+
+**The order on the GPU.** In the upload command buffer, which runs first in the submission: the mirror's first
+copies, a barrier from the copies to compute reads, `MODE_BLOCKS`, `MODE_PACKETS`, then the barrier of today from
+compute storage writes to all later reads. The render passes come after, in the frame's command buffer. The CPU
+records the pass at the submit, after the last packet. The submit makes the host writes visible. The ring areas are
+new for each submission, and the frame fence keeps them.
+
+**Runs.** A packet draw calls `run_draw` with its counts from the CPU, as `cont_draw` does. These end a run:
+a recorded command, another pipeline, set or window chunk, dynamic state or viewports, another index type, a block
+that is not the next one, `RUN_MAX` (256), and a Maxwell program without `dx` (a direct draw with its push). The pass
+drops no draw, so a count from the CPU is sufficient and `VK_KHR_draw_indirect_count` is not necessary.
+
+**What stays on the CPU (estimate).** The cold slot test (30 to 50 ns), the served probes (60 to 90), `cb_get` for
+inline banks as today, the block take (15), the packet write (30), the run join (15 to 30), and the commit, notes
+and query tags (50 to 80): about 200 to 300 ns against 1,576. So the estimate is about 1.2 us a draw saved, 2.5 to
+3.5 ms a present for 3,029 draws. Slice 5.1 alone, with the expansion on the CPU, is near the cost of `cont_draw`
+without its resolve, about 350 to 450 ns.
+
+**The setting and the check.** `packet_draws` (0 off, 1 the expansion on the CPU, 2 the GPU pass; startup, default
+0). With `draw_state_check=1`, the packet path writes a shadow block and record, as `cont_draw` does
+(`g_cont_shadow_block`), and the full path draws. `packet_compare` compares the pc, size, map and words words, the
+run's push and the indirect numbers. The check compares the address words by content (`vk_gmmu_rec` with the full
+path's copy). With the GPU pass, a `MODE_PACKET_CHECK` dispatch compares the GPU's shadow block with the full path's
+block, and counts the differences in `GtCounts`.
+
+**Slices.**
+
+| Slice | What | Gate | Gain (estimate) |
+| --- | --- | --- | --- |
+| 5.1 | `packet_draws=1`: the gate, the template, and the expansion on the CPU | check 0 differences over 180 s; at least 2,500 packet draws a present; no new validation message | stage sets, storage, streams and binds: about 1 us a draw, about 3 ms |
+| 5.2 | `packet_draws=2`: `MODE_PACKETS`, the CPU writes only the packet | `MODE_PACKET_CHECK` 0 differences; the pass under 50 us of GPU time a submission | the block and record writes: 150 to 250 ns a draw, 0.5 to 0.75 ms |
+| 5.3 | global memory by address in the packet (`packet_draws=3`); built, Maxwell added for parity | check 0 differences on a Maxwell and an SM86 game | 0.5 to 0.6 ms on the CPU expansion, 2 to 3 ms after 5.2 |
+
+Steps 5b and 5c (below) add draws to the packets after 5.1.
+
+**Risks and their tests.**
+
+- A CPU write to a bank or stream after the served test: the memo sees it through `dirty` and `pend`. A check run
+  with 0 differences.
+- A packet in a submission with no pass: at the submit, the packets staged must equal the packets dispatched. A run
+  with sync validation.
+- A template that is not current: the pc words of `packet_compare`.
+- Short runs when the window chunk moves: counts of the refused packets by reason, and the run lengths.
+- Writes out of bounds in the pass: one run with GPU-assisted validation.
+- `draw_batches=2`: packets only on the renderer thread (`t_rc == 0`).
+- Device loss: 8 runs of the route.
+
+**Extensions (RTX 4090).**
+
+| Extension | For | State | Without it |
+| --- | --- | --- | --- |
+| `bufferDeviceAddress`, `shaderInt64` | the packet's addresses | in use | `packet_draws` stays off |
+| `multiDrawIndirect`, `drawIndirectFirstInstance` | the runs | core, in use | each draw alone |
+| `shaderDrawParameters` (DrawIndex) | the block of each draw in a run | in use | a direct draw for each packet |
+| `VK_KHR_copy_memory_indirect` | the mirror's first copies | in use | no mirror sync, so no packets |
+| `VK_KHR_draw_indirect_count` | a later served test on the GPU | core, not needed now | |
+| `VK_EXT_descriptor_heap` or `_buffer` | no set binds, longer runs | on, not used | sets |
+
+**Maxwell and SM86.** The two translators read the same block (`SH_DRAW_*` in `shader.h`) and record, and share
+`vertex_fetch.c`, so one pass serves both. The push differs, and `run_draw` handles it (`run_off`, `at_word`). The
+check runs on a Maxwell game and on an SM86 game.
+
+**Not yet proved.** That the templates hold for most of the 3,029 draws (5.1 counts this first; if few hold, the CPU
+must make the pc words for each draw). The ns of what stays on the CPU. Whether staging is coherent on the test GPU.
+The GPU time of the pass.
+
+### Slice 5.1 as built (2026-11-30, not committed)
+
+The build is smaller than the design. The packet path replaces only the two `stage_set` calls: the vertex and
+fragment sets and their texture sets come from the template (`PacketTmpl` in `DrawKept`). The code of the full path
+still writes the block, the bank addresses, the vertex record and the indices, and joins the run. So the slice saves
+at most the stage sets of the packet draws. The template holds while the submission, the frame, the scale, the
+programs, `vs_bind` and the block window stay the same.
+
+The check run (all new settings on, `fs_cold=1`, `packet_draws=1`, `draw_state_check=1`, 180 s) passed: 952,849
+packet draws compared with their full setup in its last window, 0 different, no warning, and 0 draws that came out
+other in 10 windows. In that window (7,033 full setups a present, with the check), the gate refused:
+
+| Reason | A present |
+| --- | --- |
+| Global memory (storage buffers, `ngbuf`) | 3,438 |
+| Banks not by address | 966 |
+| The template: none yet 830, another submission, frame or scale 135 | 965 |
+| A slot not cold | 77 |
+
+The probe of step 5 did not test global memory, so it counted these draws as packets. They need slice 5.3.
+
+The pair (all new settings on, `draw_timing=1`, 100 s a side) ended at 52 s and 60 s, with 1 and 2 windows in play,
+so its fps does not compare: 47.7 fps and 19.97 ms off; 49.2 and 47.9 fps, 19.36 and 17.21 ms on. Without the check,
+922 of 4,455 full setups a present were packet draws. So the gain of 5.1 is at most the stage sets of 922 draws,
+about 0.9 ms a present. The larger shares come with global memory in the packet (5.3, now first after 5.1) and the
+banks that are not by address.
+
+The second pair ran to the end on both sides, with 6 windows a side after 40 s:
+
+| Side | fps (mean, range) | Renderer thread, ms a present (mean, range) | Stage sets, ns a draw |
+| --- | --- | --- | --- |
+| `packet_draws=0` | 48.8 (46.6 to 50.1) | 18.70 (16.41 to 20.71) | 1,028 |
+| `packet_draws=1` | 49.2 (48.4 to 50.8) | 18.46 (16.89 to 19.49) | 975 |
+
+With 1,030 packet draws a present of 4,788 full setups, the on side is 0.24 ms a present faster in the mean, well
+inside the spread. So 5.1 alone gives no gain that a pair can show. Both sides are about 2 ms slower than the full
+side of step 4 (16.36 ms) on the same settings except `fs_cold=1`. The pair below shows that `fs_cold` is the cause,
+so 5.1 needs a pair again with `fs_cold=0`.
+
+### `fs_cold` costs 2.8 ms (2026-11-30)
+
+A pair of `fs_cold` (all other new settings on, `packet_draws=0`, `draw_timing=1`, 100 s a side):
+
+| Side | Windows | fps (mean) | Renderer thread, ms a present (mean, range) |
+| --- | --- | --- | --- |
+| `fs_cold=0` | 7 | 53.5 | 16.68 (15.08 to 17.93) |
+| `fs_cold=1` | 6 | 48.1 | 19.47 (17.53 to 20.09) |
+
+The ranges do not overlap. `fs_key` itself is cheaper (446 to 333 ns a draw, its `tex_resolve` 342 to 88 ns), but
+nearly twice as many draws take the full resolve (2.68 M against 1.51 M a window). The cause, in the same windows:
+
+| Count over a window | `fs_cold=0` | `fs_cold=1` |
+| --- | --- | --- |
+| Kept resolves not taken: other fragment handles | 590,624 | 2,458,241 |
+| Kept resolves taken | 146,000 | 56,348 |
+| Continuation draws (the short setup) | 2,436,931 | 1,547,602 |
+| Continuation draws refused: the resolve | 622,100 | 1,501,703 |
+
+So item 6 of slice 2 (the rule of `kr_handles_hold` for cold handles) makes the kept resolve fail far more often on
+other fragment handles, and the continuation draws lose their resolve. A likely cause: a change of a cold slot
+writes the new handles into the kept resolve or `g_fs_last`, and a later failure in the same draw marks them not
+valid, or the `TexRes` that `fs_slot_cold` gives differs from the one that the kept resolve compares. The probe of
+the fix counts the failures of `kr_handles_hold` by reason, with `fs_cold` off and on. `fs_cold` stays off by default
+until then.
+
+**The cause and the fix (2026-11-30).** The guess above was wrong. The fragment keys line of the `fs_cold=1` side
+said "not kept for 3,460.6 textures the memo doesn't keep" a present, against 0 at `fs_cold=0`. A cold slot gives
+the memo way that the TIC state's make filled (`st->memo`). The cold path never looked that way up, so its LRU stamp
+aged, and another texture took the way. Then `fs_last_keepable` found another texture in the way, `g_fs_last` was
+not kept, and the next draw's fragment handles did not match the kept resolve. The fix: `fs_slot_cold` touches the
+way's `used` stamp as a lookup does, and sends the slot to the full path when the way holds another texture. The
+full path fills a way again. `fs_cold_swap` also judges all changed slots before it takes any of them.
+
+The on side again (100 s asked, the run stopped at 71 s, 3 windows with play):
+
+| Count | `fs_cold=0` (before) | `fs_cold=1` (before) | `fs_cold=1` (fixed) |
+| --- | --- | --- | --- |
+| Textures the memo does not keep, a present | 0 | 3,460.6 | 0 |
+| Kept resolves not taken: other fragment handles, a window | 590,624 | 2,458,241 | 595,739 |
+| Continuation draws, a window | 2,436,931 | 1,547,602 | 2,424,245 |
+| Renderer thread, ms a present (mean) | 16.68 and 17.06 | 19.47 and 18.19 | 16.99 (16.07 to 18.50) |
+
+The cost is gone. The gain against `fs_cold=0` is inside the spread. **Shelved (2026-11-30):** `fs_cold` stays a
+setting, off by default, and the plan does not use it. Before it comes back, it needs a check run with
+`draw_state_check=1` and a longer pair.
+
+### Slice 5.3 as built, and Maxwell (2026-12-01, not committed, not run)
+
+`packet_draws=3` puts the global memory of a program that reads it by device address (`ShaderInfo.gbuf_address`)
+into the packet. The packet draw takes each slot with the code of the full path (`stage_gbuf`), and writes the slot's
+words into its own record. The template holds while each stage binds the same storage map. New refusals: global
+memory by descriptor (`GBUF_DESC`), and a pointer table or an aliased binding (`GBUF_TABLE`).
+
+The test route is the Switch 2 Edition of the test game, and its programs are SM86. Its log says "SM86 global memory
+by device address". So 5.3 covers the 3,438 draws a present that 5.1 refused for global memory. (A note of
+2026-11-30 said that the route was Maxwell and that 5.3 gained 0 ms there. That was wrong.) The estimate, from the
+5.1 pair (0.24 ms for 1,030 packet draws, about 230 ns a draw): about 2,000 to 2,500 more packet draws a present, so
+0.5 to 0.6 ms a present with the expansion on the CPU, and 2 to 3 ms after 5.2.
+
+**The check (2026-12-01).** All new settings on, `fs_cold=0`, `packet_draws=3`, `draw_state_check=1`, 180 s, into
+the world: in each of the last three windows about 1.9 M packet draws compared with their full setup (about 3,150 a
+present), 0 different. Global memory refused 0 draws (3,438 a present with 5.1), and so did the new reasons. The
+gate now refuses for the template (about 2,880 a present, 2,690 of them with no template yet in the check, where
+each packet draw also runs the full setup), banks not by address (about 970) and a slot not cold (about 130). The
+other `draw_state_check` warnings are the kinds and counts of the check runs of 5.1 and step 4. No validation
+message, no crash.
+
+**The on run (2026-12-01).** All new settings on, `fs_cold=0`, `packet_draws=3`, `draw_timing=1`, 100 s, in the
+same scene as the off runs (about 7,150 draws and 2.43 M continuation draws a window on each side): about 985 packet
+draws a present of 3,120 full setups, 419 of them with global memory. The gate refused 1,090 for the template, 985
+for banks not by address and 54 for a slot not cold. The renderer thread took 18.4 to 19.2 ms a present, against
+16.68 and 17.06 ms on the off runs of `fs_cold`.
+
+That difference is not the packets. "The entry's find and the kept resolve's check" grew from 807 to 1,460 ns a
+draw, and that part holds the frame check with its submits. The landings of finished submissions ("landing them")
+took 1,373 ms over 600 presents, about 2.3 ms a present, against about 250 ms on the off runs. The landing time has
+two levels in every run: about 0.4 ms a present, or about 2.0 to 2.4 ms a present later in the run. The level
+changes in runs with `packet_draws=0` too (`fs_cold` off side: 2.37 ms in its last window). Without the landings,
+the on side is 16.70 to 18.01 ms a present in its windows in the world, and the off side 14.66 to 17.49 ms. So
+5.3 shows no gain that these runs can separate from the spread. The landing level is a cut of its own (step 11).
+
+**Maxwell, for parity.** Before this change only the SM86 translator read global memory by address. The Maxwell
+translator now has the same mode for vertex and fragment programs (`shader_gbuf_pointer`, `shader_gbuf_load` and
+`shader_gbuf_store` in `emit_memory.c`, `gbuf_addr` in `spirv_translate.c`), under the same conditions. Compute
+programs, the other stages, the shared memory spill and the xfb stores keep their storage buffers. The caps word of
+the shader cache key changes, so the first run makes the shaders again. The test route does not run this code. A
+check on a Maxwell game is still due: a corpus with `snx-shaderc --tex-table --gbuf-address --validate`, and a game
+run with `vk_validation=1` and `packet_draws=3` with `draw_state_check=1`.
+
+**The 5.2 estimate again (2026-12-01).** The on side of 5.3 again (`draw_timing=1`, `packet_draws=3`,
+`land_mirror=1`, 53 fps): 1,014 to 1,016 packet draws a present of 3,090 full setups, 423 to 428 of them with global
+memory. The gate refused 1,062 to 1,069 a present for the template (874 to 883 with no template yet, 170 for another
+submission, frame or scale, 16 for a record outside its window), 960 to 976 for banks not by address, and 43 for a
+slot not cold. So 5.2 alone saves 150 to 250 ns for about 1,015 draws, 0.15 to 0.25 ms a present, not 0.5 to 0.75.
+More packet draws come first from the templates (about 1,060 a present) and the banks not by address (about 970).
+
+(Two probe runs before this one had `tex_events`, `tex_recent_ranges`, `tic_state` and `pool_map` at 0 in the
+game's `.ini`. Their gate refused about 2,020 draws a present for the fragment program, and made about 105 packet
+draws. Their continuation draw split is the same as with the defaults.)
+
+**Why the templates do not hold (2026-12-01).** A probe in `packet_keep` (`draw_timing=1`) counts why a full setup
+made no template, a present: 983 because the draw itself was refused for banks not by address, 584 because the full
+path found a slot that is not cold, and 414 draws found no template in an entry with no keep yet. Each of the first
+two ended the entry's template, so the entry's next packet-ready draw found none.
+
+`packet_tmpl_keep=1` leaves the entry's template when a draw cannot make one for its own reason. Its check run
+(`draw_state_check=1`, 150 s): 2,075,448 packet draws compared in the world window, 0 different, no warning. Its on
+run (120 s, five windows in the world): 1,062 to 1,078 packet draws a present, against 1,005 to 1,016 without it.
+The draws with no template fell from 892 to 492 to 518 a present, but those from another submission, frame or scale
+rose from 174 to 495: the kept template is mostly from an earlier frame. So the setting gains about 60 packet draws
+a present, about 0.015 ms, and a pair cannot show it. **Shelved:** it stays a setting, off by default.
+
+What limits the templates is their time: a template holds only in its submission and frame, because its sets bind
+the frame's block and words windows. About 500 draws a present are the first of their entry in a frame, and about
+990 are refused for banks not by address. These two are the next levers of step 5, before 5.2.
+
+**Frame templates: the estimate (2026-12-01), not built.** A template that a new frame binds again would serve about
+495 draws a present (another submission, frame or scale, with `packet_tmpl_keep=1`). The 414 draws in a new entry
+stay out. A packet draw of 5.1 saves only its stage sets, about 230 ns (the 5.1 pair). So frame templates give about
+0.1 ms a present. The larger lever is what a packet draw still does: the full setups take 1,984 ns a draw from the
+setup to the binds, and a packet draw skips only the stage sets of that. The design of step 5 also skips
+`draw_vbufs`, `draw_storage_read` and the set binds (about 1.2 us a draw). A probe first: the setup of packet draws
+against the other full setups, by part (the streams, the storage, the block with the banks and the record, the stage
+sets, the binds).
+
+**The setup of a packet draw (probe, 2026-12-01).** `draw_timing=1`, `packet_draws=3`, three windows in the world at
+53.6 fps, about 1,100 packet draws a present. The draw phases, ns a draw:
+
+| Part | Packet draws | The other full setups |
+| --- | --- | --- |
+| The resolve | 635 | 1,927 to 1,973 |
+| Vertex buffers (`draw_vbufs`) | 182 to 188 | 349 to 350 |
+| Storage (`draw_storage_read`) | 72 | 174 to 176 |
+| Stage sets (`packet_sets` in a packet draw) | 630 to 634 | 1,544 to 1,583 |
+| The rest to the binds (indices, the pass) | 133 to 134 | 321 to 327 |
+| Binds and record | 431 to 433 | 574 to 581 |
+| Sum | about 2,090 | about 4,920 |
+
+So a packet draw still costs about 2.1 us, 2.3 ms a present. Its `packet_sets` alone is 630 ns: the cold slot
+checks, the banks by address (about 190 ns in the continuation draws) and the records. What the design of step 5
+takes off the CPU (the streams, the storage, the stage sets but the packet write, and most of the binds) is about
+1,100 to 1,200 ns of the 1,455 ns after the resolve: about 1.2 to 1.3 ms a present for 1,100 draws. The next probe
+splits `packet_sets` into those parts.
+
+**`packet_sets` split (2026-12-01).** The same route and settings, three windows at 54 to 55 fps, about 1,015 packet
+draws a present (another worktree's build loaded the CPU during the run, so read the shares). Of 650 to 660 ns:
+
+| Part | ns a draw |
+| --- | --- |
+| The gate and the cold slot checks | 123 to 124 |
+| The records | 15 to 16 |
+| Their places in the windows | 28 |
+| **The banks (`cb_address`)** | **371 to 375** |
+| The slots' work (takes, touches, layouts) | 47 to 48 |
+| The global buffers | 19 |
+| The end | 12 |
+
+So the banks are 57 % of `packet_sets`, as they are the largest part of a continuation draw (190 ns). Together:
+about 375 ns for 1,015 packet draws and 190 ns for 4,050 continuation draws, about 1.15 ms a present. The GPU
+already writes the bank words from the GMMU table (`vk_gmmu_resolve_on`), but the CPU still asks the mirror for each
+bank (`vk_mirror_bank`) and records it (`vk_gmmu_rec`). The next probe splits `cb_address` into those parts. The
+GPU route: the CPU writes only the guest address and size of each bank into the packet, and the pass serves it, as
+step 5d designs it for the continuation draws.
+
+**`cb_address` split (2026-12-01).** The same route and settings, three windows at 52 to 53 fps. A window has about
+28.5 million banks on the renderer thread, about 47,500 a present: 20.7 million (73 %) that the mirror served,
+7.7 million (27 %) copied (`cb_get`), and 21.3 million (75 %) with a block word that the GPU writes. Ns a bank: the
+start 7, the mirror's answer (`vk_mirror_bank`) 23 to 24, the record of a served bank (`vk_gmmu_rec`) 7, the copy and
+the record of a copied bank 27 to 28, the end 8. The probe's own clock reads add about 25 ns a bank (the banks of a
+continuation draw went from 190 to 313 ns, of a packet draw from 375 to 471 ns), so a bank costs about 35 to 40 ns
+without it, about 1.7 to 1.9 ms a present.
+
+No part is large alone: the cost is the count of banks, about 6.8 a draw. A cut must take the CPU's work for each
+bank away, not make one part cheaper. Two routes:
+
+- The GPU route (5.2 and 5d): the CPU writes the guest address and size of each bank (a store), and the pass
+  translates them through the GMMU table. The mirror's answer is also what makes the mirror serve the bank's pages,
+  so the pass needs a rule for a bank that the mirror does not serve (27 % now): the CPU must still find those.
+- The slots of PR 3161: a bank whose address and size did not move, and that no event touched, keeps its answer. In
+  the continuation draws 57 % of the banks in guest memory did not move.
+
+### Step 5e: GPU banks (design, 2026-12-01)
+
+**What is there now.** For each bank in guest memory, `cb_address` does three things on the renderer thread:
+
+1. It asks the mirror (`vk_mirror_bank`, which is `vk_mirror_served`). A hit in the bank memo (`BankMemo`) is
+   the short path: `memo_gen()` (three counter reads: `gmmu_changes`, `own_adds`, `vk_uma_writes`), a hash, and
+   `memo_valid` (the granule's clock and its synced, dirty and pending bits). A miss syncs the pages
+   (`vk_mirror_read`), and this sync is what makes the mirror hold the bank's bytes.
+2. It finds the address: the mirror's address plus the offset that the mirror gave, or a copy (`cb_get`).
+3. When the draw has a block word for the bank (`vk_gmmu_resolve_on`, one block), it pushes a 40-byte `GtRec`
+   (`gva`, `expect`, `block`, `size`, `log`, `served`, `flags`). At submit, `MODE_BLOCKS` of `gmmu_resolve.comp`
+   translates `gva` through the GPU's copy of the GMMU table and writes the address into the block word. The CPU
+   writes 0 into that word.
+
+So the GPU already writes 75 % of the bank words, but the CPU computes the same address before it, and it uses that
+address only for `expect` (the compare of `draw_state_check`) and for `g_cb_base`.
+
+**What the GPU cannot do.** The GPU cannot make the mirror hold the bytes. The sync copies the pages that the game's
+CPU wrote into the mirror, and only the CPU knows these pages (the write tracking). A copied bank (27 %) has bytes
+that the mirror does not hold, or does not hold yet. Thus the CPU must keep a test for each bank that says "the
+mirror holds these bytes in this epoch". The design makes this test cheaper, and moves the rest to the GPU.
+
+**The design.**
+
+- **5e.1, the served test once for each draw.** `memo_gen()` reads three counters for each bank. Read them once for
+  each draw, and give the generation to `vk_mirror_served`. Keep the memo hit as it is. This is a CPU change of a
+  few lines. Build it only if the probe shows that `memo_gen` is a large part of the 23 ns.
+- **5e.2, bank records with no CPU address.** For a bank with a block word, the CPU skips step 2. It pushes a
+  short record (`gva`, `block`, `size` and a served bit, 24 bytes) in place of the `GtRec`. The pass translates it
+  as `MODE_BLOCKS` does now. `g_cb_base` gets the address only where a reader needs it (the draws of many blocks,
+  the descriptor path). `draw_state_check=1` keeps the full record and the compare (`MODE_COMPARE`), so the check
+  of each step stays the same.
+- **5e.3, the served test by granule.** A bank whose pages are all in one sync granule (`SyncG`), with the
+  granule's clock and synced bits unchanged since the last served answer in this epoch, is served. Keep one entry
+  for each granule (its clock, epoch and the pages served) in place of one entry for each bank. A draw that reads
+  six banks of one granule then does one test, not six. The dirty and pending bits still stop a hit, as
+  `memo_valid` does now.
+- **5e.4, the copied banks by reason.** The probe counts why the mirror refused each copied bank: no guest page, no
+  mirror copy yet, a GPU owner that holds more parts than the log takes, `g_draw_depth`, or a bank over the limit.
+  A reason with a large share gets its own design. An example is a GPU-owned page: the pass can read it from the
+  owner's buffer, as the step 7f log does now.
+
+**The probe first (5e.0).** All counters go in the `cb_address` line, so one run gives them:
+
+- The time of `memo_gen()` in the 23 ns of the mirror's answer, and the share of memo hits, of stale entries and of
+  misses.
+- The count of banks for each draw that are in the same granule as the bank before them.
+- The reason for each copied bank (5e.4).
+- The share of draws whose block holds all their banks (the draws that 5e.2 can serve with no CPU address).
+
+**The estimate.** A served bank costs about 30 ns now (the answer 23, the record 7). With 5e.1 to 5e.3, a served
+bank with a block word costs a granule test and a short record, about 8 to 12 ns. For about 34,700 served banks a
+present, that is about 0.6 to 0.8 ms. The copied banks (about 12,800 a present, about 27 ns each, 0.35 ms) stay
+until 5e.4 gives the reasons. These numbers come from the probe's split, not from a run of the change.
+
+**Maxwell and SM86.** The two back ends read banks through `cb_address` and the same block layout
+(`SH_DRAW_CB_BASE`), so each step applies to the two. A Maxwell game must still run each step once.
+
+**Extensions.** None new. The pass already uses `bufferDeviceAddress` (`GL_EXT_buffer_reference`) and `shaderInt64`,
+and the test GPU has the two.
+
+**Overlap with PR 3161.** The slots of 3161 keep a bank's answer while no event moves its guest state. That is a
+memo for each slot, and this plan does not build it. 5e.1 and 5e.3 make the answer itself cheaper, and 5e.2 moves the
+address to the GPU. These parts stay useful after the merge, for the banks whose slot an event moved. Measure them
+again after the merge.
+
+**What the probe 5e.0 measured (2026-12-01).** The route at 48 to 52 fps, `draw_timing=1`, seven windows from
+100 s to 183 s. The windows agree within 3 %. A window has about 28.6 million banks (about 47,700 a present):
+
+| Banks | A window | Share |
+| --- | --- | --- |
+| Served by the mirror | 20.8 million | 73 % |
+| Not in guest memory (inline banks, `cb_get` from the inline blocks) | 7.2 million | 25 % |
+| Refused by the mirror | 0.58 million | 2 % |
+| In guest memory with no block word | 0 | 0 % |
+
+- The "copied" banks of the `cb_address` split are nearly all inline banks. The mirror refuses only 2 %: the
+  runtime wrote since the sync (about 560 a present), the first copy at the submission's end (170), the CPU wrote
+  (90). So 5e.4 has nothing large to cut. Drop it.
+- Each bank in guest memory has a block word that the GPU writes. 5e.2 needs no rule for draws of many blocks.
+- The mirror's answer for a bank: about 15.8 million memo hits at 14.8 ns, and 5.6 million misses at 73 to 79 ns
+  (about 9,300 a present). `memo_gen` costs 7.2 ns of each call. Thus for each present: memo_gen 0.26 ms, the hits
+  0.39 ms (with memo_gen), and the misses 0.70 ms. **The misses are 64 % of the mirror's time.**
+- Of the misses, the memo log tells only a few hundred a present as "changed since" (stale). It does not tell why
+  the others miss: a new bank, another bank in the same entry (16,384 entries), or a new `memo_gen` (a change of the
+  GMMU, the owners or the writes in place makes all entries old).
+- After a served bank, 32 % of the served banks are in the same word of sync bits, and 34 % are in the same
+  granule. So a granule test (5e.3) saves at most about 0.1 ms a present. It goes after the others.
+
+**The new order.**
+
+1. **5e.0b, why the memo misses.** Count the misses by reason: an empty entry, another bank in the entry, the same
+   bank with an older `memo_gen` (and which of the three counters moved), and a stale entry. If most come from a new
+   `memo_gen`, keep a generation for each granule in place of one for all (the owners and the writes in place
+   name their ranges). If most come from other banks in the same entry, make the memo two-way. A cut of half the
+   misses is about 0.35 ms a present.
+2. **5e.1, `memo_gen` once for each draw:** about 0.26 ms a present, a CPU change of a few lines.
+3. **5e.2, records with no CPU address.** The record of a served bank is 7 ns, about 0.25 ms a present. The CPU
+   address that it skips is part of the hit. Measure it after 5e.1.
+4. **5e.3, the granule test:** at most about 0.1 ms.
+
+**What the probe 5e.0b measured (2026-12-01).** The same route at 51 to 52 fps, nine windows from 106 s to 198 s.
+The windows agree within 3 %. A window has about 5.55 million misses of banks (kind 0):
+
+| Why the bank missed | A window | Share |
+| --- | --- | --- |
+| The same bank, kept in an older generation | 2.46 million | 44 % |
+| Another bank in the entry, of an older generation | 1.58 million | 28 % |
+| Another bank in the entry, of this generation | 1.12 million | 20 % |
+| The same bank, stale (its pages changed) | 0.39 million | 7 % |
+| An empty entry | 0 | 0 % |
+
+- A window has about 2,410 new generations, about 4 a present. **All come from the owners (`own_adds`).** The GMMU
+  made none, and the writes in place made 0 to 3. So each time a GPU owner adds a range, the whole memo becomes
+  old, and the next draws ask the mirror again for each bank that they read.
+- 48 % of the misses find another bank in their entry. The memo has 16,384 entries with one way. A present reads
+  about 35,600 banks in guest memory, so many banks share an entry and push each other out.
+- Only 7 % are real changes (stale).
+
+**The cut (5e.1, new).** Two changes to the memo, under one setting while they are measured:
+
+1. **The owners by granule.** An owner add makes old only the entries in the granules of its range, not all
+   entries. `own_adds()` leaves `memo_gen`, and each `SyncG` (or a table by granule) gets a count of the owner adds
+   in it. An entry keeps the count of its granule, and `memo_valid` compares it. The GMMU and the writes in place
+   stay in `memo_gen`, because they changed nearly never.
+2. **Two ways for each entry** (or a larger table), with the older way replaced first. The probe does not tell the
+   count of different banks, so the run of the change measures it: the share of "another bank" must fall.
+
+If these two remove the misses that are not stale, about 4.5 million misses of 5.2 million become hits. A miss
+costs about 74 ns and a hit about 15 ns, so the cut is about 4.5 million × 59 ns = 265 ms a window, **about
+0.44 ms a present**. The old 5e.1 (`memo_gen` once for each draw, 0.26 ms) comes after it, as 5e.1b.
+`draw_state_check=1` already compares each memo hit with the full answer (`g_memo.wrong`), so the check of the
+change is the same as for the memo now.
+
+### Step 5d: continuation draws as packets (design, 2026-11-30)
+
+**What the run shows.** The on side of the `fs_cold` fix (window at 67.7 s, 600 presents, 18.5 ms a present on the
+renderer thread): 2,424,245 continuation draws took the short setup (`cont_draw`), 595 ns each. That is about 4,040
+draws and 2.4 ms a present, nearly as many draws as the full setups (about 4,400). Step 5 makes packets only of full
+setups, so no step of the plan cut these draws.
+
+**What a continuation draw does on the CPU now** (`cont_draw`, in order):
+
+1. The checks: the record is next to the draw before's (`gpu_ds_adjacent`), only the banks, the inline blocks and
+   the inputs moved, the same call shape, the same pass (`cont_pass_same`), the index range.
+2. The resolve again: `draw_find` and `kr_holds` (about 150 to 230 ns a draw in the probe of step 0).
+3. The pool map's words (`vk_pool_gpu_draw`) and the storage (`cont_storage_same`).
+4. The streams again when they moved (`cont_streams`, `cont_words`).
+5. The block window (`draw_block_take`), the address of each bank (`cb_address`) and the indices (`vin_get`).
+6. The block: a copy of the draw before's with this draw's first instance, bank sizes and bank addresses.
+7. The record: `vk_query_draw`, `rec_draw_tag`, the dynamic state when it moved, `index_bind` and `run_draw`.
+
+**The probe first (5d.0).** Split the 595 ns into the parts above, with the counter ticks that `cont_draw` already
+takes (`g_cont.ticks`), at the ends of parts 1, 2, 3, 5, 6 and 7. Count the draws that bind new streams, new
+dynamic state and new indices. Decide from the split. The lesson of the kept entries applies: time the draws that a
+change moves before the build.
+
+**The fix: the GPU does parts 5 and 6.** A continuation draw becomes a packet of the `MODE_PACKETS` pass of 5.2
+(`gmmu_resolve.comp`). The CPU keeps parts 1 to 3 and writes only the packet:
+
+| Word | What it holds |
+| --- | --- |
+| 0 | the block's place in the window, and the kind (a continuation draw) |
+| 1 | the place of the draw before's block, which the GPU copies |
+| 2 to 3 | the index address (guest GPU), the index size and the count |
+| 4 | the first instance, the instances, the base vertex |
+| 5 to 22 | the guest GPU address and size of each bank of the two stages that the draw changed (a mask in word 5) |
+
+The pass translates each guest address through the GMMU table of 5.2 into a device address of the mirror. It writes
+the bank addresses and sizes into the block, copies the rest of the draw before's block, and writes a
+`VkDrawIndexedIndirectCommand` with the first index from the index address. A run of continuation draws then
+becomes one `vkCmdDrawIndexedIndirect` (or one with a count), in place of one `run_draw` call for each draw.
+
+**What ends a run on the CPU.** The parts that bind: new streams, new dynamic state, a new index buffer, another
+index type, a pass end, a query (`vk_query_draw` with an occlusion query open). These draws stay on the short setup.
+The probe of 5d.0 counts them.
+
+**Conditions.**
+
+- The index range and each bank must be in the mirror (the GMMU table of the pass gives no address for the rest).
+  An address that the table does not have makes the pass write a zero instance count, and the CPU learns it at the
+  landing. A draw that the CPU cannot prove served stays on the short setup, as the served probes of step 5 do.
+- The indices must come from one buffer for the run (the mirror). `vin_get` serves them in place now, so the probe
+  counts the draws whose indices the mirror serves.
+- Maxwell and SM86: the block has the same words, but the place of the block word in the push constants differs
+  (`push_at`). The packet carries the place, so both back ends take one pass. The check runs on a Maxwell game and
+  on an SM86 game.
+
+**The check (`draw_state_check=1`).** The CPU also does parts 5 and 6, and `MODE_PACKET_CHECK` compares the block
+and the indirect command that the pass wrote with them, word by word.
+
+**The estimate.** What stays on the CPU: parts 1 to 3 and the packet write, about 150 to 250 ns. So about 350 to
+450 ns a draw saved, 1.4 to 1.8 ms a present for 4,040 draws, and fewer Vulkan calls on the record. A cut on the
+CPU alone (5d.1, before 5.2): skip part 2 when the moved groups cannot change the resolve. The probe of 5d.0 shows
+if this is safe. The texture handles are in a bank, so a move of the banks can change the textures. Estimate: up to
+150 to 230 ns a draw, 0.6 to 0.9 ms a present.
+
+**Extensions (RTX 4090).** `multiDrawIndirect` and `drawIndirectCount` (core, in use) for the runs.
+`bufferDeviceAddress` (core) for the bank addresses in the block. No new extension.
+
+**Order.** 5d comes after 5.2, because it uses the pass and the GMMU table of 5.2. The probe 5d.0 can run now.
+
+**The probe 5d.0 (2026-12-01).** Test route, `draw_timing=1`, `packet_draws=3`, `land_mirror=1`, three windows of 600
+presents at 55 to 57 fps. Each window: 2.39 to 2.45 million continuation draws (about 4,050 a present), 590 to 622 ns
+each. The parts, ns a draw:
+
+| Part | ns |
+| --- | --- |
+| 1, the checks | 46 to 49 |
+| 2, the resolve (`draw_find`, `kr_holds`) | 123 to 129 |
+| 3, the pool map and the storage | 27 to 29 |
+| 4, the streams and the fetch record | 49 to 53 |
+| the notes (`targets_note`, `fs_last_notes`, the fold) | 10 to 12 |
+| 5, the block window, the banks (`cb_address`) and the indices (`vin_get`) | 220 to 234 |
+| 6, the block | 15 to 16 |
+| 7, the record (`vk_query_draw`, `run_draw`, `draw_commit`) | 97 to 101 |
+
+The binds in a window: new streams 0, a fetch record 358,000 to 365,000 (15 %), dynamic state 453,000 to 462,000
+(19 %), an index buffer about 26,000 (1 %). Runs that bind nothing inside: 757,000 to 773,000, 3.2 draws a run.
+
+What this changes in the estimate. Part 5 is the largest part, not part 2. The GPU fix takes parts 5 and 6 (about
+235 ns) and about two thirds of part 7 (one indirect draw a run of 3.2), about 300 ns a draw, 1.2 ms a present. The
+design estimated 1.4 to 1.8 ms. The runs are short, because a fetch record or new dynamic state ends a run at one
+draw in three. A CPU cut of part 5 comes first: split it into `draw_block_take`, `cb_address` and `vin_get`, and keep
+what a bank or an index range that did not move gives again.
+
+**Part 5 split (2026-12-01, the same route and settings, three windows).** The block window 9 ns, the banks 188 to
+192 ns, the indices (`vin_get`) 34 to 35 ns. A window has about 13.0 million banks (5.3 a draw, about 36 ns each),
+11.4 million of them in guest memory, and 6.5 million of those at the address and size of the draw before's. So the
+banks are the cost of part 5, and 57 % of the banks in guest memory did not move.
+
+**Overlap with PR 3161 (draw path rewrite A, open, from `main`).** That PR keeps constant buffer slots, vertex and
+index slots, texture slots and the fragment key valid until an event moves their guest state. It does not touch
+`cont_draw`, but its slots do the CPU cut above (keep a bank or an index range that did not move), and its holds
+(`HOLD_KEY`, `HOLD_CHOSEN`) do the resolve skip of 5d.1. So this plan does not build these two CPU cuts. After the
+two branches meet, `cont_draw` takes its banks and indices from those slots. The GPU part of 5d (the packets, the
+GMMU pass and the indirect runs) is not in PR 3161 and stays in this plan.
+
+### Step 11: the landings that finish the GPU (probe and design, 2026-12-01)
+
+**The probe.** `draw_timing=1` now splits the landings of finished submissions (`vk_buf_frame_done`, buffer.c) by
+path, times the parts of `vk_write_changed_runs` (writeback.c), and counts the finishes of `vk_mirror_mem_need`
+(mirror.c) that come inside a landing. Four runs of 150 s, all new settings on, `packet_draws=3`:
+
+| Window in the world | Landing, ms a window | Compared outputs | MB compared / changed | Finishes inside a landing |
+| --- | --- | --- | --- | --- |
+| cheap (two runs, all windows) | 290 to 350 | about 30,000 | 910 / 7.9 | not counted |
+| expensive (run 4, from about 100 s) | 1,450 to 1,580 | (as run 1: about 67,000) | (as run 1: about 957) | 1,730 to 1,800, 1,160 to 1,270 ms |
+
+In the cheap windows the landing time is the compare of the results with their original bytes (about 235 ms), the
+writes (53 ms), the page stamps (1.6 ms) and the target flushes (0.4 ms). No result copy is in memory that is not
+cached. In run 4 every finish of `vk_mirror_mem_need` came inside a landing, and their count grew from 469 to about
+1,800 a window over the first 100 s. Their time (about 2 ms a present) is the difference between the two levels.
+Two of the four runs stayed cheap for the whole run, so the state depends on the route or on the time in the world.
+
+**The mechanism.** A storage result of a finished submission lands on the renderer thread. The landing reads guest
+memory where the shader changed bytes (`cur` in `vk_write_changed_runs`), and writes the changed runs. Some of those
+pages are pending in the GPU mirror, in the batch that is now being recorded (`g_mir_now`). The CPU touch of such a
+page calls `vk_mirror_mem_need`, which cannot publish a batch that is not submitted, and so finishes all the work of
+the GPU (`vk_finish_letting_go`, about 0.7 ms each). The comment over `land_through` in cmd.c already names the case.
+The two results are the 128.5 KB range at `22949fb000` and the one at `2294a42000`. The draws of the same frames read
+these ranges through the mirror.
+
+**Main.** The landing and the finish are main's code, and the expensive level came in runs with `packet_draws=0`.
+No run of main's own build has measured it yet.
+
+**The first 11a build disproved the mechanism above (2026-12-01).** It landed a result into the mirror on the GPU
+when its pages met the open batch (`g_mir_now`). Over two runs it took 0 results, and the finishes inside a landing
+stayed at 1,400 to 1,770 a window. A probe at the finish of `vk_mirror_mem_need` (`g_mir_fin_why`) gave, for each
+window: the open batch 0, no batch about 1,400, a batch not submitted 0, a batch submitted 300. The pages wait in the
+publish queue (`g_mir_q`), and no batch holds them. `vk_mirror_publish` returns at once when `vk_rec_unsafe()` is set,
+and `land_through` sets it for each landing. So inside a landing the queue cannot publish, the touch finishes the GPU,
+and the pages stay pending after the finish. The fix now goes at that refusal (a landing that waits for the publish,
+or a publish that is safe inside a landing). The text below is the first design, kept for the record.
+
+**The fix as built: held landings (`land_mirror=1`, 2026-12-01).** Inside a landing, a result over pages that the
+mirror holds pending (its publish queue, or a submitted batch) goes into `g_defer`, as a result inside a publish
+did. A later result over a held one's pages is held too, so the order stays. When the outer `land_through` ends
+(`vk_buf_land_held`), the queue publishes, and then the held results land by the rule of `vk_write_changed_runs`.
+The old path also had a wrong base: after the finish it compared with guest memory without the queued bytes of the
+mirror, so a result's byte won over a newer byte of a mirror program. The GPU pass of the first 11a build is gone.
+
+| Run (all new settings on, `packet_draws=3`) | Landing, ms a present | Finishes inside a landing, a window | Renderer thread, ms a present | fps |
+| --- | --- | --- | --- | --- |
+| `land_mirror=0`, expensive state (two runs) | 2.0 to 2.6 | 1,400 to 1,800 | 17.2 to 19.9 | 48.0 to 50.1 |
+| `land_mirror=0`, cheap state (one run) | 0.56 to 0.58 | not counted | 15.7 to 17.6 | 52.3 to 54.7 |
+| `land_mirror=1` (one run, 150 s) | 0.40 to 0.42 | 0 | 15.9 to 18.5 | 51.2 to 52.9 |
+
+The check run (`draw_state_check=1`, 150 s): 0 finishes inside a landing, held landings 21 to 97 ms a window, and 100
+of 129,942 changed bytes differ from a landing at the old time. All 100 are of the kind where the old landing wrote
+the result's byte over a newer byte of a mirror program. The other `draw_state_check` warnings are the usual ones.
+
+The validation pair (`vk_validation=1` with sync validation, `draw_timing=1`, `packet_draws=3`, 120 s each, test
+route): the two sides have the same 5 kinds of message, all older than this step (the barriers and source flags of the
+indirect copy, and one depth-compare view in a dispatch). No side has a `SYNC-HAZARD`. With `land_mirror=1` the run held
+746 results (22.9 MB) in a window, with 0 finishes inside a landing.
+
+**The fix, on the GPU first (11a).** A result over pages that the mirror holds lands into the mirror on the GPU, not
+into guest memory on the CPU. A compute pass takes the result, its original bytes and the mirror's bytes, and writes
+each byte that the shader changed where the mirror still holds the original byte (the rule of
+`vk_write_changed_runs`). The pages then stay the mirror's, pending, and publish to the CPU at its next touch, as the
+mirror's other GPU writes do. Order: the pass records in the batch now being recorded, after the draws of the
+result's submission and before later draws, so a later read sees the result. No CPU touch, no finish, and no CPU
+compare for these results.
+
+Later (11c): a program that writes global memory by address writes into the mirror itself, as it reads, and its
+result never lands on the CPU. That also removes the compare of the cheap level (about 0.4 ms a present). It needs the
+rule for CPU writes during the GPU's work (the mirror's compares of CPU-written pages already have it).
+
+**The fix on the CPU (11b), if 11a cannot hold.** A result over pages pending in the batch now being recorded waits
+for that batch: it lands at the batch's landing (as the deferred results of a publish do, `g_defer`), with the same
+compare against guest memory at that time. A byte that the mirror's batch wrote after the result then differs from
+the original byte, so the newer byte stays. No finish. The result keeps a copy of its bytes until then.
+
+**Check.** `draw_state_check=1`: the pass's bytes against the CPU landing's, word by word, over the mirror's pages,
+at the next publish. A count of the finishes inside a landing, which must fall to 0.
+
+**Estimate.** Up to about 2 ms a present in the expensive state (the finishes), and with 11c about 0.4 ms more in each
+state (the compare). **Extensions (RTX 4090):** `bufferDeviceAddress` (core, in use) for the mirror's addresses in
+the pass, `synchronization2` (core, in use) for the barrier before the pass. No new extension.
+
+### Steps 5b and 5c: the leaks before a packet
+
+The same run's "tic state" lines split the two leaks, in slots a present (a draw has more than one slot):
+
+| Cause | Slots a present | What it means |
+| --- | --- | --- |
+| Made again: another key | 871 | the same TIC sampled with another `tic_how` (view type, count, shadow compare, min or max, class). A TIC keeps one state, so two shapes push each other out |
+| Made again: a target drawn over it | 251 | a draw or copy into a surface over the texture's memory moved `ADDR_GENS_WRITE` |
+| Made again: the surface table | 114 | a surface made or freed in the texture's bucket |
+| Made again: the texture's check | 62 | `vk_tex_recheck` gave another Surf, or the texture was not quiet |
+| Hot: not kept by the memo | 582 | `x->over` (a texture over a target) or no memo way |
+| Hot: a target of the draw | 202 | the draw samples its own target: it stays on the path of today |
+
+The cuts, each with a probe count first and the gates of each step. Cut 1 is step 5b, after step 5. Cuts 2 and 3
+are step 5c, after 5b:
+
+1. **Two shapes for each TIC (step 5b).** A cost estimate now: each of the 871 slots takes the full path again
+   (a lookup of about 420 ns, the view and the sampler), about 0.4 ms a present with no time of `tic_make`. After
+   step 5, each such slot also keeps its draw out of the packets: up to 871 draws at 800 to 1,000 ns. Keep a state for each pair of TIC and `tic_how`, in two ways a TIC (as `TexRecent` keeps two
+   answers a handle). This is the largest cause, and it needs no new stamp. A probe first times `tic_make` and the
+   full path of the slots that it makes again.
+2. **A target drawn over a texture of another surface.** Find which draws bump the texture's range: the texture's
+   own surface, an alias, or a granule that the two share. If the granule is shared, bump only the surfaces that
+   overlap the written range (the 256 KiB granule is larger than many textures).
+3. **Not kept by the memo.** Find why `x->over` or no way: a texture over a target that changes, or a memo way that
+   another handle pushed out.
+
+The gain is the draws that these cuts move to the packets, at about 800 to 1,000 ns each, after step 5. Without
+step 5, each cut saves only the resolve of its slots.
+
 
 Status: a design (2026-11-30), not built. It replaces A and B above as the first step.
 
