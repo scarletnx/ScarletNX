@@ -1609,6 +1609,16 @@ setting Texture events shadow
     help texels are current. The renderer still checks each texture as before, and the log counts every 600 presents the
     help claims each check contradicted, and with draw_state_check=1 names the first ones. Nothing on the screen changes.
     help Slow: for checking the events that bindless textures will take (docs/dev/draw-cost.md, item 7b)
+setting Texture events
+    key tex_events
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = a texture that a draw kept is taken with no check while the present and the write tracking epoch are
+    help the same as at its last check, and no event moved over its headers or its memory since (the GPU side's
+    help writes, results added or landed, a change of the targets over it, surfaces made or freed, a write into the
+    help texture). 0 = each kept texture is checked at each draw (docs/dev/draw-cost.md, item 7b)
 setting Pool map
     key pool_map
     int 0 1

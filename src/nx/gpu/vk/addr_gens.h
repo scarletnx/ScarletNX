@@ -19,12 +19,15 @@
    ADDR_GENS_TAKE: by GPU address. surface.c bumps it over a render target's range each time it moves the take count
    (vk_rt_take_gen): the target enters or leaves the list of drawn targets, is parked or taken out of parking, or is
    written again after a search returned it. A texture's search for drawn targets over it (texture.c tex_take_drawn)
-   then runs again only when a target over its own range changed. */
+   then runs again only when a target over its own range changed.
+   ADDR_GENS_TEX: by GPU address, each bump of ADDR_GENS_GPU, ADDR_GENS_WRITE and ADDR_GENS_TAKE together, so that one
+   read tells whether any of them moved over a range (render.c tex_events_kept: a kept texture's answer depends on
+   them all). */
 #ifndef SNX_VK_ADDR_GENS_H
 #define SNX_VK_ADDR_GENS_H
 #include "common/cpu/aarch64/cpu.h"
 
-enum { ADDR_GENS_GPU, ADDR_GENS_CPU, ADDR_GENS_WRITE, ADDR_GENS_TAKE, ADDR_GENS_SPACES };
+enum { ADDR_GENS_GPU, ADDR_GENS_CPU, ADDR_GENS_WRITE, ADDR_GENS_TAKE, ADDR_GENS_TEX, ADDR_GENS_SPACES };
 #define ADDR_GENS_BITS     40   /* the GMMU drops a GPU address's bits past these (nvdrv.c): so do the generations */
 #define ADDR_GENS_SHIFT    18   /* 256 KiB granules */
 #define ADDR_GENS_SLOTS    8192 /* a power of two */
@@ -38,4 +41,6 @@ void addr_gens_bump_all(int space);
 /* the sum of the slots of the granules of [a, a + size) and of all into *gen: 1, or 0 where the range has more than
    ADDR_GENS_READ_MAX granules (or none): then the sum tells nothing */
 int addr_gens_read(int space, u64 a, u64 size, u32* gen);
+/* item 7b's events are counted in ADDR_GENS_WRITE: the tex_events or tex_events_shadow setting is on */
+int addr_gens_tex_events(void);
 #endif
