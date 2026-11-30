@@ -490,7 +490,7 @@ VkOwnRes* vk_own_res_new(u64 size, u32 by) {
                      (g_vk.has_xfb ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0) |
                      /* an indirect copy or an in-place read names it by its address
                                              (copy_batch_flush, inplace_note) */
-                                          (g_vk.has_copy_indirect || g_vk.has_inplace_loads
+                                          (g_vk.has_copy_indirect || g_vk.has_inplace_loads || g_vk.cb_bda
                                                ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                                                : 0),
                                  .sharingMode = VK_SHARING_MODE_EXCLUSIVE};

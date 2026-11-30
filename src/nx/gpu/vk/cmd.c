@@ -791,7 +791,7 @@ static u32 chunk_new(u32 ring, u64 size, int bar, u32 slot) {
                                        /* an indirect copy's list is read at its device address (owned.c) */
                                        (g_vk.has_copy_indirect ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0) |
                                        /* and global memory copies that SM86 programs read by address (gbuf_address) */
-                                       (g_vk.has_gbuf_address ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
+                                       (g_vk.has_gbuf_address || g_vk.cb_bda ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0),
                               .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     /* the ASTC stream on the compute queue reads staging and writes the readback ring (astc.c) */
     vk_both_queues(&bci.sharingMode, &bci.queueFamilyIndexCount, &bci.pQueueFamilyIndices);
