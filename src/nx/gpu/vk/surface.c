@@ -1542,12 +1542,12 @@ u32 vk_surf_gen_now(void) { return g_surf_gen; }
    vk_rt_drawn_in returned since its last write is written or drawn again (take_seen). A texture searched each time
    it was bound, and found the targets it had copied already: most of its searches in one game */
 static u64 g_take_gen = 1;
-/* the texture events' bump of s's range for a write into it: none where no reader took a sum since s's last bump,
-   as that bump is still newer than any sum a reader kept. Each draw into a target bumped its whole range, about
-   41,700 bumps of 58 granules a present in one game (10 ms) */
+/* the texture events' bump of s's range for a write into it: none where no reader took a sum over s's range since
+   s's last bump, as that bump is still newer than any sum a reader kept there. Each draw into a target bumped its
+   whole range, about 41,700 bumps of 58 granules a present in one game (10 ms), and 3,000 after any read anywhere */
 static void ev_bump(Surf* s) {
     const u32 reads = addr_gens_reads(ADDR_GENS_WRITE);
-    if (s->ev_bumped && s->ev_reads == reads) return;
+    if (s->ev_bumped && !addr_gens_read_since(ADDR_GENS_WRITE, s->gva, rt_bytes(s), s->ev_reads)) return;
     addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
     s->ev_reads = reads;
     s->ev_bumped = 1;

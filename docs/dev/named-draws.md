@@ -24,14 +24,42 @@ steps in order, with the gain that each measured or that its probe estimates:
 | --- | --- | --- | --- |
 | 0 | Probes 0 to 0e: where the textures' time goes | done | none (measurements) |
 | 1 | `tex_recent_ranges`: a handle's last answer holds over GPU writes elsewhere | done, off | measured: none visible (estimated 0.25 ms, under the spread of the windows) |
-| 2 | `tex_events`: a kept texture with no write over its memory gets no check | built, off; check passed before the bump fix (0 wrong claims) | first 7.4 ms slower (a bump of each target at each draw); with the fix 1 ms faster in the mean, inside the spread |
-| 3 | The writers push marks to the surfaces (an index from memory to surfaces) | designed | the read of step 2 becomes one compare; the gain comes with step 4 |
+| 2 | `tex_events`: a kept texture with no write over its memory gets no check | built, off; check passed before and after the bump fix (0 wrong claims) | first 7.4 ms slower (a bump of each target at each draw); with the fix 1 ms faster in the mean, inside the spread |
+| 3a | Read marks for each 2 MiB region: a target bumps again only after a read of its range | built, no setting; check passed | commits after a draw 340 → 100 ns (off: 71 ns); fps not conclusive (2 windows a side) |
+| 3 | The writers push marks to the surfaces (an index from memory to surfaces) | designed | the read of step 2 (0.68 ms) becomes one compare; the gain comes with step 4 |
 | 4 | A and B (`tic_state`): cold slots get no resolve, view or sampler, and `fs_key` is skipped | designed | estimated 1 to 1.5 ms |
 | 5 | C: the GPU expands the cold draws | designed | estimated about 3.5 ms |
 | 6 | Targets marked at each pass | designed | at most 0.2 ms |
 | 7 | Cheaper submits (after the mirror works with `vk_submit_every=0`) | blocked | up to 1.2 ms |
 | 8 | D: state found by content ID | designed | about 0.65 ms |
 | 9 | E: runs across pipeline changes | an idea | not measured |
+| 10 | The game's wait for a syncpoint in each frame | ideas, a probe first | not measured (12.9 ms a frame in the race demo on 2026-11-29) |
+
+### Step 10: the game's syncpoint wait (ideas)
+
+On 2026-11-29 the race demo at 45 fps had the game's main thread waiting about 12.9 ms a frame for a syncpoint, and
+the renderer thread's 17 ms of CPU work set the end of the frame. So most of the wait is the renderer thread behind
+the game. Each step above shortens it. These ideas attack the wait itself:
+
+1. **A probe first.** For each wait: which syncpoint and threshold, which call waits (`NvHostCtrl` wait, an event,
+   `nvnSyncWait`), which record increments it (the end of a GPFIFO entry, a semaphore release, a present), and where
+   that record was when the wait started (in the front end, queued for the renderer thread, recorded, submitted, or
+   on the GPU). This tells which part of the pipe the game waits for.
+2. **Increment at the right stage.** A syncpoint that the guest only uses to reuse a CPU-side resource (a command
+   memory chunk, a constant buffer ring) needs only that the renderer read the guest's bytes, not that the host GPU
+   finished. If the probe shows such waits, the increment can come when the renderer thread takes the record. A
+   syncpoint for a readback or a guest-visible result keeps the increment at the host fence.
+3. **More frames ahead.** If the game waits on the syncpoint of the frame before the last (a buffer that the game
+   reuses after N frames), the wait comes from the depth of the queue between the front end and the renderer
+   thread. A deeper queue, or more images in the swapchain, lets the game go on one more frame.
+4. **Less work on the renderer thread, not more threads.** The record of a frame runs on one thread. The work of
+   C (packets that the GPU expands) moves most of it to the GPU, and that shortens the time from the game's submit
+   to the increment. The plan adds no thread: since 2026-11-28 all of this work is with `draw_batches=0`, and
+   `draw_batches=2` (a second draw thread) is not developed further.
+5. **The wait on the host fence.** Where the increment waits for the host GPU, a timeline semaphore that the
+   renderer polls at each record (not at the end of a submission) gives it as soon as the GPU passes the point.
+
+Done when the probe of item 1 names the stage, and the cut of that stage is measured.
 
 Together the estimates are about 7 ms, so the renderer thread could come near 10.5 ms a present. The game also waits
 for a syncpoint in each frame, so the frame rate gain is less than that. Step 1 shows how far an estimate can miss:
@@ -679,7 +707,36 @@ the pair, in the windows after 38 s:
 The events claimed 1,400 to 1,430 kept textures a present current, with 0 missed. The on side is 1 ms faster in the
 mean, but the ranges of the two sides overlap. The bumps that remain (0.71 ms) and the reads (0.68 ms) cost about as
 much as the checks that the claims skip. So step 3 still matters: a target that marks its surfaces once for each
-pass, and a draw that compares one number, remove both. The fix has no run with `draw_state_check=1` yet.
+pass, and a draw that compares one number, remove both.
+
+The check run of the fix (`tex_events=1`, `draw_state_check=1`, 100 s) checked each claim in full too. In all 13
+windows, 0.00 claims a present were wrong, with 87 to 6,928 claims a present (a sum of 11,481 over the windows).
+No warning named a claim that a check contradicted.
+
+### Step 3a: read marks for each region (2026-11-30)
+
+The count of `ev_bump` is global. A read of any texture lets each target bump again. So step 3a keeps a mark for
+each 2 MiB region of a space (`mark` in `addr_gens.c`, 4096 regions that wrap). `addr_gens_read` stores its read
+count into the mark of each region of its range. `addr_gens_read_since` tells if a read of the range came after a
+given count. A range of more than 64 regions answers yes. A target bumps again only when a read touched its own
+range since its last bump. This is the first part of step 3. It changes no setting, because it only cuts bumps that
+no reader could see.
+
+The check run (`tex_events=1`, `tex_recent_ranges=1`, `draw_state_check=1`, 100 s) passed. In 6 windows, 0.00
+claims a present were wrong. In 5 windows, 0 draws came out other. No warning was in the log.
+
+The pair (100 s a side, `draw_timing=1`; the on side has `tex_events=1` and `tex_recent_ranges=1`), in the windows
+after 38 s:
+
+| Side | Windows | fps | Renderer thread, ms a present | Commits after a draw | Lookups through the memo |
+| --- | --- | --- | --- | --- | --- |
+| off | 2 | 52.1, 49.9 | 18.17, 16.58 | 70 to 71 ns | 1,126,605 |
+| on, step 3a | 2 | 52.4, 49.2 | 16.89, 19.37 | 100 ns | 902,445 |
+
+The commits after a draw fell from 340 ns (with the fix of step 2) to 100 ns. That is 30 ns a draw above the off
+side, so most target bumps are gone. The on side did 20 % fewer lookups through the memo. The fps result is not
+conclusive, because each side has only 2 windows and their ranges overlap. The reads (0.68 ms in step 2) remain.
+The full step 3 (a mark for each pass, and one compare in the draw) removes them.
 
 ### Further cuts after A and B
 

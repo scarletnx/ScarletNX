@@ -46,4 +46,11 @@ int addr_gens_tex_events(void);
 /* the count of the space's reads (addr_gens_read): a writer whose last bump came after the last read can leave out
    the next bump of the same range, as no reader took a sum between them */
 u32 addr_gens_reads(int space);
+/* whether a read of the space took a sum over [a, a + size) after the read that addr_gens_reads counted as since,
+   by regions of ADDR_GENS_REGION_SHIFT bytes (a region whose slot another shares, or a range of more than
+   ADDR_GENS_REGION_MAX regions, says yes). A writer that no read met since its last bump leaves out the next */
+int addr_gens_read_since(int space, u64 a, u64 size, u32 since);
+#define ADDR_GENS_REGION_SHIFT 21   /* 2 MiB */
+#define ADDR_GENS_REGIONS      4096 /* a power of two */
+#define ADDR_GENS_REGION_MAX   64
 #endif
