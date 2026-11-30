@@ -107,6 +107,7 @@ void syncpt_add_quiet(u32 id, u32 n);
 /* the event slots this thread's syncpt_add_quiet increments reached, signaled: with no renderer's lock held. Nothing
    when there were none since the last call */
 void syncpt_events(void);
+int syncpt_events_due(void); /* this thread has event slots for syncpt_events to signal */
 /* A channel promises the next n increments it will make, in order. Returns the value they reach: the fence the ioctl
    hands back, and what nvhost-ctrl reads as the maximum */
 u32 syncpt_promise(u32 id, u32 n);

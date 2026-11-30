@@ -184,7 +184,7 @@ static struct {
 } g_ds_adj;
 int gpu_ds_adjacent(void) { return g_ds_adj.adjacent; }
 /* the renderer's side: the record into its copy, then the renderer's call */
-static void ds_run(const void* arg, u64 bytes) {
+static void ds_run_record(const void* arg, u64 bytes) {
     if (g_settings.draw_timing) {
         memset(g_draw_marks, 0, sizeof g_draw_marks);
         g_draw_marks[DM_START] = __builtin_readcyclecounter();
@@ -255,6 +255,14 @@ static void ds_run(const void* arg, u64 bytes) {
             break;
         default: g_renderer->discard(c, r.call.targets); break;
     }
+}
+/* a draw record: the renderer keeps what it holds for the next one when the renderer thread runs that next */
+static void ds_run(const void* arg, u64 bytes) {
+    ds_run_record(arg, bytes);
+    if (g_renderer->record_end) g_renderer->record_end(gq_next_is_call(ds_run));
+}
+static void ds_run_end(void) {
+    if (g_renderer && g_renderer->record_end) g_renderer->record_end(0);
 }
 /* the front end's side: a record of a call with ds, o's predicate and its new capture starts, and the inline indices,
    with the call's own bytes at call */
@@ -683,6 +691,7 @@ static void calls_named(void) {
                                         "samples reset", "samples enable", "mem seen", "mem changed",
                                         "predicate drop"};
     gq_name(ds_run, "draw state", draws, 5);
+    gq_on_run_end(ds_run_end);
     gq_name(call_run, "renderer call", calls, 10);
 }
 static void call_queue(u32 op, u32 a, u32 b) {

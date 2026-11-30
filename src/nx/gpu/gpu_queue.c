@@ -117,6 +117,8 @@ static void gq_recent_add(u64 gva, u64 size, u64 fence, u64 at, u32 fwd) {
     g_gq_recent_n++;
     *e = (GqRecent){gva, size, fence, at, fwd, 0};
 }
+static _Thread_local int t_gq_taker;       /* this is the renderer thread (gq_thread) */
+static void (*_Atomic g_gq_run_end)(void); /* gq_on_run_end's */
 static _Thread_local int t_gq_run;    /* this thread runs a record: its writes are the record's own */
 static _Thread_local int t_gq_direct; /* this thread holds the renderer's lock (gq_direct): it runs renderer code */
 
@@ -343,6 +345,7 @@ static u32 gq_take_one(void) {
 static void gq_thread(void* arg) {
     (void)arg;
     SNX_THREAD_NAME("GPU renderer");
+    t_gq_taker = 1;
     for (;;) {
         if (!atomic_load_explicit(&g_gq.split, memory_order_seq_cst)) {
             /* the front end runs the records on its thread: it waits for parked, after this thread's last record */
@@ -362,6 +365,8 @@ static void gq_thread(void* arg) {
             u64 t0 = plat_ns(), n = 0, all = 0;
             for (u32 b; atomic_load_explicit(&g_gq.split, memory_order_relaxed) && (b = gq_take_one()) != 0; n++)
                 all += b;
+            void (*const run_end)(void) = atomic_load_explicit(&g_gq_run_end, memory_order_acquire);
+            if (run_end) run_end();
             u64 ns = plat_ns() - t0;
             gqs_add(GQS_RUN_NS, ns);
             gqs_add(GQS_RUNS, n);
@@ -791,6 +796,21 @@ void gq_peek_log(GqFn base) {
     LOG("gpu: split: the records after a draw: %s\n", line);
     g_gq_peek.none = 0;
     memset(g_gq_peek.kind, 0, sizeof g_gq_peek.kind);
+}
+void gq_on_run_end(void (*fn)(void)) { atomic_store_explicit(&g_gq_run_end, fn, memory_order_release); }
+int gq_next_is_call(GqFn fn) {
+    /* the renderer thread's alone, which goes on to the next record: the front end runs a record and goes back to work
+       of its own */
+    if (!t_gq_taker || !atomic_load_explicit(&g_gq.split, memory_order_relaxed)) return 0;
+    u64 at = g_gq.next_at;
+    const u64 head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
+    if (at != head && ((const GqRecord*)(const void*)(g_gq.ring + at % GQ_RING))->kind == GQ_SKIP)
+        at += ((const GqRecord*)(const void*)(g_gq.ring + at % GQ_RING))->bytes; /* the filler at the ring's end */
+    if (at == head) return 0;
+    const GqRecord* r = (const GqRecord*)(const void*)(g_gq.ring + at % GQ_RING);
+    GqFn f;
+    memcpy(&f, &r->gva, sizeof f);
+    return r->kind == GQ_CALL && f == fn;
 }
 const void* gq_peek_call(GqFn fn, u64* bytes) {
     u64 at = g_gq.next_at, head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
