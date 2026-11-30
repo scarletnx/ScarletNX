@@ -77,6 +77,8 @@ typedef struct {
     u64 played, underruns;
     int input; /* a microphone's stream: filled counts the frames recorded and not read */
     Mic* mic;  /* an input's recording while it is started */
+    /* an output's host output as the clock's turns found it */
+    AudioHostQueue held;
 } Stream;
 
 static PMutex g_lk;
@@ -733,8 +735,15 @@ i32 audio_write_stream(CPU* c, u64 stream, u64 data, i32 frames) {
     return n;
 }
 
+/* the log's line about an output's host output, all of which is past what the console plays: its frames are played
+   as they leave the ring */
+static const AudioHostWords stream_words = {"turns of the clock", "", "found it empty"};
+
 /* The audio clock's turn (audio.c): each started stream plays the frames its rate gives the guest time since its last
-   turn, out of the ring to the host's output (the first two channels), and its event is signaled for the room */
+   turn, out of the ring to the host's output (the first two channels), and its event is signaled for the room. What
+   the host holds when they come is how far the sound trails the game, which a device that plays slower than the clock
+   leaves higher for good: they are given to the host shorter, or not at all, by the renderers' rule (audio_host.c),
+   which keeps it near its target and says it in the log; they leave the ring in guest time either way */
 void outstream_tick(u64 now) {
     static i16 out[48000 / 20 * 2 * 2];
     if (!atomic_load_explicit(&g_lk_ready, memory_order_acquire)) return;
@@ -762,11 +771,22 @@ void outstream_tick(u64 now) {
                 const i16* from = s->ring + (size_t)((s->head + k) % s->capacity) * s->channels;
                 memcpy(out + (size_t)k * wide, from, wide * sizeof *out);
             }
-            plat_audio_queue(s->out, out, chunk * wide * (u32)sizeof *out);
             s->head = (s->head + chunk) % s->capacity;
             s->filled -= chunk;
             s->played += chunk;
             n -= chunk;
+            if (!s->out) continue;
+            char line[SNX_AUDIO_HOST_LINE];
+            int cut = snx_audio_host_frame(&s->held, s->rate, chunk, plat_audio_queued(s->out) / (wide * 2),
+                                           &stream_words, line, sizeof line);
+            if (line[0]) LOG("audio: output stream %llx: %s", (unsigned long long)s->guest, line);
+            if (cut < 0) continue;
+            snx_le16_array(out, (size_t)chunk * wide); /* the host plays little-endian samples */
+            if (cut) { /* in place: each frame played shorter lands where no frame still to be read lies */
+                chunk -= (u32)cut;
+                snx_audio_host_shorten((const u8*)out, chunk + (u32)cut, wide, chunk, 0, chunk, (u8*)out);
+            }
+            plat_audio_queue(s->out, out, chunk * wide * (u32)sizeof *out);
         }
         if (s->event) kevent_signal(s->event);
     }
