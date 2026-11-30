@@ -349,8 +349,10 @@ void shader_direct_table_element(DirectCtx* c, const ShTex* t, int slot) {
         spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, word, shader_u32(c, SNX_TABLE_IMAGES - 1));
     const u32 sampler = spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, word,
                                         shader_u32(c, SNX_TABLE_SAMPLER_SHIFT));
-    c->sampler[slot] =
-        spv_emit_table_element(&c->emit, c->sampled_type[slot], c->tbl_images[slot], image, c->tbl_samplers, sampler);
+    /* a run's draws differ in the word, as sm86_translate.c's table_element says: a program with the block's place
+       from DrawIndex or the draw varying (dx_id, dx_in) */
+    c->sampler[slot] = spv_emit_table_element(&c->emit, c->sampled_type[slot], c->tbl_images[slot], image,
+                                              c->tbl_samplers, sampler, c->dx_id || c->dx_in);
     c->swapped = (u32)slot + 1; /* made again at the next instruction */
 }
 /* For this instruction, slot's sampler where it is not the slot's own variable: an indexed slot's array element

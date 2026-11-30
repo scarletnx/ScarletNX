@@ -668,9 +668,11 @@ uint32_t spv_emit_image_table(SpvEmitter* e, uint32_t scalar_type, uint32_t u32_
 uint32_t spv_emit_sampler_table(SpvEmitter* e, uint32_t u32_type, uint32_t set, uint32_t binding, uint32_t count);
 /* image element image_index of images and sampler element sampler_index of samplers, as an id that the sampling
    functions take in place of a texture variable: spv_emit_load makes the sampled image where it is loaded, in the
-   block that uses it, as SPIR-V wants of OpSampledImage. Both indices are dynamically uniform */
+   block that uses it, as SPIR-V wants of OpSampledImage. nonuniform_index: the indices can differ between the
+   invocations of one draw command (a run's draws, each with its own block, in one indirect draw), and each id is
+   decorated NonUniform; else both are dynamically uniform */
 uint32_t spv_emit_table_element(SpvEmitter* e, uint32_t sampled_type, uint32_t images, uint32_t image_index,
-                                uint32_t samplers, uint32_t sampler_index);
+                                uint32_t samplers, uint32_t sampler_index, int nonuniform_index);
 static inline uint32_t spv_emit_sampler2d(SpvEmitter* e, uint32_t f32_type, uint32_t set, uint32_t binding, int shadow,
                                           uint32_t* sampled_type);
 uint32_t spv_emit_sampler_image(SpvEmitter* e, uint32_t f32_type, uint32_t set, uint32_t binding, uint32_t type,

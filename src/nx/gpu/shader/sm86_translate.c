@@ -3158,8 +3158,10 @@ static void table_element(Ctx* c, int slot) {
        robustness doesn't reach */
     u32 image = spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32, word, cu(c, SNX_TABLE_IMAGES - 1));
     u32 sampler = spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, word, cu(c, SNX_TABLE_SAMPLER_SHIFT));
-    c->tex[slot] =
-        spv_emit_table_element(&c->e, c->tex_sampled[slot], c->tex_images[slot], image, c->table_samplers, sampler);
+    /* a program that finds its block by DrawIndex or the draw varying (draw_index_on) can be one of a run's draws, which
+       one indirect draw draws: the word, from each draw's block, differs between them, in one fragment warp too */
+    c->tex[slot] = spv_emit_table_element(&c->e, c->tex_sampled[slot], c->tex_images[slot], image, c->table_samplers,
+                                          sampler, draw_index_on(c));
 }
 /* the texture slot of a handle at byte offset off of a bank */
 /* the scalar type a plain texture slot is sampled as: an integer texture's header (the key's tex_int_mask, signed in

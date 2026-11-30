@@ -101,7 +101,7 @@ static size_t table_size(size_t count, size_t least) {
 #define NONUNIFORM_LEAST    64u
 /* an element of a texture table (spv_emit_table_element): the sampled image spv_emit_load makes of it */
 struct SpvSplit {
-    uint32_t id, sampled_type, images, image_index, samplers, sampler_index;
+    uint32_t id, sampled_type, images, image_index, samplers, sampler_index, nonuniform;
 };
 typedef struct SpvSplit SpvSplit;
 
@@ -845,7 +845,7 @@ static const SpvSplit* split_find(const SpvEmitter* e, uint32_t id) {
     return s->id == id ? s : NULL;
 }
 uint32_t spv_emit_table_element(SpvEmitter* e, uint32_t sampled_type, uint32_t images, uint32_t image_index,
-                                uint32_t samplers, uint32_t sampler_index) {
+                                uint32_t samplers, uint32_t sampler_index, int nonuniform_index) {
     size_t size = e->split_count ? e->split_mask + 1 : 0;
     size_t grown = table_size(e->split_count + 1, NONUNIFORM_LEAST);
     if (grown != size) {
@@ -859,8 +859,12 @@ uint32_t spv_emit_table_element(SpvEmitter* e, uint32_t sampled_type, uint32_t i
     }
     uint32_t id = spv_emit_id(e);
     e->splits[split_slot(e->splits, grown, id)] =
-        (SpvSplit){id, sampled_type, images, image_index, samplers, sampler_index};
+        (SpvSplit){id, sampled_type, images, image_index, samplers, sampler_index, nonuniform_index != 0};
     e->split_count++;
+    if (nonuniform_index) {
+        spv_emit_capability(e, SPV_CAPABILITY_SHADER_NON_UNIFORM);
+        spv_emit_capability(e, SPV_CAPABILITY_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+    }
     return id;
 }
 static uint32_t split_load(SpvEmitter* e, uint32_t result_type, const SpvSplit* s) {
@@ -875,6 +879,10 @@ static uint32_t split_load(SpvEmitter* e, uint32_t result_type, const SpvSplit* 
     EMIT(&e->functions, SPV_OP_LOAD, image_type, image, image_ptr);
     EMIT(&e->functions, SPV_OP_LOAD, sampler_type, sampler, sampler_ptr);
     EMIT(&e->functions, SPV_OP_SAMPLED_IMAGE, result_type, id, image, sampler);
+    if (x.nonuniform) { /* the indices, the descriptors they name and the sampled image of them, as Vulkan wants */
+        const uint32_t ids[7] = {x.image_index, x.sampler_index, image_ptr, sampler_ptr, image, sampler, id};
+        for (int i = 0; i < 7; i++) nonuniform(e, ids[i]);
+    }
     return id;
 }
 
