@@ -50,6 +50,8 @@ void vk_table_forget_view(VkImageView view) { (void)view; } /* no texture table 
 VkDeviceSize vk_table_descriptor_bytes(void) { return 0; } /* and no buffer of its own */
 void vk_pool_map_view_gone(VkImageView view) { (void)view; } /* no pool map here (pool_map.c) */
 int vk_own_make_room(void) { return 0; } /* no kept results here: the device ring finds no room in their pool */
+void vk_draw_run_end(void) {}       /* no draws here (render.c): no merged run to end */
+void vk_mirror_submit_sync(void) {} /* no mirror here (mirror.c): no held pages to copy before a submit */
 /* Synthetic upload sources have no guest GPU mappings, ownership or pending in-place writes. */
 OwnState g_own;
 int vk_uma_pending(u64 gva, u64 size) { (void)gva; (void)size; return 0; }
