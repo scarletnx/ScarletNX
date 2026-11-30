@@ -340,6 +340,16 @@ Built on option A (`draw_slots=3`), on branch `rewrite/nvn-binds`, each step beh
    none by the GMMU, about 150 not one run. The shadow (`nvn_binds=1`, `draw_state_check=1`) found 0 differences in 6.6
    million reads a window. The renderer thread's draw went from about 2,466 to 2,437 ns (the constants of a stage set
    164 to 156, the vertex buffers 186 to 158), one run each: a small part, as the slots already kept most addresses.
+2. **The vertex format by its id** (`nvn_binds` too). The front end gives each vertex format an id at its bind
+   (`nvn_draw.c` `vformat_id`, `DsVertexFormat.id`): the same bytes get the same id, and an id is never given to
+   other bytes. A kept draw keeps the ids of the last format that held for it and of the last one that did not
+   (`DrawKept.vf_held`, `vf_failed`), and answers a format of either id with no compare (`vertex_format_holds`). The
+   program bind was not taken: `draw_shaders` runs for about 40,000 of 2.2 million draws a window, and the shader
+   choice reads state that a bind of a program does not have (the vertex format, the viewports, the folded constant
+   buffer words), on a cache that only the renderer thread writes. Game-0f645a44, 600 presents: about 1.75 million
+   compares a window before, 0.93 million after (0.88 million answered by the id); the kept draws' vertex format
+   failures stay at about 1.25 million, as each is a real difference from the entry's format. About 1.3 ids a
+   present are given. The draw's time did not move outside the noise (2,334 ns off, 2,376 on, one run each).
 
 ## Option C: a cache of translated recordings
 
