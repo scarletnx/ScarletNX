@@ -103,7 +103,9 @@ void main() {
             uint g0 = guest_page(first);
             bool run = g0 != NONE;
             for (uint64_t pg = first + 1ul; run && pg <= last; pg++) run = guest_page(pg) == g0 + uint(pg - first);
-            got = run ? p.mirror + (uint64_t(g0) << 12) + (r.gva & 4095ul) : 0ul;
+            /* no run here: the table has no block for these pages (all GT_BLOCKS are used), or their mapping went
+               after the record. The CPU's answer stays, an address that it checked, and never 0, which faults */
+            if (run) got = p.mirror + (uint64_t(g0) << 12) + (r.gva & 4095ul);
         }
         Slot(r.block).w[0] = uint(got);
         Slot(r.block).w[1] = uint(got >> 32);

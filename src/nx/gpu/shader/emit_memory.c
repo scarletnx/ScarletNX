@@ -75,8 +75,8 @@ u32 shader_block_at(DirectCtx* c) {
     if (!c->dx_in) return at;
     const u32 on = spv_emit_binary(&c->emit, SPV_OP_I_NOT_EQUAL, c->bool_type, shader_spec(c, SH_SPEC_DRAW_VARYING, 0),
                                    c->zero);
-    return spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, on, spv_emit_load(&c->emit, c->u32_type, c->dx_in),
-                            at);
+    const u32 place = spv_emit_unary(&c->emit, SPV_OP_CONVERT_F_TO_U, c->u32_type, spv_emit_load(&c->emit, c->f32_type, c->dx_in));
+    return spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, on, place, at);
 }
 /* word component of the push block's member member, as a type (a float or a u32): from the push, or with draw_index
    from the block's copy of the draw's push words (render.c copies pc[] there), as a run's draws share one push */
