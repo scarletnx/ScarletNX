@@ -626,6 +626,14 @@ u32 vk_descriptor_object_gen(u32 index) {
 static void object_forget(u64 object) {
     atomic_fetch_add_explicit(&g_object_gens[vk_descriptor_object_index(object)], 1, memory_order_release);
 }
+void vk_descriptor_forget_buffer_view(VkBufferView view) {
+#if VK_USE_64_BIT_PTR_DEFINES
+    object_forget((u64)(uintptr_t)view);
+#else
+    object_forget((u64)view);
+#endif
+    atomic_fetch_add_explicit(&g_forgets, 1, memory_order_release);
+}
 void vk_descriptor_heaps_forget_buffer(VkBuffer buffer) {
     object_forget(handle_key(buffer));
     atomic_fetch_add_explicit(&g_forgets, 1, memory_order_release);
