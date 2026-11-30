@@ -1907,7 +1907,11 @@ static alignas(64) typeof(g_cb_padded) w_g_cb_padded;
    kept), and the tables a stage took whole, made the same as their set's last, and staged; with draw_state_check, the
    slots found wrong */
 enum { SLOT_KEPT, SLOT_PLACE, SLOT_INLINE, SLOT_LOOKUP, SLOT_TABLE_KEPT, SLOT_TABLE_SAME, SLOT_TABLE_STAGED,
-       SLOT_WRONG, SLOT_IN_KEPT, SLOT_IN_PLACE, SLOT_IN_LOOKUP, SLOT_ST_KEPT, SLOT_ST_PLACE, SLOT_ST_LOOKUP, SLOT_N };
+       SLOT_WRONG, SLOT_IN_KEPT, SLOT_IN_PLACE, SLOT_IN_LOOKUP, SLOT_ST_KEPT, SLOT_ST_PLACE, SLOT_ST_LOOKUP,
+       /* the events a kept slot read in place met: its stamps asked again for a new submission, a barrier, a write
+          in place over its pages; ended by its region or a blk bit on its pages, by its region gone at the restamp,
+          and every slot of a table ended by a change of the mappings */
+       SLOT_EV_SUB, SLOT_EV_BAR, SLOT_EV_WRITE, SLOT_EV_REGION, SLOT_EV_GONE, SLOT_EV_MAP, SLOT_N };
 static u64 g_slot_n[SLOT_N];
 static alignas(64) typeof(g_slot_n) w_g_slot_n;
 static u64 g_slot_total[SLOT_N]; /* since the start: the statistics line zeroes g_slot_n */
@@ -2199,14 +2203,18 @@ void vk_render_stats_log(void) {
             "blocks staged, %llu looked up at the draw; tables %llu taken whole, %llu the same as their set's last, "
             "%llu staged; vertex streams and index buffers %llu kept, %llu read in place, %llu looked up at the draw; "
             "read-only storage %llu kept, %llu read in place, %llu looked up at the draw; %llu slots found wrong "
-            "(draw_state_check)\n",
+            "(draw_state_check); kept slots' stamps asked again for a submission %llu, a barrier %llu, a write in place "
+            "%llu; slots ended by their region or pages %llu, a region gone %llu, the mappings %llu\n",
             (unsigned long long)presents, (unsigned long long)n[SLOT_KEPT], (unsigned long long)n[SLOT_PLACE],
             (unsigned long long)n[SLOT_INLINE], (unsigned long long)n[SLOT_LOOKUP],
             (unsigned long long)n[SLOT_TABLE_KEPT], (unsigned long long)n[SLOT_TABLE_SAME],
             (unsigned long long)n[SLOT_TABLE_STAGED], (unsigned long long)n[SLOT_IN_KEPT],
             (unsigned long long)n[SLOT_IN_PLACE], (unsigned long long)n[SLOT_IN_LOOKUP],
             (unsigned long long)n[SLOT_ST_KEPT], (unsigned long long)n[SLOT_ST_PLACE],
-            (unsigned long long)n[SLOT_ST_LOOKUP], (unsigned long long)n[SLOT_WRONG]);
+            (unsigned long long)n[SLOT_ST_LOOKUP], (unsigned long long)n[SLOT_WRONG],
+            (unsigned long long)n[SLOT_EV_SUB], (unsigned long long)n[SLOT_EV_BAR], (unsigned long long)n[SLOT_EV_WRITE],
+            (unsigned long long)n[SLOT_EV_REGION], (unsigned long long)n[SLOT_EV_GONE],
+            (unsigned long long)n[SLOT_EV_MAP]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -5460,11 +5468,18 @@ static int cb_table(const DsState* ds, int stage, const VkSh* s, int set) {
    console's GPU does: a CPU write is no event, and no copy is made. A bank that is read neither way (a result pending
    over it, a range in no region, the buffer cache's copy) is looked up at each draw (cb_get), as before */
 enum { CBS_PLACE = 1, CBS_INLINE };
+/* What keeps a slot read in place (slot_in_place_holds): its region (vk_uma_hold_check) and the region clock it saw,
+   the count of writes in place it saw, and the submission and the barrier its read's stamps are of */
+typedef struct {
+    VkUmaHold hold;
+    u64 rclock, writes, sub, bar;
+} SlotLife;
+static SlotLife slot_life(const VkUmaHold* h, u64 rclock, u64 writes) {
+    return (SlotLife){.hold = *h, .rclock = rclock, .writes = writes, .sub = vk_submit_number(), .bar = vk_uma_barrier_no()};
+}
 typedef struct {
     u64 a, gen, dev, off;
-    /* read in place: its region (vk_uma_hold_check), and the region clock and the count of writes in place it saw */
-    VkUmaHold hold;
-    u64 rclock, writes;
+    SlotLife life; /* read in place */
     const u8* in;
     VkBuffer buf;
     u32 sz, kind;
@@ -5490,7 +5505,10 @@ static void slots_events(void) {
     __typeof__(g_slots[0])* sl = &g_slots[t_rc];
     const u64 clock = vk_uma_slot_clock(), frame = vk_frame_id() + 1;
     if (sl->clock != clock || !clock) {
-        for (u32 st = 0; st < DS_GFX_STAGES; st++) sl->valid[st] &= sl->inl[st];
+        for (u32 st = 0; st < DS_GFX_STAGES; st++) {
+            CNT(g_slot_n)[SLOT_EV_MAP] += snx_popcount64(sl->valid[st] & ~sl->inl[st]);
+            sl->valid[st] &= sl->inl[st];
+        }
         sl->clock = clock;
     }
     if (sl->frame != frame) {
@@ -5522,35 +5540,36 @@ static void slot_check(const char* what, u64 a, u64 len, VkBuffer buf, u64 off) 
         slot_wrong(line);
     }
 }
-/* A slot read in place holds past the events of other ranges: a write in place elsewhere (only one over its own pages
-   since the last barrier needs the barrier that its read takes, uma.c's order), and a change of another region or of
-   other pages' blk bits. Each kind is counted, and the slot asks its own pages only when its count moved */
-static int slot_in_place_holds(VkUmaHold* h, u64* rclock, u64* writes, u64 len) {
-    const u64 w = vk_uma_writes(), r = vk_uma_region_clock();
-    if (*writes != w) {
-        if (vk_uma_written_since_barrier(h->cpu, len)) return 0;
-        *writes = w;
+/* A slot read in place holds past the events of other ranges: a change of another region or of other pages' blk bits,
+   and a write in place elsewhere. A change of its own region or a blk bit on its own pages ends it. A new submission, a
+   barrier, or a write in place over its pages since the last barrier only asks its read's stamps again
+   (vk_uma_restamp: the region's use by the submission, the read for later writes, the barrier after a write): no
+   lookup. Each kind is counted, and the slot asks its own pages only when its count moved */
+static int slot_in_place_holds(SlotLife* l, u64 len) {
+    const u64 w = vk_uma_writes(), r = vk_uma_region_clock(), sub = vk_submit_number(), bar = vk_uma_barrier_no();
+    if (l->rclock != r) {
+        if (!vk_uma_hold_check(&l->hold, len)) {
+            CNT(g_slot_n)[SLOT_EV_REGION]++;
+            return 0;
+        }
+        l->rclock = r;
     }
-    if (*rclock != r) {
-        if (!vk_uma_hold_check(h, len)) return 0;
-        *rclock = r;
+    int stamp = 0;
+    if (l->writes != w) {
+        if (vk_uma_written_since_barrier(l->hold.cpu, len)) stamp = SLOT_EV_WRITE;
+        l->writes = w;
     }
+    if (!stamp && l->sub != sub) stamp = SLOT_EV_SUB;
+    if (!stamp && l->bar != bar) stamp = SLOT_EV_BAR;
+    if (!stamp) return 1;
+    CNT(g_slot_n)[stamp]++;
+    if (!vk_uma_restamp(&l->hold, len)) {
+        CNT(g_slot_n)[SLOT_EV_GONE]++;
+        return 0;
+    }
+    l->sub = vk_submit_number();
+    l->bar = vk_uma_barrier_no(); /* after the restamp's own barrier */
     return 1;
-}
-/* After a read in place of slot bit, with clock the slots' clock before it and maps the mapping generation: the slot
-   holds from now on. The read's own barrier (order, after a write in place over its pages) moves the clock, and it
-   ends every other slot of the table, whose reads came before the barrier: the table takes the new clock with this
-   slot alone. Only this thread barriers and submits; a change of the mappings during the read (another thread)
-   leaves the slot to the next draw */
-static void slot_read_clock(u64* valid, u64* tclock, u64 clock, u32 maps, u64 bit) {
-    const u64 now = vk_uma_slot_clock();
-    if (now == clock) {
-        *valid |= bit;
-        return;
-    }
-    if (!now || vk_buf_map_gen() != maps) return;
-    *valid = bit;
-    *tclock = now;
 }
 /* bank i of the stage as its slot e has it, looked up again where it does not hold: its device address. 2 for a slot
    that held, 1 for one looked up again, 0 for a lookup that failed */
@@ -5560,7 +5579,7 @@ static int cb_slot(const DsState* ds, int stage, int i, u32 sz, CbSlot* e, u64* 
     const u64 a = in.bytes ? 0 : ds->bind.cb_addr[stage][i], gen = in.bytes ? ds_cb_inline_gen(ds, stage, (u32)i) : 0;
     const u32 bit = 1u << i;
     if ((sl->valid[stage] & bit) && e->a == a && e->in == in.bytes && e->gen == gen && e->sz == sz &&
-        (e->kind != CBS_PLACE || slot_in_place_holds(&e->hold, &e->rclock, &e->writes, sz))) {
+        (e->kind != CBS_PLACE || slot_in_place_holds(&e->life, sz))) {
         CNT(g_slot_n)[SLOT_KEPT]++;
         if (g_settings.draw_state_check && e->kind == CBS_PLACE) slot_check("constant buffer", a, sz, e->buf, e->off);
         *dev = e->dev;
@@ -5570,20 +5589,15 @@ static int cb_slot(const DsState* ds, int stage, int i, u32 sz, CbSlot* e, u64* 
     sl->inl[stage] &= ~bit;
     VkBuffer b;
     u64 o;
-    /* the clock before the read: an event during it (its own barrier too) leaves the slot to the next draw */
+    /* the clock before the read: a change of the mappings during it (another thread) leaves the slot to the next
+       draw. The counts the slot saw are taken before it too, and its stamps after it (its own barrier) */
     const u64 clock = sl->clock, writes = vk_uma_writes(), rclock = vk_uma_region_clock();
-    const u32 maps = vk_buf_map_gen();
     VkUmaHold hold;
     if (a && clock && g_settings.draw_batches != 2 && vk_uma() && !vk_uma_imports_dear() &&
         vk_uma_read_at(a, sz, 16, &b, &o, &hold)) {
-        *e = (CbSlot){.a = a, .sz = sz, .kind = CBS_PLACE, .buf = b, .off = o, .hold = hold, .rclock = rclock,
-                      .writes = writes, .dev = vk_buffer_address(b) + o};
-        u64 one = sl->valid[stage];
-        const u64 was = sl->clock;
-        slot_read_clock(&one, &sl->clock, clock, maps, bit);
-        if (sl->clock != was) /* the read's own barrier ended the other slots read in place */
-            for (u32 st = 0; st < DS_GFX_STAGES; st++) sl->valid[st] &= sl->inl[st];
-        if (one & bit) sl->valid[stage] |= bit;
+        *e = (CbSlot){.a = a, .sz = sz, .kind = CBS_PLACE, .buf = b, .off = o, .life = slot_life(&hold, rclock, writes),
+                      .dev = vk_buffer_address(b) + o};
+        if (vk_uma_slot_clock() == clock) sl->valid[stage] |= bit;
         CNT(g_slot_n)[SLOT_PLACE]++;
         *dev = e->dev;
         return 1;
@@ -5660,9 +5674,9 @@ static int cb_table_slots(const DsState* ds, int stage, const VkSh* s, int set) 
    holds it, as a constant buffer slot read in place does (the clock of uma.c's events, the region's generations, the
    writes in place). A slot holds a range at least as long as the draw asks of it, at the same address and alignment */
 typedef struct {
-    u64 gva, len, off, rclock, writes;
+    u64 gva, len, off;
     VkBuffer buf;
-    VkUmaHold hold;
+    SlotLife life;
 } InSlot;
 #define IN_SLOT_INDEX 32
 typedef struct {
@@ -5680,13 +5694,14 @@ static int in_slot_try(InSlots* sl, u32 i, u64 gva, u64 len, u64 align, const ch
         return 0;
     const u64 clock = vk_uma_slot_clock();
     if (sl->clock != clock || !clock) {
+        CNT(g_slot_n)[SLOT_EV_MAP] += snx_popcount64(sl->valid);
         sl->valid = 0;
         sl->clock = clock;
     }
     InSlot* e = &sl->s[i];
     const u64 bit = 1ull << i;
     if ((sl->valid & bit) && e->gva == gva && len <= e->len && !(e->off % align) &&
-        slot_in_place_holds(&e->hold, &e->rclock, &e->writes, e->len)) {
+        slot_in_place_holds(&e->life, e->len)) {
         CNT(g_slot_n)[k]++;
         if (g_settings.draw_state_check) slot_check(what, gva, e->len, e->buf, e->off);
         *buf = e->buf;
@@ -5697,10 +5712,9 @@ static int in_slot_try(InSlots* sl, u32 i, u64 gva, u64 len, u64 align, const ch
     if (!clock) return 0;
     const u64 writes = vk_uma_writes(), rclock = vk_uma_region_clock();
     VkUmaHold hold;
-    const u32 maps = vk_buf_map_gen();
     if (!vk_uma_read_at(gva, len, align, buf, off, &hold)) return 0;
-    *e = (InSlot){.gva = gva, .len = len, .off = *off, .rclock = rclock, .writes = writes, .buf = *buf, .hold = hold};
-    slot_read_clock(&sl->valid, &sl->clock, clock, maps, bit);
+    *e = (InSlot){.gva = gva, .len = len, .off = *off, .buf = *buf, .life = slot_life(&hold, rclock, writes)};
+    if (vk_uma_slot_clock() == clock) sl->valid |= bit;
     CNT(g_slot_n)[k + 1]++;
     return 1;
 }
@@ -9737,6 +9751,19 @@ retry:
                          : vk_host_programs(&ds->prog) ? sh.fs0 /* its GLSL decided what it does */
                                                        : fs_variant(ds, ds->prog.code[5], sh.fs0, &fk);
             if (kept && made != fs) {
+                /* what tells the two apart: their code hash, masks, folds and constant buffer reads, the key */
+                WARN_LIMIT(16,
+                           "vulkan: draw_state_check=1: the kept fragment shader %p (hash %016llx, mask %08x, %u "
+                           "folds, broke %u, %u cb reads, %u words) and the one made %p (hash %016llx, mask %08x, %u "
+                           "folds, broke %u, %u cb reads, %u words), code at %llx, fold generation %llu, key tm %llx ts "
+                           "%llx rm %x rs %x\n",
+                           (void*)fs, fs ? (unsigned long long)fs->hash : 0ull, fs ? fs->mask[0] : 0u,
+                           fs ? fs->nfold : 0u, fs ? fs->fold_broke : 0u, fs ? fs->cbr.n : 0u, fs ? fs->clen : 0u,
+                           (void*)made, made ? (unsigned long long)made->hash : 0ull, made ? made->mask[0] : 0u,
+                           made ? made->nfold : 0u, made ? made->fold_broke : 0u, made ? made->cbr.n : 0u,
+                           made ? made->clen : 0u, (unsigned long long)ds->prog.code[5],
+                           (unsigned long long)vk_shader_fold_gen(), (unsigned long long)fk.tm,
+                           (unsigned long long)fk.ts, (u32)fk.rm, (u32)fk.rs);
                 draw_differs("fragment shader");
                 kept = 0;
             }

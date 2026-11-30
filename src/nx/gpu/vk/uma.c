@@ -1954,7 +1954,17 @@ u64 vk_uma_region_clock(void) { return g_uma.clock; }
 /* each part only grows, so the sum stays the same while every part does, and moves when one does */
 u64 vk_uma_slot_clock(void) {
     if (atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) return 0;
-    return g_uma.barrier_no + vk_submit_number() + vk_buf_map_gen() + 1;
+    return (u64)vk_buf_map_gen() + 1;
+}
+u64 vk_uma_barrier_no(void) { return g_uma.barrier_no; }
+int vk_uma_restamp(VkUmaHold* h, u64 len) {
+    if (!vk_uma_hold_check(h, len)) return 0;
+    Rgn* r = &g_uma.rg[h->rid];
+    if (!rgn_bound(r, h->rid)) return 0;
+    VkBuffer b;
+    u64 o;
+    read_in(r, h->cpu, len, 1, &b, &o);
+    return 1;
 }
 int vk_uma_written_since_barrier(u64 cpu, u64 len) { return st_since(UMA_WSEQ, cpu, len, g_uma.barrier_no); }
 int vk_uma_read_cpu(u64 cpu, u64 len, u64 align, int ordered, VkBuffer* buf, u64* off) {
