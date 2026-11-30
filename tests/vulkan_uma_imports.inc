@@ -489,6 +489,12 @@ static int check_uma_constants_windows(void) {
         printf("skip: guest memory is copied on this device (vk_memory)\n");
         return 0;
     }
+    /* constant buffers by device address (vk_cb_bda, draw_slots) bind no window and no bank alone: the slots' reads in
+       place are checked by check_cb_slots */
+    if (g_spirv_translate.cb_bda) {
+        printf("skip: constant buffers are read by device address here, with no windows (vk_cb_bda, draw_slots)\n");
+        return 0;
+    }
     const int copies = g_settings.guest_buffers_copied;
     g_settings.guest_buffers_copied = 1;
     GpuChannel* channel = uma_constants_draw(UMA_CW, UMA_GCW);
