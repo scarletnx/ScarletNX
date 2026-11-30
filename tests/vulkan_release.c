@@ -368,6 +368,8 @@ u64 g_vk_cs_open;
 static int uma_on;
 static u64 uma_bound;
 int vk_uma(void) { return uma_on; }
+/* nvdrv.c: no game thread waits on a syncpoint event in these cases */
+int syncpt_events_due(void) { return 0; }
 u64 vk_uma_bound(void) { return uma_bound; }
 
 /* Compare both mapping paths against the byte merge rule, including chunk
