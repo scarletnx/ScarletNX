@@ -265,6 +265,8 @@ static _Thread_local struct { /* each thread's own (draw_batches=2): the log rea
     /* the binds' parts (class 0): marks after the pipeline and sets, after the vertex buffers and dynamic state, after
        the push constants, after the draw command; their sums, and the rest to the end */
     u64 bm[4], bsum[5], bn;
+    /* the key table's lookups by their end (a hit, a stale entry, no entry) and the keys made in full: ticks, count */
+    u64 fkt[4], fkn[4];
     /* the lookup gate: ticks inside the stage sets of the guest's draws (in_sets) in each of cb_get, tex_resolve,
        tex_bind_view, tex_bind_sampler, desc_set_cached, and the pass's begin; the draws counted */
     int in_sets;
@@ -3692,7 +3694,14 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
     }
     /* draw_slots=3: a key made before for this program and these handles, from the table */
     const int table = g_settings.draw_slots >= 3 && g_settings.draw_batches != 2 && !s0->si.nimg;
+    const u64 stale0 = CNT(g_slot_n)[SLOT_FK_STALE], tf0 = table ? ph_now() : 0;
     const FsEntry* had = table ? fs_table_find(ds, s0, handles, nt, last_out, rt_int, rt_sint) : NULL;
+    const u64 tf1 = tf0 ? ph_now() : 0;
+    if (tf0) {
+        const int end = had ? 0 : CNT(g_slot_n)[SLOT_FK_STALE] != stale0 ? 1 : 2;
+        g_ph.fkt[end] += tf1 - tf0;
+        g_ph.fkn[end]++;
+    }
     if (had && !state_check()) {
         for (int i = 0; i < nt; i++) res[i] = had->res[i];
         *fk = had->fk;
@@ -3764,6 +3773,10 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
     if (check) fs_key_check(&kept, res, nt, fk);
     if (had) fs_table_check(had, res, nt, fk);
     if (table) fs_table_put(ds, s0, handles, res, nt, last_out, rt_int, rt_sint, fk);
+    if (tf1) { /* the key made in full after the lookup, its put included */
+        g_ph.fkt[3] += ph_now() - tf1;
+        g_ph.fkn[3]++;
+    }
     g_fs_last[t_rc].valid = 0; /* all a reader asks before the rest, which the next key kept writes whole */
     /* image_variant reads the image bindings, which the key doesn't hold: a program with images is keyed each draw */
     if (s0->si.nimg || !fs_last_keepable(res, nt, g_fs_last[t_rc].over)) {
@@ -4602,8 +4615,14 @@ static int buf_prefetch_used(void) { return g_settings.draw_state_check; }
    Not where the GPU mirror serves the draw's ranges (buf_prefetch_used): there a bank by address
    takes the mirror's bytes, and the others cb_get's entries, so the buffer cache served 4,200 of 3.4 million banks
    in 600 presents of one game's world */
+/* step 6 of docs/dev/draw-path-rewrite.md: where the slots of level draw_slots read guest memory in place, the old
+   lookups they replace do not run beside them. The buffer cache's prefetches are for those lookups */
+static int slots_in_place(int level) {
+    return g_settings.draw_slots >= level && g_settings.draw_batches != 2 && vk_uma() && !vk_uma_imports_dear();
+}
 static void cb_prefetch(const DsState* ds, int stage, const VkSh* s, int step) {
     if (!buf_prefetch_used()) return;
+    if (s->si.cb_bda && slots_in_place(1)) return; /* cb_table_slots reads in place, with no buffer cache lookup */
     for (u32 m = s->si.cbuf_mask & 0x3FFFF; m; m &= m - 1) {
         int i = snx_ctz32(m);
         u64 a = ds->bind.cb_addr[stage][i];
@@ -8483,7 +8502,8 @@ static void draw_indices_prefetch(const DsIndex* ix, int indexed, u32 first, u32
         __builtin_prefetch(&g_top_memo[t_rc][top_memo_set(a)][0]);
         __builtin_prefetch(&g_top_memo[t_rc][top_memo_set(a)][3]);
     }
-    if (buf_prefetch_used()) vk_buf_prefetch(a, (u64)count * isz, step);
+    if (buf_prefetch_used() && !slots_in_place(2)) /* index_slot_get reads in place */
+        vk_buf_prefetch(a, (u64)count * isz, step);
 }
 /* The last vertex a draw reads, for its streams' ranges, or ~0 when that isn't known: indices outside contiguous guest
    memory, or under results the GPU hasn't landed. A stream's limit is often the end of a ring the game streams
@@ -9624,6 +9644,16 @@ static void vk_render_prep_log(void) {
         g_ph.lk_n = 0;
         memset(g_ph.bsum, 0, sizeof g_ph.bsum);
         g_ph.bn = 0;
+        if (g_ph.fkn[0] + g_ph.fkn[1] + g_ph.fkn[2] && tick_ns) {
+            double ns[4];
+            for (int k = 0; k < 4; k++) ns[k] = g_ph.fkn[k] ? (double)g_ph.fkt[k] * tick_ns / (double)g_ph.fkn[k] : 0;
+            LOG("vulkan: the fragment key table, ns a lookup and count: a hit %.0f (%llu), a stale entry %.0f (%llu), "
+                "no entry %.0f (%llu); the key made in full after a lookup %.0f (%llu)\n",
+                ns[0], (unsigned long long)g_ph.fkn[0], ns[1], (unsigned long long)g_ph.fkn[1], ns[2],
+                (unsigned long long)g_ph.fkn[2], ns[3], (unsigned long long)g_ph.fkn[3]);
+        }
+        memset(g_ph.fkt, 0, sizeof g_ph.fkt);
+        memset(g_ph.fkn, 0, sizeof g_ph.fkn);
         g_ph.vb = g_ph.st = g_ph.sets = g_ph.rest = g_ph.nparts = g_ph.ss_n = 0;
         memset(g_ph.ss, 0, sizeof g_ph.ss);
         memset(g_ph.hist, 0, sizeof g_ph.hist);
@@ -10323,7 +10353,7 @@ static int draw_vbufs(const DsState* ds, const DrawCall* dc, const VertexPlan* p
         vq[nvq].base = base;
         nvq++;
     }
-    if (buf_prefetch_used()) {
+    if (buf_prefetch_used() && !slots_in_place(2)) { /* vin_slot_get reads in place */
         for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 0);
         for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 1);
     }
