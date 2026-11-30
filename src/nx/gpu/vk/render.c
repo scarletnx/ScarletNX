@@ -3544,6 +3544,134 @@ static int fs_last_keepable(const TexRes* res, int nt, TexOver* over) {
     return 1;
 }
 static void draw_differs(const char* what);
+/* fs_cold (docs/dev/named-draws.md step 4, items 5 and 6): the fragment key takes a slot whose TIC state holds
+   (tic_state) from that state, with no resolve of its own. The counts of the stats line (vk_tic_state_log): the slots
+   taken so, the keys made by resolve with each slot so, the memo ends that only such slots' handles made and that
+   were kept (the fragment key's memo, the kept resolve), and the slots made in full too (draw_state_check=1) and
+   those that came out other */
+typedef struct {
+    u64 slots, calls, all, memo, kr, checked, differ;
+} FsColdCounts;
+static struct {
+    FsColdCounts n, was;
+} g_fs_cold;
+static int fs_cold_on(const DsState* ds, const VkSh* s0);
+static int is_target(Surf* s, Surf** rt, Surf* zt, u32 n);
+static int fs_slot_cold(const DsState* ds, const ShaderInfo* si, int i, u32 handle, Surf** rt, Surf* zt, u32 n,
+                        TexRes* out);
+/* the bits of fk that slot i of s0, the fragment program, keys with its resolution r. nd: the depth compares of color
+   textures keyed before it, which number its function in fk->df */
+static void fs_slot_bits(const VkSh* s0, int i, const TexRes* r, FsKey* fk, u32* nd) {
+    const ShTex* st = &s0->si.tex[i];
+    if (!(st->flags & (SNX_TEX_INDEXED | 1)) && vk_tic_unnormalized(r->tic) == 1) fk->rect |= 1ull << i;
+    /* a texture only a TXQ names: a 2D query until the header says what it is (a 3D query answers its depth,
+       which a 2D slot can't bind) */
+    if (!(st->flags & (SNX_TEX_INDEXED | 1)) && (s0->si.tex_query_mask >> i & 1)) {
+        fk->query[i] = vk_tic_query_hint(r->tic);
+        fk->queried |= fk->query[i] != 0;
+    }
+    if (st->shadow) {
+        if (st->flags & SNX_TEX_INDEXED) return; /* the selected entry's function comes from the table */
+        /* a depth compare of a color texture compares its first component, which Vulkan's compare samplers
+           can't do on a color image: the shader samples it and compares (the TSC's function, LEQUAL when the
+           TSC has none, as vk_tex_bind_sampler sets) */
+        Surf* t = r->t;
+        if (t && !t->f.depth && !t->f.is_int) {
+            u32 func = (r->tsc[0] >> 9) & 1 ? (r->tsc[0] >> 10) & 7 : 3;
+            fk->dm |= 1ull << i;
+            if (*nd < SH_DC_COLOR_MAX) fk->df |= func << (3 * *nd);
+            (*nd)++;
+        }
+        return;
+    }
+    int num = vk_tex_num(r->tic, r->t);
+    if (num) fk->tm |= 1ull << i;
+    if (num == 2) fk->ts |= 1ull << i;
+    /* a min/max reduction the device's sampler can't take, which the program takes of the slot's texels: not of
+       an indexed slot's (whose texture changes within the draw), nor where a texture only a TXQ names may number
+       the variant's slots otherwise (fs_slot_res), nor past the key's room */
+    if (st->flags & SNX_TEX_INDEXED) return;
+    int reduce = vk_tex_minmax_in_program(r->tsc, r->tic, r->t, vk_tex_view_type(st), num);
+    const char* which = reduce == 1 ? "least" : "greatest";
+    if (reduce && (i >= SH_MINMAX_SLOTS || s0->si.tex_query_mask)) {
+        if (i >= SH_MINMAX_SLOTS)
+            LOG_LIMIT(1,
+                      "vulkan: a fragment program's texture %d averages the texels its sampler asks the %s of: "
+                      "the program takes them itself for its first %d textures\n",
+                      i, which, SH_MINMAX_SLOTS);
+        else
+            LOG_LIMIT(1,
+                      "vulkan: a fragment program's texture %d averages the texels its sampler asks the %s of: "
+                      "a program with a texture only a TXQ names doesn't take them itself\n",
+                      i, which);
+        return;
+    }
+    if (reduce) fk->minmax |= (1u | (reduce == 2 ? 1u << SH_MINMAX_SLOTS : 0)) << i;
+}
+/* whether fk has no bit of slot i (fs_slot_bits): no depth compare of it, so no function of it in fk->df either */
+static int fs_slot_bitless(const FsKey* fk, int i) {
+    return !((fk->tm | fk->ts | fk->dm | fk->rect) >> i & 1) && !fk->query[i] &&
+           !(i < SH_MINMAX_SLOTS && (fk->minmax >> i & (1u | 1u << SH_MINMAX_SLOTS)));
+}
+/* fs_cold: the slots whose handles are not those of f, the fragment key's memo, each a cold slot (fs_slot_cold) that
+   keys no bit, in place of a slot that keyed none in fk either, and whose texture the memo keeps: those slots' handles
+   and resolutions taken into f, and into kr_fres where it is not NULL (the kept resolve's). A slot of neither is a
+   target of the draw (rt, zt, n), as predraw_choose and the blend check ask of fres. 0 where one is not: f is then
+   no longer valid where a slot before it was taken in */
+static int fs_cold_swap(FsLast* f, const FsKey* fk, const DsState* ds, const VkSh* s0, const u32* handles, Surf** rt,
+                        Surf* zt, u32 n, TexRes* kr_fres) {
+    if (!fs_cold_on(ds, s0)) return 0;
+    int swapped = 0;
+    for (int i = 0; i < f->nt; i++) {
+        if (f->handles[i] == handles[i]) continue;
+        TexRes r;
+        FsKey z = {0};
+        u32 nd = 0;
+        TexOver o;
+        int ok = fs_slot_bitless(fk, i) && fs_slot_bitless(&f->fk, i) &&
+                 !(f->res[i].t && is_target(f->res[i].t, rt, zt, n)) &&
+                 !(kr_fres && kr_fres[i].t && is_target(kr_fres[i].t, rt, zt, n)) &&
+                 fs_slot_cold(ds, &s0->si, i, handles[i], rt, zt, n, &r);
+        if (ok) {
+            fs_slot_bits(s0, i, &r, &z, &nd);
+            ok = fs_slot_bitless(&z, i) && fs_last_keepable(&r, 1, &o) && !o.rt;
+        }
+        if (!ok) {
+            if (swapped) f->valid = 0;
+            return 0;
+        }
+        f->handles[i] = handles[i];
+        f->res[i] = r;
+        f->over[i] = (TexOver){0};
+        if (kr_fres) kr_fres[i] = r;
+        swapped = 1;
+    }
+    if (swapped) (kr_fres ? &g_fs_cold.n.kr : &g_fs_cold.n.memo)[0]++;
+    return swapped;
+}
+/* draw_state_check=1: a cold slot's resolution c against the one made in full, r, and the bits each keys */
+static void fs_cold_compare(const VkSh* s0, int i, const TexRes* c, const TexRes* r, u32 nd) {
+    g_fs_cold.n.checked++;
+    FsKey a = {0}, b = {0};
+    u32 na = nd, nb = nd;
+    fs_slot_bits(s0, i, c, &a, &na);
+    fs_slot_bits(s0, i, r, &b, &nb);
+    const char* why = !r->have || r->handle != c->handle  ? "no resolution of the handle"
+                      : r->t != c->t                      ? "another texture"
+                      : memcmp(r->tic, c->tic, sizeof r->tic) ? "other texture header words"
+                      : memcmp(r->tsc, c->tsc, sizeof r->tsc) ? "other sampler header words"
+                      : r->over != c->over                ? "a texture kept over a target"
+                      : a.tm != b.tm || a.ts != b.ts || a.dm != b.dm || a.df != b.df || a.rect != b.rect ||
+                              a.minmax != b.minmax || a.query[i] != b.query[i] || na != nb
+                          ? "other bits of the fragment key"
+                          : NULL;
+    if (!why) return;
+    g_fs_cold.n.differ++;
+    WARN_LIMIT(16,
+               "vulkan: draw_state_check: fs_cold: slot %d of a fragment program (handle %08x) took its TIC's state, "
+               "and the full path gives %s\n",
+               i, c->handle, why);
+}
 /* draw_state_check=1: the last draw's key, which this draw would have kept, against the one made again in full: the
    same variant and, slot by slot, the same headers and texture, or the difference is counted and warned of */
 static void fs_key_check(const FsLast* kept, const TexRes* res, int nt, const FsKey* fk) {
@@ -3754,8 +3882,9 @@ static void fs_last_store(const DsState* ds, const VkSh* s0, int nt, u32 last_ou
 }
 /* resolves the textures of s0, the fragment program, into res (SH_MAXTEX entries, for stage_set), and fills fk with
    the variant they and the targets (rt_int, rt_sint) key. last_out: the generic outputs the stage before rasterization
-   writes */
-static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out, u32 rt_int, u32 rt_sint, FsKey* fk) {
+   writes. rt, zt, n: the draw's targets, whose slots take no TIC state (fs_cold) */
+static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out, u32 rt_int, u32 rt_sint, Surf** rt,
+                   Surf* zt, u32 n, FsKey* fk) {
     u32 nd = 0;
     *fk = (FsKey){.rm = rt_int, .rs = rt_sint, .unfed = s0->si.in_mask & ~last_out};
     int nt = s0->si.ntex > SH_MAXTEX ? SH_MAXTEX : s0->si.ntex;
@@ -3782,7 +3911,9 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
                     : g_fs_last[t_rc].surf_epoch != surf_epoch                               ? VK_FS_SURFACES
                     : g_fs_last[t_rc].ww_epoch != ww_epoch                                   ? VK_FS_EPOCH
                     : g_fs_last[t_rc].present != g_vk_present                                ? VK_FS_PRESENT
-                    : memcmp(g_fs_last[t_rc].handles, handles, (size_t)nt * sizeof *handles) ? VK_FS_HANDLES
+                    : memcmp(g_fs_last[t_rc].handles, handles, (size_t)nt * sizeof *handles) &&
+                            !fs_cold_swap(&g_fs_last[t_rc], &g_fs_last[t_rc].fk, ds, s0, handles, rt, zt, n, NULL)
+                        ? VK_FS_HANDLES
                     : !fs_last_holds(g_fs_last[t_rc].res, g_fs_last[t_rc].over, nt, ww_epoch)      ? VK_FS_QUIET
                                                                                        : VK_FS_KEPT;
     g_stats.n.fs[why]++;
@@ -3817,56 +3948,26 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
         return;
     }
     if (table) CNT(g_slot_n)[SLOT_FK_MADE]++;
+    /* fs_cold: a slot whose TIC state holds takes it, with no resolve. Under draw_state_check=1 it is made in full
+       too, and the full one is taken */
+    const int cold_on = fs_cold_on(ds, s0), cold_chk = cold_on && state_check();
+    int ncold = 0;
     for (int i = 0; i < nt; i++) {
-        const ShTex* st = &s0->si.tex[i];
-        if (g_settings.draw_slots >= 3 && g_settings.draw_batches != 2)
+        TexRes c;
+        const int cold = cold_on && fs_slot_cold(ds, &s0->si, i, handles[i], rt, zt, n, &c);
+        ncold += cold;
+        if (cold && !cold_chk) res[i] = c;
+        else if (g_settings.draw_slots >= 3 && g_settings.draw_batches != 2) /* the slot's, where it holds */
             tex_slot_resolve(ds, i, handles[i], &res[i]);
         else
             tex_resolve(ds, handles[i], &res[i]);
-        if (!(st->flags & (SNX_TEX_INDEXED | 1)) && vk_tic_unnormalized(res[i].tic) == 1) fk->rect |= 1ull << i;
-        /* a texture only a TXQ names: a 2D query until the header says what it is (a 3D query answers its depth,
-           which a 2D slot can't bind) */
-        if (!(st->flags & (SNX_TEX_INDEXED | 1)) && (s0->si.tex_query_mask >> i & 1)) {
-            fk->query[i] = vk_tic_query_hint(res[i].tic);
-            fk->queried |= fk->query[i] != 0;
-        }
-        if (st->shadow) {
-            if (st->flags & SNX_TEX_INDEXED) continue; /* the selected entry's function comes from the table */
-            /* a depth compare of a color texture compares its first component, which Vulkan's compare samplers
-               can't do on a color image: the shader samples it and compares (the TSC's function, LEQUAL when the
-               TSC has none, as vk_tex_bind_sampler sets) */
-            Surf* t = res[i].t;
-            if (t && !t->f.depth && !t->f.is_int) {
-                u32 func = (res[i].tsc[0] >> 9) & 1 ? (res[i].tsc[0] >> 10) & 7 : 3;
-                fk->dm |= 1ull << i;
-                if (nd < SH_DC_COLOR_MAX) fk->df |= func << (3 * nd);
-                nd++;
-            }
-            continue;
-        }
-        int num = vk_tex_num(res[i].tic, res[i].t);
-        if (num) fk->tm |= 1ull << i;
-        if (num == 2) fk->ts |= 1ull << i;
-        /* a min/max reduction the device's sampler can't take, which the program takes of the slot's texels: not of
-           an indexed slot's (whose texture changes within the draw), nor where a texture only a TXQ names may number
-           the variant's slots otherwise (fs_slot_res), nor past the key's room */
-        if (st->flags & SNX_TEX_INDEXED) continue;
-        int reduce = vk_tex_minmax_in_program(res[i].tsc, res[i].tic, res[i].t, vk_tex_view_type(st), num);
-        const char* which = reduce == 1 ? "least" : "greatest";
-        if (reduce && (i >= SH_MINMAX_SLOTS || s0->si.tex_query_mask)) {
-            if (i >= SH_MINMAX_SLOTS)
-                LOG_LIMIT(1,
-                          "vulkan: a fragment program's texture %d averages the texels its sampler asks the %s of: "
-                          "the program takes them itself for its first %d textures\n",
-                          i, which, SH_MINMAX_SLOTS);
-            else
-                LOG_LIMIT(1,
-                          "vulkan: a fragment program's texture %d averages the texels its sampler asks the %s of: "
-                          "a program with a texture only a TXQ names doesn't take them itself\n",
-                          i, which);
-            continue;
-        }
-        if (reduce) fk->minmax |= (1u | (reduce == 2 ? 1u << SH_MINMAX_SLOTS : 0)) << i;
+        if (cold && cold_chk) fs_cold_compare(s0, i, &c, &res[i], nd);
+        fs_slot_bits(s0, i, &res[i], fk, &nd);
+    }
+    if (cold_on) {
+        g_fs_cold.n.slots += (u64)ncold;
+        g_fs_cold.n.calls++;
+        g_fs_cold.n.all += (u64)(nt && ncold == nt);
     }
     fk->rm &= s0->si.sph[18] ? 0xFF : 0;
     fk->rs &= fk->rm;
@@ -5683,6 +5784,7 @@ typedef struct {
     TicNow at;     /* the global stamps it was checked with last (img_adds plus one, 0 for none) */
     u32 handle, how, tex_max, smp_max, lod;
     u32 tic[8], tsc[8];
+    u32 memo; /* the resolve's way of the memo (TexRes.memo), for a resolution made of the state (fs_slot_cold) */
     u32 bucket, pgen, wgen;
     u8 ok, pgen_ok, wgen_ok;
     u8 hot; /* the reason plus one, 0 for none */
@@ -5737,10 +5839,25 @@ static TicPre tic_pre(const TicState* st, u64 tic_at, u64 tsc_at) {
     return p;
 }
 static int tic_scaled(const Surf* t) { return t->sw != t->w || t->sh != t->h; }
-/* whether st's work still holds for the slot (TIC_COLD, with the map's slot of its view in *slot), else why not: a hot
-   reason (below TIC_HOT_N), or TIC_HOT_N plus the reason to make it again. fr: what fs_key resolved for the slot */
-static int tic_check(TicState* st, const DsState* ds, u32 handle, u32 how, const TexRes* fr, Surf** rt, Surf* zt,
-                     u32 n, u32 cls, int shadow, u32* slot) {
+/* the way slot i of si samples, which a TIC state is kept for: its view type want, number type num, depth compare, min
+   or max reduction and view class */
+static u32 tic_how_of(const ShaderInfo* si, int i, VkImageViewType want, int num) {
+    const ShTex* st = &si->tex[i];
+    return (u32)want | (u32)num << 8 | (u32)(st->shadow != 0) << 16 | (u32)(si->tex_minmax_mask >> i & 1) << 17 |
+           shader_map_class(st) << 20;
+}
+/* whether slot i of si, with handle, is one that a TIC state can serve: a plain slot of the map that is not a texel
+   fetch or multisampled, that the program does not compare as depth on a color texture, and whose indices are in the
+   pools of b */
+static int tic_slot_plain(const ShaderInfo* si, int i, const DsBindings* b, u32 handle) {
+    const ShTex* st = &si->tex[i];
+    return shader_map_plain(st) && !(st->flags & 3) && !(si->tex_dc_color_mask >> i & 1) &&
+           (handle & 0xFFFFFu) <= b->tex_max && ((handle >> 20) & 0xFFFu) <= b->smp_max;
+}
+/* whether st's work still holds for the TIC with handle, sampled the way how (TIC_COLD), else why not: a hot reason
+   (below TIC_HOT_N), or TIC_HOT_N plus the reason to make it again. fr: what fs_key resolved for the slot. It asks
+   nothing of the draw's targets or the map (tic_check) */
+static int tic_holds(TicState* st, const DsState* ds, u32 handle, u32 how, const TexRes* fr) {
     const DsBindings* b = &ds->bind;
     if (!st->ok && !st->hot) return TIC_HOT_N + TIC_MADE_NEW;
     if (st->handle != handle || st->how != how || st->tex_pool != b->tex_pool || st->smp_pool != b->smp_pool ||
@@ -5798,6 +5915,15 @@ static int tic_check(TicState* st, const DsState* ds, u32 handle, u32 how, const
     if (t->img != st->img || t->lod_floor != st->lod || tic_scaled(t) ||
         (t->is_rt && vk_surf_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED))
         return TIC_HOT_N + TIC_MADE_IMG;
+    return TIC_COLD;
+}
+/* whether st's work still holds for the slot (TIC_COLD, with the map's slot of its view in *slot), else why not, as
+   tic_holds gives it. A slot that samples a target of its own draw (rt, zt, n) is hot */
+static int tic_check(TicState* st, const DsState* ds, u32 handle, u32 how, const TexRes* fr, Surf** rt, Surf* zt,
+                     u32 n, u32 cls, int shadow, u32* slot) {
+    const int why = tic_holds(st, ds, handle, how, fr);
+    if (why != TIC_COLD) return why;
+    Surf* t = st->t;
     if (is_target(t, rt, zt, n)) return TIC_HOT_TARGET;
     if (rdep_meets(t) || jn_meets(t)) return TIC_HOT_SPLIT;
     if (!vk_pool_gpu_take(handle, cls, shadow, st->view, st->smp, slot)) return TIC_HOT_N + TIC_MADE_TAKE;
@@ -5828,6 +5954,7 @@ static void tic_make(TicState* st, const TicPre* pre, const DsState* ds, u32 han
     st->lod = t->lod_floor;
     memcpy(st->tic, x->tic, sizeof st->tic);
     memcpy(st->tsc, x->tsc, sizeof st->tsc);
+    st->memo = x->memo;
     st->gva = t->gva;
     st->size = vk_surf_guest_size(t);
     st->bucket = vk_surf_epoch_at(t->gva);
@@ -5845,6 +5972,36 @@ static void tic_make(TicState* st, const TicPre* pre, const DsState* ds, u32 han
               : !t->is_rt && !tex_quiet_now(t, vk_ww_epoch())                  ? TIC_HOT_QUIET + 1
                                                                                : 0;
     st->ok = !st->hot;
+}
+/* fs_cold: whether the fragment key of s0 may take its slots from their TIC states. As stage_set_'s tic_on asks: the
+   renderer thread with the pool map, not a split (draw_batches=2), a save draw or a capture, and the sampler pool by
+   index. Not a program with a texture only a TXQ names, whose variant may number its slots otherwise (fs_slot_res) */
+static int fs_cold_on(const DsState* ds, const VkSh* s0) {
+    return g_settings.fragment_cold_slots && g_settings.tic_state && g_spirv_translate.pool_map && !t_rc &&
+           !vk_share_on() && !gpu_spec() && !g_predraw[t_rc].phase && !g_predraw[t_rc].probe &&
+           !g_capture_draw.images && !g_settings.pool_map_shadow && !ds->bind.smp_mode && !s0->si.tex_query_mask;
+}
+/* fs_cold: whether slot i of si (the fragment program's), with handle, takes its TIC state (out, the resolution that
+   tex_resolve gives while the state holds), else 0. Not a slot that samples a target of the draw (rt, zt, n), or one
+   that the other half of a split writes: those take the path of today. A state that does not hold is left as it is,
+   for the slot's stage set to make again */
+static int fs_slot_cold(const DsState* ds, const ShaderInfo* si, int i, u32 handle, Surf** rt, Surf* zt, u32 n,
+                        TexRes* out) {
+    if (!tic_slot_plain(si, i, &ds->bind, handle)) return 0;
+    TicState* st = tic_state_at(handle);
+    if (!st) return 0;
+    const ShTex* sl = &si->tex[i];
+    const int num = sl->flags & 1                                     ? 1
+                    : sl->shadow || !((si->tex_int_mask >> i) & 1)    ? 0
+                    : ((si->tex_sint_mask >> i) & 1)                  ? 2
+                                                                      : 1;
+    if (tic_holds(st, ds, handle, tic_how_of(si, i, vk_tex_view_type(sl), num), NULL) != TIC_COLD) return 0;
+    if (is_target(st->t, rt, zt, n) || rdep_meets(st->t) || jn_meets(st->t)) return 0;
+    if (st->t->is_rt) note_read(st->t); /* as a target's lookup notes its read (TexRecent), its layout defined */
+    *out =(TexRes){.handle = handle, .have = 1, .t = st->t, .memo = st->memo};
+    memcpy(out->tic, st->tic, sizeof out->tic);
+    memcpy(out->tsc, st->tsc, sizeof out->tsc);
+    return 1;
 }
 /* draw_state_check=1: a cold slot made in full too, against what its state gave (was, and the map's slot) */
 static void tic_compare(const TicState* was, u32 was_slot, int took, const Surf* t, VkImageView view, VkSampler smp,
@@ -5887,6 +6044,16 @@ void vk_tic_state_log(u64 presents) {
         m[TIC_MADE_TAKE], m[TIC_MADE_HOT], (double)(c->checked - w->checked) / p,
         (double)(c->differ - w->differ) / p);
     g_tic.was = g_tic.n;
+    if (!g_settings.fragment_cold_slots) return;
+    const FsColdCounts* fc = &g_fs_cold.n;
+    const FsColdCounts* fw = &g_fs_cold.was;
+    LOG("vulkan: fs cold, a present: %.1f fragment slots from their TIC state, %.1f fragment keys with each slot so "
+        "(of %.1f keys made by resolve), %.1f memo ends kept for cold handles (%.1f of the fragment key, %.1f of the "
+        "kept resolve); the check: %.1f compared, %.2f different\n",
+        (double)(fc->slots - fw->slots) / p, (double)(fc->all - fw->all) / p, (double)(fc->calls - fw->calls) / p,
+        (double)(fc->memo + fc->kr - fw->memo - fw->kr) / p, (double)(fc->memo - fw->memo) / p,
+        (double)(fc->kr - fw->kr) / p, (double)(fc->checked - fw->checked) / p, (double)(fc->differ - fw->differ) / p);
+    g_fs_cold.was = g_fs_cold.n;
 }
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
@@ -7339,12 +7506,9 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         TicPre tic_pre_now;
         u32 tic_how = 0, tic_slot = 0;
         int tic_mk = 0, tic_chk = 0;
-        if (tic_on && !predrawn && shader_map_plain(&s->si.tex[i]) && !(st->flags & 3) &&
-            !(s->si.tex_dc_color_mask >> i & 1) && (handle & 0xFFFFFu) <= ds->bind.tex_max &&
-            ((handle >> 20) & 0xFFFu) <= ds->bind.smp_max && (tic = tic_state_at(handle))) {
+        if (tic_on && !predrawn && tic_slot_plain(&s->si, i, &ds->bind, handle) && (tic = tic_state_at(handle))) {
             const u32 cls = shader_map_class(st);
-            tic_how = (u32)want | (u32)num << 8 | (u32)(st->shadow != 0) << 16 |
-                      (u32)(s->si.tex_minmax_mask >> i & 1) << 17 | cls << 20;
+            tic_how = tic_how_of(&s->si, i, want, num);
             const TexRes* fr = res && res[i].have && res[i].handle == handle ? &res[i] : NULL;
             const int why = tic_check(tic, ds, handle, tic_how, fr, rt, zt, n, cls, st->shadow != 0, &tic_slot);
             if (why == TIC_COLD && !state_check()) {
@@ -10045,19 +10209,24 @@ static void kr_call(const DrawCall* dc, DrawCall* out) {
     out->indirect_count = dc->indirect_count != 0;
     out->xfb_control = dc->xfb_control != 0;
 }
-/* whether the fragment program's handles, read again from the banks, are the memo's, and its textures quiet */
-static int kr_handles_hold(const KeptResolve* r, const DsState* ds, const FsLast* f) {
+/* whether the fragment program's handles, read again from the banks, are the memo's, and its textures quiet. fs_cold:
+   handles that changed only in cold slots that key no bit are taken into the memo and the kept resolve
+   (fs_cold_swap), where the resolve's slots are the program's own (res_at 0) */
+static int kr_handles_hold(KeptResolve* r, const DsState* ds, FsLast* f) {
     const VkSh* s0 = r->p.sh.fs0;
     if (!s0) return 1;
     if (!f->valid || f->s0 != s0 || f->ds != gpu_ds_canonical(ds) || f->nt != r->p.nf) return 0;
     u32 h[SH_MAXTEX];
     tex_handles(ds, 4, ds->bind.tex_bank, &s0->si, f->nt, h);
-    return !memcmp(h, f->handles, (size_t)f->nt * sizeof *h) && fs_last_holds(f->res, f->over, f->nt, vk_ww_epoch());
+    if (memcmp(h, f->handles, (size_t)f->nt * sizeof *h) &&
+        (r->p.res_at != 0 || !fs_cold_swap(f, &r->p.fk, ds, s0, h, r->p.rt, r->p.zt, r->p.n, r->p.fres)))
+        return 0;
+    return fs_last_holds(f->res, f->over, f->nt, vk_ww_epoch());
 }
 /* whether the kept resolve holds for this draw of ds, whose kept entry (draw_find) is found, ke; last0 the last
    draw's entry before draw_find */
 static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0, const DrawKept* ke, u32 free) {
-    const KeptResolve* r = kr_last();
+    KeptResolve* r = kr_last();
     int why = KR_NONE;
     if (r->valid) why = KR_ENTRY;
     if (r->valid && found && found == r->p.found && found == last0 && !memcmp(&ke->key, &r->p.key, sizeof ke->key)) {
@@ -11674,7 +11843,7 @@ retry:
         } else {
             const int timed = !ahead && g_draw_depth == 1 && g_settings.draw_timing;
             if (timed) g_ph.rm[2] = ph_now(), g_ph.in_fk = 1;
-            fs_key(ds, sh.fs0, fres, last->si.out_mask, sh.rt_int, sh.rt_sint, &fk);
+            fs_key(ds, sh.fs0, fres, last->si.out_mask, sh.rt_int, sh.rt_sint, rt, zt, n, &fk);
             if (timed) g_ph.rm[3] = ph_now(), g_ph.in_fk = 0;
             /* the fragment key's slots that a pool map would leave to the draw's own path (VK_SLOT_DC_COLOR) */
             g_stats.n.slot[VK_SLOT_DC_COLOR] += snx_popcount64(fk.dm);
