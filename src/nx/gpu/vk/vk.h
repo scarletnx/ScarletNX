@@ -1480,6 +1480,10 @@ typedef struct Surf {
        nothing it could take: it searches again only once either moved */
     u64 take_gen;
     u32 take_wgen;
+    /* and the generation of its range by the targets over it (addr_gens.h ADDR_GENS_TAKE) then, read before that search,
+       with take_rgen_ok: a later search is passed over while that sum holds, whatever the count did elsewhere */
+    u32 take_rgen;
+    u8 take_rgen_ok;
     u8 take_said; /* textures: the log said once what that search found (texture.c take_say) */
     /* textures whose image has memory only where they are mapped (vk_image_create_resident): in each layer, bricks of
        grain texels, each brick_bytes of the guest's layout in one range, level by level up to tail_first, x first,

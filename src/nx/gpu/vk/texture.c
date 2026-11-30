@@ -7,6 +7,7 @@
    they have stayed the same. */
 #include "nx/gpu/vk/descriptor_objects.h"
 #include "nx/gpu/vk/pool_map.h"
+#include "nx/gpu/vk/addr_gens.h"
 #include "common/utilities/bits.h"
 #include "nx/gpu/texture/descriptor.h"
 #include <stdio.h>
@@ -5023,6 +5024,7 @@ static int copy_layers(VkCommandBuffer cb, Surf* s, Surf* t, u32 l, u32 dst, u32
    (vk_surf_stored), and what it left by reason (vk_tex_take_log) */
 typedef struct {
     u64 targets, stored, format, scaled, no_place, stale, cut, cut_bytes;
+    u64 searched, passed; /* tex_take_drawn's searches of the drawn targets, and those its range's generation passed over */
 } TakeCounts;
 static TakeCounts g_takes;
 /* the subresource of t, a 2D texture or an array or cube, that s over its memory gives: level l of `count` layers from
@@ -5164,6 +5166,9 @@ void vk_tex_take_log(void) {
         (unsigned long long)(g_takes.cut_bytes >> 10), (unsigned long long)g_takes.cut,
         (unsigned long long)g_takes.format, (unsigned long long)g_takes.scaled, (unsigned long long)g_takes.no_place,
         (unsigned long long)g_takes.stale);
+    LOG("vulkan: searches for drawn targets over a texture over the last 600 presents: %llu made, %llu passed over as no "
+        "target over the texture's range changed\n",
+        (unsigned long long)g_takes.searched, (unsigned long long)g_takes.passed);
     g_takes = (TakeCounts){0};
     if (g_vk.has_unified_layouts) {
         static u64 was[2];
@@ -5229,6 +5234,15 @@ static void tex_take_drawn(Surf* t) {
     /* nothing over it changed since its last search left nothing it could take, and it wasn't loaded again */
     u64 gen = vk_rt_take_gen();
     if (t->take_gen == gen && t->take_wgen == t->wgen) return;
+    /* the count moved, but no target over this texture's range changed (ADDR_GENS_TAKE): nothing new to take. Read
+       before the search, so that a change during it moves the sum the next call compares */
+    u32 rgen = 0;
+    const int rgen_ok = addr_gens_read(ADDR_GENS_TAKE, t->gva, t->size, &rgen);
+    if (rgen_ok && t->take_rgen_ok && t->take_rgen == rgen && t->take_wgen == t->wgen) {
+        g_takes.passed++;
+        return;
+    }
+    g_takes.searched++;
     int settled = 1; /* every target found was taken, or can't be until a draw or a write moves the count */
     Surf* small[32];
     Surf** d = small;
@@ -5435,6 +5449,8 @@ static void tex_take_drawn(Surf* t) {
     if (settled && vk_rt_take_gen() == gen) {
         t->take_gen = gen;
         t->take_wgen = t->wgen;
+        t->take_rgen = rgen;
+        t->take_rgen_ok = (u8)rgen_ok;
     }
 }
 /* What the textures looked up since the last call were, as bits beside vk_buf_sources': 256 one with no memory of its

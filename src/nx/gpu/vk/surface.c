@@ -1541,10 +1541,17 @@ u32 vk_surf_gen_now(void) { return g_surf_gen; }
    it was bound, and found the targets it had copied already: most of its searches in one game */
 static u64 g_take_gen = 1;
 u64 vk_rt_take_gen(void) { return g_take_gen; }
+/* the count moved for target s, whose range starts at gva (its own address before a park sets the top bit): the
+   range's generation too (ADDR_GENS_TAKE). Without it, a texture searched again after any target anywhere changed,
+   which was half of the searches' 13 million calls in 100 s of one game's open world */
+static void take_moved(const Surf* s, u64 gva) {
+    g_take_gen++;
+    addr_gens_bump(ADDR_GENS_TAKE, gva & ~(1ull << 63), rt_bytes(s));
+}
 static void take_changed(Surf* s) {
     if (!s->take_seen) return;
     s->take_seen = 0;
-    g_take_gen++;
+    take_moved(s, s->in_drawn ? s->drawn_from : s->gva);
 }
 void vk_surf_wrote(Surf* s) {
     /* item 7b's events: its pixels changed, by a draw or a copy, blit or pack into it */
@@ -3285,13 +3292,13 @@ static Surf* rt_create_(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, int depth, u32
             rt_pages(s, -1);
             rtx_del(gva);
             s->gva = gva | 1ull << 63;
-            g_take_gen++;
+            take_moved(s, gva);
             g_parked++;
             surf_changed(gva);
         }
     if (parked) {
         parked->gva = gva;
-        g_take_gen++;
+        take_moved(parked, gva);
         rtx_add(parked);
         g_parked--;
         surf_changed(gva);
@@ -3757,7 +3764,7 @@ void vk_rt_drawn(Surf* s) {
     g_drawn[at] = s;
     g_ndrawn++;
     s->in_drawn = 1;
-    g_take_gen++;
+    take_moved(s, s->drawn_from);
     pend_add_va(&g_drawn_pages, s->drawn_from, 1, 1);
 }
 void vk_rt_drawn_full(Surf* s) {
@@ -3840,7 +3847,7 @@ static void surf_free(Surf* s) {
     if (s->gva >> 63) g_parked--;
     linear_drop(s);
     if (s->in_drawn) {
-        g_take_gen++;
+        take_moved(s, s->drawn_from);
         int i = drawn_lower(s->drawn_from);
         while (i < g_ndrawn && g_drawn[i] != s) i++;
         if (i < g_ndrawn) {
