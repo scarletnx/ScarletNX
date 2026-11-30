@@ -142,7 +142,7 @@ static int check_cb_slots(void) {
     u64 ro;
     const int place = vk_uma() && !vk_uma_imports_dear() && vk_buf_get_input(b1, 256, 4, &rb, &ro) &&
                       vk_uma_read(b1, 0x200, 16, &rb, &ro);
-    u64 before[30], after[30];
+    u64 before[40], after[40];
     vk_render_slot_counts(before);
     int bad = cbs_draw(channel, state, c0, b1, b2);
     vk_render_end();
@@ -334,7 +334,7 @@ static int check_fold_seal(void) {
     DsState* state = &channel->ds;
     state->blend.en[0] = 0;
     state->blend.mask[0] = 15;
-    u64 before[30], mid[30], after[30];
+    u64 before[40], mid[40], after[40];
     vk_render_slot_counts(before);
     const u64 kept0 = g_vk_draw_kept;
     /* the first draw makes the kept entry, the second reads the words and seals them. Each draw's store is a result
