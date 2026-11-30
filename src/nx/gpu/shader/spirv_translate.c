@@ -259,6 +259,27 @@ static int mixed_invariant_op(int op) {
    (DirectCtx.predraw). The slots are 2D color textures of one sample, read at the own pixel only, so the fetch at
    gl_FragCoord's pixel is their read. Helper lanes store nothing, and a lane that a later test or discard drops took
    only what the pixel held. (A fetch before the interlock, for a shorter section, cost the same on an RTX 4090) */
+/* With cb_bda, in the function's first block: the stage's table address from the push block's member that
+   c->cbb_base[0] names, and from the table each used bank's address, guest size and zero word (SH_CB_TABLE_ENTRY) */
+static void cbb_prologue(DirectCtx* c, u32 push, const u8* used) {
+    const u32 u64 = c->cbb_u64, member = c->cbb_base[0];
+    const u32 at = SPV(&c->emit, SPV_OP_ACCESS_CHAIN, spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, u64),
+                       push, shader_u32(c, member));
+    const u32 table = spv_emit_load(&c->emit, u64, at);
+    for (u32 i = 0; i < 18; i++) {
+        c->cbb_base[i] = c->cbb_size[i] = c->cbb_zero[i] = 0;
+        if (!used[i]) continue;
+        const u32 entry = SPV(&c->emit, SPV_OP_I_ADD, u64, table,
+                              SPV(&c->emit, SPV_OP_U_CONVERT, u64, shader_u32(c, i * SH_CB_TABLE_ENTRY)));
+        const u32 size_at =
+            SPV(&c->emit, SPV_OP_I_ADD, u64, entry, SPV(&c->emit, SPV_OP_U_CONVERT, u64, shader_u32(c, 8)));
+        c->cbb_base[i] = spv_emit_load_aligned(&c->emit, u64, spv_emit_address_pointer(&c->emit, u64, entry), 8, 0);
+        c->cbb_size[i] = spv_emit_load_aligned(&c->emit, c->u32_type,
+                                               spv_emit_address_pointer(&c->emit, c->u32_type, size_at), 4, 0);
+        c->cbb_zero[i] =
+            SPV(&c->emit, SPV_OP_I_ADD, u64, entry, SPV(&c->emit, SPV_OP_U_CONVERT, u64, shader_u32(c, 12)));
+    }
+}
 static void predraw_prologue(DirectCtx* c, u64 slots, u32 i32, u32 vec4, u32 fragcoord, u32 push, u32 stamp,
                              u32 stamp_type, const u32* side, u32 side_type, const u32* texture_vec4) {
     SpvEmitter* e = &c->emit;
@@ -2142,6 +2163,11 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     if (needs_f16) spv_emit_float16_capability(&c->emit);
     if (needs_f64) spv_emit_float64_capability(&c->emit);
     if (needs_clock) spv_emit_shader_clock_extension(&c->emit);
+    /* constant buffers by device address (ShCaps.cb_bda): u64 addresses */
+    int cb_bda = 0;
+    for (u32 i = 0; i < 18 && g_spirv_translate.cb_bda && stage != ST_CS; i++) /* a graphics stage's */
+        if (cbuf_used[i]) cb_bda = 1;
+    if (cb_bda) needs_i64 = 1;
     if (needs_i64) spv_emit_capability(&c->emit, SPV_CAPABILITY_INT64);
     if ((needs_instance || needs_draw_params) && g_spirv_translate.draw_parameters && stage == ST_VS)
         spv_emit_draw_parameters_capability(&c->emit);
@@ -2615,7 +2641,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             spv_emit_uniform_vec4_array(&c->emit, vec4, c->f32_type, c->u32_type, 1, SNX_VKB_RS, 1, &c->scale_pointer);
         interfaces[count++] = c->scale_buffer;
     }
-    for (u32 i = 0; i < 18; i++) {
+    for (u32 i = 0; i < 18 && !cb_bda; i++) {
         if (!cbuf_used[i]) continue;
         c->cbuf[i] = (i < g_spirv_translate.uniform_cbufs ? spv_emit_uniform_vec4_array : spv_emit_readonly_vec4_array)(
             &c->emit, vec4_u32, c->u32_type, c->u32_type, shader_vk_set(stage), i, 4096, &c->cbuf_pointer[i]);
@@ -2768,13 +2794,13 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
        (cb_windows): three uvec4 after the block's own members hold each bank's offset into its window
        (SH_PUSH_CB_WINDOW), which every read of those banks adds (emit_memory.c) */
     int cb_window = 0;
-    if (g_spirv_translate.cb_windows && (stage == ST_VS || stage == ST_FS))
+    if (g_spirv_translate.cb_windows && !cb_bda && (stage == ST_VS || stage == ST_FS))
         for (u32 i = 0; i < 18 && i < g_spirv_translate.uniform_cbufs; i++)
             if (cbuf_used[i]) cb_window = 1;
     const int own_push = (stage == ST_FS && ((target & 15) || capture_output || needs_point_coord || needs_texel_scale || needs_frag_y ||
                             needs_frag_ndc || predraw)) ||
         position_fix || needs_instance || base_vertex || (point_size && !point_size_used);
-    if (own_push || cb_window) {
+    if (own_push || cb_window || cb_bda) {
         u32 members[8], offsets[8], n = 0;
         if (!own_push) {
         } else if (stage == ST_FS && (needs_frag_ndc || capture_output || needs_texel_scale || predraw)) {
@@ -2796,6 +2822,8 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         const u32 first_window = n;
         for (u32 k = 0; cb_window && k < 3; k++)
             members[n] = vec4_u32, offsets[n++] = (stage == ST_FS ? SH_PUSH_CB_WINDOW_FS : SH_PUSH_CB_WINDOW) + 16 * k;
+        u32 cbb_member = n, cbb_u64 = cb_bda ? spv_emit_type_int64(&c->emit, 0) : 0;
+        if (cb_bda) members[n] = cbb_u64, offsets[n++] = SH_PUSH_CB_TABLE + 8 * (u32)shader_vk_set(stage);
         u32 structure = spv_emit_type_struct(&c->emit, members, offsets, n);
         spv_emit_decorate(&c->emit, structure, SPV_DECORATION_BLOCK, NULL, 0);
         push = spv_emit_variable(&c->emit, SPV_STORAGE_PUSH_CONSTANT, structure);
@@ -2806,6 +2834,11 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             c->cbw_member = first_window;
             c->cbw_banks = (1u << (g_spirv_translate.uniform_cbufs < 18 ? g_spirv_translate.uniform_cbufs : 18)) - 1u;
             si->cb_window = 1;
+        }
+        if (cb_bda) {
+            c->cbb_u64 = cbb_u64;
+            c->cbb_base[0] = cbb_member; /* the push member, until the first block loads the table (cbb_prologue) */
+            si->cb_bda = 1;
         }
         interfaces[count++] = push;
     }
@@ -2951,6 +2984,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     c->discarded = (has_flow && stage == ST_FS) || advanced_blend || si->late_depth
                        ? spv_emit_function_variable_init(&c->emit, pred_ptr, c->false_value)
                        : 0;
+    if (cb_bda) cbb_prologue(c, push, cbuf_used);
     if (capture_output) {
         /* Attachment writes occur only after the guest's discard, alpha and native depth/stencil tests. An
            independent marker is required: source alpha zero is still a valid input to advanced equations. */
@@ -3363,6 +3397,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     if (has_flow && !structure) memcpy(next.flow_why, flow_why, sizeof next.flow_why);
     next.flow_base = si->flow_base;
     next.cb_window = si->cb_window; /* told as the push block was made: the renderer places the windows by it */
+    next.cb_bda = si->cb_bda;       /* and its banks by device address: the renderer writes their table by it */
     next.advanced_blend = si->advanced_blend;
     next.advanced_blend_mask = si->advanced_blend_mask;
     next.coverage_to_color = si->coverage_to_color;

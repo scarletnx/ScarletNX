@@ -51,6 +51,9 @@ typedef struct {
     /* with cb_windows: the push block, its pointer type to a u32 and the member of its first offsets' uvec4, and the
        banks the offsets are added to (the uniform ones). 0 when the program reads no window */
     u32 cbw_push, cbw_pointer, cbw_member, cbw_banks;
+    /* with cb_bda (ShCaps.cb_bda): each used bank's address (u64), guest size and the address of a zero word, loaded
+       in the function's first block from its stage's table, and the u64 type. cbb_u64 is 0 when the program doesn't */
+    u32 cbb_base[18], cbb_size[18], cbb_zero[18], cbb_u64;
     /* the last stage before rasterization takes its position's x and y from pixels (SNX_SH_WINDOW_XY), and gives
        it a viewport swizzle (the key's SNX_SH_SWIZZLE and its fields, else 0), in shader_vertex_position_fix */
     int window_xy;

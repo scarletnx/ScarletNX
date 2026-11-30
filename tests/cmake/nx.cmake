@@ -367,6 +367,14 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     set_tests_properties(vulkan_headless_cb_windows vulkan_headless_cb_windows_heaps PROPERTIES TIMEOUT 120
         SKIP_RETURN_CODE 77 ENVIRONMENT "LP_PERF=no_rast_linear;VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR;constant buffers bound one by one")
+    # every check again with each Maxwell graphics program's constant buffers read by device address, from its stage's
+    # table (vk_cb_bda, gpu/vk/render.c cb_table), with descriptor sets and windows' push block. A line that says it is
+    # off fails it
+    add_test(NAME vulkan_headless_cb_bda
+        COMMAND snx-test-vulkan -H --vk-descriptors-mode=0 --vk-cb-windows=1 --vk-cb-bda=1 --vk-validation=1)
+    set_tests_properties(vulkan_headless_cb_bda PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+        ENVIRONMENT "LP_PERF=no_rast_linear;VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR;constant buffers by device address: off")
     # every check again with graphics descriptors in heaps (vk_descriptors_mode=2), which the default, Automatic, takes
     # only on a GPU that shares the system's memory: a discrete GPU runs the default with sets. A device without
     # VK_EXT_descriptor_heap skips it, as the buffers' tests do without VK_EXT_descriptor_buffer

@@ -44,7 +44,7 @@ static void shell_quote(char* out, size_t size, const char* path) {
 int main(int argc, char** argv) {
     const char *dir = NULL, *out = NULL;
     int validate = 0, verbose = 0, flush = SH_FTZ_MODE, dispatch_reconverge = 0, opt = 0;
-    int tex_table = 0, pool_map = 0, gbuf_address = 0;
+    int tex_table = 0, pool_map = 0, gbuf_address = 0, cb_bda = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--out") && i + 1 < argc)
             out = argv[++i];
@@ -70,16 +70,18 @@ int main(int argc, char** argv) {
             tex_table = pool_map = 1;
         else if (!strcmp(argv[i], "--gbuf-address")) /* with the table, global memory (and the map) by device address */
             tex_table = gbuf_address = 1;
+        else if (!strcmp(argv[i], "--cb-bda")) /* Maxwell constant buffers by device address (ShCaps.cb_bda) */
+            cb_bda = 1;
         else if (!strcmp(argv[i], "--direct")) { /* accepted for older corpus commands */
         } else if (argv[i][0] != '-' && !dir)
             dir = argv[i];
         else {
-            fprintf(stderr, "usage: %s CORPUS_DIR [--out DIR] [--validate] [--verbose] [--no-flush | --native-flush] [--opt] [--sm86] [--no-doubles] [--dispatch-reconverge] [--tex-table] [--pool-map] [--gbuf-address]\n", argv[0]);
+            fprintf(stderr, "usage: %s CORPUS_DIR [--out DIR] [--validate] [--verbose] [--no-flush | --native-flush] [--opt] [--sm86] [--no-doubles] [--dispatch-reconverge] [--tex-table] [--pool-map] [--gbuf-address] [--cb-bda]\n", argv[0]);
             return 2;
         }
     }
     if (!dir) {
-        fprintf(stderr, "usage: %s CORPUS_DIR [--out DIR] [--validate] [--verbose] [--no-flush | --native-flush] [--opt] [--sm86] [--no-doubles] [--dispatch-reconverge] [--tex-table] [--pool-map] [--gbuf-address]\n", argv[0]);
+        fprintf(stderr, "usage: %s CORPUS_DIR [--out DIR] [--validate] [--verbose] [--no-flush | --native-flush] [--opt] [--sm86] [--no-doubles] [--dispatch-reconverge] [--tex-table] [--pool-map] [--gbuf-address] [--cb-bda]\n", argv[0]);
         return 2;
     }
     /* Match a renderer with non-uniform sampled image array indexing. Otherwise indexed
@@ -96,6 +98,10 @@ int main(int argc, char** argv) {
         g_spirv_translate.table_set = 5;
         g_spirv_translate.pool_map = (unsigned)pool_map;
         g_spirv_translate.gbuf_address = (unsigned)gbuf_address;
+    }
+    if (cb_bda) {
+        g_spirv_translate.cb_windows = 1;
+        g_spirv_translate.cb_bda = 1;
     }
     DIR* directory = opendir(dir);
     if (!directory) {

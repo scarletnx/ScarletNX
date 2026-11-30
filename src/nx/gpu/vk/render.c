@@ -1903,6 +1903,11 @@ static u64 g_cb_copied_ns;
 static alignas(64) typeof(g_cb_copied_ns) w_g_cb_copied_ns;
 static u64 g_cb_padded; /* constant buffers by address padded with zeros past a short binding (cb_pad) */
 static alignas(64) typeof(g_cb_padded) w_g_cb_padded;
+/* with cb_bda, the stages' constant buffer tables staged, and those the same as the stage's last in the frame (cb_table) */
+static u64 g_cb_tables_staged, g_cb_tables_kept, g_cb_tables_memo; /* memo: taken with no lookup */
+static u64 g_cb_banks_memo; /* banks of the other tables whose entries came from the last table */
+static alignas(64) typeof(g_cb_tables_staged) w_g_cb_tables_staged, w_g_cb_tables_kept, w_g_cb_tables_memo,
+    w_g_cb_banks_memo;
 void vk_draw_counts(VkDrawCounts* c) {
     *c = g_stats.n;
     VkDescriptorHeapStats heaps; /* the kept descriptors of the heaps' lasting part that draw_state_check=1 found wrong */
@@ -2174,6 +2179,16 @@ void vk_render_stats_log(void) {
         g_stats.heap_buffer_hits = h.buffer_hits;
         g_stats.heap_image_calls = h.image_driver_calls;
         g_stats.heap_image_hits = h.image_hits;
+    }
+    if (g_spirv_translate.cb_bda) {
+        LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
+            "%llu banks of the others taken from their stage's last; %llu staged, %llu the same as their stage's last\n",
+            (unsigned long long)presents, (unsigned long long)(g_cb_tables_memo + w_g_cb_tables_memo),
+            (unsigned long long)(g_cb_banks_memo + w_g_cb_banks_memo),
+            (unsigned long long)(g_cb_tables_staged + w_g_cb_tables_staged),
+            (unsigned long long)(g_cb_tables_kept + w_g_cb_tables_kept));
+        g_cb_tables_staged = w_g_cb_tables_staged = g_cb_tables_kept = w_g_cb_tables_kept = 0;
+        g_cb_tables_memo = w_g_cb_tables_memo = g_cb_banks_memo = w_g_cb_banks_memo = 0;
     }
     {
         double k[4][2], d = (double)(vk_drawn() - g_stats.drawn);
@@ -5289,6 +5304,125 @@ static int draw_writes_by_descriptor(const VkDrawStorage* draw) {
     }
     return 0;
 }
+/* Constant buffers by device address (ShaderInfo.cb_bda): each bank the program has gets its bytes as cb_get gives
+   them, and the stage's table names them (SH_CB_TABLE_ENTRY: address, size, a zero word), in staging, which the draw
+   pushes at SH_PUSH_CB_TABLE (g_cb_table). The program reads 0 past a bank's size, as a descriptor's range read 0, and
+   no descriptor, window or dynamic offset is bound for a bank. A table the same as the stage's last in the frame is
+   not staged again (vk_stage lives for the frame) */
+static u64 g_cb_table[RC_SLOTS][5];
+/* What a stage's table was made of: its banks (guest address, or inline block and generation, and size) and every
+   count that cb_kept and cb_lives ask of a kept entry. While all hold, each bank's lookup would keep its entry, which
+   binds what the table names: the table is taken with no lookup. While only some banks changed, the others take their
+   entries from the last table with no lookup. A bank whose lookup kept no entry (a pending result: for this draw
+   only) is looked up again by the next draw (ok, by bank) */
+typedef struct {
+    u64 a[18], gen[18];
+    const u8* in[18];
+    u32 sz[18];
+    u32 banks, epoch, ok; /* ok: the banks whose entries hold while the counts do */
+    u64 adds, gw, sub, frame, drops, present;
+} CbTableKey;
+static struct {
+    u8 t[SH_CB_TABLE_BYTES];
+    u32 bytes;
+    u64 frame, at;
+    CbTableKey key;
+} g_cb_table_last[RC_SLOTS][5];
+static void cb_table_key(const DsState* ds, int stage, const VkSh* s, u32 banks, CbTableKey* k) {
+    k->banks = banks | (u32)stage << 24;
+    for (u32 m = banks; m; m &= m - 1) {
+        const u32 i = snx_ctz32(m);
+        const DsCbBlock in = ds_cb_inline(ds, stage, i);
+        k->in[i] = in.bytes;
+        k->gen[i] = in.bytes ? ds_cb_inline_gen(ds, stage, i) : 0;
+        k->a[i] = in.bytes ? 0 : ds->bind.cb_addr[stage][i];
+        k->sz[i] = cb_range(ds, stage, s, (int)i);
+    }
+    k->epoch = vk_ww_epoch();
+    k->adds = cb_adds();
+    k->gw = gpu_mem_generation();
+    k->sub = vk_submit_number();
+    k->frame = vk_frame_id();
+    k->drops = vk_buf_own_drops();
+    k->present = g_vk_present;
+}
+/* the banks of y whose entries x, the last table's key, holds still */
+static u32 cb_table_key_same(const CbTableKey* x, const CbTableKey* y) {
+    if (!x->ok || (x->banks ^ y->banks) >> 24 || x->epoch != y->epoch || x->adds != y->adds || x->gw != y->gw ||
+        x->sub != y->sub || x->frame != y->frame || x->drops != y->drops || x->present != y->present)
+        return 0;
+    u32 same = 0;
+    for (u32 m = x->ok & y->banks & 0x3FFFFu; m; m &= m - 1) {
+        const u32 i = snx_ctz32(m);
+        if (x->a[i] == y->a[i] && x->in[i] == y->in[i] && x->gen[i] == y->gen[i] && x->sz[i] == y->sz[i])
+            same |= 1u << i;
+    }
+    return same;
+}
+static int cb_table(const DsState* ds, int stage, const VkSh* s, int set) {
+    const u32 banks = s->si.cbuf_mask & 0x3FFFFu;
+    if ((u32)set >= 5) return 0;
+    if (!banks) {
+        g_cb_table[t_rc][set] = 0;
+        return 1;
+    }
+    __typeof__(g_cb_table_last[0][0])* last = &g_cb_table_last[t_rc][set];
+    const int memo = !g_settings.draw_state_check && (u32)stage < DS_GFX_STAGES;
+    CbTableKey k;
+    u32 same = 0;
+    const u32 bytes = (32 - (u32)__builtin_clz(banks)) * SH_CB_TABLE_ENTRY;
+    if (memo) {
+        cb_table_key(ds, stage, s, banks, &k);
+        same = cb_table_key_same(&last->key, &k);
+        if (same == banks && last->bytes == bytes) {
+            g_cb_table[t_rc][set] = last->at;
+            CNT(g_cb_tables_memo)++;
+            return 1;
+        }
+    }
+    u8 t[SH_CB_TABLE_BYTES] = {0};
+    u32 kept = same;
+    for (u32 m = banks; m; m &= m - 1) {
+        const int i = (int)snx_ctz32(m);
+        if (same >> i & 1) { /* its entry in the last table holds */
+            memcpy(t + i * SH_CB_TABLE_ENTRY, last->t + i * SH_CB_TABLE_ENTRY, SH_CB_TABLE_ENTRY);
+            CNT(g_cb_banks_memo)++;
+            continue;
+        }
+        const u32 sz = cb_range(ds, stage, s, i);
+        VkBuffer b;
+        u64 o;
+        if (!cb_get(ds, stage, i, sz, 0, &b, &o)) return last->key.ok = 0, 0;
+        snx_st_le64(t + i * SH_CB_TABLE_ENTRY, vk_buffer_address(b) + o);
+        snx_st_le32(t + i * SH_CB_TABLE_ENTRY + 8, sz);
+        const CbEntry* e = &g_cb[t_rc].slot[stage][i];
+        if (memo && (k.in[i] ? e->in == k.in[i] : e->a && e->a == k.a[i])) kept |= 1u << i;
+    }
+    const u64 frame = vk_frame_id();
+    if (last->frame == frame && last->bytes == bytes && !memcmp(last->t, t, bytes)) {
+        g_cb_table[t_rc][set] = last->at;
+        CNT(g_cb_tables_kept)++;
+    } else {
+        VkBuffer tb;
+        u64 to;
+        u8* p = vk_stage(bytes, 16, &tb, &to);
+        last->key.ok = 0;
+        if (!p) return 0;
+        memcpy(p, t, bytes);
+        memcpy(last->t, t, bytes);
+        last->bytes = bytes;
+        last->frame = frame;
+        last->at = g_cb_table[t_rc][set] = vk_buffer_address(tb) + to;
+        CNT(g_cb_tables_staged)++;
+    }
+    /* The counts were taken before the lookups, and each only grows: a later draw that finds them all the same
+       had nothing change since then, during the lookups too, and every entry they made or kept still holds */
+    if (memo) {
+        last->key = k;
+        last->key.ok = kept;
+    }
+    return 1;
+}
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
                                   const ScreenSlots* screen, const XfbBind* xfb) {
@@ -5301,7 +5435,9 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     SNX_ZONE_TV(zcb, "shader: stage set constants", s->si.cbuf_mask,
                  "stage %d, cb mask %08x, hash %016llx", stage, s->si.cbuf_mask, (unsigned long long)s->hash);
     if ((u32)shader_vk_set(s->stage) < 2) memset(g_cb_dyn[t_rc][shader_vk_set(s->stage)], 0, sizeof g_cb_dyn[t_rc][0]);
-    for (u32 banks = s->si.cbuf_mask & 0x3FFFFu; banks; banks &= banks - 1) { /* the banks the program has */
+    if (s->si.cb_bda && !cb_table(ds, stage, s, shader_vk_set(s->stage))) return VK_NULL_HANDLE;
+    for (u32 banks = s->si.cb_bda ? 0 : s->si.cbuf_mask & 0x3FFFFu; banks;
+         banks &= banks - 1) { /* the banks the program has */
         const int i = (int)snx_ctz32(banks);
         u32 sz = cb_range(ds, stage, s, i);
         VkBuffer b;
@@ -10683,6 +10819,8 @@ resolved:
                 const u32 packed = (u32)g_cb_offsets[t_rc][st][2 * w] | (u32)g_cb_offsets[t_rc][st][2 * w + 1] << 16;
                 memcpy(&pc[(st ? SH_PUSH_CB_WINDOW_FS : SH_PUSH_CB_WINDOW) / 4 + w], &packed, sizeof packed);
             }
+    /* with cb_bda, each stage's constant buffer table in their place (cb_table) */
+    if (g_spirv_translate.cb_bda) memcpy(&pc[SH_PUSH_CB_TABLE / 4], g_cb_table[t_rc], sizeof g_cb_table[t_rc]);
     /* the vertex and fragment programs' texture words (table_words) */
     if (g_spirv_translate.tex_table)
         for (u32 st = 0; st < 2; st++) {
