@@ -52,7 +52,7 @@ typedef struct {
     u64 pg_sub;
     u64 pg_written; /* vk_pages_written when its copy of GPU-owned bytes was made (buf_get_owned) */
     u32 wseen; /* write-tracking clock when it last matched memory */
-    u32 host_gen; /* g_vb_map_gen when host_cpu was found: 0 never */
+    u32 host_gen; /* vk_buf_map_gen() when host_cpu was found: 0 never */
     u64 host_cpu; /* the guest memory the range shows, ~0 for none (entry_host) */
     VkBuffer buf;
     DevMem mem;
@@ -4383,20 +4383,18 @@ static int make_own_(u32 i, VkBuffer sb, u64 so) {
     return 1;
 }
 
-static u32 g_vb_map_gen = 1;
-void vk_buf_mapping_changed(void) {
-    if (!++g_vb_map_gen) g_vb_map_gen = 1;
-}
-u32 vk_buf_map_gen(void) { return g_vb_map_gen; }
+/* the mappings' generation is the GPU's (gpu_map_gen), which a front end's binds translated on its own thread hold for */
+void vk_buf_mapping_changed(void) { gpu_map_changed(); }
+u32 vk_buf_map_gen(void) { return gpu_map_gen(); }
 /* the host bytes of an entry's range, for the write tracking's question about them: kept with the generation of the GPU
    mappings, which a change of either kind moves (vk_buf_mapping_changed). An own buffer asked it each time it was
    checked, translating the range, 1.6% of one game's GPU thread. The question needs no more than the address: the
    pending results were checked already, and the bytes aren't read */
 static const u8* entry_host(Vb* e, u64 gva, u64 len) {
-    if (e->host_gen != g_vb_map_gen) {
+    if (e->host_gen != vk_buf_map_gen()) {
         const u8* p = gmem_host(gva, len);
         e->host_cpu = p ? (u64)(p - g_mem) : ~0ull;
-        e->host_gen = g_vb_map_gen;
+        e->host_gen = vk_buf_map_gen();
     }
     return e->host_cpu == ~0ull ? NULL : GP(e->host_cpu);
 }
@@ -4407,7 +4405,7 @@ static int written_since_gva(u64 gva, u64 len, u32 since) {
     int any = 0;
     for (u64 o = 0; o < len;) {
         u64 cpu = 0, n = gmmu_run(gva + o, len - o, &cpu);
-        if (!n) { /* an unmapped page: nothing writes it (a mapping change moves g_vb_map_gen) */
+        if (!n) { /* an unmapped page: nothing writes it (a mapping change moves vk_buf_map_gen()) */
             n = 0x1000 - ((gva + o) & 0xFFF);
             if (n > len - o) n = len - o;
         } else {
@@ -5073,20 +5071,20 @@ int vk_buf_get_storage(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
 typedef struct {
     u64 start, end; /* end 0: none */
     u64 cpu;        /* the guest memory at start, which its run goes on from */
-    u32 used, gen;  /* the present it was last bound at, g_vb_map_gen when its run was last found whole */
+    u32 used, gen;  /* the present it was last bound at, vk_buf_map_gen() when its run was last found whole */
 } Win;
 static Win g_win[WIN_N];
 static u64 g_win_made, g_win_kept, g_win_ended; /* since the last statistics (buffer_copy_stats) */
 static int win_live(Win* w) {
     if (!w->end || (u32)(g_vk_present - w->used) >= WIN_IDLE) return 0;
-    if (w->gen != g_vb_map_gen) { /* the mappings changed since: its own run may not have */
+    if (w->gen != vk_buf_map_gen()) { /* the mappings changed since: its own run may not have */
         u64 cpu = 0, len = w->end - w->start;
         if (gmmu_run(w->start, len, &cpu) < len || cpu != w->cpu) {
             if (copy_stats_on()) g_win_ended++;
             w->end = 0;
             return 0;
         }
-        w->gen = g_vb_map_gen;
+        w->gen = vk_buf_map_gen();
         if (copy_stats_on()) g_win_kept++;
     }
     return 1;
@@ -5116,7 +5114,7 @@ static int win_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
         if (slot < 0) /* all live: the one bound longest ago */
             for (int i = slot = 0; i < WIN_N; i++)
                 if ((i32)(g_win[i].used - g_win[slot].used) < 0) slot = i;
-        g_win[slot] = (Win){start, start + run, cpu, 0, g_vb_map_gen};
+        g_win[slot] = (Win){start, start + run, cpu, 0, vk_buf_map_gen()};
         if (copy_stats_on()) g_win_made++;
     }
     g_win[slot].used = g_vk_present;

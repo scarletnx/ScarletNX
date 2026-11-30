@@ -91,6 +91,12 @@ u64 gpu_mem_generation(void) { abort(); }
 void gpu_mem_written_cpu(u64 cpu, u64 size) { abort(); }
 void gpu_mem_written_shader(u64 gva, u64 size) { abort(); }
 u32 gpu_pools(GpuPool* out, u32 cap) { abort(); }
+/* the mappings' generation (guest_pools.c), which vk_buf_mapping_changed moves */
+static u32 g_map_gen = 1;
+u32 gpu_map_gen(void) { return g_map_gen; }
+void gpu_map_changed(void) {
+    if (!++g_map_gen) g_map_gen = 1;
+}
 int mem_alias_any(void) { abort(); }
 int mem_alias_clear(u64 a, u64 size) {
     (void)a;
