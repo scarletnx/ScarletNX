@@ -2082,6 +2082,17 @@ setting Draw timing
     help 1 = the renderer thread times the steps of each draw with the processor's counter, for the log's lines of
     help draw phases and a draw record's steps, and counts the batch probe's batches. About 30 reads of the counter
     help a draw took 3.6% of the renderer thread in one game's busiest scene. 0 = none of it
+setting Probe packets
+    key probe_packets
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = the renderer thread counts the draws of the full setup that the GPU could expand from packets
+    help (docs/dev/named-draws.md, step 5): those with each texture slot cold, those whose vertex program fetches its
+    help attributes, and those whose streams and indices the mirror serves, with the reason that ends each draw's
+    help place. With draw_timing=1 it also gives the ns a draw of the parts that move to the GPU. One log line a
+    help window, "vulkan: packet probe". 0 = none of it
 setting Land mirror
     key land_mirror
     int 0 1

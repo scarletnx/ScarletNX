@@ -282,6 +282,27 @@ static _Thread_local struct { /* each thread's own (draw_batches=2): the log rea
        one pass (loose, what D1 could add): the open run's key and length, and the histograms 1, 2-3, 4-7, 8+ */
     u64 key[8], loose[3], run, lrun, hist[4], lhist[4], hdraws[4], lhdraws[4];
 } g_ph;
+/* probe_packets (docs/dev/named-draws.md step 5, C): which full-setup draws of the renderer thread a packet could
+   carry. Each item takes the draws of the one before: (1) the draws that came to their binds, (2) each texture slot
+   cold or none, (3) the vertex program fetches its attributes, (4) the mirror serves the streams and the index range.
+   The first reason that ends a draw's place is counted with its item. For the draws of item 4, the ticks of the
+   parts that move to the GPU, from the draw timer's marks alone (draw_timing=1) */
+enum { PK_TEX_IMAGES = 1, PK_TEX_INDEXED, PK_TEX_OFF, PK_TEX_SLOT, PK_TEX_MADE, PK_TEX_HOT, PK_TEX_WHYS = 16 };
+enum { PK_SV_INDIRECT, PK_SV_RESTRIDE, PK_SV_STREAM, PK_SV_INDEX_MADE, PK_SV_INDEX, PK_SV_WHYS };
+enum { PK_T_VB, PK_T_ST, PK_T_CB, PK_T_IX, PK_T_BINDS, PK_T_VI, PK_T_WHOLE, PK_T_N };
+static _Thread_local struct {
+    int on;          /* in a full-setup guest draw of the renderer thread */
+    int bound;       /* the draw came to its binds */
+    int images;      /* a stage of the draw has storage images */
+    int fetch, streams; /* the vertex program fetches its attributes; its plan has vertex bindings */
+    u32 tex_why, st_why; /* the first PK_TEX_* reason of the draw, and of the stage set being made */
+    u32 sv_why;          /* the first PK_SV_* reason of item 4, plus 1 */
+    u64 vin_miss, vin_at; /* vin_get's ranges that the mirror did not serve; their count at the index section */
+    u64 cb, pass;         /* ticks of the constants in the draw's stage sets; the mark before the pass's begin */
+    u64 present;          /* g_vk_present at the window's start */
+    u64 n[4], tex[PK_TEX_WHYS], nofetch[2], sv[PK_SV_WHYS], timed, t[PK_T_N]; /* the window's */
+} g_pk;
+static int pk_here(void) { return g_pk.on && g_draw_depth == 1; }
 static void run_close(u64 len, u64* hist, u64* draws) {
     if (!len) return;
     const int b = len >= 8 ? 3 : len >= 4 ? 2 : len >= 2 ? 1 : 0;
@@ -4584,6 +4605,7 @@ static int vin_lookup(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
 static int vin_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     u64 cpu = 0;
     const int served = mirror_read(gva, len, align, 1, &cpu);
+    if (pk_here()) g_pk.vin_miss += !served;
     if (served && !g_settings.draw_state_check) {
         *buf = vk_mirror_buffer();
         *off = cpu;
@@ -5707,6 +5729,7 @@ typedef struct {
     u32 ntake, nwhy;
     u32 take[SH_MAXTEX];
     u8 why[SH_MAXTEX];
+    u8 pk_why; /* probe_packets: the first PK_TEX_* reason of the stage set that made the part, 0 for none */
 } TexPart;
 static TexPart g_tex_part[RC_SLOTS][DS_GFX_STAGES];
 /* the parts skipped, and made in full where one could be kept, by thread (0 the renderer thread, 1 the worker):
@@ -6145,6 +6168,7 @@ static VkDescriptorSet stage_set(const DsState* ds, int stage, VkSh* s, Surf** r
     if (timed && g_ph.ss_m[0] && g_ph.ss_m[1] && g_ph.ss_m[2]) {
         g_ph.ss_n++;
         g_ph.ss[0] += g_ph.ss_m[0] - t0;
+        if (g_pk.on) g_pk.cb += g_ph.ss_m[0] - t0;
         g_ph.ss[1] += g_ph.ss_m[1] - g_ph.ss_m[0];
         g_ph.ss[2] += g_ph.ss_m[2] - g_ph.ss_m[1];
         g_ph.ss[3] += ph_now() - g_ph.ss_m[2];
@@ -7374,6 +7398,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
             }
         }
     }
+    if (pk_here()) g_pk.st_why = table_count ? PK_TEX_INDEXED : 0;
     if (table_count &&
         !tex_tables_set(ds, stage, s, table_first, table_count, rt, zt, n,
                         images->sampled_general ? VK_IMAGE_LAYOUT_GENERAL : VK_LAYOUT(SHADER_READ_ONLY_OPTIMAL), &d, set))
@@ -7511,6 +7536,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                 for (u32 k = 0; k < tp->nwhy; k++) vk_pool_gpu_count(tp->why[k]);
             }
             tex_part_count(0);
+            if (pk_here() && !g_pk.st_why) g_pk.st_why = tp->pk_why; /* the reason of the part as it was made */
             goto tex_part_done;
         }
         tex_part_count(1);
@@ -7562,7 +7588,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         TicState tic_was;
         TicPre tic_pre_now;
         u32 tic_how = 0, tic_slot = 0;
-        int tic_mk = 0, tic_chk = 0;
+        int tic_mk = 0, tic_chk = 0, tic_hot = 0;
         if (tic_on && !predrawn && tic_slot_plain(&s->si, i, &ds->bind, handle) &&
             (tic = tic_state_at(handle, tic_how_of(&s->si, i, want, num)))) {
             const u32 cls = shader_map_class(st);
@@ -7606,15 +7632,19 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                 g_tic.n.cold++;
                 tic_chk = 1;
                 tic_was = *tic;
-            } else if (why < TIC_HOT_N)
+            } else if (why < TIC_HOT_N) {
                 g_tic.n.hot[why]++;
-            else {
+                tic_hot = why;
+            } else {
                 g_tic.n.made[why - TIC_HOT_N]++;
                 tic_mk = 1;
                 tic_pre_now = tic_pre(tic, ds->bind.tex_pool + (handle & 0xFFFFFu) * 32ull,
                                       ds->bind.smp_pool + ((handle >> 20) & 0xFFFu) * 32ull);
             }
         }
+        /* probe_packets: a slot that is not cold (a cold one checked in full, tic_chk, is cold) */
+        if (pk_here() && !tic_chk && !g_pk.st_why)
+            g_pk.st_why = !tic ? (tic_on ? PK_TEX_SLOT : PK_TEX_OFF) : tic_mk ? PK_TEX_MADE : PK_TEX_HOT + (u32)tic_hot;
         /* what fs_key resolved, unless it is a render target or a copy of one: a crop of the same target at
            another size, for another stage, replaces it. Other textures stay until the next present. A TIC state
            made from this slot resolves after its stamps (tic_mk) */
@@ -7908,6 +7938,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         tp->own_clr = own_clr;
         tp->key = part_key;
         tp->surf_epoch = part_epoch;
+        if (pk_here()) tp->pk_why = (u8)g_pk.st_why;
     }
     if (part_check) { /* the part as it was kept, against the part made in full */
         int same = part_keep && tp->nw == part_was.nw && tp->nuse == part_was.nuse && tp->ntake == part_was.ntake &&
@@ -7932,6 +7963,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         }
     }
 tex_part_done:
+    if (pk_here() && !g_pk.tex_why) g_pk.tex_why = g_pk.st_why;
     if (rec_n && !table_words(&d, set, shader_vk_set(s->stage), rec, rec_n)) return VK_NULL_HANDLE;
     SNX_ZONE_END(ztex);
     g_ph.ss_m[2] = ph_now();
@@ -10420,8 +10452,101 @@ static struct {
     u32 shadow_pc0, shadow_run_n;
 } g_cont;
 static alignas(16) u8 g_cont_shadow_block[SH_DRAW_BYTES_BASES];
+static_assert(PK_TEX_HOT + TIC_HOT_N <= PK_TEX_WHYS, "a probe_packets reason for each hot reason of a TIC");
+/* probe_packets: the setup begins (again, after a retry): what it found for the draw */
+static void pk_setup(void) {
+    g_pk.images = g_pk.fetch = g_pk.streams = 0;
+    g_pk.tex_why = g_pk.st_why = g_pk.sv_why = 0;
+    g_pk.vin_miss = g_pk.vin_at = g_pk.cb = g_pk.pass = 0;
+}
+/* a guest draw of the renderer thread enters the full setup */
+static void pk_begin(void) {
+    g_pk.on = 1;
+    g_pk.bound = 0;
+    pk_setup();
+}
+/* the streams of the draw were bound (draw_vbufs): item 3's fetch, and item 4's first reasons */
+static void pk_streams(const VertexPlan* pl, int fetch, int indirect) {
+    g_pk.fetch = fetch;
+    g_pk.streams = pl->vi.nbind != 0;
+    int restrided = 0;
+    for (u32 v = 0; v < pl->vi.nbind; v++)
+        if (pl->key[v] != ~0u && pl->key[v] != ~1u && pl->guest_stride[v]) restrided = 1;
+    g_pk.sv_why = indirect ? PK_SV_INDIRECT + 1 : restrided ? PK_SV_RESTRIDE + 1 : g_pk.vin_miss ? PK_SV_STREAM + 1 : 0;
+}
+/* the draw's end (render_draw): its place in the items, and the ticks of the parts of a draw of item 4 */
+static void pk_end(u64 ended) {
+    g_pk.on = 0;
+    if (!g_pk.bound) return;
+    g_pk.n[0]++;
+    const u32 tw = g_pk.images ? PK_TEX_IMAGES : g_pk.tex_why;
+    if (tw) {
+        g_pk.tex[tw]++;
+        return;
+    }
+    g_pk.n[1]++;
+    if (!g_pk.fetch) {
+        g_pk.nofetch[g_pk.streams]++;
+        return;
+    }
+    g_pk.n[2]++;
+    if (g_pk.sv_why) {
+        g_pk.sv[g_pk.sv_why - 1]++;
+        return;
+    }
+    g_pk.n[3]++;
+    const u64* at = g_ph.at;
+    if (!at[1] || !at[2] || !ended || !g_ph.m_vb || !g_ph.m_st || !g_ph.m_sets || !g_pk.pass || !g_ph.bm[0] ||
+        !g_ph.bm[1])
+        return;
+    g_pk.timed++;
+    g_pk.t[PK_T_VB] += g_ph.m_vb - at[1];
+    g_pk.t[PK_T_ST] += g_ph.m_st - g_ph.m_vb;
+    g_pk.t[PK_T_CB] += g_pk.cb;
+    g_pk.t[PK_T_IX] += g_pk.pass - g_ph.m_sets;
+    g_pk.t[PK_T_BINDS] += ended - at[2];
+    g_pk.t[PK_T_VI] += g_ph.bm[1] - g_ph.bm[0];
+    g_pk.t[PK_T_WHOLE] += ended - at[1];
+}
+/* the window's line, after the draw timer's */
+static void pk_log(double tick_ns) {
+    if (!g_settings.probe_packets) return;
+    const u64 presents = (u64)g_vk_present - g_pk.present, p = presents ? presents : 1;
+    const u64* x = g_pk.tex;
+    const u64* v = g_pk.sv;
+    const double tn = g_pk.timed ? tick_ns / (double)g_pk.timed : 0;
+    LOG("vulkan: packet probe over the last %llu presents: %llu full-setup draws (%.1f a present); %llu with each "
+        "texture slot cold or none (not: %llu storage images, %llu indexed tables, %llu no TIC state, %llu a slot "
+        "not plain, %llu made again, hot %llu a target, %llu scaled, %llu a key class, %llu unkept, %llu no map, "
+        "%llu not quiet, %llu split); %llu fetch their attributes (not: %llu vertex buffers, %llu no streams); %llu "
+        "the mirror serves (%.1f a present; not: %llu indirect or mesh, %llu restrided, %llu a stream, %llu "
+        "indices made, %llu the index range); ns a draw of those (%llu timed): vertex buffers %.0f, storage %.0f, "
+        "constants %.0f, indices to the pass %.0f, binds and record %.0f (vertex input and buffers %.0f), the setup "
+        "and binds whole %.0f\n",
+        (unsigned long long)presents, (unsigned long long)g_pk.n[0], (double)g_pk.n[0] / (double)p,
+        (unsigned long long)g_pk.n[1], (unsigned long long)x[PK_TEX_IMAGES], (unsigned long long)x[PK_TEX_INDEXED],
+        (unsigned long long)x[PK_TEX_OFF], (unsigned long long)x[PK_TEX_SLOT], (unsigned long long)x[PK_TEX_MADE],
+        (unsigned long long)x[PK_TEX_HOT + TIC_HOT_TARGET], (unsigned long long)x[PK_TEX_HOT + TIC_HOT_SCALED],
+        (unsigned long long)x[PK_TEX_HOT + TIC_HOT_CLASS], (unsigned long long)x[PK_TEX_HOT + TIC_HOT_UNKEPT],
+        (unsigned long long)x[PK_TEX_HOT + TIC_HOT_OWN], (unsigned long long)x[PK_TEX_HOT + TIC_HOT_QUIET],
+        (unsigned long long)x[PK_TEX_HOT + TIC_HOT_SPLIT], (unsigned long long)g_pk.n[2],
+        (unsigned long long)g_pk.nofetch[1], (unsigned long long)g_pk.nofetch[0], (unsigned long long)g_pk.n[3],
+        (double)g_pk.n[3] / (double)p, (unsigned long long)v[PK_SV_INDIRECT], (unsigned long long)v[PK_SV_RESTRIDE],
+        (unsigned long long)v[PK_SV_STREAM], (unsigned long long)v[PK_SV_INDEX_MADE],
+        (unsigned long long)v[PK_SV_INDEX], (unsigned long long)g_pk.timed, (double)g_pk.t[PK_T_VB] * tn,
+        (double)g_pk.t[PK_T_ST] * tn, (double)g_pk.t[PK_T_CB] * tn, (double)g_pk.t[PK_T_IX] * tn,
+        (double)g_pk.t[PK_T_BINDS] * tn, (double)g_pk.t[PK_T_VI] * tn, (double)g_pk.t[PK_T_WHOLE] * tn);
+    memset(g_pk.n, 0, sizeof g_pk.n);
+    memset(g_pk.tex, 0, sizeof g_pk.tex);
+    memset(g_pk.nofetch, 0, sizeof g_pk.nofetch);
+    memset(g_pk.sv, 0, sizeof g_pk.sv);
+    memset(g_pk.t, 0, sizeof g_pk.t);
+    g_pk.timed = 0;
+    g_pk.present = g_vk_present;
+}
 static void vk_render_prep_log(void) {
     u64 kicks, cancels;
+
     vk_prep_counts(&kicks, &cancels);
     {
         const u64 tsc = __builtin_readcyclecounter(), ns = plat_ns();
@@ -10585,6 +10710,7 @@ static void vk_render_prep_log(void) {
                 (double)g_ph.lk[3] * tick_ns / n, (double)g_ph.lk[4] * tick_ns / n, (double)g_ph.lk[6] * tick_ns / n,
                 (double)g_ph.lk[5] * tick_ns / n);
         }
+        pk_log(tick_ns);
         if (tick_ns && (g_cba.n[0] || g_cba.n[1])) {
             const u64 nb = g_cba.n[0] + g_cba.n[1];
             const double e = tick_ns / (double)nb;
@@ -10702,6 +10828,7 @@ static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner*
     g_skip_why = NULL;
     g_draw_pipe_hash = 0;
     if (!top || t_rc || !cont_draw(ds, dc, o)) {
+        if (top && !t_rc && g_settings.probe_packets) pk_begin();
         render_draw_main(ds, dc, o, texture);
         if (top) g_cont.shadow = 0; /* a draw that came to no draw command compares nothing */
     }
@@ -10709,6 +10836,7 @@ static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner*
     if (whole) vk_share_unlock();
     const u64 ended = top ? ph_now() : 0;
     if (top && !t_rc) g_draw_marks[DM_MAIN_DONE] = ended;
+    if (top && g_pk.on) pk_end(ended);
     prep_join_now(); /* the next draw's resolve ahead, given in this one's binds (draw_prep) */
     if (top && g_ph.at[1] && g_ph.at[2]) { /* a draw that came to its binds */
         const int c = g_ph.cls;
@@ -12294,6 +12422,7 @@ retry:
         }
     }
 resolved:
+    if (!ahead && pk_here()) pk_setup();
     if (!ahead && g_draw_depth == 1 && !g_ph.at[1]) {
         g_ph.at[1] = ph_now();
         g_ph.cls = restored != 0;
@@ -12411,6 +12540,7 @@ resolved:
                     vsize, &vb_fixed))
         return;
     if (!ahead && g_draw_depth == 1) g_ph.m_vb = ph_now();
+    if (!ahead && pk_here()) pk_streams(pl, k->fetch, dc->indirect || mesh);
     /* an indirect draw's arguments and count, as the GPU holds them (a compute program's results that haven't landed
        read where they are) */
     VkBuffer abuf = VK_NULL_HANDLE, cntbuf = VK_NULL_HANDLE;
@@ -12497,6 +12627,7 @@ resolved:
     images.n = images.sampled_general = 0;
     for (u32 i = 0; i < VK_DRAW_STAGES; i++)
         if (staged[i] && staged[i]->si.nimg) images.sampled_general = 1;
+    if (pk_here()) g_pk.images = images.sampled_general;
     /* transform feedback without the extension: the buffers the vertex program stores into */
     XfbBind xfb_stores = {0};
     if (xfb_on && !g_vk.has_xfb &&
@@ -12645,6 +12776,9 @@ resolved:
     u32 ifmt = indexed == 3 ? 2 : ds->index.format, isz = ifmt == 0 ? 1 : ifmt == 1 ? 2 : 4;
     int plain_index = 0; /* the guest's indices bound in place */
     u64 ia = ds->index.addr, iend = ds->index.end;
+    const int pk_indexed = indexed; /* probe_packets: before the indices made below */
+    int pk_plain = 0;               /* the guest's index range taken through vin_get */
+    if (pk_here()) g_pk.vin_at = g_pk.vin_miss;
     if (indexed && indexed != 3 && iend >= ia && (u64)first + count > (iend - ia + 1) / isz) {
         u64 avail = (iend - ia + 1) / isz;
         LOG_LIMIT(1, "vulkan: a draw reads indices %u..%u of an index buffer of %llu (cut there)\n", first,
@@ -12785,8 +12919,16 @@ resolved:
             draw_images_discard(&images);
             if (late_depth) vk_depth_shadow_cancel();
             return;
-        } else
+        } else {
             plain_index = isz == 1 || !restart || ri == ones;
+            pk_plain = 1;
+        }
+    }
+    if (pk_here() && !g_pk.sv_why) {
+        if (pk_plain && g_pk.vin_miss != g_pk.vin_at)
+            g_pk.sv_why = PK_SV_INDEX + 1;
+        else if (!pk_plain && (pk_indexed || indexed))
+            g_pk.sv_why = PK_SV_INDEX_MADE + 1;
     }
 
     /* the transform feedback buffers (their enable, address, size and start offset), from the start offset on as
@@ -12963,6 +13105,7 @@ resolved:
     int strict_feedback = g_predraw[t_rc].phase == 1 || (!g_predraw[t_rc].phase && fb && g_vk.feedback_mode == VK_FEEDBACK_PREDRAW &&
                                                    g_vk.has_local_read);
     const u64 pass_t0 = g_draw_depth == 1 ? ph_now() : 0;
+    if (pk_here()) g_pk.pass = pass_t0;
     g_rp[t_rc].rate_want = dc->shading_rate;
     int begun = programmable_blend ? programmable_pass
                 : !n && !zt        ? render_begin_empty()
@@ -12994,6 +13137,7 @@ resolved:
     /* the draws in a row of the same pipeline and sets: draw_timing's statistics (ph_now is 0 without it) */
     if (g_draw_depth == 1 && !g_ph.at[2] && g_settings.draw_timing) {
         g_ph.at[2] = ph_now();
+        if (g_pk.on) g_pk.bound = 1;
         const u64 key[8] = {(u64)(uintptr_t)pipe, (u64)(uintptr_t)vset, (u64)(uintptr_t)fset, (u64)(uintptr_t)bset[0],
                             (u64)(uintptr_t)bset[1], (u64)(uintptr_t)bset[2], g_vk_passes, vk_cb_begun()};
         const u64 loose[3] = {(u64)(uintptr_t)pipe, g_vk_passes, vk_cb_begun()};
