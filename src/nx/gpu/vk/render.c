@@ -1916,6 +1916,8 @@ enum { SLOT_KEPT, SLOT_PLACE, SLOT_INLINE, SLOT_LOOKUP, SLOT_TABLE_KEPT, SLOT_TA
           and every slot of a table ended by a change of the mappings */
        SLOT_EV_SUB, SLOT_EV_BAR, SLOT_EV_WRITE, SLOT_EV_REGION, SLOT_EV_GONE, SLOT_EV_MAP,
        SLOT_TX_KEPT, SLOT_TX_RESOLVED, /* the fragment key's texture slots: kept, and looked up (draw_slots=3) */
+       /* the fragment keys past the draw before's: from the table, made (its textures resolved), found stale */
+       SLOT_FK_TABLE, SLOT_FK_MADE, SLOT_FK_STALE,
        SLOT_N };
 static u64 g_slot_n[SLOT_N];
 static alignas(64) typeof(g_slot_n) w_g_slot_n;
@@ -2210,7 +2212,8 @@ void vk_render_stats_log(void) {
             "read-only storage %llu kept, %llu read in place, %llu looked up at the draw; %llu slots found wrong "
             "(draw_state_check); kept slots' stamps asked again for a submission %llu, a barrier %llu, a write in place "
             "%llu; slots ended by their region or pages %llu, a region gone %llu, the mappings %llu; the fragment key's "
-            "texture slots %llu kept, %llu looked up\n",
+            "texture slots %llu kept, %llu looked up; fragment keys %llu from the table, %llu made, %llu entries "
+            "stale\n",
             (unsigned long long)presents, (unsigned long long)n[SLOT_KEPT], (unsigned long long)n[SLOT_PLACE],
             (unsigned long long)n[SLOT_INLINE], (unsigned long long)n[SLOT_LOOKUP],
             (unsigned long long)n[SLOT_TABLE_KEPT], (unsigned long long)n[SLOT_TABLE_SAME],
@@ -2221,7 +2224,8 @@ void vk_render_stats_log(void) {
             (unsigned long long)n[SLOT_EV_SUB], (unsigned long long)n[SLOT_EV_BAR], (unsigned long long)n[SLOT_EV_WRITE],
             (unsigned long long)n[SLOT_EV_REGION], (unsigned long long)n[SLOT_EV_GONE],
             (unsigned long long)n[SLOT_EV_MAP], (unsigned long long)n[SLOT_TX_KEPT],
-            (unsigned long long)n[SLOT_TX_RESOLVED]);
+            (unsigned long long)n[SLOT_TX_RESOLVED], (unsigned long long)n[SLOT_FK_TABLE],
+            (unsigned long long)n[SLOT_FK_MADE], (unsigned long long)n[SLOT_FK_STALE]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -3304,7 +3308,7 @@ static int tex_slot_holds(const DsState* ds, u32 handle, const TexRes* r) {
     const u64 tic_at = ds->bind.tex_pool + (handle & 0xFFFFF) * 32ull,
               tsc_at = ds->bind.smp_pool + ((handle >> 20) & 0xFFF) * 32ull;
     if (m->t != t || m->handle != handle || m->ds != gpu_ds_canonical(ds) || m->tic_base != ds->bind.tex_pool ||
-        m->tsc_base != ds->bind.smp_pool || m->rt || m->over || !m->e_ok)
+        m->tsc_base != ds->bind.smp_pool || m->rt || m->over || m->copy || !m->e_ok)
         return 0;
     tex_events_watch();
     u32 egen;
@@ -3334,6 +3338,123 @@ static void tex_slot_resolve(const DsState* ds, int i, u32 handle, TexRes* x) {
     CNT(g_slot_n)[SLOT_TX_RESOLVED]++;
     *e = (__typeof__(*e)){.ds = gpu_ds_canonical(ds), .tex_pool = b->tex_pool, .smp_pool = b->smp_pool,
                           .handle = handle, .res = *x};
+}
+/* draw_slots=3 (docs/dev/draw-path-rewrite.md, step 5): the fragment keys by (program, its inputs, its slots' handles),
+   so that a key the renderer made before comes from the table and not from a resolve. An entry holds the key and each
+   slot's texture. It holds for a draw while each slot's texture holds by its events (tex_slot_holds): no header is
+   read and no texture is looked up. Only keys whose slots are all plain textures, of a program with no images */
+#define FS_TABLE_BITS 10
+#define FS_TABLE_WAYS 2
+typedef struct {
+    const DsState* ds;
+    const VkSh* s0;
+    u64 tex_pool, smp_pool;
+    u32 tex_max, smp_max, smp_mode, tex_bank, last_out, rt_int, rt_sint, used;
+    int nt;
+    u32 handles[SH_MAXTEX];
+    TexRes res[SH_MAXTEX];
+    FsKey fk;
+} FsEntry;
+static struct {
+    FsEntry e[1u << FS_TABLE_BITS][FS_TABLE_WAYS];
+    u32 use;
+} g_fs_table[RC_SLOTS];
+static u32 fs_table_set(const VkSh* s0, const u32* handles, int nt) {
+    u64 h = (u64)(uintptr_t)s0 * VK_FIB_MULT;
+    for (int i = 0; i < nt; i++) h = (h ^ handles[i]) * VK_FIB_MULT;
+    return (u32)(h >> (64 - FS_TABLE_BITS));
+}
+static int fs_entry_is(const FsEntry* e, const DsState* ds, const VkSh* s0, const u32* handles, int nt, u32 last_out,
+                       u32 rt_int, u32 rt_sint) {
+    const DsBindings* b = &ds->bind;
+    return e->s0 == s0 && e->nt == nt && e->ds == gpu_ds_canonical(ds) && e->tex_pool == b->tex_pool &&
+           e->smp_pool == b->smp_pool && e->tex_max == b->tex_max && e->smp_max == b->smp_max &&
+           e->smp_mode == b->smp_mode && e->tex_bank == b->tex_bank && e->last_out == last_out &&
+           e->rt_int == rt_int && e->rt_sint == rt_sint && !memcmp(e->handles, handles, (size_t)nt * sizeof *handles);
+}
+/* the table's entry for the draw that holds, NULL for none */
+static FsEntry* fs_table_find(const DsState* ds, const VkSh* s0, const u32* handles, int nt, u32 last_out, u32 rt_int,
+                              u32 rt_sint) {
+    FsEntry* set = g_fs_table[t_rc].e[fs_table_set(s0, handles, nt)];
+    for (u32 w = 0; w < FS_TABLE_WAYS; w++) {
+        FsEntry* e = &set[w];
+        if (!fs_entry_is(e, ds, s0, handles, nt, last_out, rt_int, rt_sint)) continue;
+        for (int i = 0; i < nt; i++)
+            if (!tex_slot_holds(ds, handles[i], &e->res[i])) {
+                CNT(g_slot_n)[SLOT_FK_STALE]++;
+                return NULL;
+            }
+        e->used = ++g_fs_table[t_rc].use;
+        return e;
+    }
+    return NULL;
+}
+static void fs_table_put(const DsState* ds, const VkSh* s0, const u32* handles, const TexRes* res, int nt, u32 last_out,
+                         u32 rt_int, u32 rt_sint, const FsKey* fk) {
+    for (int i = 0; i < nt; i++) { /* only plain textures, which tex_slot_holds can tell of: not over a target */
+        const Surf* t = res[i].t;
+        if (!t || !res[i].memo || res[i].over || t->is_rt || t->host) return;
+        const TexMemo* m = &g_tex_memo[t_rc].set[(res[i].memo - 1) / TEX_MEMO_WAYS][(res[i].memo - 1) % TEX_MEMO_WAYS];
+        if (m->t != t || m->rt || m->over || m->copy) return;
+    }
+    FsEntry* set = g_fs_table[t_rc].e[fs_table_set(s0, handles, nt)];
+    FsEntry* e = &set[0];
+    for (u32 w = 0; w < FS_TABLE_WAYS; w++) {
+        if (fs_entry_is(&set[w], ds, s0, handles, nt, last_out, rt_int, rt_sint)) {
+            e = &set[w];
+            break;
+        }
+        if ((i32)(set[w].used - e->used) < 0) e = &set[w];
+    }
+    const DsBindings* b = &ds->bind;
+    *e = (FsEntry){.ds = gpu_ds_canonical(ds), .s0 = s0, .tex_pool = b->tex_pool, .smp_pool = b->smp_pool,
+                   .tex_max = b->tex_max, .smp_max = b->smp_max, .smp_mode = b->smp_mode, .tex_bank = b->tex_bank,
+                   .last_out = last_out, .rt_int = rt_int, .rt_sint = rt_sint, .used = ++g_fs_table[t_rc].use, .nt = nt,
+                   .fk = *fk};
+    memcpy(e->handles, handles, (size_t)nt * sizeof *handles);
+    memcpy(e->res, res, (size_t)nt * sizeof *res);
+}
+/* draw_state_check=1: the key from the table against the one made in full */
+static void fs_table_check(const FsEntry* e, const TexRes* res, int nt, const FsKey* fk) {
+    int same = e->fk.tm == fk->tm && e->fk.ts == fk->ts && e->fk.dm == fk->dm && e->fk.rect == fk->rect &&
+               e->fk.rm == fk->rm && e->fk.rs == fk->rs && e->fk.df == fk->df && e->fk.unfed == fk->unfed &&
+               e->fk.minmax == fk->minmax && e->fk.queried == fk->queried && !memcmp(e->fk.query, fk->query, sizeof fk->query);
+    for (int i = 0; i < nt && same; i++)
+        same = e->res[i].t == res[i].t && !memcmp(e->res[i].tic, res[i].tic, sizeof res[i].tic) &&
+               !memcmp(e->res[i].tsc, res[i].tsc, sizeof res[i].tsc);
+    if (!same) slot_wrong("fragment key from the table");
+}
+/* the key of the draw, which the next draw keeps while nothing moved (FsLast): what it was made of, and the counts read
+   before its textures were */
+static void fs_last_store(const DsState* ds, const VkSh* s0, int nt, u32 last_out, u32 rt_int, u32 rt_sint,
+                          const u32* handles, const TexRes* res, const FsKey* fk, u64 gw, u64 adds, u64 img_adds,
+                          u64 take, u32 surf_epoch, u32 ww_epoch) {
+    const DsBindings* b = &ds->bind;
+    g_fs_last[t_rc].ds = gpu_ds_canonical(ds);
+    g_fs_last[t_rc].s0 = s0;
+    g_fs_last[t_rc].nt = nt;
+    g_fs_last[t_rc].last_out = last_out;
+    g_fs_last[t_rc].rt_int = rt_int;
+    g_fs_last[t_rc].rt_sint = rt_sint;
+    g_fs_last[t_rc].tex_pool = b->tex_pool;
+    g_fs_last[t_rc].smp_pool = b->smp_pool;
+    g_fs_last[t_rc].tex_max = b->tex_max;
+    g_fs_last[t_rc].smp_max = b->smp_max;
+    g_fs_last[t_rc].smp_mode = b->smp_mode;
+    g_fs_last[t_rc].tex_bank = b->tex_bank;
+    g_fs_last[t_rc].gw = gw;
+    g_fs_last[t_rc].adds = adds;
+    g_fs_last[t_rc].img_adds = img_adds;
+    g_fs_last[t_rc].take = take;
+    g_fs_last[t_rc].surf_epoch = surf_epoch;
+    g_fs_last[t_rc].ww_epoch = ww_epoch;
+    g_fs_last[t_rc].present = g_vk_present;
+    for (int i = 0; i < nt; i++) {
+        g_fs_last[t_rc].handles[i] = handles[i];
+        g_fs_last[t_rc].res[i] = res[i];
+    }
+    g_fs_last[t_rc].fk = *fk;
+    g_fs_last[t_rc].valid = 1;
 }
 /* resolves the textures of s0, the fragment program, into res (SH_MAXTEX entries, for stage_set), and fills fk with
    the variant they and the targets (rt_int, rt_sint) key. last_out: the generic outputs the stage before rasterization
@@ -3388,6 +3509,21 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
         *fk = g_fs_last[t_rc].fk;
         return;
     }
+    /* draw_slots=3: a key made before for this program and these handles, from the table */
+    const int table = g_settings.draw_slots >= 3 && g_settings.draw_batches != 2 && !s0->si.nimg;
+    const FsEntry* had = table ? fs_table_find(ds, s0, handles, nt, last_out, rt_int, rt_sint) : NULL;
+    if (had && !state_check()) {
+        for (int i = 0; i < nt; i++) res[i] = had->res[i];
+        *fk = had->fk;
+        g_stats.n.tex[VK_TEX_KEPT] += (u64)nt;
+        CNT(g_slot_n)[SLOT_FK_TABLE]++;
+        /* the next draw keeps it while nothing moved: its slots are plain textures, over no target */
+        for (int i = 0; i < nt; i++) g_fs_last[t_rc].over[i] = (TexOver){0};
+        fs_last_store(ds, s0, nt, last_out, rt_int, rt_sint, handles, res, fk, gw, adds, img_adds, take, surf_epoch,
+                      ww_epoch);
+        return;
+    }
+    if (table) CNT(g_slot_n)[SLOT_FK_MADE]++;
     for (int i = 0; i < nt; i++) {
         const ShTex* st = &s0->si.tex[i];
         if (g_settings.draw_slots >= 3 && g_settings.draw_batches != 2)
@@ -3445,37 +3581,16 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
     fk->rm |= image_variant(ds, 4, s0, &signed_images) << 8;
     fk->rs |= signed_images << 8;
     if (check) fs_key_check(&kept, res, nt, fk);
+    if (had) fs_table_check(had, res, nt, fk);
+    if (table) fs_table_put(ds, s0, handles, res, nt, last_out, rt_int, rt_sint, fk);
     g_fs_last[t_rc].valid = 0; /* all a reader asks before the rest, which the next key kept writes whole */
     /* image_variant reads the image bindings, which the key doesn't hold: a program with images is keyed each draw */
     if (s0->si.nimg || !fs_last_keepable(res, nt, g_fs_last[t_rc].over)) {
         g_stats.n.fs[s0->si.nimg ? VK_FS_UNKEPT_IMAGES : VK_FS_UNKEPT_TEXTURES]++;
         return;
     }
-    g_fs_last[t_rc].ds = gpu_ds_canonical(ds);
-    g_fs_last[t_rc].s0 = s0;
-    g_fs_last[t_rc].nt = nt;
-    g_fs_last[t_rc].last_out = last_out;
-    g_fs_last[t_rc].rt_int = rt_int;
-    g_fs_last[t_rc].rt_sint = rt_sint;
-    g_fs_last[t_rc].tex_pool = b->tex_pool;
-    g_fs_last[t_rc].smp_pool = b->smp_pool;
-    g_fs_last[t_rc].tex_max = b->tex_max;
-    g_fs_last[t_rc].smp_max = b->smp_max;
-    g_fs_last[t_rc].smp_mode = b->smp_mode;
-    g_fs_last[t_rc].tex_bank = b->tex_bank;
-    g_fs_last[t_rc].gw = gw;
-    g_fs_last[t_rc].adds = adds;
-    g_fs_last[t_rc].img_adds = img_adds;
-    g_fs_last[t_rc].take = take;
-    g_fs_last[t_rc].surf_epoch = surf_epoch;
-    g_fs_last[t_rc].ww_epoch = ww_epoch;
-    g_fs_last[t_rc].present = g_vk_present;
-    for (int i = 0; i < nt; i++) {
-        g_fs_last[t_rc].handles[i] = handles[i];
-        g_fs_last[t_rc].res[i] = res[i];
-    }
-    g_fs_last[t_rc].fk = *fk;
-    g_fs_last[t_rc].valid = 1;
+    fs_last_store(ds, s0, nt, last_out, rt_int, rt_sint, handles, res, fk, gw, adds, img_adds, take, surf_epoch,
+                  ww_epoch);
 }
 /* the fragment shader at addr in the variant fk names, s0 when it names none */
 static VkSh* fs_variant(const DsState* ds, u64 addr, VkSh* s0, const FsKey* fk) {
