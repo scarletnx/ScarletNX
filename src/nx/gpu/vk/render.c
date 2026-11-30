@@ -1948,8 +1948,12 @@ enum {
 };
 static u64 g_hold_fail[HOLD_N];
 static alignas(64) typeof(g_hold_fail) w_g_hold_fail;
+static _Thread_local int t_hold_why; /* the last hold_no's why: draw_find takes the last entry's key past HOLD_KEY */
+static u64 g_key_kept; /* the draws that took the last entry's key so (draw_find) */
+static alignas(64) typeof(g_key_kept) w_g_key_kept;
 static int hold_no(int why) {
     CNT(g_hold_fail)[why]++;
+    t_hold_why = why;
     return 0;
 }
 static u64 g_dset_offset_only; /* desc_set_cached's count for the GPU plan's M3b, below */
@@ -2078,15 +2082,17 @@ void vk_render_stats_log(void) {
     LOG("vulkan: kept draws' checks that failed in the last %llu presents: path %llu, folds %llu, "
         "heaps %llu, owner or topology %llu, vertex format %llu, capture %llu, window %llu, "
         "swizzle %llu, translation chosen %llu, constant buffer words %llu, shader code written %llu; no entry of "
-        "the key %llu\n",
+        "the key %llu; the last entry's key taken %llu\n",
         (unsigned long long)presents, (unsigned long long)g_hold_fail[HOLD_PATH],
         (unsigned long long)g_hold_fail[HOLD_FOLD],
         (unsigned long long)g_hold_fail[HOLD_HEAPS], (unsigned long long)g_hold_fail[HOLD_KEY],
         (unsigned long long)g_hold_fail[HOLD_VFORMAT], (unsigned long long)g_hold_fail[HOLD_XFB],
         (unsigned long long)g_hold_fail[HOLD_WINDOW], (unsigned long long)g_hold_fail[HOLD_SWIZZLE],
         (unsigned long long)g_hold_fail[HOLD_CHOSEN], (unsigned long long)g_hold_fail[HOLD_CB],
-        (unsigned long long)g_hold_fail[HOLD_CODE], (unsigned long long)g_hold_fail[HOLD_NONE]);
+        (unsigned long long)g_hold_fail[HOLD_CODE], (unsigned long long)g_hold_fail[HOLD_NONE],
+        (unsigned long long)g_key_kept);
     memset(g_hold_fail, 0, sizeof g_hold_fail);
+    g_key_kept = 0;
     LOG("vulkan: index buffer binds in the last %llu presents: %llu, and %llu draws kept the last binding\n",
         (unsigned long long)presents, (unsigned long long)g_ib_binds, (unsigned long long)g_ib_kept);
     g_ib_binds = g_ib_kept = 0;
@@ -6612,8 +6618,16 @@ static u32 draw_find(const DsState* ds, u32 topology, int mesh, u32 epoch, int c
             g_stats.n.last++;
             return last;
         }
+        /* A no past the owner's and topology's check, with the groups' generations the last draw's: the key is the
+           last entry's. In one game's world about 620 draws a present took another vertex format than the last draw
+           of the same state, and each made the key of its groups again */
+        if (same && t_hold_why > HOLD_KEY && !check && e->key.mesh == (u32)mesh && e->key.heaps == (u32)vk_heaps()) {
+            *key = e->key;
+            *have = 1;
+            CNT(g_key_kept)++;
+        }
     }
-    draw_memo_key(ds, topology, mesh, check, key);
+    if (!*have) draw_memo_key(ds, topology, mesh, check, key);
     *have = 1;
     u64 mix = draw_key_mix(key);
     u32 set = draw_key_set(mix), found = 0, met = 0;
