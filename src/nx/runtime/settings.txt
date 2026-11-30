@@ -1974,6 +1974,15 @@ setting Constant buffers by address
     help 1 = with descriptor heaps, a constant buffer that a shader reads only at constant offsets is mapped by its
     help address, and its draws write no descriptor for it. A read at an offset from a register keeps the
     help descriptor, whose range bounds it. 0 = a descriptor for every constant buffer
+setting Constant buffers by device address
+    key vk_cb_bda
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = with descriptor sets and constant buffer windows, a Maxwell graphics program reads its constant buffers
+    help by their device addresses, from a table of each stage's banks that a draw writes, and a draw binds no
+    help descriptor for them. It needs bufferDeviceAddress and 64-bit integers. 0 = descriptors or windows
 setting Constant buffer windows
     key vk_cb_windows
     int 0 2

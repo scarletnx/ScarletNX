@@ -226,6 +226,9 @@ typedef struct {
     /* bufferDeviceAddress and shaderInt64 for an SM86 game: global memory by device address (ShCaps.gbuf_address)
        may be on, and the buffers its bindings come from get device addresses */
     int has_gbuf_address;
+    /* the vk_cb_bda setting where the device has bufferDeviceAddress and 64-bit integers: the buffers a constant
+       buffer can be in get device addresses, and vk_pipeline_init decides with the other caps (ShCaps.cb_bda) */
+    int cb_bda;
     int feedback_mode; /* VK_FEEDBACK_*: how a draw reads a color target it writes, at its own pixel (device.c) */
     /* VK_EXT_conditional_rendering: a render enable comparing a samples-passed count not known yet with zero
        predicates its draws on the GPU (gpu/vk/query.c) instead of waiting for the count */

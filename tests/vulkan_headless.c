@@ -2697,10 +2697,14 @@ static int check_translation_known_bits(void) {
     guest[15] = 0xe30000000007000full; /* EXIT */
     ShaderInfo info = {0}, direct_info = {0};
     size_t words = 0, direct_words = 0;
+    /* the uniform read's element and component: an LDC by device address (vk_cb_bda) has neither */
+    const unsigned cb_bda = g_spirv_translate.cb_bda;
+    g_spirv_translate.cb_bda = 0;
     u32* spirv = vk_translate_spirv((const u8*)guest, sizeof guest, ST_FS, &info, &words, NULL, NULL);
     u32* direct = shader_to_spirv((const u8*)guest, sizeof guest, ST_FS, &direct_info, &direct_words, g_vk_ftz,
                                   g_vk_preserve_infnan, g_vk_preserve_infnan64,
                                   (g_vk_subgroup_stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0);
+    g_spirv_translate.cb_bda = cb_bda;
     if (!spirv || !direct)
         fprintf(stderr, "known bits: %s; %s\n", info.first_unsupported, direct_info.first_unsupported);
     CHECK(spirv && direct);

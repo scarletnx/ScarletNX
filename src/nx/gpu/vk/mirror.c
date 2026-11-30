@@ -115,7 +115,7 @@ int vk_mirror_on(void) {
                                        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                        /* SM86 programs' global memory read by address (gbuf_address), and the
                                           sync's indirect copies */
-                                       (g_vk.has_gbuf_address || g_vk.has_copy_indirect
+                                       (g_vk.has_gbuf_address || g_vk.has_copy_indirect || g_vk.cb_bda
                                             ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                                             : 0),
                               .sharingMode = fam[0] != fam[1] ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
