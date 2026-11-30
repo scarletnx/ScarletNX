@@ -26,14 +26,15 @@ steps in order, with the gain that each measured or that its probe estimates:
 | 1 | `tex_recent_ranges`: a handle's last answer holds over GPU writes elsewhere | done, off | measured: none visible (estimated 0.25 ms, under the spread of the windows) |
 | 2 | `tex_events`: a kept texture with no write over its memory gets no check | built, off; check passed before and after the bump fix (0 wrong claims) | first 7.4 ms slower (a bump of each target at each draw); with the fix 1 ms faster in the mean, inside the spread |
 | 3a | Read marks for each 2 MiB region: a target bumps again only after a read of its range | built, no setting; check passed | commits after a draw 340 → 100 ns (off: 71 ns); fps not conclusive (2 windows a side) |
-| 3 | The writers push marks to the surfaces (an index from memory to surfaces) | designed | the read of step 2 (0.68 ms) becomes one compare; the gain comes with step 4 |
-| 4 | A and B (`tic_state`): cold slots get no resolve, view or sampler, and `fs_key` is skipped | designed | estimated 1 to 1.5 ms |
+| 3b | `tex_event_epochs`: the CPU part of the read kept inside a write epoch | tried, check passed, not kept | about 0.07 ms a present: only 24 % of the reads in play are in an epoch that already took the texture in (3 epochs a present) |
+| 3 | The writers push marks to the surfaces (an index from memory to surfaces) | designed, set aside; the probe of the take (2026-11-30) found little left | at most about 0.3 ms a present with the scanner order (0.2 ms of real takes on the renderer thread); step 4 goes first |
+| 4 | A and B (`tic_state`): cold slots get no resolve, view or sampler, and `fs_key` is skipped | slice 1 built (items 1 to 4); check passed, 74 % of the map's slots cold | alone and `tex_events` alone: no gain against `pool_map=1`; the two together: 2.0 ms a present faster than `pool_map=1`, 0.85 ms faster than main (ranges overlap); a repeat is next | estimated 1 to 1.5 ms |
 | 5 | C: the GPU expands the cold draws | designed | estimated about 3.5 ms |
 | 6 | Targets marked at each pass | designed | at most 0.2 ms |
 | 7 | Cheaper submits (after the mirror works with `vk_submit_every=0`) | blocked | up to 1.2 ms |
 | 8 | D: state found by content ID | designed | about 0.65 ms |
 | 9 | E: runs across pipeline changes | an idea | not measured |
-| 10 | The game's wait for a syncpoint in each frame | ideas, a probe first | not measured (12.9 ms a frame in the race demo on 2026-11-29) |
+| 10 | The game's wait for a syncpoint in each frame | ideas, a probe first | estimate: up to +5 fps (57 fps cap) while the renderer thread is the limit; up to 3.4 ms a frame after the renderer cuts |
 
 ### Step 10: the game's syncpoint wait (ideas)
 
@@ -60,6 +61,24 @@ the game. Each step above shortens it. These ideas attack the wait itself:
    renderer polls at each record (not at the end of a submission) gives it as soon as the GPU passes the point.
 
 Done when the probe of item 1 names the stage, and the cut of that stage is measured.
+
+**The gain to expect (estimate, 2026-11-30).** The chain probe of 2026-11-29 already gives most of item 1. The game
+waits one time a present, on syncpoint 22. The increment goes into the renderer's queue before the wait starts, and
+it stays there for 16.4 ms. After the renderer thread runs it, the GPU and the release thread need about 3.4 ms. A
+submit when the GPU was idle cut the GPU's part from 2.5 to 1.2 ms, and the fps did not change.
+
+- **While the renderer thread is the limit, the gain is small.** Today the renderer thread works about 17.5 ms a
+  present at about 52 fps (19.2 ms a frame). So it has about 1.7 ms with no work. If the game did not wait for its
+  frame, the frame rate is at most 1000 / 17.5, about 57 fps. That is up to about +5 fps (10 %), and only items 2 or
+  3 can give it. Items 4 and 5 shorten the part after the renderer thread, and the idle submit showed 0 fps from it.
+- **After the renderer cuts, the gain grows.** If steps 3 to 9 bring the renderer thread near 10.5 ms, the chain
+  after it (about 3.4 ms of GPU and release, and the game's own 5 ms between its wake and its next submit) sets the
+  frame. Then an increment when the renderer thread takes the record (item 2) can save up to about 3.4 ms a frame,
+  and the wait on the host fence (item 5) about 1 to 2 ms of it.
+- **The risk of item 2.** If syncpoint 22 guards a result that the game reads, an early increment gives the game
+  bytes that the GPU has not written. The probe must find what the game does after the wait before item 2 is built.
+
+So step 10 comes after the renderer cuts, not before them.
 
 Together the estimates are about 7 ms, so the renderer thread could come near 10.5 ms a present. The game also waits
 for a syncpoint in each frame, so the frame rate gain is less than that. Step 1 shows how far an estimate can miss:
@@ -407,6 +426,85 @@ estimate is about 1 to 1.5 ms a present, and more where item 6 keeps more resolv
 The larger value is what comes after: a cold draw has no CPU work that depends on its textures, so it can become a
 packet (C).
 
+### Step 4, slice 1: `tic_state` (2026-11-30, built, not committed)
+
+Slice 1 is items 1 to 4 of the design. A state for each TIC index (`TicState` in `render.c`) holds the Surf, the
+view, the sampler and the stamps of the TIC's own memory. A plain slot of a mapped program whose state holds is cold.
+It gets no resolve, view or sampler, and still does the layout use, the table touch, the notes and the map count.
+
+The first check run had 0 cold slots. The gate wanted `sampled_general`, which only a draw with storage images sets.
+The map serves a slot when its layout is GENERAL, and `VK_LAYOUT` gives GENERAL with unified layouts. The gate now
+takes either.
+
+The check run (`pool_map=1`, `tic_state=1`, `tex_events=1`, `tex_recent_ranges=1`, `draw_state_check=1`, 180 s) passed.
+In its window in play (8.7 fps with the check), a present had:
+
+- 25,793 slots through the map, of which 19,136 cold (74 %) and 6,029 hot: 3,496 not kept by the memo, 2,533 not
+  quiet, and 0 a target of the draw.
+- 19,136 cold slots compared in full, 0.00 different. No warning, and 0 draws that came out other in 7 windows.
+- States made again: 326 another key, 221 hot in an earlier present, 117 a target drawn over the texture.
+
+The pair (100 s a side, `draw_timing=1`; off: `pool_map=0`; on: `pool_map=1` with the new settings) ended early on
+both sides, at 70 s and 51 s, with 2 and 1 windows in play. So the fps does not compare: 52.4 and 51.0 fps off
+(17.45 and 16.28 ms), 52.6 fps on (17.20 ms). In those windows, the textures part of a stage set was 213 ns off and
+310 ns on. The off side has no pool map, so this does not isolate the state. The next pair adds a side with
+`pool_map=1` and `tic_state=0`.
+
+The three sides (100 s each, `draw_timing=1`, one save and route), in the windows in play after 40 s:
+
+| Side | Windows | fps (mean, range) | Renderer thread, ms a present (mean, range) | Textures part of a set | Commits after a draw |
+| --- | --- | --- | --- | --- | --- |
+| main: `pool_map=0` | 6 | 52.6 (50.7 to 54.7) | 17.21 (16.02 to 18.36) | 209 ns | 78 ns |
+| map: `pool_map=1`, `tic_state=0` | 5 | 50.8 (49.0 to 54.4) | 17.96 (16.35 to 19.09) | 258 ns | 76 ns |
+| on: `pool_map=1`, `tic_state=1`, `tex_events=1`, `tex_recent_ranges=1` | 7 | 53.5 (51.5 to 54.3) | 16.42 (14.82 to 17.36) | 294 ns | 121 ns |
+
+The on side had 7,590 cold slots and 755 hot a present. So:
+
+- Against the pool map alone, the on side is 2.7 fps and 1.5 ms a present faster. Against main, it is 0.9 fps and
+  0.8 ms faster, but the ranges overlap.
+- The on side also has `tex_events`, which was about 1 ms faster in the mean in its own pair. So this pair does not
+  split the gain of `tic_state` from that of `tex_events`.
+- The textures part of a set is longer on the on side (294 ns against 258 ns), and the renderer thread is shorter.
+  A possible cause: with `tic_state`, other draws take the cheap paths, so the sets that the phase line times are
+  the costly ones. The counts of the sets on each side do not show this yet.
+- `pool_map=1` alone is slower than main, as step 0 found. With the state, the pool map becomes the faster path.
+
+A fourth side split the gain: `pool_map=1`, `tic_state=1`, with `tex_events=0` and `tex_recent_ranges=0` (100 s). Its
+window at 42 s was still in the load (67 fps), so the table takes the windows after 50 s for each side:
+
+| Side | Windows | fps (mean) | Renderer thread, ms a present (mean, range) |
+| --- | --- | --- | --- |
+| main: `pool_map=0` | 6 | 52.6 | 17.21 (16.02 to 18.36) |
+| map: `pool_map=1` | 4 | 49.9 | 18.37 (16.82 to 19.09) |
+| `tic_state` alone | 5 | 49.7 | 18.51 (16.91 to 19.65) |
+| `tic_state` with `tex_events` and `tex_recent_ranges` | 6 | 53.4 | 16.36 (14.82 to 17.36) |
+
+`tic_state` alone made 7,420 slots a present cold, as on the full side, but it gave no gain against the pool map
+alone. So the gain of the full side comes from the texture events, or from the two together.
+
+The fourth corner (`pool_map=1`, `tex_events=1`, `tex_recent_ranges=1`, `tic_state=0`, 100 s) had 6 windows after
+50 s: 49.9 fps in the mean, 18.30 ms a present (15.56 to 19.13). So:
+
+| `pool_map=1` and | ms a present (mean) |
+| --- | --- |
+| nothing | 18.37 |
+| `tic_state` | 18.51 |
+| `tex_events`, `tex_recent_ranges` | 18.30 |
+| all three | 16.36 |
+
+Each one alone gives nothing against the pool map. Together they give about 2 ms a present, and 0.85 ms against
+main. But each other `pool_map=1` side has a window or two as low as most windows of the full side (15.56, 16.82,
+16.91 ms). The sides ran one after the other in one session, so a repeat of the full side is the test of this result.
+
+Why the cold slots save nothing alone is not known. Possible causes, in the order to probe:
+
+- The checks of a state cost about what they save. When a global stamp moves, the state reads the address sums of
+  the TIC's ranges, or the 64 bytes of headers and one `vk_tex_recheck`.
+- The hot slots (717 a present, 521 not kept by the memo) and the states made again take the full path, and without
+  `tex_events` each of their memo hits runs `vk_tex_recheck`.
+- `tic_state` turns on the bumps of the targets (`vk_tex_events_on`). They cost 118 ns against 76 ns of commits after
+  a draw.
+
 ### What step 0c measured (2026-11-30)
 
 A cold slot must still show that its resolve gives the same surface. The only check for each surface is the hit of
@@ -737,6 +835,65 @@ The commits after a draw fell from 340 ns (with the fix of step 2) to 100 ns. Th
 side, so most target bumps are gone. The on side did 20 % fewer lookups through the memo. The fps result is not
 conclusive, because each side has only 2 windows and their ranges overlap. The reads (0.68 ms in step 2) remain.
 The full step 3 (a mark for each pass, and one compare in the draw) removes them.
+
+### Step 3b: the CPU part of the read once for each epoch (2026-11-30, not kept)
+
+The probe of step 2 split the read of 366 ns: the take of the write tracking (154 ns) and the walk of the runs
+(76 ns) are 230 ns of it. The reads of the generations are only about 60 ns. So an index from memory to surfaces
+(the full design of step 3) can save at most about 60 ns a read more than a cut of the CPU part, and it needs locks
+between the writers' threads and the renderer thread. Step 3b tried the cut of the CPU part first.
+
+The setting `tex_event_epochs` (0 or 1) keeps, for each memo, the host run of the texture and the fact that the
+write tracking took it in. A read uses them while the write epoch (`vk_ww_epoch`) and the GPU's page table
+(`gmmu_changes`) did not change, and the tracking has no change noted and no alias (`vk_ww_quiet`). Then the read is
+the three generations only.
+
+The check run (all new settings at 1, `draw_state_check=1`, 100 s) passed: 0.00 wrong claims a present in all
+windows, and 0 draws that came out other in 9 windows. There, 94 % of the reads used the kept part, because
+`draw_state_check` sends each lookup to the memo.
+
+In the pair, the on side ended at 58 s (a normal exit, with 2 windows in play), so its fps does not compare. Its
+counters tell enough. In play, a present had only 237 to 302 reads with the kept part, and 762 to 964 that walked.
+The write tracking moves 3 epochs a present, and most kept textures are read about once in an epoch. So the cut
+saves about 300 × 230 ns, about 0.07 ms a present. That is far below the spread of a pair.
+
+So:
+
+- The CPU part of the read is a cost for each epoch, not for each draw. A cache inside the epoch cannot remove it.
+- The full step 3 has the same limit: a writer that marks the surfaces must still learn of the CPU's writes, and the
+  write tracking learns of them only at the take of each epoch. The writers can mark the GPU side, but the CPU side
+  stays a take for each texture and epoch, unless the scanner marks the surfaces when it scans a leaf.
+- The step 3b code is not kept. The next cut of this path is the scanner side: the scanner (`ww_scanner`) bumps the
+  generations of the pages that it finds written, so a draw needs no take for a range whose leaves the scanner
+  already took in. This needs a probe first: how many of the 154 ns are the settled check
+  (`vk_ww_settled`, with `mem_alias_clear` and `vk_uma_import_in`) and how many are a real scan.
+
+### What the probe of the take measured (2026-11-30)
+
+The probe (not committed, `tex_events=1`, `tex_recent_ranges=1`, 100 s) timed each part of the take on the texture
+path. The windows in play (49.6 to 51.4 fps) had, a present:
+
+| Part | Count a present | ns each | ms a present |
+| --- | --- | --- | --- |
+| The takes of a texture's runs | 1,255 | | |
+| of which: the settled check (atomics, aliases, imports, leaves) | 1,255 | about 18 to 20 for each of 4 parts | |
+| of which: not settled, so a real take (`ww_take`) | 167 | 1,100 to 1,400 | 0.18 to 0.23 |
+
+Each part of the settled check costs about the same as the probe's clock (`plat_ns`, about 18 ns), so the check
+itself costs a few ns. No range failed on the atomics, the aliases or the imports. Each range that was not settled
+had a leaf (1.28 leaves a range) that the scanner had not taken in for the epoch yet. So the take that step 2
+measured (154 ns in the mean) is almost all 167 real takes a present, at about 1.2 µs each: about 0.2 ms a present.
+
+So:
+
+- The draw does scans that the scanner thread did not do yet. A scanner that takes in the leaves of the kept
+  textures first, at the start of an epoch, moves about 0.2 ms a present off the renderer thread. That is about
+  1 % of the renderer thread's 17.5 ms.
+- The texture check path has little left to cut. Its whole read is about 0.5 ms a present, and the claims of step 2
+  already skip about 0.3 ms of rechecks. Step 3 (an index from memory to surfaces) and the scanner order can save at
+  most about 0.3 ms together.
+- The larger gains are in step 4 (A and B: no resolve, view or sampler for a cold slot) and after it. The plan goes
+  to step 4 next. The scanner order stays as a small item for later.
 
 ### Further cuts after A and B
 

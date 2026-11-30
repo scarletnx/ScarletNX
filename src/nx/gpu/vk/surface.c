@@ -1569,7 +1569,7 @@ void vk_surf_wrote(Surf* s) {
     /* item 7b's events in shadow: its pixels changed, by a draw or a copy, blit or pack into it. A kept texture
        (render.c tex_events) asks its own write generation and the take count over it instead, as its check does: a
        bump over a whole target at each draw cost 500 ns a draw */
-    if (g_settings.texture_events_shadow && !(s->gva >> 63)) ev_bump(s);
+    if ((g_settings.texture_events_shadow || g_settings.tic_state) && !(s->gva >> 63)) ev_bump(s);
     vk_shared_note(3);
     take_changed(s);
     s->wgen_prev = s->wgen;
@@ -3780,7 +3780,7 @@ static u32 rt_own_runs(const Surf* s, u64 size, u64 run[][2], u32 max) {
 }
 void vk_rt_drawn(Surf* s) {
     /* item 7b's events in shadow: what a texture over the target's memory should show changed (vk_surf_wrote) */
-    if (g_settings.texture_events_shadow && !(s->gva >> 63)) ev_bump(s);
+    if ((g_settings.texture_events_shadow || g_settings.tic_state) && !(s->gva >> 63)) ev_bump(s);
     take_changed(s);
     linear_note(s);
     s->draw_wseq = s->wseq;
