@@ -2106,6 +2106,20 @@ setting Land mirror
     help over a held one's pages waits too. With draw_state_check=1 the log counts the bytes where the held landing
     help differs from a landing at the earlier time. One log line a window, "vulkan: landings held for the mirror".
     help 0 = each lands inside the landing, as before
+
+setting Packet draws
+    key packet_draws
+    int 0 2
+    default 0
+    startup
+    words Off|CPU|GPU
+    help 1 = a draw of the full setup whose programs read each constant buffer by address, no global memory and no
+    help image, whose vertex program fetches its attributes and whose texture slots are all cold takes the
+    help descriptor sets of its entry's last such draw in the same submission, and writes only its own vertex
+    help record, constant buffer addresses and slots' work (docs/dev/named-draws.md, step 5, slice 5.1). 2 = the same
+    help for now (the GPU pass is a later slice). With draw_state_check=1 the full setup makes each such draw's sets
+    help too, and the log counts the ones that differ. One log line a window, "vulkan: packet draws". 0 = none of it
+
 setting Constant buffer window epochs
     key vk_cb_window_epochs
     int 0 1

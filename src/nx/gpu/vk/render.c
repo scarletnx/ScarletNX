@@ -8419,6 +8419,27 @@ typedef struct {
    compared included, for each of the ~3,400 draws a frame in one game, most of them with the state of the draw
    before. draw_state_check=1 makes it again for each draw that keeps it, and warns of any difference: a register
    missing from a group, or an input that isn't compared */
+/* packet_draws (docs/dev/named-draws.md, step 5, slice 5.1): what a packet draw takes from the last full setup of its
+   entry in place of its own stage sets. A set's contents are the windows that it binds (the block's, each stage's
+   record words', the frame constants'), and no bank, storage buffer, image or texture descriptor of the draw: the
+   template is made only for programs that read each bank by address, no global memory and no image, and whose
+   texture slots are all cold. It holds in its submission and frame, at its resolution scale, for the same programs
+   and block window. The draw writes its own vertex record, bank words and slots' work (packet_sets) */
+typedef struct {
+    int ok;
+    u64 submit, frame;
+    float scale;
+    const VkSh *vs, *fs;
+    int vs_bind;
+    VkDescriptorSet vset, fset, tex[2]; /* the stages' sets, and their texture sets with split sets */
+    VkBuffer block_b;
+    u64 block_base, block_range;
+    u8 rec[2];             /* whether the stage has a record in its words window */
+    CbWindow words[2];     /* the words window that each stage's set binds */
+    u16 fs_at;             /* the fragment record's place in its window (16-byte units) */
+    u32 fs_n;              /* its words, and their FNV-1a hash, for the check */
+    u64 fs_hash;
+} PacketTmpl;
 typedef struct {
     DrawKey key;           /* owner, topology and the groups' hashes */
     u64 gen[DS_GENS];      /* the state's generations at the last draw that made or took it */
@@ -8462,6 +8483,7 @@ typedef struct {
         u64 bind, gw, adds;
         u32 epoch, ok, fold;
     } seal[6];
+    PacketTmpl pkt; /* packet_draws: the sets of the entry's last full setup whose slots were all cold */
 } DrawKept;
 /* a group's hash at a generation (g_draw[t_rc].group) */
 typedef struct {
@@ -10544,6 +10566,7 @@ static void pk_log(double tick_ns) {
     g_pk.timed = 0;
     g_pk.present = g_vk_present;
 }
+static void pkt_log(void);
 static void vk_render_prep_log(void) {
     u64 kicks, cancels;
 
@@ -10743,6 +10766,7 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)mc[11], (unsigned long long)mc[12]);
         }
         g_cba = (typeof(g_cba)){0};
+        pkt_log();
         memset(g_ph.lk, 0, sizeof g_ph.lk);
         g_ph.lk_n = 0;
         memset(g_ph.bsum, 0, sizeof g_ph.bsum);
@@ -10801,6 +10825,403 @@ static void cont_compare(int cont, const VkSh* vs, const VkSh* fs, u32 isz, VkIn
 static void draw_commit(const DsState* ds, const DrawOwner* o, const DrawShaders* sh, Surf* const* rt, Surf* zt,
                         u32 n, u32 writes, u32 fb, int zt_ro, int zt_undefined, int capture, u64 programmable_blend,
                         int mesh, DrawImages* images, u32 predraw);
+/* ------------------------------------------------------------ packet draws (packet_draws, slice 5.1) */
+/* A full-setup draw whose stage sets hold nothing of its own (PacketTmpl) takes the sets of its entry's last full
+   setup, and writes only what is its own: its vertex record (the scratch word and its attributes' words), its banks'
+   words (cb_address), and the work of its cold texture slots (the take, the touch, the layout use, the notes and the
+   own bits), as stage_set_ does for them. The streams, the storage, the indices and the binds stay the full path's.
+   Why a draw takes the full path (PKT_R_*), and why a template did not hold (PKT_T_*): */
+enum {
+    PKT_R_KIND,     /* indirect, mesh, a texture draw, tessellation or geometry, transform feedback, late depth, a
+                       pre-draw capture, a capture, programmable blend, a block of many */
+    PKT_R_SETS,     /* descriptor heaps or buffers, a split, a save draw or a probe of one */
+    PKT_R_IMAGES,   /* storage images, or slots sampled at the own pixel */
+    PKT_R_FETCH,    /* the vertex program does not fetch its attributes */
+    PKT_R_BANKS,    /* a bank not by address, vertex textures, root tables or global writes (cont_stages) */
+    PKT_R_STORAGE,  /* a program reads global memory */
+    PKT_R_FRAGMENT, /* no fragment program, one with blend, capture or depth reads, or slots without the map */
+    PKT_R_MAP,      /* no pool map for the draw */
+    PKT_R_SLOT,     /* a texture slot that is not cold */
+    PKT_R_TMPL,     /* the template did not hold (PKT_T_*) */
+    PKT_R_LATE,     /* a bank or a take failed after the checks: the full path does the draw again */
+    PKT_R_N
+};
+enum { PKT_T_NONE, PKT_T_TIME, PKT_T_PROGRAMS, PKT_T_BLOCK, PKT_T_WORDS, PKT_T_N };
+static struct {
+    u64 gated, drawn, why[PKT_R_N], tmpl[PKT_T_N], made, checked, differs;
+    u64 present; /* g_vk_present at the window's start */
+} g_pkt;
+/* the inputs of a packet draw, from render_draw_main */
+typedef struct {
+    const DsState* ds;
+    VkSh *vs, *fs;
+    int vs_bind, fetch;
+    Surf** rt;
+    Surf* zt;
+    u32 n;
+    TexRes* res; /* what fs_key resolved for the fragment slots */
+    const VkDrawStorage* storage;
+} PktDraw;
+/* the record words that stage_set_ gives a stage of s, by its kind: whether it has a record in its words window */
+static int pkt_has_record(const VkSh* s) {
+    const int set = shader_vk_set(s->stage);
+    const int recorded = (g_spirv_translate.gbuf_address ||
+                          (g_spirv_translate.vertex_fetch && s->si.vertex_fetch && s->stage == ST_VS)) &&
+                         set < 2;
+    const int addressed = recorded && s->si.gbuf_address;
+    const int fetch = recorded && s->si.vertex_fetch && s->stage == ST_VS;
+    const int table = s->si.tex_table && g_spirv_translate.tex_table && set < 2;
+    return addressed || fetch || (table && s->si.ntex > 0);
+}
+/* the vertex record as stage_set_ makes it for a program with no global buffers and no textures: zero global
+   buffer words, the scratch word's address, then the attributes' words (SH_RECORD_ATTR). Its count of words, 0 for
+   a program with no record */
+static u32 pkt_vs_record(const VkSh* vs, const VkDrawStorage* st, u32* rec) {
+    const int recorded = (g_spirv_translate.gbuf_address ||
+                          (g_spirv_translate.vertex_fetch && vs->si.vertex_fetch && vs->stage == ST_VS)) &&
+                         shader_vk_set(vs->stage) < 2;
+    const int addressed = recorded && vs->si.gbuf_address;
+    const int fetch = recorded && vs->si.vertex_fetch && vs->stage == ST_VS;
+    if (!addressed && !fetch) return 0;
+    const u32 tex_at = fetch ? SH_RECORD_FETCH_TEX(snx_popcount64(vs->si.fetch_attrs)) : SH_RECORD_GBUF;
+    memset(rec, 0, SH_RECORD_GBUF * sizeof *rec);
+    const u64 scratch = vk_table_scratch();
+    rec[SH_RECORD_SCRATCH] = (u32)scratch;
+    rec[SH_RECORD_SCRATCH + 1] = (u32)(scratch >> 32);
+    u32* at = rec + SH_RECORD_ATTR;
+    for (u32 m = fetch ? vs->si.fetch_attrs : 0; m; m &= m - 1, at += SH_ATTR_WORDS) {
+        const u32 i = snx_ctz32(m);
+        at[0] = st->attr[i][0], at[1] = st->attr[i][1], at[2] = st->attr[i][2], at[3] = st->attr[i][3];
+        at[4] = st->divisor[i];
+    }
+    return tex_at;
+}
+/* why the draw cannot be a packet draw, from what it is (PKT_R_*), or -1 for none. other: a kind of draw that the
+   path does not take; images: storage images or slots sampled at the own pixel */
+static int pkt_static(const PktDraw* p, int other, int images) {
+    if (other || !g_draw_block[t_rc].data || g_draw_block[t_rc].n != 1) return PKT_R_KIND;
+    if (vk_heaps() || g_vk.has_descriptor_buffers || vk_share_on() || gpu_spec() || g_predraw[t_rc].phase ||
+        g_predraw[t_rc].probe || g_capture_draw.images)
+        return PKT_R_SETS;
+    if (images) return PKT_R_IMAGES;
+    if (!p->fetch || !p->vs || p->vs->stage != ST_VS) return PKT_R_FETCH;
+    if (!cont_stages(p->vs, p->fs)) return PKT_R_BANKS;
+    const VkSh* fs = p->fs;
+    if (p->vs->si.ngbuf || (fs && fs->si.ngbuf)) return PKT_R_STORAGE;
+    if (!fs || fs->si.advanced_blend || fs->si.late_depth || fs->si.predraw_slots) return PKT_R_FRAGMENT;
+    const int nt = fs->si.ntex > SH_MAXTEX ? SH_MAXTEX : fs->si.ntex;
+    if (!nt) return -1;
+    /* slots that each take the pool map, as stage_set_'s tic_on asks, from what fs_key resolved */
+    if (!(fs->si.tex_table & SH_TEX_TABLE_MAP) || !g_spirv_translate.tex_table || !g_spirv_translate.pool_map ||
+        !g_settings.tic_state || g_settings.pool_map_shadow || !g_vk.has_unified_layouts || p->ds->bind.smp_mode ||
+        !p->res)
+        return PKT_R_FRAGMENT;
+    for (int i = 0; i < nt; i++)
+        if ((fs->si.tex[i].flags & SNX_TEX_INDEXED) || !p->res[i].have) return PKT_R_FRAGMENT;
+    return -1;
+}
+/* the draw's pool map, as stage_set_ asks for it at its first mapped stage */
+static int pkt_map(const DsState* ds, const VkSh* s) {
+    const int mapped = s->si.tex_table && g_spirv_translate.tex_table && shader_vk_set(s->stage) < 2 &&
+                       (s->si.tex_table & SH_TEX_TABLE_MAP) && (s->stage == ST_VS || s->stage == ST_FS) &&
+                       g_draw_block[t_rc].data;
+    if (mapped && !g_map_draw.state)
+        g_map_draw.state = (g_shader_sm86 || ds->bind.tex_bank == SH_MAP_BOUND_BANK) &&
+                                   vk_pool_gpu_draw(ds->bind.tex_pool, ds->bind.tex_max, ds->bind.smp_pool,
+                                                    ds->bind.smp_max, &g_map_draw.address, &g_map_draw.header)
+                               ? 1
+                               : -1;
+    return mapped;
+}
+/* whether t holds for the draw, else why not (PKT_T_*) */
+static int pkt_holds(const PacketTmpl* t, const PktDraw* p) {
+    if (!t || !t->ok) return PKT_T_NONE;
+    if (t->submit != vk_submit_number() || t->frame != vk_frame_id() || t->scale != g_vk_scale) return PKT_T_TIME;
+    if (t->vs != p->vs || t->fs != p->fs || t->vs_bind != p->vs_bind) return PKT_T_PROGRAMS;
+    if (t->block_b != g_draw_block[t_rc].b || t->block_base != g_draw_block[t_rc].base ||
+        t->block_range != g_draw_block[t_rc].range)
+        return PKT_T_BLOCK;
+    return -1;
+}
+/* draw_state_check=1: what the packet path would give, made with no effect, for packet_compare */
+static struct {
+    int on;
+    const PacketTmpl* t;
+    u32 rec_n, rec[SH_RECORD_FETCH_MAX + SH_MAXTEX];
+    u32 mask[2];
+    u16 sizes[2][18];
+    u64 own[2];
+} g_pkt_shadow;
+static int pkt_no(int why) {
+    g_pkt.why[why]++;
+    return 0;
+}
+/* The packet draw's work in place of the vertex and fragment stage sets, with its sets in *vset and *fset: 1, or 0
+   for the full path. shadow (draw_state_check=1): only what packet_compare compares, with no effect, and 0 */
+static int packet_sets(const PktDraw* p, int why, const PacketTmpl* t, VkDescriptorSet* vset, VkDescriptorSet* fset,
+                       int shadow) {
+    g_pkt_shadow.on = 0;
+    g_pkt.gated++;
+    if (why >= 0) return pkt_no(why);
+    const int held = pkt_holds(t, p);
+    if (held >= 0) {
+        g_pkt.tmpl[held]++;
+        return pkt_no(PKT_R_TMPL);
+    }
+    const DsState* ds = p->ds;
+    const VkSh* const vs = p->vs;
+    const VkSh* const fs = p->fs;
+    /* the map, at the stages' first that reads it */
+    const int mapped = pkt_map(ds, vs) | pkt_map(ds, fs);
+    const int nt = fs->si.ntex > SH_MAXTEX ? SH_MAXTEX : fs->si.ntex;
+    if (nt && (!mapped || g_map_draw.state != 1)) return pkt_no(PKT_R_MAP);
+    /* each fragment slot cold, as stage_set_'s tic_check finds it, with no take yet */
+    TicState* tic[SH_MAXTEX];
+    u32 cls[SH_MAXTEX];
+    for (int i = 0; i < nt; i++) {
+        const ShTex* sl = &fs->si.tex[i];
+        const u32 handle = p->res[i].handle;
+        const int num = sl->flags & 1                                       ? 1
+                        : sl->shadow || !((fs->si.tex_int_mask >> i) & 1)   ? 0
+                        : ((fs->si.tex_sint_mask >> i) & 1)                 ? 2
+                                                                            : 1;
+        const u32 how = tic_how_of(&fs->si, i, vk_tex_view_type(sl), num);
+        if (!tic_slot_plain(&fs->si, i, &ds->bind, handle) || !(tic[i] = tic_state_at(handle, how)))
+            return pkt_no(PKT_R_SLOT);
+        if (tic_holds(tic[i], ds, handle, how, &p->res[i]) != TIC_COLD) return pkt_no(PKT_R_SLOT);
+        Surf* const tt = tic[i]->t;
+        if (is_target(tt, p->rt, p->zt, p->n) || rdep_meets(tt) || jn_meets(tt)) return pkt_no(PKT_R_SLOT);
+        cls[i] = shader_map_class(sl);
+    }
+    /* the vertex record, in the words window that the template's vertex set binds */
+    u32 rec[SH_RECORD_FETCH_MAX + SH_MAXTEX];
+    const u32 rn = pkt_vs_record(vs, p->storage, rec);
+    if (!rn != !t->rec[0]) return pkt_no(PKT_R_FETCH); /* not the template's kind of record: cannot be */
+    if (shadow) {
+        g_pkt_shadow.on = 1;
+        g_pkt_shadow.t = t;
+        g_pkt_shadow.rec_n = rn;
+        memcpy(g_pkt_shadow.rec, rec, rn * sizeof *rec);
+        const VkSh* const st[2] = {vs, fs};
+        const int stage_of[2] = {p->vs_bind, 4};
+        for (int v = 0; v < 2; v++) {
+            g_pkt_shadow.mask[v] = 0;
+            for (u32 banks = st[v]->si.cbuf_mask & 0x3FFFFu; banks; banks &= banks - 1) {
+                const int i = (int)snx_ctz32(banks);
+                const u32 sz = cb_range(ds, stage_of[v], st[v], i);
+                const u32 cs = ds->bind.cb_size[stage_of[v]][i];
+                const u32 guest_size = cs && cs <= 65536 ? cs : 65536;
+                g_pkt_shadow.mask[v] |= 1u << i;
+                g_pkt_shadow.sizes[v][i] = (u16)((sz < guest_size ? sz : guest_size) >> 2);
+            }
+        }
+        g_pkt_shadow.own[0] = g_map_draw.own[0];
+        g_pkt_shadow.own[1] = g_map_draw.own[1];
+        for (int i = 0; i < nt; i++) g_pkt_shadow.own[1] &= ~(1ull << i);
+        return 0;
+    }
+    u16 vs_at = 0;
+    if (rn) {
+        const u32 bytes = (rn * 4 + 15) & ~15u;
+        const u64 frame = vk_frame_id() + 1;
+        typeof(g_table_words[0][0])* const tw = &g_table_words[t_rc][0];
+        if (tw->frame != frame || tw->n != rn || memcmp(tw->words, rec, rn * 4)) {
+            VkBuffer b;
+            u64 o;
+            u8* data = vk_stage_upload_own(bytes, 16, VK_UPLOAD_WORDS, &b, &o);
+            if (!data) return pkt_no(PKT_R_LATE);
+            memset(data, 0, bytes);
+            memcpy(data, rec, rn * 4);
+            snx_le32_array(data, rn);
+            tw->frame = frame;
+            tw->n = rn;
+            memcpy(tw->words, rec, rn * 4);
+            tw->b = b;
+            tw->o = o;
+        }
+        const CbWindow* const w = &t->words[0];
+        if (tw->b != w->b || w->frame != frame || tw->o < w->base || tw->o + bytes > w->base + w->range ||
+            ((tw->o - w->base) & 15)) {
+            g_pkt.tmpl[PKT_T_WORDS]++;
+            return pkt_no(PKT_R_TMPL);
+        }
+        vs_at = (u16)((tw->o - w->base) >> 4);
+    }
+    /* the banks by address, as stage_set_ takes them for each stage */
+    const VkSh* const st[2] = {vs, fs};
+    const int stage_of[2] = {p->vs_bind, 4};
+    for (int v = 0; v < 2; v++) {
+        memset(g_cb_dyn[t_rc][v], 0, sizeof g_cb_dyn[t_rc][0]);
+        g_cb_base_mask[t_rc][v] = 0;
+        g_cb_rec_mask[t_rc][v] = 0;
+        for (u32 banks = st[v]->si.cbuf_mask & 0x3FFFFu; banks; banks &= banks - 1) {
+            const int i = (int)snx_ctz32(banks);
+            const u32 sz = cb_range(ds, stage_of[v], st[v], i);
+            const u32 cs = ds->bind.cb_size[stage_of[v]][i];
+            if (!cb_address(ds, stage_of[v], i, sz, cs && cs <= 65536 ? cs : 65536, v)) return pkt_no(PKT_R_LATE);
+        }
+    }
+    /* the cold slots' work, as stage_set_ does it for each */
+    for (int i = 0; i < nt; i++) {
+        const ShTex* sl = &fs->si.tex[i];
+        const u32 handle = p->res[i].handle;
+        u32 slot = 0;
+        if (!vk_pool_gpu_take(handle, cls[i], sl->shadow != 0, tic[i]->view, tic[i]->smp, &slot))
+            return pkt_no(PKT_R_LATE);
+        if ((handle & 0xFFFFFu) <= ds->bind.tex_max && g_tic_seen[t_rc][handle & 0xFFFFFu] != tic_stamp()) {
+            g_tic_seen[t_rc][handle & 0xFFFFFu] = tic_stamp();
+            g_stats.n.slot[VK_SLOT_TICS]++;
+        }
+        g_tic.n.cold++;
+        Surf* const tt = tic[i]->t;
+        if (tt->is_rt) note_read(tt);
+        if (g_draw_depth == 1) bp_sampled(tt);
+        if (sl->shadow && !g_settings.shadows) shadow_map_sampled(tt);
+        if (!g_spirv_translate.pool_map || !vk_surf_read_covered(tt))
+            vk_surf_use(vk_cmd(), tt, VK_IMAGE_LAYOUT_GENERAL, VK_SAMPLED_STAGES, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        vk_table_touch(slot);
+        g_map_draw.own[1] &= ~(1ull << i);
+        vk_pool_gpu_count(VK_POOL_GPU_MAP);
+    }
+    /* the places of the records, and the windows the sets bind as the stages' windows now */
+    for (int v = 0; v < 2; v++)
+        if (t->rec[v]) {
+            g_cb_offsets[t_rc][v][CB_WINDOW_WORDS] = v ? t->fs_at : vs_at;
+            g_cb_windows[t_rc][v][CB_WINDOW_WORDS] = t->words[v];
+        }
+    g_stage_tex_set[t_rc][0] = t->tex[0];
+    g_stage_tex_set[t_rc][1] = t->tex[1];
+    *vset = t->vset;
+    *fset = t->fset;
+    g_pkt.drawn++;
+    return 1;
+}
+/* the FNV-1a hash of n record words */
+static u64 pkt_words_hash(const u32* w, u32 n) {
+    u64 h = SNX_FNV_BASIS;
+    for (u32 i = 0; i < n; i++) h = snx_fnv_step(h, w[i]);
+    return h;
+}
+/* After a full setup's stage sets: the template of its entry (t), where its sets hold nothing of its own. Its record
+   of each stage must be in the window its set binds */
+static void packet_keep(PacketTmpl* t, const PktDraw* p, int why, VkDescriptorSet vset, VkDescriptorSet fset) {
+    t->ok = 0;
+    if (why >= 0 || !vset || !fset || g_pk.tex_why) return;
+    const u64 frame = vk_frame_id() + 1;
+    const VkSh* const st[2] = {p->vs, p->fs};
+    for (int v = 0; v < 2; v++) {
+        t->rec[v] = (u8)pkt_has_record(st[v]);
+        if (!t->rec[v]) continue;
+        const typeof(g_table_words[0][0])* const tw = &g_table_words[t_rc][v];
+        const CbWindow* const w = &g_cb_windows[t_rc][v][CB_WINDOW_WORDS];
+        const u32 bytes = (tw->n * 4 + 15) & ~15u;
+        if (tw->frame != frame || w->b != tw->b || w->frame != frame || tw->o < w->base ||
+            tw->o + bytes > w->base + w->range ||
+            g_cb_offsets[t_rc][v][CB_WINDOW_WORDS] != (u16)((tw->o - w->base) >> 4))
+            return;
+        t->words[v] = *w;
+    }
+    t->submit = vk_submit_number();
+    t->frame = vk_frame_id();
+    t->scale = g_vk_scale;
+    t->vs = p->vs;
+    t->fs = p->fs;
+    t->vs_bind = p->vs_bind;
+    t->vset = vset;
+    t->fset = fset;
+    t->tex[0] = g_stage_tex_set[t_rc][0];
+    t->tex[1] = g_stage_tex_set[t_rc][1];
+    t->block_b = g_draw_block[t_rc].b;
+    t->block_base = g_draw_block[t_rc].base;
+    t->block_range = g_draw_block[t_rc].range;
+    t->fs_at = g_cb_offsets[t_rc][1][CB_WINDOW_WORDS];
+    t->fs_n = t->rec[1] ? g_table_words[t_rc][1].n : 0;
+    t->fs_hash = t->rec[1] ? pkt_words_hash(g_table_words[t_rc][1].words, t->fs_n) : 0;
+    t->ok = 1;
+    g_pkt.made++;
+}
+/* draw_state_check=1: the full setup's stage sets against what the packet path made with no effect (packet_sets'
+   shadow): the vertex record word by word, the fragment record's words by count and hash, each bank's size word and
+   the banks by address, the own bits of the map, and what the sets' outputs give the block. The sets themselves are
+   not compared: the full path can make a new set of the same contents */
+static void packet_compare(const VkSh* vs, const VkSh* fs, int zt_ro, u32 fb, const u64* scaled) {
+    if (!g_pkt_shadow.on) return;
+    g_pkt_shadow.on = 0;
+    const PacketTmpl* t = g_pkt_shadow.t;
+    g_pkt.checked++;
+    const char* what = NULL;
+    u32 word = 0, got = 0, want = 0;
+    const typeof(g_table_words[0][0])* const tv = &g_table_words[t_rc][0];
+    const typeof(g_table_words[0][0])* const tf = &g_table_words[t_rc][1];
+    if (g_pk.tex_why) what = "slot state (the full path found a slot that is not cold)";
+    else if (g_pkt_shadow.rec_n && tv->n != g_pkt_shadow.rec_n) {
+        what = "vertex record length";
+        got = g_pkt_shadow.rec_n, want = tv->n;
+    } else if (t->rec[1] && (tf->n != t->fs_n || pkt_words_hash(tf->words, tf->n) != t->fs_hash)) {
+        what = "fragment record";
+        got = t->fs_n, want = tf->n;
+    } else if (zt_ro || fb || scaled[0] || scaled[1])
+        what = "target read (read-only depth, feedback or scaled slots)";
+    else if (g_map_draw.own[0] != g_pkt_shadow.own[0] || g_map_draw.own[1] != g_pkt_shadow.own[1]) {
+        what = "own bits of the map";
+        got = (u32)g_pkt_shadow.own[1], want = (u32)g_map_draw.own[1];
+    } else if (g_stage_tex_set[t_rc][0] != t->tex[0] && (!g_stage_tex_set[t_rc][0] || !t->tex[0]))
+        what = "vertex texture set";
+    else if (g_stage_tex_set[t_rc][1] != t->tex[1] && (!g_stage_tex_set[t_rc][1] || !t->tex[1]))
+        what = "fragment texture set";
+    for (u32 i = 0; !what && i < g_pkt_shadow.rec_n; i++)
+        if (tv->words[i] != g_pkt_shadow.rec[i]) {
+            what = "vertex record word";
+            word = i, got = g_pkt_shadow.rec[i], want = tv->words[i];
+        }
+    for (int v = 0; v < 2 && !what; v++) {
+        if (g_cb_base_mask[t_rc][v] != g_pkt_shadow.mask[v]) {
+            what = v ? "fragment banks by address" : "vertex banks by address";
+            got = g_pkt_shadow.mask[v], want = g_cb_base_mask[t_rc][v];
+            break;
+        }
+        for (u32 m = g_pkt_shadow.mask[v]; m && !what; m &= m - 1) {
+            const u32 i = snx_ctz32(m);
+            if (g_cb_sizes[t_rc][v][i] != g_pkt_shadow.sizes[v][i]) {
+                what = v ? "fragment bank size word" : "vertex bank size word";
+                word = i, got = g_pkt_shadow.sizes[v][i], want = g_cb_sizes[t_rc][v][i];
+            }
+        }
+        for (u32 i = 0; i < VK_CB_DYNAMIC_SLOTS && !what; i++)
+            if (g_cb_dyn[t_rc][v][i]) {
+                what = "dynamic bank offset";
+                word = i, want = g_cb_dyn[t_rc][v][i];
+            }
+    }
+    if (!what) return;
+    g_pkt.differs++;
+    WARN_LIMIT(32,
+               "vulkan: draw_state_check=1: a packet draw has another %s than its full setup (word %u: %08x against "
+               "%08x; programs %016llx %016llx)\n",
+               what, word, got, want, (unsigned long long)(vs ? vs->hash : 0), (unsigned long long)(fs ? fs->hash : 0));
+}
+/* the window's line, after the packet probe's */
+static void pkt_log(void) {
+    if (!g_settings.packet_draws) return;
+    const u64 presents = (u64)g_vk_present - g_pkt.present;
+    const double p = presents ? (double)presents : 1;
+    const u64* w = g_pkt.why;
+    const u64* t = g_pkt.tmpl;
+    LOG("vulkan: packet draws over the last %llu presents: %.1f a present of %.1f full setups; refused a present: "
+        "%.1f a kind of draw, %.1f the descriptor model or a split, %.1f storage images or own-pixel slots, %.1f no "
+        "fetch, %.1f banks not by address, %.1f global memory, %.1f the fragment program, %.1f no pool map, %.1f a "
+        "slot not cold, %.1f the template, %.1f a late failure; templates: %.1f made, did not hold %.1f none, %.1f "
+        "another submission, frame or scale, %.1f other programs, %.1f another block window, %.1f a record outside "
+        "its window; check: %llu compared, %llu different\n",
+        (unsigned long long)presents, (double)g_pkt.drawn / p, (double)g_pkt.gated / p, (double)w[PKT_R_KIND] / p,
+        (double)w[PKT_R_SETS] / p, (double)w[PKT_R_IMAGES] / p, (double)w[PKT_R_FETCH] / p,
+        (double)w[PKT_R_BANKS] / p, (double)w[PKT_R_STORAGE] / p, (double)w[PKT_R_FRAGMENT] / p,
+        (double)w[PKT_R_MAP] / p, (double)w[PKT_R_SLOT] / p, (double)w[PKT_R_TMPL] / p, (double)w[PKT_R_LATE] / p,
+        (double)g_pkt.made / p, (double)t[PKT_T_NONE] / p, (double)t[PKT_T_TIME] / p, (double)t[PKT_T_PROGRAMS] / p,
+        (double)t[PKT_T_BLOCK] / p, (double)t[PKT_T_WORDS] / p, (unsigned long long)g_pkt.checked,
+        (unsigned long long)g_pkt.differs);
+    g_pkt = (typeof(g_pkt)){.present = g_vk_present};
+}
 static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o, const DrawTexture* texture,
                                u64* pipe_hash) {
     static _Atomic u64 serial;
@@ -10828,7 +11249,7 @@ static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner*
     g_skip_why = NULL;
     g_draw_pipe_hash = 0;
     if (!top || t_rc || !cont_draw(ds, dc, o)) {
-        if (top && !t_rc && g_settings.probe_packets) pk_begin();
+        if (top && !t_rc && (g_settings.probe_packets || g_settings.packet_draws)) pk_begin();
         render_draw_main(ds, dc, o, texture);
         if (top) g_cont.shadow = 0; /* a draw that came to no draw command compares nothing */
     }
@@ -12689,11 +13110,27 @@ resolved:
     /* this draw's, which the nested draws of predraw_run do not change */
     u8* const block = g_draw_block[t_rc].data;
     const u32 block_at = g_draw_block[t_rc].at, block_n = block ? g_draw_block[t_rc].n : 1;
-    VkDescriptorSet vset =
-        stage_set(ds, vs_bind, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, &storage, &images, NULL, &xfb_stores);
-    VkDescriptorSet fset = fs ? stage_set(ds, 4, fs, rt, zt, n, &zt_ro, &fb, scaled, res, &storage, &images,
-                                          screen.slots ? &screen : NULL, NULL)
-                              : VK_NULL_HANDLE;
+    /* packet_draws: the sets of the entry's last full setup where they hold (packet_sets), else the stage sets, of
+       which a template is made for the entry below (packet_keep). With draw_state_check=1 the stage sets are made
+       too, and compared with what the packet path gave (packet_compare) */
+    const int pkt_on = g_settings.packet_draws && !t_rc && !ahead && g_draw_depth == 1;
+    const PktDraw pkt = {ds, vs, fs, vs_bind, (int)k->fetch, rt, zt, n, res == fres ? res : NULL, &storage};
+    const int pkt_why =
+        pkt_on ? pkt_static(&pkt,
+                            dc->indirect || mesh || texture || tcs || tes || gs || xfb_on || late_depth || predraw ||
+                                capture || programmable_blend,
+                            images.sampled_general || screen.slots)
+               : -1;
+    VkDescriptorSet vset = VK_NULL_HANDLE, fset = VK_NULL_HANDLE;
+    const int packet =
+        pkt_on && packet_sets(&pkt, pkt_why, found ? &g_draw[t_rc].e[found].pkt : NULL, &vset, &fset, check);
+    if (!packet) {
+        vset = stage_set(ds, vs_bind, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, &storage, &images, NULL, &xfb_stores);
+        fset = fs ? stage_set(ds, 4, fs, rt, zt, n, &zt_ro, &fb, scaled, res, &storage, &images,
+                              screen.slots ? &screen : NULL, NULL)
+                  : VK_NULL_HANDLE;
+        if (pkt_on && check) packet_compare(vs, fs, zt_ro, fb, scaled);
+    }
     /* the sets of the stages between, at their stage's index (shader_vk_set) */
     between[0] = tcs;
     between[1] = tes;
@@ -13031,6 +13468,9 @@ resolved:
         if (!have_key) draw_memo_key(ds, draw_topo, mesh_path, 0, &key);
         g_draw[t_rc].last = draw_keep(ds, &key, found, epoch, &sh, &fk, fs, &tf, pl, k, pipe);
     }
+    /* the entry's packet template, from these stage sets */
+    if (pkt_on && !packet && own && g_draw[t_rc].last)
+        packet_keep(&g_draw[t_rc].e[g_draw[t_rc].last].pkt, &pkt, pkt_why, vset, fset);
     /* the color slots the draw writes */
     u32 writes = 0;
     if (fs)
