@@ -2489,30 +2489,62 @@ static void trap_watched(u8* p, u64 size) {
     wp_armed(p, size, 0);
     if (atomic_load_explicit(&g_pagemap, memory_order_acquire) >= 0) ww_remapped(p, size);
 }
+#if SNX_UFFD_MINOR
+/* the write watch's registrations on [p, p + size) let go, found by PAGEMAP_SCAN (a range in asynchronous
+   write-protect mode is PAGE_IS_WPALLOWED). The pages in minor mode keep theirs. 0, or -1 with errno */
+static int trap_unregister_wp(int pm, u8* p, u64 size) {
+    struct page_region regions[64];
+    u64 start = (u64)(uintptr_t)p, end = start + size;
+    while (start < end) {
+        struct pm_scan_arg arg = {.size = sizeof arg,
+                                  .start = start,
+                                  .end = end,
+                                  .vec = (u64)(uintptr_t)regions,
+                                  .vec_len = sizeof regions / sizeof *regions,
+                                  .category_mask = PAGE_IS_WPALLOWED,
+                                  .return_mask = PAGE_IS_WPALLOWED};
+        const int n = ioctl(pm, PAGEMAP_SCAN, &arg);
+        if (n < 0) return -1;
+        for (int i = 0; i < n; i++) {
+            struct uffdio_range r = {regions[i].start, regions[i].end - regions[i].start};
+            if (ioctl(g_uffd, UFFDIO_UNREGISTER, &r) && errno != ENOENT) return -1;
+        }
+        /* a full vector may have stopped the walk early: on from where it stopped */
+        if ((u64)n < arg.vec_len || !arg.walk_end || arg.walk_end >= end) break;
+        start = arg.walk_end;
+    }
+    return 0;
+}
+/* [p, p + size) in minor mode, in place of the write watch's registration. The kernel won't add minor mode where a WP
+   registration is (EBUSY), so that one goes first, and only that one: a page in minor mode already may have a thread
+   asleep in a fault on it, and Linux 7.3 wakes that thread when the page is unregistered. Before the register, the
+   page is in no mode, and the thread maps it with the bytes it has, the CPU's, with no fault for the new owner to land
+   on. A register of a range in minor mode already changes nothing and wakes nothing */
+static int trap_register_minor(u8* p, u64 size) {
+    struct uffdio_register reg = {.range = {(u64)(uintptr_t)p, size}, .mode = UFFDIO_REGISTER_MODE_MINOR};
+    if (!ioctl(g_uffd, UFFDIO_REGISTER, &reg)) return 0;
+    if (errno != EBUSY) return -1;
+    const int pm = atomic_load_explicit(&g_pagemap, memory_order_acquire);
+    if (pm < 0 || trap_unregister_wp(pm, p, size)) { /* the watch is off: the whole range, as a last resort */
+        struct uffdio_range unreg = {(u64)(uintptr_t)p, size};
+        if (ioctl(g_uffd, UFFDIO_UNREGISTER, &unreg) && errno != ENOENT) return -1;
+    }
+    reg = (struct uffdio_register){.range = {(u64)(uintptr_t)p, size}, .mode = UFFDIO_REGISTER_MODE_MINOR};
+    return ioctl(g_uffd, UFFDIO_REGISTER, &reg) ? -1 : 0;
+}
+#endif
 int plat_trap_arm(u8* p, u64 size) {
     SNX_ZONE_T(z_arm, "plat trap arm",
                atomic_load_explicit(&g_trap_signal, memory_order_acquire) ? "signal" : "uffd minor");
     if (atomic_load_explicit(&g_trap_signal, memory_order_acquire)) return trap_signal_arm(p, size);
 #if SNX_UFFD_MINOR
-    struct uffdio_register reg;
-    struct uffdio_range unreg;
     wp_armed(p, size, 1); /* left out of scans from now: what the trap lands reads as written when it lets go */
-    /* the write watch registered this range first; the kernel won't add minor mode to a WP registration (EBUSY), so
-       let that go before the trap's own */
-    unreg.start = (u64)(uintptr_t)p;
-    unreg.len = size;
-    if (ioctl(g_uffd, UFFDIO_UNREGISTER, &unreg) && errno != ENOENT) return -1;
-    memset(&reg, 0, sizeof reg);
-    reg.range.start = (u64)(uintptr_t)p;
-    reg.range.len = size;
-    reg.mode = UFFDIO_REGISTER_MODE_MINOR; /* in place of the write tracking's registration */
-    if (ioctl(g_uffd, UFFDIO_REGISTER, &reg)) return -1;
+    if (trap_register_minor(p, size)) return -1;
     /* the pages leave the page tables and stay in the pool: the next access is a minor fault */
     if (madvise(p, (size_t)size, MADV_DONTNEED)) return -1;
     /* A page armed again may have a thread asleep in a fault on it, whose fault a landing took already and left to the
-       let_go that now finds this owner there and keeps the page trapped. The unregister above wakes no minor fault
-       (Linux wakes those of a missing-mode range only), so that thread would sleep for good: woken, it faults again
-       and lands this owner */
+       let_go that now finds this owner there and keeps the page trapped. Its registration in minor mode stayed, so
+       nothing woke that thread, and it would sleep for good: woken, it faults again and lands this owner */
     struct uffdio_range wake = {(u64)(uintptr_t)p, size};
     return ioctl(g_uffd, UFFDIO_WAKE, &wake) ? -1 : 0;
 #else
