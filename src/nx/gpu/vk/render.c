@@ -1838,6 +1838,7 @@ typedef struct {
     Surf* t;
     u32 memo;
     u32 over; /* the memo keeps t over a render target: a draw into that target moves no stamp of the tables */
+    u32 slot; /* draw_slots=3: the fragment texture slot + 1 that gave x and keeps its view and sampler, 0 for none */
 } TexRes;
 /* A capture slice shares the original shader state but writes host-only scratch attachments. */
 static struct {
@@ -1975,6 +1976,7 @@ enum { SLOT_KEPT, SLOT_PLACE, SLOT_INLINE, SLOT_LOOKUP, SLOT_TABLE_KEPT, SLOT_TA
        SLOT_SEAL_KEPT, SLOT_SEAL_READ,
        SLOT_SET_FIELDS, SLOT_SET_KEYED, /* the stage sets found by their writes' fields, and by their key */
        SLOT_CHOSEN_KEPT, SLOT_CHOSEN_ASKED, /* the chosen translations' seals: held, and the chooser asked */
+       SLOT_VIEW_KEPT, SLOT_SMP_KEPT, /* the views and samplers a texture slot kept, with no lookup of the memo */
        SLOT_N };
 static u64 g_slot_n[SLOT_N];
 static alignas(64) typeof(g_slot_n) w_g_slot_n;
@@ -2371,7 +2373,7 @@ void vk_render_stats_log(void) {
             "%llu; slots ended by their region or pages %llu, a region gone %llu, the mappings %llu; the fragment key's "
             "texture slots %llu kept, %llu looked up; fragment keys %llu from the table, %llu made, %llu entries "
             "stale; fold seals %llu held, %llu words read; stage sets %llu by their writes' fields, %llu by their key; "
-            "chosen translations %llu held, %llu asked\n",
+            "chosen translations %llu held, %llu asked; texture slots' views %llu and samplers %llu kept\n",
             (unsigned long long)presents, (unsigned long long)n[SLOT_KEPT], (unsigned long long)n[SLOT_PLACE],
             (unsigned long long)n[SLOT_INLINE], (unsigned long long)n[SLOT_LOOKUP],
             (unsigned long long)n[SLOT_TABLE_KEPT], (unsigned long long)n[SLOT_TABLE_SAME],
@@ -2386,7 +2388,8 @@ void vk_render_stats_log(void) {
             (unsigned long long)n[SLOT_FK_MADE], (unsigned long long)n[SLOT_FK_STALE],
             (unsigned long long)n[SLOT_SEAL_KEPT], (unsigned long long)n[SLOT_SEAL_READ],
             (unsigned long long)n[SLOT_SET_FIELDS], (unsigned long long)n[SLOT_SET_KEYED],
-            (unsigned long long)n[SLOT_CHOSEN_KEPT], (unsigned long long)n[SLOT_CHOSEN_ASKED]);
+            (unsigned long long)n[SLOT_CHOSEN_KEPT], (unsigned long long)n[SLOT_CHOSEN_ASKED],
+            (unsigned long long)n[SLOT_VIEW_KEPT], (unsigned long long)n[SLOT_SMP_KEPT]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -3200,6 +3203,7 @@ static void tex_resolve_(const DsState* ds, u32 handle, TexRes* x) {
 }
 static void tex_resolve(const DsState* ds, u32 handle, TexRes* x) {
     const u64 t0 = g_ph.in_sets || g_ph.in_fk ? ph_now() : 0;
+    x->slot = 0;
     tex_resolve_(ds, handle, x);
     if (rdep_meets(x->t)) { /* over a target the renderer thread's half writes: that half whole first */
         rdep_wait();
@@ -3499,6 +3503,22 @@ static struct {
     u64 tex_pool, smp_pool;
     u32 handle;
     TexRes res;
+    /* the view and the sampler bound for the slot's texture, as the memo's way keeps them (tex_bind_view_): kept in the
+       slot, so a draw that keeps the slot asks the memo nothing */
+    struct {
+        u64 frame;
+        const Surf* t;
+        VkImage img;
+        u32 floor, how;
+        VkImageView view;
+    } view;
+    struct {
+        u64 frame;
+        const Surf* t;
+        VkImage img;
+        u32 how;
+        VkSampler smp;
+    } smp;
 } g_tex_slots[RC_SLOTS][SH_MAXTEX];
 static void slot_wrong(const char* what);
 static int tex_slot_holds(const DsState* ds, u32 handle, const TexRes* r) {
@@ -3525,6 +3545,7 @@ static void tex_slot_resolve(const DsState* ds, int i, u32 handle, TexRes* x) {
         e->smp_pool == b->smp_pool && (handle & 0xFFFFF) <= b->tex_max && ((handle >> 20) & 0xFFF) <= b->smp_max &&
         tex_slot_holds(ds, handle, &e->res)) {
         *x = e->res;
+        x->slot = (u32)i + 1;
         CNT(g_slot_n)[SLOT_TX_KEPT]++;
         g_stats.n.tex[VK_TEX_KEPT]++;
         if (g_settings.draw_state_check) { /* resolved again in full: the same texture and headers */
@@ -3537,8 +3558,18 @@ static void tex_slot_resolve(const DsState* ds, int i, u32 handle, TexRes* x) {
     }
     tex_resolve(ds, handle, x);
     CNT(g_slot_n)[SLOT_TX_RESOLVED]++;
+    x->slot = (u32)i + 1;
+    /* the same texture and headers as before: the view and sampler it bound stay (they are made of those alone) */
+    const int same = e->res.t == x->t && !memcmp(e->res.tic, x->tic, sizeof x->tic) &&
+                     !memcmp(e->res.tsc, x->tsc, sizeof x->tsc);
+    const __typeof__(e->view) view = e->view;
+    const __typeof__(e->smp) smp = e->smp;
     *e = (__typeof__(*e)){.ds = gpu_ds_canonical(ds), .tex_pool = b->tex_pool, .smp_pool = b->smp_pool,
                           .handle = handle, .res = *x};
+    if (same) {
+        e->view = view;
+        e->smp = smp;
+    }
 }
 /* draw_slots=3 (docs/dev/draw-path-rewrite.md, step 5): the fragment keys by (program, its inputs, its slots' handles),
    so that a key the renderer made before comes from the table and not from a resolve. An entry holds the key and each
@@ -3711,7 +3742,7 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
         g_ph.fkn[end]++;
     }
     if (had && !state_check()) {
-        for (int i = 0; i < nt; i++) res[i] = had->res[i];
+        for (int i = 0; i < nt; i++) res[i] = had->res[i], res[i].slot = 0; /* the table's: its views from the memo */
         *fk = had->fk;
         g_stats.n.tex[VK_TEX_KEPT] += (u64)nt;
         CNT(g_slot_n)[SLOT_FK_TABLE]++;
@@ -4042,10 +4073,31 @@ static TexMemo* tex_memo_of(const TexRes* x) {
 }
 /* vk_tex_bind_view of t with x's headers, kept with them (TexMemo.view) in the frame. draw_state_check=1 makes a kept
    one again and compares */
+/* draw_slots=3: x's fragment texture slot, where it gave x and still holds x's texture and headers */
+static __typeof__(g_tex_slots[0][0])* tex_slot_of(const TexRes* x) {
+    if (!x->slot || x->slot > SH_MAXTEX || g_settings.draw_slots < 3) return NULL;
+    __typeof__(g_tex_slots[0][0])* e = &g_tex_slots[t_rc][x->slot - 1];
+    return e->handle == x->handle && e->res.t == x->t && e->res.memo == x->memo ? e : NULL;
+}
 static VkImageView tex_bind_view_(const TexRes* x, Surf* t, VkImageViewType want, int num) {
-    TexMemo* m = t ? tex_memo_of(x) : NULL;
     u64 frame = vk_frame_id() + 1;
     u32 how = (u32)want | (u32)num << 8;
+    __typeof__(g_tex_slots[0][0])* sl = t ? tex_slot_of(x) : NULL;
+    if (sl) { /* the slot's own, with no lookup of the memo */
+        if (sl->view.frame == frame && sl->view.t == t && sl->view.img == t->img && sl->view.floor == t->lod_floor &&
+            sl->view.how == how) {
+            CNT(g_slot_n)[SLOT_VIEW_KEPT]++;
+            g_stats.n.tex[VK_TEX_VIEW_KEPT]++; /* a kept view, as the memo counts it */
+            if (!g_settings.draw_state_check) return sl->view.view;
+            VkImageView made = vk_tex_bind_view(t, want, x->tic, x->tsc, num);
+            if (made != sl->view.view) slot_wrong("texture slot's view");
+            return made;
+        }
+        VkImageView v = vk_tex_bind_view(t, want, x->tic, x->tsc, num);
+        if (v) sl->view = (__typeof__(sl->view)){frame, t, t->img, t->lod_floor, how, v};
+        return v;
+    }
+    TexMemo* m = t ? tex_memo_of(x) : NULL;
     if (m && m->view.frame == frame && m->view.t == t && m->view.img == t->img && m->view.floor == t->lod_floor &&
         m->view.how == how) {
         g_stats.n.tex[VK_TEX_VIEW_KEPT]++;
@@ -4078,10 +4130,24 @@ static VkImageView tex_bind_view(const TexRes* x, Surf* t, VkImageViewType want,
    again and compares */
 static VkSampler tex_bind_sampler_(const TexRes* x, const ShTex* st, int num, const Surf* sampled, VkImageViewType want,
                                   int in_program) {
-    TexMemo* m = tex_memo_of(x);
     u64 frame = vk_frame_id() + 1;
     u32 how = (u32)want | (u32)num << 8 | (u32)(st->shadow != 0) << 16 | (u32)(in_program != 0) << 17;
     VkImage img = sampled ? sampled->img : VK_NULL_HANDLE;
+    __typeof__(g_tex_slots[0][0])* sl = tex_slot_of(x);
+    if (sl) { /* the slot's own, with no lookup of the memo */
+        if (sl->smp.frame == frame && sl->smp.t == sampled && sl->smp.img == img && sl->smp.how == how) {
+            CNT(g_slot_n)[SLOT_SMP_KEPT]++;
+            g_stats.n.tex[VK_TEX_SAMPLER_KEPT]++;
+            if (!g_settings.draw_state_check) return sl->smp.smp;
+            VkSampler made = vk_tex_bind_sampler(x->tsc, x->tic, st, num, sampled, want, in_program);
+            if (made != sl->smp.smp) slot_wrong("texture slot's sampler");
+            return made;
+        }
+        VkSampler smp = vk_tex_bind_sampler(x->tsc, x->tic, st, num, sampled, want, in_program);
+        if (smp) sl->smp = (__typeof__(sl->smp)){frame, sampled, img, how, smp};
+        return smp;
+    }
+    TexMemo* m = tex_memo_of(x);
     if (m && m->smp.frame == frame && m->smp.t == sampled && m->smp.img == img && m->smp.how == how) {
         g_stats.n.tex[VK_TEX_SAMPLER_KEPT]++;
         if (!g_settings.draw_state_check) return m->smp.smp;
