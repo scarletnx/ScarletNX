@@ -6580,6 +6580,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
             (u32)stage < DS_GFX_STAGES) {
             if (in_slot_try(&g_st_slots[t_rc][stage], (u32)i, addr, size, sa, "read-only storage buffer",
                             SLOT_ST_KEPT, &b, &o)) {
+                vk_buf_storage_in_place(size); /* in place, as vk_buf_get_storage counts it */
                 hit = 1;
                 sr = NULL;
             } else
