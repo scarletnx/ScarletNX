@@ -885,6 +885,7 @@ void syncpt_events(void) {
     if (atomic_load_explicit(&g_hle.nvdrv.armed_tables, memory_order_seq_cst)) nv_events_check();
     gsv_syncpt_changed(); /* the Ounce syncpoint supervisor's armed waits */
 }
+int syncpt_events_due(void) { return t_hle.nvdrv.events_due != 0; }
 void syncpt_incr(u32 id) { syncpt_add(id, 1); }
 /* raises the promised maximum by n, from at least the current value: what a fence handed back now will reach */
 u32 syncpt_promise(u32 id, u32 n) {

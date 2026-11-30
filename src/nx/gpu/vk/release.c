@@ -281,6 +281,7 @@ static void perform(Release* r) {
     if (r->stamp) fix_add(r);
 }
 void vk_release_events(void) { syncpt_events(); }
+int vk_release_events_due(void) { return syncpt_events_due(); }
 /* lands the results of every submit up to gate and compute batch up to cgate (they have finished) and performs the
    releases they gate, in order */
 static void release_through(u64 gate, u64 cgate) {
