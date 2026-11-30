@@ -316,7 +316,7 @@ static void surf_changed(u64 gva) {
     atomic_fetch_add_explicit(&g_vk_surf_epoch, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_surf_bucket_epoch[hkey(gva)], 1, memory_order_release);
     /* item 7b's events: a surface made or freed changes no texel, its draws do (vk_rt_drawn), so its first byte alone */
-    if (g_settings.texture_events_shadow && !(gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, gva, 1);
+    if (addr_gens_tex_events() && !(gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, gva, 1);
 }
 void vk_surf_changed(u64 gva) { surf_changed(gva); }
 /* The memo of vk_rt_note_read for draw_batches=2, one for each draw thread. A second read of a surface in the same
@@ -1554,7 +1554,9 @@ static void take_changed(Surf* s) {
     take_moved(s, s->in_drawn ? s->drawn_from : s->gva);
 }
 void vk_surf_wrote(Surf* s) {
-    /* item 7b's events: its pixels changed, by a draw or a copy, blit or pack into it */
+    /* item 7b's events in shadow: its pixels changed, by a draw or a copy, blit or pack into it. A kept texture
+       (render.c tex_events) asks its own write generation and the take count over it instead, as its check does: a
+       bump over a whole target at each draw cost 500 ns a draw */
     if (g_settings.texture_events_shadow && !(s->gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
     vk_shared_note(3);
     take_changed(s);
@@ -3765,7 +3767,7 @@ static u32 rt_own_runs(const Surf* s, u64 size, u64 run[][2], u32 max) {
     return n;
 }
 void vk_rt_drawn(Surf* s) {
-    /* item 7b's events: what a texture over the target's memory should show changed */
+    /* item 7b's events in shadow: what a texture over the target's memory should show changed (vk_surf_wrote) */
     if (g_settings.texture_events_shadow && !(s->gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
     take_changed(s);
     linear_note(s);
