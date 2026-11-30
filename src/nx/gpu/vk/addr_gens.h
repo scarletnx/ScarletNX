@@ -15,12 +15,16 @@
    bumps it when it stamps pages written, on the scanner thread or on a check's thread.
    ADDR_GENS_WRITE: by GPU address, with tex_events_shadow on (render.c tex_events_on): each GPU-side write once the
    write record has published it (maxwell3d.c's write watch by GPU address), each draw to a render target, and each
-   surface made or freed in the surface table, over their ranges. */
+   surface made or freed in the surface table, over their ranges.
+   ADDR_GENS_TAKE: by GPU address. surface.c bumps it over a render target's range each time it moves the take count
+   (vk_rt_take_gen): the target enters or leaves the list of drawn targets, is parked or taken out of parking, or is
+   written again after a search returned it. A texture's search for drawn targets over it (texture.c tex_take_drawn)
+   then runs again only when a target over its own range changed. */
 #ifndef SNX_VK_ADDR_GENS_H
 #define SNX_VK_ADDR_GENS_H
 #include "common/cpu/aarch64/cpu.h"
 
-enum { ADDR_GENS_GPU, ADDR_GENS_CPU, ADDR_GENS_WRITE, ADDR_GENS_SPACES };
+enum { ADDR_GENS_GPU, ADDR_GENS_CPU, ADDR_GENS_WRITE, ADDR_GENS_TAKE, ADDR_GENS_SPACES };
 #define ADDR_GENS_BITS     40   /* the GMMU drops a GPU address's bits past these (nvdrv.c): so do the generations */
 #define ADDR_GENS_SHIFT    18   /* 256 KiB granules */
 #define ADDR_GENS_SLOTS    8192 /* a power of two */
