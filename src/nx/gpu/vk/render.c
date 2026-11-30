@@ -10314,6 +10314,7 @@ static void kr_keep(const DsState* ds, const DrawCall* dc) {
    What the draw before (the full setup's) kept for it: */
 enum { CONT_NONE, CONT_ADJACENT, CONT_GROUPS, CONT_CALL, CONT_PASS, CONT_INDEX, CONT_RESOLVE, CONT_POOL, CONT_BLOCK,
        CONT_BANK, CONT_STORAGE, CONT_VERTEX, CONT_VARYING, CONT_FETCH, CONT_WHYS };
+enum { CONT_PARTS = 10 };
 /* the groups a continuation draw can also change */
 #define CONT_INPUTS (1u << DS_VBUF | 1u << DS_INDEX | 1u << DS_VFORMAT | 1u << DS_DYNAMIC | 1u << DS_VIEWPORTS)
 static struct {
@@ -10363,6 +10364,15 @@ static struct {
     /* the stats line's: the draws that took the short setup and their counter ticks, those compared with the full
        setup (draw_state_check=1) and their differences, and why the others took the full setup */
     u64 taken, ticks, checked, differs, why[CONT_WHYS];
+    /* draw_timing=1, probe 5d.0 (docs/dev/named-draws.md): the ticks of the short setup's parts (the checks, the
+       resolve, the pool map and storage, the streams, the notes, the block window, the banks, the indices, the
+       block, the record), the draws that bound new streams, a fetch record, dynamic state and an index buffer, the
+       runs that a GPU pass could draw with one indirect draw, and chain: the draw before took the short setup. The
+       banks: all, those in guest memory, and of those the ones at the address and size of the draw before's */
+    u64 part[CONT_PARTS], bound[4], runs, banks[3];
+    u64 bank_at[2][18];
+    u32 bank_size[2][18];
+    int chain;
     int shadow; /* draw_state_check=1: the full setup of a draw the short one would take runs, then compares */
     u32 shadow_pc0, shadow_run_n;
 } g_cont;
@@ -10459,8 +10469,30 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)w[CONT_POOL], (unsigned long long)w[CONT_BLOCK], (unsigned long long)w[CONT_BANK],
                 (unsigned long long)w[CONT_STORAGE], (unsigned long long)w[CONT_VERTEX],
                 (unsigned long long)w[CONT_VARYING], (unsigned long long)w[CONT_FETCH]);
+            if (g_settings.draw_timing && g_cont.taken) {
+                const double each = tick_ns / (double)g_cont.taken;
+                const u64* q = g_cont.part;
+                LOG("vulkan:   the short setup's parts, ns a draw: checks %.0f, resolve %.0f, pool map and storage "
+                    "%.0f, streams %.0f, notes %.0f, block window %.0f, banks %.0f, indices %.0f, block %.0f, record %.0f; "
+                    "draws that bound new streams %llu, a fetch record %llu, dynamic state %llu, an index buffer %llu; "
+                    "%llu runs that bind nothing inside (%.1f draws a run); banks %llu, in guest memory %llu, of them at the "
+                    "draw before's address and size %llu\n",
+                    (double)q[0] * each, (double)q[1] * each, (double)q[2] * each, (double)q[3] * each,
+                    (double)q[4] * each, (double)q[5] * each, (double)q[6] * each, (double)q[7] * each,
+                    (double)q[8] * each, (double)q[9] * each,
+                    (unsigned long long)g_cont.bound[0], (unsigned long long)g_cont.bound[1],
+                    (unsigned long long)g_cont.bound[2], (unsigned long long)g_cont.bound[3],
+                    (unsigned long long)g_cont.runs,
+                    g_cont.runs ? (double)g_cont.taken / (double)g_cont.runs : 0.0,
+                    (unsigned long long)g_cont.banks[0], (unsigned long long)g_cont.banks[1],
+                    (unsigned long long)g_cont.banks[2]);
+            }
             g_cont.taken = g_cont.ticks = g_cont.checked = g_cont.differs = 0;
             memset(g_cont.why, 0, sizeof g_cont.why);
+            memset(g_cont.part, 0, sizeof g_cont.part);
+            memset(g_cont.bound, 0, sizeof g_cont.bound);
+            memset(g_cont.banks, 0, sizeof g_cont.banks);
+            g_cont.runs = 0;
         }
         if (tick_ns && g_ph.nparts)
             LOG("vulkan: the setup to the binds, ns a draw resolved there: vertex buffers %.0f, storage %.0f, stage "
@@ -13350,6 +13382,7 @@ static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* 
                       const VkDrawStorage* storage) {
     if (vk_prep_on()) return; /* draw_prep commits a draw before its binds (early): not the short setup's order */
     g_cont.ds = ds;
+    g_cont.chain = 0;
     g_cont.owner = ds->owner;
     g_cont.found = found;
     memcpy(g_cont.gen, ds->gen, sizeof g_cont.gen);
@@ -13599,6 +13632,7 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     if (iend < ia || (u64)dc->first + dc->count > (iend - ia + 1) / isz || (isz == 1 && dc->count > (1u << 24)))
         return cont_no(CONT_INDEX);
     /* the draw before's resolve, by its checks (render_draw_main's) */
+    const u64 t1 = ph_now();
     const u32 epoch = vk_ww_epoch();
     if (epoch != g_stats.epoch) return cont_no(CONT_RESOLVE);
     const u32 last0 = g_draw[t_rc].last;
@@ -13613,6 +13647,7 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     if (!found || (found != g_cont.found && !cont_entry_same(ds, ke, k0)) ||
         !kr_holds(ds, dc, g_cont.found, last0 == g_cont.cur ? g_cont.found : last0, k0, inputs & ~KR_FREE))
         return cont_no(CONT_RESOLVE);
+    const u64 t2 = ph_now();
     /* the pool map's words, as the fragment set takes them (stage_set_): its page marks are taken there */
     if (g_cont.map_state == 1) {
         u64 address;
@@ -13645,6 +13680,7 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         return 0;
     }
     g_memh_draw[t_rc]++;
+    const u64 t3 = ph_now();
     /* the streams again: of a vertex format or buffers that moved, or that bind up to the draw's last vertex */
     VkBuffer vbuf[33];
     VkDeviceSize voff[33], vsize[33];
@@ -13653,6 +13689,7 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     /* a program that fetches its attributes: its record again, with the streams' addresses, in its words window */
     u32 words_at = 0;
     if (g_cont.fetch && vb_new && !cont_words(&ke->plan, vbuf, voff, vsize, &words_at)) return cont_no(CONT_FETCH);
+    const u64 t4 = ph_now();
     /* the kept resolve's notes, as render_draw_main's restored == 2 */
     targets_note(g_targets[t_rc].rt, g_targets[t_rc].zt);
     fs_last_notes(kr_last()->p.nf);
@@ -13663,11 +13700,13 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     g_draw[t_rc].last = found;
     if (g_cont.fs && !vk_host_programs(&ds->prog) && g_predraw[t_rc].phase != 1)
         vk_shader_fold_draw(ds, g_cont.fs, ds->prog.code[5], &ke->k);
+    const u64 t5 = ph_now();
     /* the block, in the window the sets bind */
     if (!draw_block_take(1)) return cont_no(CONT_BLOCK);
     if (g_draw_block[t_rc].b != g_cont.block_b || g_draw_block[t_rc].base != g_cont.block_base ||
         g_draw_block[t_rc].range != g_cont.block_range)
         return cont_no(CONT_BLOCK);
+    const u64 t5a = ph_now();
     g_map_draw.state = g_cont.map_state;
     g_map_draw.address = g_cont.map_address;
     g_map_draw.header = g_cont.map_header;
@@ -13689,12 +13728,22 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
                                        ? ds->bind.cb_size[stage][i]
                                        : 65536;
             if (!cb_address(ds, stage, i, sz, guest_size, v)) return cont_no(CONT_BANK);
+            if (g_settings.draw_timing) {
+                const u64 a = ds->bind.cb_inline[stage][i] == DS_CB_MEMORY ? ds->bind.cb_addr[stage][i] : 0;
+                g_cont.banks[0]++;
+                g_cont.banks[1] += a != 0;
+                g_cont.banks[2] += a && a == g_cont.bank_at[v][i] && sz == g_cont.bank_size[v][i];
+                g_cont.bank_at[v][i] = a;
+                g_cont.bank_size[v][i] = sz;
+            }
         }
     }
+    const u64 t5b = ph_now();
     /* the indices, in place */
     VkBuffer ibuf;
     u64 ioff;
     if (!vin_get(ia + (u64)dc->first * isz, (u64)dc->count * isz, isz, &ibuf, &ioff)) return cont_no(CONT_INDEX);
+    const u64 t6 = ph_now();
     /* the block: the draw before's, with this draw's first instance and banks */
     u8* const bw = g_cont.block;
     snx_st_le32(bw, cont_pc0(ds, dc));
@@ -13715,6 +13764,8 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         if (!g_shader_sm86) g_cont.run_push[0] = words_at; /* the uvec4 from SH_PUSH_TEX_WORDS: the vertex's first */
     }
     memcpy(g_draw_block[t_rc].data, bw, g_cont.bytes);
+    const u64 t7 = ph_now();
+    const u64 ib_binds = CNT(g_ib_binds);
     /* the draw, as render_draw_main's indexed draw of a run */
     const u32 block_at = g_draw_block[t_rc].at;
     u32 push[4];
@@ -13762,8 +13813,18 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     g_cont.vb_fixed = vb_fixed;
     g_cont.submit = vk_submit_number();
     g_cont.taken++;
-    const u64 took = __builtin_readcyclecounter() - t0;
-    g_cont.ticks += took;
+    const u64 t8 = __builtin_readcyclecounter();
+    g_cont.ticks += t8 - t0;
+    if (g_settings.draw_timing) {
+        const u64 at[CONT_PARTS + 1] = {t0, t1, t2, t3, t4, t5, t5a, t5b, t6, t7, t8};
+        for (int i = 0; i < CONT_PARTS; i++) g_cont.part[i] += at[i + 1] - at[i];
+        const int bound[4] = {vb_new && !g_cont.fetch, g_cont.fetch && vb_new, (moved & dynamic) != 0,
+                              CNT(g_ib_binds) != ib_binds};
+        int any = 0;
+        for (int i = 0; i < 4; i++) g_cont.bound[i] += (u64)bound[i], any |= bound[i];
+        if (!g_cont.chain || any) g_cont.runs++;
+        g_cont.chain = 1;
+    }
     return 1;
 }
 

@@ -2085,7 +2085,7 @@ setting Draw timing
 setting Land mirror
     key land_mirror
     int 0 1
-    default 0
+    default 1
     startup
     words Off|On
     help 1 = a storage result of a draw whose submission is done, over pages the GPU mirror holds pending, waits
