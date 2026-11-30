@@ -1818,6 +1818,12 @@ static void sync_cmd(u64 src, u64 cpu, u64 n) { copy_add(&g_sync.cmd, &g_sync.nc
 static u64 sync_first(u64 g, SyncG* s, u32 w, u64 bits) {
     if (g_settings.draw_state_check || vk_share_on()) return 0;
     const u64 base = g * MIR_G + (u64)w * 64 * 4096;
+    /* the pages under a GPU result that has not landed do not go: the guest bytes there are not the result's. A new
+       leaf, or a granule bound again, has no pend bits yet (sync_pend_watch marks only the leaves that exist), so
+       they are set here, and the mirror refuses those pages until a sync finds no result over them */
+    const u64 pend = pend_guest_group(&g_pend_blk, g * (MIR_PAGES / 64) + w) & bits;
+    if (pend) atomic_fetch_or_explicit(&s->pend[w], pend, memory_order_relaxed);
+    bits &= ~pend;
     u64 went = 0;
     while (bits) {
         const u32 k = snx_ctz64(bits);

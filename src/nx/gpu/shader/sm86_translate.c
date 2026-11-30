@@ -200,6 +200,8 @@ typedef struct {
     u32 vertex_words, primitive_words; /* the output words of a vertex and of a primitive (omap_words) */
     u32 prim_attr[32];                 /* a mesh program's per-primitive generic outputs */
     int soft_ftz;                      /* FTZ instructions flush their operands and results here (sm86_to_spirv_ftz) */
+    int no_draw_index; /* translated again with draw_index off: the program uses the generic that draw_index takes */
+    int draw_index_clash; /* the program uses that generic, which its SPH does not name (sm86_to_spirv_ftz) */
     int lanes;                         /* what the stage's subgroups give (SM86_LANES_) */
     int lone; /* the stage has no warp of 32 lanes: an invocation is one alone, lane 0 (lane_gate) */
     ShNotes* notes; /* a compute program's, whose proof sm86_lone.c makes: NULL in others */
@@ -697,7 +699,7 @@ static u32 u_select(Ctx* c, u32 cond, u32 a, u32 b);
 /* draw_index: a vertex or fragment program whose SPH names no generic SH_DRAW_INDEX_LOCATION of its own. One that
    does reads push.x as before, and its draws join no run (vk/render.c's run_draw) */
 static int draw_index_on(const Ctx* c) {
-    if (!g_spirv_translate.draw_index || !g_spirv_translate.cb_address) return 0;
+    if (c->no_draw_index || !g_spirv_translate.draw_index || !g_spirv_translate.cb_address) return 0;
     const u32 l = SH_DRAW_INDEX_LOCATION;
     if (c->stage == ST_VS) return !(sm86_omap_generics(c->sph) >> l & 1);
     return c->stage == ST_FS && !(c->sph[6 + l / 4] >> (l % 4 * 8) & 0xff);
@@ -716,13 +718,13 @@ static u32 draw_at(Ctx* c) {
                                  spv_emit_binary(&c->e, SPV_OP_I_MUL, c->t_u32, id, cu(c, SH_DRAW_STRIDE)));
     }
     if (!c->draw_in) {
-        c->draw_in = spv_emit_input_vec4(&c->e, c->t_u32, SH_DRAW_INDEX_LOCATION, 1); /* flat */
+        c->draw_in = spv_emit_input_vec4(&c->e, c->t_f32, SH_DRAW_INDEX_LOCATION, 1); /* flat, a float */
         add_interface(c, c->draw_in);
         c->draw_spec = spv_emit_spec_constant_u32(&c->e, c->t_u32, SH_SPEC_DRAW_VARYING, 0);
         c->si->spec |= 1u << SH_SPEC_DRAW_VARYING;
     }
     return u_select(c, spv_emit_binary(&c->e, SPV_OP_I_NOT_EQUAL, c->t_bool, c->draw_spec, c->zero),
-                    spv_emit_load(&c->e, c->t_u32, c->draw_in), at);
+                    spv_emit_unary(&c->e, SPV_OP_CONVERT_F_TO_U, c->t_u32, spv_emit_load(&c->e, c->t_f32, c->draw_in)), at);
 }
 /* word k of a graphics stage's per-draw block (SNX_VKB_DRAW) at draw_at: its float bits, as the renderer's pc[] holds
    them (callers that read a u32 word bitcast it with to_u). The program declares the whole window (SNX_DRAW_WINDOW) */
@@ -4873,18 +4875,26 @@ static u32 fmul_over_w(Ctx* c, u32 i) {
 static void epilogue(Ctx* c) {
     if (c->stage == ST_VS && draw_index_on(c)) { /* the block's place, for the fragment program (draw_at) */
         if (!c->draw_out) {
-            c->draw_out = spv_emit_output_vec4(&c->e, c->t_u32, SH_DRAW_INDEX_LOCATION);
+            c->draw_out = spv_emit_output_vec4(&c->e, c->t_f32, SH_DRAW_INDEX_LOCATION);
             add_interface(c, c->draw_out);
             c->si->spec |= 1u << SH_SPEC_DRAW_VARYING; /* a vertex program's mark: it writes the block's place */
         }
-        spv_emit_store(&c->e, c->draw_out, draw_at(c));
+        spv_emit_store(&c->e, c->draw_out, spv_emit_unary(&c->e, SPV_OP_CONVERT_U_TO_F, c->t_f32, draw_at(c)));
     } else if ((c->stage == ST_TES || c->stage == ST_GS) && !(c->si->clip_enable & SNX_SH_NOT_LAST) &&
                g_spirv_translate.draw_index && g_spirv_translate.cb_address && !c->draw_out &&
                !(sm86_omap_generics(c->sph) >> SH_DRAW_INDEX_LOCATION & 1)) {
         /* the last stage before the rasterizer declares the generic, never written: the fragment program's input
            there needs an output in the stage before it (VUID-RuntimeSpirv-OpEntryPoint-08743). Its
            SH_SPEC_DRAW_VARYING is 0 after this stage, so it reads push.x, not the input */
-        c->draw_out = spv_emit_output_vec4(&c->e, c->t_u32, SH_DRAW_INDEX_LOCATION);
+        c->draw_out = spv_emit_output_vec4(&c->e, c->t_f32, SH_DRAW_INDEX_LOCATION);
+        add_interface(c, c->draw_out);
+    } else if (c->stage == ST_MS && g_spirv_translate.draw_index && g_spirv_translate.cb_address && !c->draw_out &&
+               !(sm86_omap_generics(c->sph) >> SH_DRAW_INDEX_LOCATION & 1) &&
+               !(c->si->mesh.prim_sph[0] && sm86_omap_generics(c->si->mesh.prim_sph) >> SH_DRAW_INDEX_LOCATION & 1)) {
+        /* the same for a mesh program, the last stage before the rasterizer: an output of one float for each vertex
+           (mesh_outputs' arrays), never written */
+        c->draw_out = spv_emit_interface_variable(&c->e, SPV_STORAGE_OUTPUT, c->t_f32, c->t_u32,
+                                                  c->si->mesh.max_vertices, SPV_NOT_BUILTIN, SH_DRAW_INDEX_LOCATION, 0);
         add_interface(c, c->draw_out);
     }
     if (c->stage == ST_VS && c->position && !(c->si->clip_enable & SNX_SH_NOT_LAST)) vertex_depth_fix(c);
@@ -6992,8 +7002,8 @@ static u32 pair_value(Ctx* c, const Sm86Insn* in, u32 i) {
 u32* sm86_to_spirv(const u8* code, u32 bytes, int stage, const u32* sph, ShaderInfo* si, size_t* word_count) {
     return sm86_to_spirv_ftz(code, bytes, stage, sph, si, word_count, SH_FTZ_EMULATE, SM86_LANES_WARP);
 }
-u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, ShaderInfo* si, size_t* word_count,
-                       int can_flush, int lanes) {
+static u32* sm86_translate_once(const u8* code, u32 bytes, int stage, const u32* sph, ShaderInfo* si,
+                                size_t* word_count, int can_flush, int lanes, int no_draw_index, int* clash) {
     /* the whole SM86 translation, with the clock read only when a client can take the plot */
     int trace = snx_tracy_enter();
     u64 t0 = trace ? plat_ns() : 0;
@@ -7037,6 +7047,7 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
     c->si = si;
     c->stage = stage;
     c->lanes = lanes;
+    c->no_draw_index = no_draw_index;
     c->sph = sph ? sph : zero_sph;
     c->in = insn;
     c->n = n;
@@ -7356,8 +7367,10 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
         if (!c->failed && c->stage == ST_FS && draw_index_on(c)) c->si->spec |= 1u << SH_SPEC_DRAW_VARYING;
         /* the generic that carries the block's place (draw_index): a program that uses it itself can't have it */
         if (!c->failed && draw_index_on(c) &&
-            ((c->si->out_mask | (c->stage == ST_FS ? c->si->in_mask : 0)) >> SH_DRAW_INDEX_LOCATION & 1))
+            ((c->si->out_mask | (c->stage == ST_FS ? c->si->in_mask : 0)) >> SH_DRAW_INDEX_LOCATION & 1)) {
+            c->draw_index_clash = 1;
             fail(c, "generic %u, which draw_index takes", SH_DRAW_INDEX_LOCATION);
+        }
         spv_emit_function_end(e);
         free(pair_first);
         free(pair_value_of);
@@ -7449,6 +7462,7 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
     }
     free(insn);
     free(words);
+    *clash = c->draw_index_clash;
     free(c);
     if (trace) {
         int dom = 0;
@@ -7462,4 +7476,17 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
         SNX_PLOT("shader sm86 translate us", (double)(plat_ns() - t0) / 1000.0);
     }
     return out;
+}
+/* A program that uses the generic that draw_index takes, though its SPH does not name it (a legacy varying, an
+   indexed store), is translated again with draw_index off: it reads push.x as before, and its draws join no run, as
+   spirv_translate.c gives a Maxwell program from the generics that it uses */
+u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, ShaderInfo* si, size_t* word_count,
+                       int can_flush, int lanes) {
+    int clash = 0;
+    if (!si) return sm86_translate_once(code, bytes, stage, sph, si, word_count, can_flush, lanes, 0, &clash);
+    const ShaderInfo before = *si;
+    u32* out = sm86_translate_once(code, bytes, stage, sph, si, word_count, can_flush, lanes, 0, &clash);
+    if (out || !clash) return out;
+    *si = before;
+    return sm86_translate_once(code, bytes, stage, sph, si, word_count, can_flush, lanes, 1, &clash);
 }
