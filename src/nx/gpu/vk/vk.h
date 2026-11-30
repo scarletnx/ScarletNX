@@ -696,12 +696,15 @@ int vk_uma_read_at(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHo
 int vk_uma_hold_check(VkUmaHold* h, u64 len);
 /* moves when a region is made or goes, or a page of one gains a blk bit: a kept read asks vk_uma_hold_check then */
 u64 vk_uma_region_clock(void);
-/* The clock of the events that end every read in place that a draw's slot keeps (render.c's draw_slots): a barrier (the
-   read's stamp and its order after writes in place), the submission being recorded (its stamps of reads in place) and a
-   change of the GPU's mappings. While it holds, the same range reads the same buffer and offset, with every stamp
-   already made, but for a write in place over it since (vk_uma_written_since_barrier), after which the read needs a
-   barrier, and for a change of its region (vk_uma_hold_check). 0 while a region that went is still left (the fast path
-   refuses then): no slot holds (vk_lock held) */
+u64 vk_uma_barrier_no(void); /* moves at each barrier that orders reads and writes in place */
+/* the stamps of a kept read of len bytes that h names made again, as vk_uma_read makes them: the region's use by the
+   submission being recorded, the read for later writes in place, and the barrier after a write in place over its
+   pages. 0 where the region changed or no import or chunk holds it now: the read is looked up again */
+int vk_uma_restamp(VkUmaHold* h, u64 len);
+/* The clock of the events that end every read in place that a draw's slot keeps (render.c's draw_slots): a change of
+   the GPU's mappings. 0 while a region that went is still left (the fast path refuses then): no slot holds. A kept
+   read also asks vk_uma_hold_check after a move of vk_uma_region_clock, and vk_uma_restamp after a new submission, a
+   barrier or a write in place over its pages (vk_lock held) */
 u64 vk_uma_slot_clock(void);
 /* a write in place reached a page of guest memory [cpu, cpu + len) since the last barrier: a read there needs one */
 int vk_uma_written_since_barrier(u64 cpu, u64 len);
