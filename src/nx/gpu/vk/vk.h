@@ -2256,6 +2256,10 @@ void vk_mirror_publish(void);
 /* in vk_mirror_publish, which lands the results deferred inside it at its end (vk_buf_land_deferred) */
 int vk_mirror_publishing(void);
 void vk_buf_land_deferred(void);
+/* land_mirror=1: the results held inside a landing over the mirror's pending pages, landed once nothing is landing,
+   recorded or submitted (vk_rec_unsafe 0): the mirror's queue published, then the results (cmd.c's land_through, and
+   a read of guest memory over them) */
+void vk_buf_land_held(void);
 /* cmd.c: 1 inside a landing, a frame's recycling or a submission, where nothing may be recorded or submitted */
 int vk_rec_unsafe(void);
 /* mirror.c: guest memory [cpu, cpu + size) landed from an owner: the mirror's shadow of its pages goes */
@@ -3234,6 +3238,7 @@ void vk_buf_writable_stats(u64* copied, u64* read_back, u64* merged);
 void vk_writeback_diag(u64* cmp, u64* chg);
 void vk_writeback_parts(u64 ns[3], u64* stamps, u64* pages);
 void vk_mirror_land_finishes(u64* n, u64* ns, u64* gva, u64* all, u64* all_ns);
+extern u64 g_mir_fin_why[4]; /* step 11 probe: the finishes of vk_mirror_mem_need by why */
 /* guest memory checked by its contents so far: compared with a pending result's original bytes, hashed whole, and
    sampled (tests count them: write tracking's answers stand in for them) */
 void vk_buf_checks(u64* compares, u64* hashes, u64* samples);
@@ -3379,6 +3384,9 @@ void vk_write_changed(u64 addr, const u8* res, const u8* org, u32 size);
    shorter) where res and org differ, merged when they touch, in order */
 typedef void (*VkChangedRun)(void* user, u32 from, u32 to);
 void vk_write_changed_runs(u64 addr, const u8* res, const u8* org, u32 size, VkChangedRun run, void* user);
+/* the rule of vk_write_changed_runs on host bytes: each byte of res that differs from org into cur, where cur still
+   holds org's byte (draw_state_check's landing of a held result at the time it was held) */
+void vk_write_changed_into(u8* cur, const u8* res, const u8* org, u32 size);
 /* 1 if [host, host+len) was written since the write-tracking clock read `since`, 0 if not, -1 when write tracking
    can't tell (no host pointer, or not available): then check the contents */
 int vk_written_since(const u8* host, u64 len, u32 since);

@@ -410,6 +410,10 @@ typedef struct GfxOut {
     /* its frame was done while the mirror published pages it covers (land_deferred): ptr is a copy of its staging's
        bytes, which it frees */
     int ptr_alloc;
+    /* draw_state_check=1, a result held inside a landing (land_mirror=1): the bytes its landing at that time would have
+       left over its range (guest memory then, with its changed bytes landed by the rule of vk_write_changed_runs),
+       for the compare after its landing (held_check) */
+    u8* chk_old;
 } GfxOut;
 static GfxOut *g_out, *g_out_tail;
 /* results whose frame was done inside a publish of the mirror (vk_mirror_publishing), over pages it had not
@@ -999,6 +1003,7 @@ static void out_free(GfxOut* o) {
     for (u32 k = 0; k < o->nlogs; k++) vk_wlog_unref(o->logs[k].log);
     free(o->logs);
     if (o->ptr_alloc) free(o->ptr);
+    free(o->chk_old);
     if (o->keep) vk_own_res_unref(o->keep); /* a made owner stays published: it holds memory's bytes */
     out_block_free(o);
 }
@@ -1032,6 +1037,15 @@ static void lp_note(int path, const GfxOut* o, u64 ns) {
     g_lp.top[at].size = o->size;
     g_lp.top[at].path = (u32)path;
 }
+/* land_mirror=1 (docs/dev/named-draws.md step 11): the results held inside a landing, over pages the mirror holds
+   pending (n) or over a held result's pages (after), their bytes, and the landings after it (vk_buf_land_held) with
+   their nanoseconds (the publish and the landings). With draw_state_check=1, the bytes they changed, and of them those
+   where their landing after it left another byte than a landing at that time would have: the held landing the
+   result's byte (kind 0), the other one the result's byte (kind 1), neither (kind 2). Under vk_lock */
+static struct {
+    u64 n, after, bytes, ns, landings, unsafe;
+    u64 chk_bytes, chk_diff[3];
+} g_held;
 void vk_buf_frame_done_log(void) {
     vk_lock();
     u64 calls = g_tail_calls, ns[TAIL_N], deferred = g_defer_n;
@@ -1047,6 +1061,31 @@ void vk_buf_frame_done_log(void) {
             (unsigned long long)calls, (double)ns[TAIL_WALK] / 1e6, (double)ns[TAIL_LAND] / 1e6,
             (double)ns[TAIL_RETIRE] / 1e6, (double)ns[TAIL_MIRROR] / 1e6, (double)ns[TAIL_UMA] / 1e6,
             (unsigned long long)deferred);
+    if (!g_settings.draw_timing && !g_settings.land_mirror) return;
+    u64 fn, fns, fgva, fall, fall_ns, why[4];
+    vk_lock();
+    vk_mirror_land_finishes(&fn, &fns, &fgva, &fall, &fall_ns);
+    const typeof(g_held) held = g_held;
+    g_held = (typeof(g_held)){0};
+    memcpy(why, g_mir_fin_why, sizeof why);
+    memset(g_mir_fin_why, 0, sizeof g_mir_fin_why);
+    vk_unlock();
+    LOG("vulkan: landings held for the mirror over the last 600 presents: %llu results (%.2f MB) held inside a landing, "
+        "%llu of them over a held one's pages, %llu not held inside a frame's recycling; %llu landings after it, "
+        "%.2f ms; %llu finishes inside a landing (%.2f ms), %llu in all (%.2f ms)\n",
+        (unsigned long long)held.n, (double)held.bytes / 1048576.0, (unsigned long long)held.after,
+        (unsigned long long)held.unsafe, (unsigned long long)held.landings, (double)held.ns / 1e6,
+        (unsigned long long)fn, (double)fns / 1e6, (unsigned long long)fall, (double)fall_ns / 1e6);
+    LOG("vulkan:   the finishes for pending mirror bytes by why: the open batch %llu, no batch %llu, a batch not "
+        "submitted %llu, a batch submitted %llu\n",
+        (unsigned long long)why[0], (unsigned long long)why[1], (unsigned long long)why[2], (unsigned long long)why[3]);
+    if (g_settings.draw_state_check)
+        LOG("vulkan:   the held landings against a landing at that time: %llu bytes the results changed, %llu differ "
+            "(%llu the held one wrote the result's byte, %llu the other did, %llu neither)\n",
+            (unsigned long long)held.chk_bytes,
+            (unsigned long long)(held.chk_diff[0] + held.chk_diff[1] + held.chk_diff[2]),
+            (unsigned long long)held.chk_diff[0], (unsigned long long)held.chk_diff[1],
+            (unsigned long long)held.chk_diff[2]);
     if (!g_settings.draw_timing) return;
     vk_lock();
     const typeof(g_lp) lp = g_lp;
@@ -1072,13 +1111,26 @@ void vk_buf_frame_done_log(void) {
     chg_was = chg;
     LOG("vulkan:   of the compared ones, in memory that is not cached: %llu (%.2f MB, %.2f ms)\n", (unsigned long long)lp.uc_n,
         (double)lp.uc_bytes / 1048576.0, (double)lp.uc_ns / 1e6);
-    u64 fn, fns, fgva, fall, fall_ns;
-    vk_mirror_land_finishes(&fn, &fns, &fgva, &fall, &fall_ns);
     LOG("vulkan:   mirror finishes for a CPU touch of pending bytes: %llu (%.2f ms), %llu of them inside a landing (%.2f ms, the last at %llx)\n",
         (unsigned long long)fall, (double)fall_ns / 1e6, (unsigned long long)fn, (double)fns / 1e6, (unsigned long long)fgva);
     for (int k = 0; k < 4 && lp.top[k].ns; k++)
         LOG("vulkan:   a long landing: %s, %u bytes at %llx, %.3f ms\n", path[lp.top[k].path], lp.top[k].size,
             (unsigned long long)lp.top[k].addr, (double)lp.top[k].ns / 1e6);
+}
+static void read_untracked(u64 gva, u8* dst, u64 len);
+/* draw_state_check=1: o, held inside a landing, against what its landing at that time would have left
+   (o->chk_old), over the bytes o changed, from guest memory after its landing */
+static void held_check(const GfxOut* o) {
+    u8* now = malloc(o->size);
+    if (!now) fatal("Out of memory checking a held storage result");
+    read_untracked(o->addr, now, o->size);
+    for (u32 k = 0; k < o->size; k++) {
+        if (o->ptr[k] == o->org[k]) continue;
+        g_held.chk_bytes++;
+        if (now[k] == o->chk_old[k]) continue;
+        g_held.chk_diff[now[k] == o->ptr[k] ? 0 : o->chk_old[k] == o->ptr[k] ? 1 : 2]++;
+    }
+    free(now);
 }
 static void land_out(GfxOut* o, GfxOut* rest) {
     g_nchg = 0;
@@ -1088,6 +1140,7 @@ static void land_out(GfxOut* o, GfxOut* rest) {
         vk_write_changed_runs(o->addr, o->ptr, o->org, o->size, chg_add, o);
         g_buffer.wstat.merged++;
     }
+    if (o->chk_old) held_check(o);
     out_pages(o, -1);
     out_rebase_later(o, rest);
     if (copy_stats_on()) {
@@ -1117,7 +1170,8 @@ static void defer_add(GfxOut* o) {
     g_defer_n++;
 }
 void vk_buf_land_deferred(void) {
-    if (!g_defer || t_buffer.out_landing) return;
+    /* not inside a landing (vk_rec_unsafe): the results held there land after it (vk_buf_land_held) */
+    if (!g_defer || t_buffer.out_landing || vk_rec_unsafe()) return;
     t_buffer.out_landing++;
     while (g_defer) {
         GfxOut* o = g_defer;
@@ -1130,6 +1184,34 @@ void vk_buf_land_deferred(void) {
             land_out(o, g_defer);
     }
     t_buffer.out_landing--;
+}
+void vk_buf_land_held(void) {
+    if (!g_defer || t_buffer.out_landing || vk_rec_unsafe() || vk_mirror_publishing()) return;
+    const u64 t = plat_ns();
+    vk_mirror_publish(); /* the queue's pages the mirror's, then the results over them land (vk_buf_land_deferred) */
+    vk_buf_land_deferred();
+    g_held.landings++;
+    g_held.ns += plat_ns() - t;
+}
+/* whether o, landing inside a landing, waits for its end (land_mirror=1): over a held result's pages, which land
+   first, or over pages the mirror holds pending, whose touch would finish the GPU for nothing there
+   (vk_mirror_mem_need can neither publish nor land inside a landing). Inside a publish, those pages are its own
+   deferral's (vk_mirror_publishing) */
+static int held_meets(const GfxOut* o) {
+    for (const GfxOut* e = g_defer; e; e = e->next)
+        if (pages_meet(e, o)) {
+            g_held.after++;
+            return 1;
+        }
+    if (vk_mirror_publishing() || !vk_mirror_pending(o->addr, o->size)) return 0;
+    /* Only where the landing's end lands it (cmd.c's land_through): with nothing around the landing that keeps a
+       submission out (vk_rec_unsafe is the landing's own count). Inside a frame's recycling it would wait until a
+       later landing, and the draws recorded meanwhile would read the mirror without its bytes */
+    if (vk_rec_unsafe() != 1) {
+        g_held.unsafe++;
+        return 0;
+    }
+    return 1;
 }
 void vk_buf_frame_done(u64 frame) {
     u64 t_part = plat_ns(), t_next;
@@ -1190,7 +1272,25 @@ void vk_buf_frame_done(u64 frame) {
            It lands after the publish, over the mirror's pages (land_deferred). Its pages stay pending until then.
            Once one result waits, each later one waits behind it, so that they land in the order of their frames: a
            later result that landed first had its bytes over the overlap replaced by the older result's */
-        if (g_defer || (vk_mirror_publishing() && vk_mirror_pending(o->addr, o->size))) {
+        /* With land_mirror=1, also inside a landing (vk_rec_unsafe, always here) over pages the mirror holds pending.
+           Their bytes are in the mirror, and only a publish or a landing gives them to guest memory, neither of which
+           can run inside a landing: the touch finished all the GPU's work for nothing (about 0.7 ms each, in one
+           game's world 1,400 to 1,800 times a window), then compared with guest memory without the mirror's bytes,
+           so a byte both wrote kept the result's. It lands when the landing ends (vk_buf_land_held): the queue
+           published first, then the result over the mirror's bytes, by the rule of vk_write_changed_runs */
+        const int deferred = g_defer || (vk_mirror_publishing() && vk_mirror_pending(o->addr, o->size));
+        const int held = !deferred && g_settings.land_mirror && held_meets(o);
+        if (held || deferred) {
+            if (held) {
+                g_held.n++;
+                g_held.bytes += o->size;
+                if (g_settings.draw_state_check && o->org) { /* its landing now, for held_check */
+                    o->chk_old = malloc(o->size);
+                    if (!o->chk_old) fatal("Out of memory checking a held storage result");
+                    read_untracked(o->addr, o->chk_old, o->size);
+                    vk_write_changed_into(o->chk_old, o->ptr, o->org, o->size);
+                }
+            }
             u8* copy = malloc(o->size);
             if (!copy) fatal("Out of memory keeping a graphics storage result");
             memcpy(copy, o->ptr, o->size);
@@ -1422,6 +1522,7 @@ static void mem_need_reason(u64 gva, u64 len, int reason) {
        here can only be one another thread has landed since. A hit is asked again with it */
     if (reason != WB_MAP && !pend_hit(&g_out_pages, gva, len)) return;
     vk_lock();
+    vk_buf_land_held(); /* a held result is in no index that the walk below reads */
     if (reason != WB_MAP && !pend_hit(&g_out_pages, gva, len)) {
         vk_unlock();
         return;

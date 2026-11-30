@@ -177,6 +177,7 @@ int vk_rec_listing(void) { return 0; } /* no thread records into a list here */
 void vk_render_end_at(const char* file, int line) { (void)file, (void)line; }
 void vk_result_begin(void) {}
 void vk_result_end(void) {}
+int vk_result_landing(void) { return 0; }
 u8* vk_stage_back(u64 size, VkBuffer* buf, u64* off, DevMem* mem) { return (void)size, (void)buf, (void)off, (void)mem, NULL; }
 u8* vk_stream_upload(u64 size, u64 align, VkBuffer* buf, u64* off) { return (void)size, (void)align, (void)buf, (void)off, NULL; }
 void vk_submit(VkSemaphore wait, VkPipelineStageFlags2 wait_stage, VkSemaphore signal) { (void)wait, (void)wait_stage, (void)signal; }

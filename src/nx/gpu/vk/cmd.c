@@ -553,6 +553,9 @@ static void land_through(u64 value) {
        a fresh slot handed out recording would never be recycled */
     if (g_fr[g_cur].fresh && g_fr[g_cur].recording) submit(NULL, NULL, 0, VK_SUB_OTHER);
     g_landing = 0;
+    /* the results held over the mirror's pending pages, which a landing can neither publish nor land: once nothing
+       is landing, recorded or submitted (a frame's recycling keeps them for the next landing) */
+    if (!g_rec_unsafe) vk_buf_land_held();
 }
 
 /* the submission the current slot's recycling waits for, set when the slot becomes the current one and fresh, 0 once

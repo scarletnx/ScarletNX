@@ -202,6 +202,20 @@ void vk_write_changed_runs(u64 addr, const u8* res, const u8* org, u32 size, VkC
 void vk_write_changed(u64 addr, const u8* res, const u8* org, u32 size) {
     vk_write_changed_runs(addr, res, org, size, NULL, NULL);
 }
+void vk_write_changed_into(u8* cur, const u8* res, const u8* org, u32 size) {
+    u32 k = 0;
+    for (; k + 8 <= size; k += 8) { /* the take of vk_write_changed_runs, eight bytes at a time */
+        u64 a, b, c;
+        memcpy(&a, res + k, 8);
+        memcpy(&b, org + k, 8);
+        memcpy(&c, cur + k, 8);
+        const u64 take = nonzero_bytes(a ^ b) & ~nonzero_bytes(c ^ b);
+        c = (c & ~take) | (a & take);
+        memcpy(cur + k, &c, 8);
+    }
+    for (; k < size; k++)
+        if (res[k] != org[k] && cur[k] == org[k]) cur[k] = res[k];
+}
 
 u32 vk_write_runs(u64 addr, const u8* res, const VkRun* runs, u32 n, u32 since) {
     u32 conflicts = 0;

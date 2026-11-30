@@ -1449,6 +1449,7 @@ static u64 mir_batch_over(u64 gva, u64 len) {
 /* draw_timing=1 (docs/dev/named-draws.md step 11): the finishes below that a storage result's landing caused
    (vk_result_landing), their nanoseconds, and the last address */
 static u64 g_mir_land_fin, g_mir_land_fin_ns, g_mir_land_fin_gva, g_mir_fin, g_mir_fin_ns;
+u64 g_mir_fin_why[4];
 void vk_mirror_land_finishes(u64* n, u64* ns, u64* gva, u64* all, u64* all_ns) {
     *n = g_mir_land_fin, *ns = g_mir_land_fin_ns, *gva = g_mir_land_fin_gva, *all = g_mir_fin, *all_ns = g_mir_fin_ns;
     g_mir_land_fin = g_mir_land_fin_ns = g_mir_fin = g_mir_fin_ns = 0;
@@ -1481,7 +1482,13 @@ void vk_mirror_mem_need(u64 gva, u64 len) {
     if (mir_pending(gva, len)) {
         SNX_MSG("vk pres: a CPU read of pending mirror bytes needs a finish",
                 sizeof("vk pres: a CPU read of pending mirror bytes needs a finish") - 1);
-        const u64 t = g_settings.draw_timing ? plat_ns() : 0;
+        const u64 t = g_settings.draw_timing || g_settings.land_mirror ? plat_ns() : 0;
+        if (t) { /* why: the open batch, no batch, a batch not submitted, a batch submitted (step 11 probe) */
+            u64 submitted = 0, done = 0;
+            vk_submit_progress(&submitted, &done);
+            const u64 at = mir_batch_over(gva, len);
+            g_mir_fin_why[at == ~0ull ? 0 : !at ? 1 : at > submitted ? 2 : 3]++;
+        }
         vk_finish_letting_go(); /* the wait is outside any zone; only its total cost is plotted */
         if (t) {
             const u64 d = plat_ns() - t;

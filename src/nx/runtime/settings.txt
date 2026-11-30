@@ -2082,6 +2082,19 @@ setting Draw timing
     help 1 = the renderer thread times the steps of each draw with the processor's counter, for the log's lines of
     help draw phases and a draw record's steps, and counts the batch probe's batches. About 30 reads of the counter
     help a draw took 3.6% of the renderer thread in one game's busiest scene. 0 = none of it
+setting Land mirror
+    key land_mirror
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = a storage result of a draw whose submission is done, over pages the GPU mirror holds pending, waits
+    help until the landing of the finished submissions ends (docs/dev/named-draws.md, step 11). Then the mirror's
+    help pages are published, and the result lands over the mirror's bytes. Inside the landing, its read of those
+    help pages finished all the GPU's work and still found guest memory without the mirror's bytes. A later result
+    help over a held one's pages waits too. With draw_state_check=1 the log counts the bytes where the held landing
+    help differs from a landing at the earlier time. One log line a window, "vulkan: landings held for the mirror".
+    help 0 = each lands inside the landing, as before
 setting Constant buffer window epochs
     key vk_cb_window_epochs
     int 0 1
