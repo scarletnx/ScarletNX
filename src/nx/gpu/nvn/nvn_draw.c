@@ -17,6 +17,7 @@
 #include "common/utilities/bits.h"
 #include "nx/gpu/draw_state.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/guest_pools.h"
 #include "nx/gpu/nvn/nvn_object.h"
 #include "nx/gpu/nvn/nvn_state.h"
 #include "nx/gpu/nvn/nvn_tex.h"
@@ -753,10 +754,74 @@ static void make_vertex_buffers(NvnDraw* d) {
     keep(&d->ds.vbuf, &b, sizeof b, &d->ds.gen[DS_VBUF]);
 }
 
+/* ---- the binds' translations (nvn_binds: option B of docs/dev/draw-path-rewrite.md, its first step) */
+/* gva over len translated at the bind, counted by how */
+static u64 bind_cpu(u64 gva, u64 len) {
+    u32 gen;
+    int how;
+    const u64 cpu = gva && len ? gpu_pool_cpu(gva, len, &gen, &how) : 0;
+    if (gva && len)
+        atomic_fetch_add_explicit(&g_nvn.draw.count[how == 1 ? NVN_COUNT_XL_POOL : how == 2 ? NVN_COUNT_XL_GMMU
+                                                                                            : NVN_COUNT_XL_NONE],
+                                  1, memory_order_relaxed);
+    return cpu;
+}
+/* the translation of gva over len: the one sent before (was, of was_gva over was_len) where it is of the same range and
+   the mappings, else made again */
+static u64 bind_cpu_kept(int same, u64 was, u64 gva, u64 len) {
+    if (same) {
+        if (gva && len) atomic_fetch_add_explicit(&g_nvn.draw.count[NVN_COUNT_XL_KEPT], 1, memory_order_relaxed);
+        return was;
+    }
+    return bind_cpu(gva, len);
+}
+/* the next draw's index buffer, which draw_elements names for sync (the GPU thread's) */
+static _Thread_local struct {
+    u64 addr, len;
+} t_ix;
+/* d->bind.cpu for the binds as they are now, and the index buffer [ix, ix + ix_len) of the draw (0 for a draw with
+   none, which keeps the last one's). The generation is read first: a change of the mappings during the walk leaves
+   translations the renderer sees as of an older generation, which it makes again */
+static void binds_cpu(NvnDraw* d, u64 ix, u64 ix_len) {
+    const u32 gen = gpu_map_gen();
+    const DsBindings* sent = &d->ds.bind; /* what the renderer has: its translations of its addresses */
+    const int held = sent->cpu.gen == gen;
+    __typeof__(d->bind.cpu) c = d->bind.cpu;
+    if (!(d->dirty & (D_BIND | D_VBUF)) && held && (!ix || (ix == c.ix_addr && ix_len == c.ix_len))) return;
+    for (int s = 0; s < DS_GFX_STAGES; s++)
+        for (int i = 0; i < DS_CBUFS; i++) {
+            const u64 a = d->bind.cb_inline[s][i] == DS_CB_MEMORY ? d->bind.cb_addr[s][i] : 0;
+            const u64 len = d->bind.cb_size[s][i] ? d->bind.cb_size[s][i] : 0x10000;
+            c.cb[s][i] = !a ? 0
+                            : bind_cpu_kept(held && sent->cb_addr[s][i] == a && sent->cb_size[s][i] == d->bind.cb_size[s][i] &&
+                                                sent->cb_inline[s][i] == DS_CB_MEMORY,
+                                            sent->cpu.cb[s][i], a, len);
+        }
+    for (int i = 0; i < 16; i++)
+        c.vb[i] = bind_cpu_kept(held && d->ds.vbuf.addr[i] == d->vbuf[i].address &&
+                                    d->ds.vbuf.size[i] == d->vbuf[i].size,
+                                sent->cpu.vb[i], d->vbuf[i].address, d->vbuf[i].size);
+    if (ix) {
+        c.ix = bind_cpu_kept(held && ix == sent->cpu.ix_addr && ix_len == sent->cpu.ix_len, sent->cpu.ix, ix, ix_len);
+        c.ix_addr = ix;
+        c.ix_len = ix_len;
+    } else if (!held)
+        c.ix = c.ix_addr && c.ix_len ? bind_cpu(c.ix_addr, c.ix_len) : 0;
+    c.gen = gen;
+    if (memcmp(&c, &d->bind.cpu, sizeof c)) {
+        d->bind.cpu = c;
+        d->dirty |= D_BIND;
+    }
+}
+
 /* ---- the draws */
 /* the groups the records since the last draw changed, made again, and the draw's own words in bank 0 */
 static void sync(NvnDraw* d, i32 base_vertex, u32 base_instance) {
     int s, base_moved = 0;
+    if (g_settings.nvn_binds) {
+        binds_cpu(d, t_ix.addr, t_ix.len);
+        t_ix.addr = t_ix.len = 0;
+    }
     for (s = 0; s < DS_GFX_STAGES; s++) {
         u8* c0 = d->inl.bank0[s];
         if (snx_ld_le32(c0 + C0_BASE_VERTEX) != (u32)base_vertex) {
@@ -863,6 +928,10 @@ void nvn_draw_stats_log(u64 presents) {
         "changed at %.1f (%.1f blocks), %.1f of them by those words alone\n",
         d[NVN_COUNT_DRAWS], d[NVN_COUNT_BASE_MOVED], d[NVN_COUNT_INLINE_MOVED], d[NVN_COUNT_BLOCKS],
         d[NVN_COUNT_BASE_ONLY]);
+    if (g_settings.nvn_binds)
+        LOG("nvn: binds translated a present at the bind (nvn_binds): %.1f by the pools' index, %.1f by the GMMU, %.1f "
+            "not one run; %.1f translations kept\n",
+            d[NVN_COUNT_XL_POOL], d[NVN_COUNT_XL_GMMU], d[NVN_COUNT_XL_NONE], d[NVN_COUNT_XL_KEPT]);
 }
 /* An indirect draw's arguments stay in guest memory, which the GPU reads when it draws (DrawCall.indirect): NVN's
    DrawArraysIndirect and DrawElementsIndirect records have Vulkan's indirect command layouts, {count, instances, first,
@@ -1024,6 +1093,8 @@ static void draw_elements(NvnDraw* d, u64 payload, u32 size) {
     x.restart = d->restart;
     x.restart_index = d->restart_index;
     keep(&d->ds.index, &x, sizeof x, &d->ds.gen[DS_INDEX]);
+    t_ix.addr = x.addr;
+    t_ix.len = x.end - x.addr + 1;
     if (r.ind)
         indirect(&dc, r.ind, r.mdi_count, r.mdi_max, r.mdi_stride, 20);
     else {

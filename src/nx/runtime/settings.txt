@@ -1599,6 +1599,17 @@ setting Draw slots
     help vertex streams, the index buffer and the read-only storage buffers in slots too. 3 = the fragment program's
     help texture slots too, kept while no texture event moved over them. With draw_state_check, each
     help kept slot is resolved again and compared. 0 = the draw path with its memos
+setting NVN binds
+    key nvn_binds
+    int 0 2
+    default 0
+    startup
+    words Off|Shadow|On
+    help 1 = docs/dev/draw-path-rewrite.md, option B's first step: the NVN front end translates each constant buffer,
+    help vertex stream and index buffer it binds to its guest address on the GPU thread, at the bind, from an index of
+    help the game's memory pools, and the draw record carries it. The renderer still translates each one itself, and
+    help counts every 600 presents where the two agree. 2 = the renderer's slots that read guest memory in place take
+    help the bind's translation and walk no page table. 0 = the renderer translates alone
 setting Pool map shadow
     key pool_map_shadow
     int 0 1
