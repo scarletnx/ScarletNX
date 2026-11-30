@@ -705,9 +705,13 @@ u64 vk_uma_region_clock(void);
 u64 vk_uma_slot_clock(void);
 /* a write in place reached a page of guest memory [cpu, cpu + len) since the last barrier: a read there needs one */
 int vk_uma_written_since_barrier(u64 cpu, u64 len);
-/* draw_slots' counts since the start (render.c's SLOT_*: kept, read in place, inline, looked up, tables taken whole,
-   the same as the last, staged, found wrong), for the tests */
-void vk_render_slot_counts(u64 n[8]);
+/* draw_slots' counts since the start (render.c's SLOT_*: constant buffers kept, read in place, inline, looked up; tables
+   taken whole, the same as the last, staged; slots found wrong; vertex streams and index buffers kept, read in place,
+   looked up; read-only storage kept, read in place, looked up), for the tests */
+void vk_render_slot_counts(u64 n[14]);
+/* a slot of the tests read in place (draw_slots=2's): 2 where it held, 1 where it was read again, 0 where it is not read
+   in place (vk_lock held) */
+int vk_render_slot_probe(u64 gva, u64 len, VkBuffer* buf, u64* off);
 /* the same by guest CPU address, for a range that a load or a copy reads once (owned.c): no memo, and the fast path's
    counts left alone. ordered 0 for a read recorded ahead of the submission's work (vk_cmd_upload), where no write in
    place is pending over the range: no barrier then */
