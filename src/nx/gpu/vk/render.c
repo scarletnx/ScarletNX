@@ -6206,7 +6206,17 @@ static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu);
    base and its size in words for the per-draw block. A bank in guest memory that the mirror serves takes the mirror's
    address of its bytes, with no copy. Any other takes the address of the copy that cb_get makes:
    an inline bank, a bank written in this submission, or one under a GPU result. sz is cb_range's */
+/* draw_timing=1, on the renderer thread: cb_address's banks and ticks by part (the start, the mirror's answer, its
+   record in the GMMU table, the copy of a bank that the mirror does not serve with its record, the end), and the banks
+   that the mirror served, those it did not, and those in guest memory with a block word that the GPU writes */
+static struct {
+    u64 t[5], n[3];
+} g_cba;
 static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_size, int vs_fs) {
+    const int timed = !t_rc && g_settings.draw_timing;
+    const u64 c0 = timed ? ph_now() : 0;
+    u64 c1 = 0, c2 = 0, c3 = 0;
+    int mir = 0;
     const u64 a = ds->bind.cb_inline[stage][i] == DS_CB_MEMORY ? ds->bind.cb_addr[stage][i] : 0;
     u64 cpu = 0, at, block = 0;
     /* the word that the GPU writes, in the draw's first block only: a draw of many blocks takes the CPU's address */
@@ -6215,19 +6225,32 @@ static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_siz
         g_cb_rec_mask[t_rc][vs_fs] |= 1u << i;
     }
     const u32 reads = sz < guest_size ? sz : guest_size;
+    if (timed) c1 = ph_now();
     if (!g_settings.draw_state_check && a && g_draw_depth == 1 && vk_mirror_bank(a, sz, &cpu)) {
+        if (timed) c2 = ph_now();
         at = vk_mirror_address() + cpu;
         if (g_settings.draw_state_check || block) vk_gmmu_rec(a, reads, at, 1, block);
+        if (timed) c3 = ph_now(), mir = 1;
     } else {
+        if (timed) c2 = ph_now();
         VkBuffer b;
         u64 o;
         if (!cb_get(ds, stage, i, sz, 0, &b, &o)) return 0;
         at = cb_buffer_address(b) + o;
         if ((g_settings.draw_state_check && a) || block) vk_gmmu_rec(a, reads, at, 0, block);
+        if (timed) c3 = ph_now();
     }
     g_cb_base[t_rc][vs_fs][i] = at;
     g_cb_base_mask[t_rc][vs_fs] |= 1u << i;
     g_cb_sizes[t_rc][vs_fs][i] = (u16)((sz < guest_size ? sz : guest_size) >> 2);
+    if (timed) {
+        g_cba.n[mir ? 0 : 1]++;
+        g_cba.t[0] += c1 - c0;
+        g_cba.t[1] += c2 - c1; /* the mirror's answer, also when it does not serve the bank */
+        g_cba.t[mir ? 2 : 3] += c3 - c2;
+        g_cba.t[4] += ph_now() - c3;
+        g_cba.n[2] += block != 0;
+    }
     return 1;
 }
 /* the draw's dynamic offsets of the constant buffers that the vertex and fragment sets bind as dynamic uniform buffers
@@ -10542,6 +10565,18 @@ static void vk_render_prep_log(void) {
                 (double)g_ph.lk[3] * tick_ns / n, (double)g_ph.lk[4] * tick_ns / n, (double)g_ph.lk[6] * tick_ns / n,
                 (double)g_ph.lk[5] * tick_ns / n);
         }
+        if (tick_ns && (g_cba.n[0] || g_cba.n[1])) {
+            const u64 nb = g_cba.n[0] + g_cba.n[1];
+            const double e = tick_ns / (double)nb;
+            LOG("vulkan: cb_address on the renderer thread: %llu banks, %llu the mirror served, %llu copied, %llu with a "
+                "block word the GPU writes; ns a bank: the start %.0f, the mirror's answer %.0f, its record %.0f (a "
+                "served bank's), the copy and its record %.0f (a copied bank's), the end %.0f\n",
+                (unsigned long long)nb, (unsigned long long)g_cba.n[0], (unsigned long long)g_cba.n[1],
+                (unsigned long long)g_cba.n[2], (double)g_cba.t[0] * e, (double)g_cba.t[1] * e,
+                g_cba.n[0] ? (double)g_cba.t[2] * tick_ns / (double)g_cba.n[0] : 0.0,
+                g_cba.n[1] ? (double)g_cba.t[3] * tick_ns / (double)g_cba.n[1] : 0.0, (double)g_cba.t[4] * e);
+        }
+        g_cba = (typeof(g_cba)){0};
         memset(g_ph.lk, 0, sizeof g_ph.lk);
         g_ph.lk_n = 0;
         memset(g_ph.bsum, 0, sizeof g_ph.bsum);
