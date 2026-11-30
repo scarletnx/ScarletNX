@@ -593,7 +593,10 @@ static inline int shader_map_plain(const ShTex* t) {
 /* with draw_index: a block's place after the last's in a run, in 16-byte units, and the generic that carries the
    block's place from the vertex program to the fragment program */
 #define SH_DRAW_STRIDE         ((SH_DRAW_BYTES_BASES + 15u) / 16u)
-/* 24, not 31: the built-in outputs count in maxVertexOutputComponents too, and 31 with the position was past 128 */
+/* 24, not 31: the built-in outputs count in maxVertexOutputComponents too, and 31 with the position was past 128.
+   The place is a float there, converted at each end (exact: it is below 2^20, SNX_DRAW_WINDOW in 16-byte units; a
+   bitcast gives denormals, which a driver can flush). A program that writes the generic itself writes a float vec4,
+   and a u32 input over a float output breaks the interface match of the two stages */
 #define SH_DRAW_INDEX_LOCATION 24u
 #define SNX_TABLE_MAP           2u
 #define SH_MAP_WINDOW           (16u << 20) /* the bytes of the storage buffer the program declares */
