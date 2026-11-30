@@ -5,6 +5,7 @@
    keeps g_draws itself */
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/gpu_queue.h"
+#include "nx/gpu/guest_pools.h"
 
 /* a test that links maxwell/engines.c sets this to its gpu_render_state: the render enable's decision, which the
    renderer's side applies to the draws and clears (gpu/renderer.c ds_run) */
@@ -101,3 +102,11 @@ void gq_read_wait(u64 gva, u64 size) { /* nothing queued */
     (void)size;
 }
 #endif
+/* nvn_binds' translations at the bind (guest_pools.c): no pools and no mappings here */
+u32 gpu_map_gen(void) { return 1; }
+u64 gpu_pool_cpu(u64 gva, u64 len, u32* gen, int* how) {
+    (void)gva, (void)len;
+    *gen = 1;
+    *how = 0;
+    return 0;
+}

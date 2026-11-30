@@ -1893,6 +1893,22 @@ static void read_in(const Rgn* r, u64 cpu, u64 len, int ordered, VkBuffer* buf, 
     if (ordered) order(cpu, len, 0, 1);
     note_read(cpu, len);
 }
+/* [cpu, cpu + len) of region r, which holds it with no blk page, bound for a read in place, and what holds it in h */
+static int read_at_in(Rgn* r, u64 cpu, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h) {
+    const u32 rid = (u32)(r - g_uma.rg);
+    if ((cpu - r->cpu) % (align ? align : 1)) {
+        t_us.fast_miss[UMA_FAST_ALIGN]++;
+        return 0;
+    }
+    if (!rgn_bound(r, rid)) { /* no Imp or Chunk holds it: going */
+        t_us.fast_miss[UMA_FAST_DEAD]++;
+        return 0;
+    }
+    t_us.fast_hits++;
+    read_in(r, cpu, len, 1, buf, off);
+    *h = (VkUmaHold){.cpu = cpu, .gen = r->gen, .bgen = r->bgen, .rid = rid};
+    return 1;
+}
 int vk_uma_read(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     VkUmaHold h;
     return vk_uma_read_at(gva, len, align, buf, off, &h);
@@ -1927,19 +1943,25 @@ int vk_uma_read_at(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHo
         }
         *m = (UmaMemo){.gva = gva, .len = len, .cpu = cpu, .gen = r->gen, .bgen = r->bgen, .map_gen = mg, .rid = rid};
     }
-    const u32 rid = (u32)(r - g_uma.rg);
-    if ((cpu - r->cpu) % (align ? align : 1)) {
-        t_us.fast_miss[UMA_FAST_ALIGN]++;
-        return 0;
-    }
-    if (!rgn_bound(r, rid)) { /* no Imp or Chunk holds it: going */
+    return read_at_in(r, cpu, len, align, buf, off, h);
+}
+int vk_uma_read_cpu_at(u64 cpu, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h) {
+    if (!len || !cpu) return 0;
+    if (atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) {
         t_us.fast_miss[UMA_FAST_DEAD]++;
         return 0;
     }
-    t_us.fast_hits++;
-    read_in(r, cpu, len, 1, buf, off);
-    *h = (VkUmaHold){.cpu = cpu, .gen = r->gen, .bgen = r->bgen, .rid = rid};
-    return 1;
+    const u32 rid = rid_at(cpu);
+    Rgn* r = rid ? &g_uma.rg[rid] : NULL;
+    const int why = !r                              ? UMA_FAST_NONE
+                    : cpu + len > r->cpu + r->size ? UMA_FAST_EDGE
+                    : rg_blk(r, cpu, len)          ? UMA_FAST_BLK
+                                                   : -1;
+    if (why >= 0) {
+        t_us.fast_miss[why]++;
+        return 0;
+    }
+    return read_at_in(r, cpu, len, align, buf, off, h);
 }
 int vk_uma_hold_check(VkUmaHold* h, u64 len) {
     const Rgn* r = h->rid && h->rid <= g_uma.nrg ? &g_uma.rg[h->rid] : NULL; /* the slots in use are 1 to nrg */

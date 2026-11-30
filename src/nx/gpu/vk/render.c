@@ -1977,6 +1977,9 @@ enum { SLOT_KEPT, SLOT_PLACE, SLOT_INLINE, SLOT_LOOKUP, SLOT_TABLE_KEPT, SLOT_TA
        SLOT_SET_FIELDS, SLOT_SET_KEYED, /* the stage sets found by their writes' fields, and by their key */
        SLOT_CHOSEN_KEPT, SLOT_CHOSEN_ASKED, /* the chosen translations' seals: held, and the chooser asked */
        SLOT_VIEW_KEPT, SLOT_SMP_KEPT, /* the views and samplers a texture slot kept, with no lookup of the memo */
+       /* nvn_binds: the reads in place that took the bind's translation (2), that found it the same as their own walk
+          of the GMMU (1), and that had none (none made, or of other mappings) */
+       SLOT_B_TAKEN, SLOT_B_AGREE, SLOT_B_NONE,
        SLOT_N };
 static u64 g_slot_n[SLOT_N];
 static alignas(64) typeof(g_slot_n) w_g_slot_n;
@@ -2373,7 +2376,8 @@ void vk_render_stats_log(void) {
             "%llu; slots ended by their region or pages %llu, a region gone %llu, the mappings %llu; the fragment key's "
             "texture slots %llu kept, %llu looked up; fragment keys %llu from the table, %llu made, %llu entries "
             "stale; fold seals %llu held, %llu words read; stage sets %llu by their writes' fields, %llu by their key; "
-            "chosen translations %llu held, %llu asked; texture slots' views %llu and samplers %llu kept\n",
+            "chosen translations %llu held, %llu asked; texture slots' views %llu and samplers %llu kept; the binds' "
+            "translations (nvn_binds) %llu taken, %llu the same as a walk of the GMMU, %llu reads with none\n",
             (unsigned long long)presents, (unsigned long long)n[SLOT_KEPT], (unsigned long long)n[SLOT_PLACE],
             (unsigned long long)n[SLOT_INLINE], (unsigned long long)n[SLOT_LOOKUP],
             (unsigned long long)n[SLOT_TABLE_KEPT], (unsigned long long)n[SLOT_TABLE_SAME],
@@ -2389,7 +2393,8 @@ void vk_render_stats_log(void) {
             (unsigned long long)n[SLOT_SEAL_KEPT], (unsigned long long)n[SLOT_SEAL_READ],
             (unsigned long long)n[SLOT_SET_FIELDS], (unsigned long long)n[SLOT_SET_KEYED],
             (unsigned long long)n[SLOT_CHOSEN_KEPT], (unsigned long long)n[SLOT_CHOSEN_ASKED],
-            (unsigned long long)n[SLOT_VIEW_KEPT], (unsigned long long)n[SLOT_SMP_KEPT]);
+            (unsigned long long)n[SLOT_VIEW_KEPT], (unsigned long long)n[SLOT_SMP_KEPT],
+            (unsigned long long)n[SLOT_B_TAKEN], (unsigned long long)n[SLOT_B_AGREE], (unsigned long long)n[SLOT_B_NONE]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -6293,6 +6298,32 @@ static int slot_in_place_holds(SlotLife* l, u64 len) {
     l->bar = vk_uma_barrier_no(); /* after the restamp's own barrier */
     return 1;
 }
+/* nvn_binds (option B of docs/dev/draw-path-rewrite.md, its first step): the guest address of [gva, gva + len) from
+   the front end's translation at the bind, of base_len bytes at base_gva (DsBindings.cpu): 0 where there is none, it
+   does not hold all of the range, or the mappings changed since it was made */
+static u64 bind_hint(const DsState* ds, u64 base_gva, u64 base_cpu, u64 base_len, u64 gva, u64 len) {
+    if (!g_settings.nvn_binds || !base_cpu || ds->bind.cpu.gen != vk_buf_map_gen() || gva < base_gva ||
+        gva - base_gva >= base_len || len > base_len - (gva - base_gva))
+        return 0;
+    return base_cpu + (gva - base_gva);
+}
+/* a slot's read in place of [gva, gva + len): vk_uma_read_at, or with nvn_binds=2 from the bind's translation hint, with
+   no walk of the GMMU. With nvn_binds=1 the walk is made and compared with the hint */
+static int slot_read_at(u64 gva, u64 hint, u64 len, u64 align, VkBuffer* b, u64* o, VkUmaHold* h) {
+    if (g_settings.nvn_binds && !hint) CNT(g_slot_n)[SLOT_B_NONE]++;
+    if (hint && (g_settings.nvn_binds == 1 || g_settings.draw_state_check)) {
+        u64 cpu = 0;
+        if (gmmu_run(gva, len, &cpu) < len || cpu != hint)
+            slot_wrong("the bind's translation");
+        else if (g_settings.nvn_binds == 1)
+            CNT(g_slot_n)[SLOT_B_AGREE]++;
+    }
+    if (hint && g_settings.nvn_binds == 2) {
+        CNT(g_slot_n)[SLOT_B_TAKEN]++;
+        return vk_uma_read_cpu_at(hint, len, align, b, o, h);
+    }
+    return vk_uma_read_at(gva, len, align, b, o, h);
+}
 /* bank i of the stage as its slot e has it, looked up again where it does not hold: its device address. 2 for a slot
    that held, 1 for one looked up again, 0 for a lookup that failed */
 static int cb_slot(const DsState* ds, int stage, int i, u32 sz, CbSlot* e, u64* dev) {
@@ -6320,8 +6351,10 @@ static int cb_slot(const DsState* ds, int stage, int i, u32 sz, CbSlot* e, u64* 
     const u64 clock = sl->clock, writes = vk_uma_writes(), rclock = vk_uma_region_clock();
     VkUmaHold hold;
     u64 oh;
+    const u64 bound = ds->bind.cb_size[stage][i] ? ds->bind.cb_size[stage][i] : 0x10000;
     if (a && clock && g_settings.draw_batches != 2 && vk_uma() && !vk_uma_imports_dear() &&
-        vk_uma_read_at(a, sz, 16, &b, &o, &hold) && !(own_any() && own_hash(hold.cpu, sz, &oh))) {
+        slot_read_at(a, bind_hint(ds, a, ds->bind.cpu.cb[stage][i], bound, a, sz), sz, 16, &b, &o, &hold) &&
+        !(own_any() && own_hash(hold.cpu, sz, &oh))) {
         *e = (CbSlot){.a = a, .sz = sz, .kind = CBS_PLACE, .buf = b, .off = o, .life = slot_life(&hold, rclock, writes),
                       .dev = vk_buffer_address(b) + o};
         if (vk_uma_slot_clock() == clock) sl->valid[stage] |= bit;
@@ -6415,8 +6448,8 @@ static InSlots g_st_slots[RC_SLOTS][DS_GFX_STAGES]; /* each stage's read-only st
 /* slot i of sl for len bytes at gva, at an offset that is a multiple of align: kept, or read in place again. 0 where it
    is not read in place (a result pending over it, a range in no region, guest memory copied): the caller looks it up
    the old way. k: the count of kept slots, and k + 1 of those read in place */
-static int in_slot_try(InSlots* sl, u32 i, u64 gva, u64 len, u64 align, const char* what, u32 k, VkBuffer* buf,
-                       u64* off) {
+static int in_slot_try(InSlots* sl, u32 i, u64 gva, u64 hint, u64 len, u64 align, const char* what, u32 k,
+                       VkBuffer* buf, u64* off) {
     if (!gva || !len || len > 0xFFFFFFFFull || g_settings.draw_batches == 2 || !vk_uma() || vk_uma_imports_dear())
         return 0;
     const u64 clock = vk_uma_slot_clock();
@@ -6440,7 +6473,7 @@ static int in_slot_try(InSlots* sl, u32 i, u64 gva, u64 len, u64 align, const ch
     const u64 writes = vk_uma_writes(), rclock = vk_uma_region_clock();
     VkUmaHold hold;
     u64 oh;
-    if (!vk_uma_read_at(gva, len, align, buf, off, &hold)) return 0;
+    if (!slot_read_at(gva, hint, len, align, buf, off, &hold)) return 0;
     if (own_any() && own_hash(hold.cpu, len, &oh)) return 0; /* the GPU owns some of its pages: the old lookup */
     *e = (InSlot){.gva = gva, .len = len, .off = *off, .buf = *buf, .life = slot_life(&hold, rclock, writes)};
     if (vk_uma_slot_clock() == clock) sl->valid |= bit;
@@ -6452,23 +6485,25 @@ static int in_slot_try(InSlots* sl, u32 i, u64 gva, u64 len, u64 align, const ch
 static InSlots g_test_slots;
 int vk_render_slot_probe(u64 gva, u64 len, VkBuffer* buf, u64* off) {
     const u64 kept = CNT(g_slot_n)[SLOT_IN_KEPT];
-    if (!in_slot_try(&g_test_slots, 0, gva, len, 4, "test", SLOT_IN_KEPT, buf, off)) return 0;
+    if (!in_slot_try(&g_test_slots, 0, gva, 0, len, 4, "test", SLOT_IN_KEPT, buf, off)) return 0;
     return CNT(g_slot_n)[SLOT_IN_KEPT] != kept ? 2 : 1;
 }
 /* a vertex stream's binding: its slot, else vin_get */
-static int vin_slot_get(u32 binding, u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
+static int vin_slot_get(u32 binding, u64 gva, u64 hint, u64 len, u64 align, VkBuffer* buf, u64* off) {
     if (binding < IN_SLOT_INDEX &&
-        in_slot_try(&g_in_slots[t_rc], binding, gva, len, align, "vertex stream", SLOT_IN_KEPT, buf, off))
+        in_slot_try(&g_in_slots[t_rc], binding, gva, hint, len, align, "vertex stream", SLOT_IN_KEPT, buf, off))
         return 1;
     CNT(g_slot_n)[SLOT_IN_LOOKUP]++;
     return vin_get(gva, len, align, buf, off);
 }
 /* a draw's indices, bytes of them at at of the index buffer the guest bound at ia, its last byte at end: the slot of the
    whole buffer (up to 16 MiB), which the draws that read other indices of it keep, else vin_get of the draw's own */
-static int index_slot_get(u64 ia, u64 end, u64 at, u64 bytes, u64 align, VkBuffer* buf, u64* off) {
+static int index_slot_get(const DsState* ds, u64 ia, u64 end, u64 at, u64 bytes, u64 align, VkBuffer* buf, u64* off) {
     const u64 whole = end >= ia ? end - ia + 1 : 0;
+    const DsBindings* b = &ds->bind;
     if (whole && whole <= (16u << 20) && at + bytes <= whole &&
-        in_slot_try(&g_in_slots[t_rc], IN_SLOT_INDEX, ia, whole, align, "index buffer", SLOT_IN_KEPT, buf, off)) {
+        in_slot_try(&g_in_slots[t_rc], IN_SLOT_INDEX, ia, bind_hint(ds, b->cpu.ix_addr, b->cpu.ix, b->cpu.ix_len, ia, whole),
+                    whole, align, "index buffer", SLOT_IN_KEPT, buf, off)) {
         *off += at;
         return 1;
     }
@@ -6618,7 +6653,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         /* draw_slots=2: a read-only binding's slot, read in place, in place of the counts StorageRecent compares */
         if (g_settings.draw_slots >= 2 && !gb->aliased && addr && !gb->writable && !gb->bare &&
             (u32)stage < DS_GFX_STAGES) {
-            if (in_slot_try(&g_st_slots[t_rc][stage], (u32)i, addr, size, sa, "read-only storage buffer",
+            if (in_slot_try(&g_st_slots[t_rc][stage], (u32)i, addr, 0, size, sa, "read-only storage buffer",
                             SLOT_ST_KEPT, &b, &o)) {
                 vk_buf_storage_in_place(size); /* in place, as vk_buf_get_storage counts it */
                 hit = 1;
@@ -10506,7 +10541,7 @@ static int draw_vbufs(const DsState* ds, const DrawCall* dc, const VertexPlan* p
                       VkDeviceSize* voff, VkDeviceSize* vsize, int* fixed) {
     struct {
         u64 gva, len;
-        u32 b, base;
+        u32 b, base, s; /* s: the stream */
     } vq[33];
     u32 nvq = 0;
     /* each stream up to the last vertex or instance the draw reads, rather than to its limit, where the limit is far:
@@ -10562,6 +10597,7 @@ static int draw_vbufs(const DsState* ds, const DrawCall* dc, const VertexPlan* p
         vq[nvq].gva = stream_start(&ds->vbuf, sbuf);
         vq[nvq].len = len;
         vq[nvq].b = v;
+        vq[nvq].s = sbuf;
         vq[nvq].base = base;
         nvq++;
     }
@@ -10594,7 +10630,11 @@ static int draw_vbufs(const DsState* ds, const DrawCall* dc, const VertexPlan* p
             vk_share_lock();
             grouped = 1;
         }
-        if (!(slots ? vin_slot_get(vq[q].b, gva, glen, 4, &vbuf[vq[q].b], &voff[vq[q].b])
+        const u32 sq = vq[q].s;
+        if (!(slots ? vin_slot_get(vq[q].b, gva,
+                                   sq < 16 ? bind_hint(ds, ds->vbuf.addr[sq], ds->bind.cpu.vb[sq], ds->vbuf.size[sq], gva, glen)
+                                           : 0,
+                                   glen, 4, &vbuf[vq[q].b], &voff[vq[q].b])
                     : vin_get(gva, glen, 4, &vbuf[vq[q].b], &voff[vq[q].b]))) {
             if (grouped) vk_share_unlock();
             if (skip) draw_skip("a vertex buffer could not be bound");
@@ -12010,7 +12050,7 @@ resolved:
                 if (late_depth) vk_depth_shadow_cancel();
                 return;
             }
-        } else if (!(g_settings.draw_slots >= 2 ? index_slot_get(ia, ds->index.end, (u64)first * isz, bytes, isz, &ibuf, &ioff)
+        } else if (!(g_settings.draw_slots >= 2 ? index_slot_get(ds, ia, ds->index.end, (u64)first * isz, bytes, isz, &ibuf, &ioff)
                                                 : vin_get(ia + (u64)first * isz, bytes, isz, &ibuf, &ioff))) {
             draw_images_discard(&images);
             if (late_depth) vk_depth_shadow_cancel();

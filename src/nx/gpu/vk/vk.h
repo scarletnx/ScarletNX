@@ -696,6 +696,9 @@ typedef struct {
     u32 rid;
 } VkUmaHold;
 int vk_uma_read_at(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h);
+/* vk_uma_read_at of a range whose guest address the caller has, of the mappings as they are now (a front end's
+   translation at the bind, DsBindings.cpu): no walk of the GMMU */
+int vk_uma_read_cpu_at(u64 cpu, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h);
 /* whether what the read of len bytes that h names gave holds past a move of vk_uma_region_clock: its region the same,
    and no page of the range with a blk bit (a newer copy elsewhere). h takes the region's new blk generation */
 int vk_uma_hold_check(VkUmaHold* h, u64 len);
