@@ -1829,9 +1829,10 @@ static u64 sync_first(u64 g, SyncG* s, u32 w, u64 bits) {
         u64 so;
         OwnRange o[16];
         u8* sp = mem_mapped_run(cpu, n) == n ? vk_stage(n, 16, &sb, &so) : NULL;
-        /* the parts the GPU owns are left as staging had them: the mirror refuses a range over an owner
-           (vk_mirror_read), and its landing marks the page dirty (vk_mirror_landed) */
-        if (!sp || own_stage(cpu, n, sp, o, 16) > 16) continue;
+        /* a run with bytes the GPU owns does not go: own_stage leaves those bytes in staging as they were, and the
+           bits that went are synced, so the mirror served the old staging bytes until the owner landed (one game's
+           vertices went wild, then the device was lost). The regular sync copies the run once the owner lands */
+        if (!sp || own_stage(cpu, n, sp, o, 16)) continue;
         copy_add(&g_sync.first, &g_sync.nfirst, &g_sync.capfirst, vk_buffer_address(sb) + so, cpu, n);
         went |= (e == 64 ? ~0ull : (1ull << e) - 1) & ~((1ull << k) - 1);
     }
