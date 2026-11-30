@@ -1,6 +1,6 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 <!-- Copyright 2026 the ScarletNX contributors -->
-# Draw templates and draws that the GPU expands (design, not built)
+# Draw templates and draws that the GPU expands (design, built in part)
 
 The settings that this page names to turn its steps on are gone. The mirror sync that binds, the GPU resolve, the
 constant banks by address, the draw runs, the kept resolve, the continuation draws and their inputs, the kept texture
@@ -23,9 +23,13 @@ the pool map skip shadow gave no gain, and their code is gone.
   * [Phase 1 as built: the kept resolve](#phase-1-as-built-the-kept-resolve)
   * [Phase 2 as built before](#phase-2-as-built-before)
 * [Gates](#gates)
+* [Tried and dropped](#tried-and-dropped)
 
-Status: a design for review. Phase 1 is built behind `draw_kept_resolve`, off by default ("Phase 1 as built" below).
-Phase 2 was built before as `pool_map_skip` at 2 and shelved ("Phase 2 as built before"). Phase 3 has a plan in slices, each with its extension ("Phase 3 in slices"). The numbers come from one game's title screen race demo on
+Status: Phase 1 is built and always on: the kept resolve, the continuation draws and their inputs ("Phase 1 as
+built" below). Phase 2 was built before as `pool_map_skip` at 2, gave no gain, and its code is gone ("Phase 2 as built
+before"). Phase 3 has a plan in slices, each with its extension ("Phase 3 in slices"). Its first slices are built and
+always on: the constant banks by address and the runs of draws as one indirect draw. The numbers come from one game's
+title screen race demo on
 Windows (RTX 4090, `draw_batches=0`, `gpu_mirror_sync` at 3, `cb_address` at 1, fps unlocked), from the timer marks of
 `render_draw_main` (`g_ph` in `src/nx/gpu/vk/render.c`) and from the runtime's sampler.
 
@@ -63,7 +67,8 @@ A memo of it on the CPU cannot remove it.
 
 ## The design
 
-Three phases. Each one is a setting, off by default, and each one is the base of the next.
+Three phases. Each one was a setting, off by default, while it was measured, and each one is the base of the next.
+The parts that gained are now the only path, with no setting.
 
 ### Phase 1: a template for each draw state
 
@@ -716,7 +721,8 @@ not built.
 
 #### Built: `draw_kept_entries` at 1 (2026-11-29)
 
-The entry's resolve is now built behind `draw_kept_entries` (off by default). Each entry keeps its last resolve in one
+The entry's resolve was built behind `draw_kept_entries` (off by default). It gained nothing (the table below), and
+its code is gone. Each entry kept its last resolve in one
 of 128 slots, with the bytes of its groups, the targets memo and the fragment key memo. A draw whose draw before's
 resolve doesn't hold tries its entry's. It compares by bytes each group whose generation moved, and puts the two memos
 back when it takes the resolve. A probe of what differed showed that the bytes the resolve doesn't read made most of
@@ -758,3 +764,20 @@ counts, not times.
   draws. If the keys change often, phase 2 needs the header bits in the shader first.
 - Each phase: `draw_state_check=1` clean, then an A/B of 2 runs a side, 60 s each, the renderer thread's ms a present
   and the fps.
+
+## Tried and dropped
+
+These changes were built or probed for the templates and the continuation draws, and gained nothing. They are listed
+here so that nobody builds them again without a new reason. The numbers come from the race demo with
+`draw_batches=0`, from the probe's own timers or counts. The commit gives the full record.
+
+| Try | What it gave | Why it went | Commit |
+| --- | --- | --- | --- |
+| A cache of 16 texture parts a stage | 65% kept in place of 58% | Its key cost as much as it saved | 0f369a9e3 |
+| Texture parts kept by events (the step 2 shadow, 1,024 parts a stage) | 4,027 of 7,283 sets claimed, but the stage's last part keeps 4,220 already, so at most 0.38 ms a present | The generation checks and the write intake cost about 0.65 ms a present | 400bd07da |
+| The pool map's skip of a valid record (`pool_map_skip`) | 0 wrong claims and about 20,400 right claims a present. With the kept textures part, the textures part of a stage set went only from 170 to 155 ns, and the renderer thread rose from 17.30 to 18.04 ms a present | A skipped slot still does its notes and touches, and a set with one loses the kept part. The code is gone | ed1f6bd5f, 8b02ea38f, 444670021 |
+| A kept resolve for each template | About 0.1 ms a present, and the setup rose 0.33 ms | The draws that it moves are the ones that the memos made cheap already. A cut must remove a draw's setup, not make its lookups cheaper | ba0fbba3a |
+| A kept resolve for each entry, by generations, then by bytes | None held by generations (A, B, A never comes back to A's), 7.7% by bytes, about 0.2 ms a present | Too small | 6db7fe76d |
+| `draw_kept_entries`: each entry keeps its last resolve in 128 slots | The kept path took 693,000 draws a window against 353,000, but the resolve and setup stayed at 1.99 and 4.47 s against 1.98 and 4.49 s, and the renderer thread at 16.62 against 16.72 ms a present | The draws that it moves had full resolves of about 200 ns. The code is gone | 3438d8114 |
+| The texture rebind of continuation draws (`draw_cont_textures`) | About 44,000 draws a run took the short setup with other fragment textures | It saved no time, and the code is gone | 98e4bd487, 2d46e5d6e |
+| A read of each draw block from staging, as a probe | The frame rate fell to about 3 fps | The staging of the blocks is write-combined. Never read it on the CPU | 27ac8e971 |
