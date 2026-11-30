@@ -4878,6 +4878,14 @@ static void epilogue(Ctx* c) {
             c->si->spec |= 1u << SH_SPEC_DRAW_VARYING; /* a vertex program's mark: it writes the block's place */
         }
         spv_emit_store(&c->e, c->draw_out, draw_at(c));
+    } else if ((c->stage == ST_TES || c->stage == ST_GS) && !(c->si->clip_enable & SNX_SH_NOT_LAST) &&
+               g_spirv_translate.draw_index && g_spirv_translate.cb_address && !c->draw_out &&
+               !(sm86_omap_generics(c->sph) >> SH_DRAW_INDEX_LOCATION & 1)) {
+        /* the last stage before the rasterizer declares the generic, never written: the fragment program's input
+           there needs an output in the stage before it (VUID-RuntimeSpirv-OpEntryPoint-08743). Its
+           SH_SPEC_DRAW_VARYING is 0 after this stage, so it reads push.x, not the input */
+        c->draw_out = spv_emit_output_vec4(&c->e, c->t_u32, SH_DRAW_INDEX_LOCATION);
+        add_interface(c, c->draw_out);
     }
     if (c->stage == ST_VS && c->position && !(c->si->clip_enable & SNX_SH_NOT_LAST)) vertex_depth_fix(c);
     if (c->stage == ST_GS && c->passthrough) gs_passthrough(c);

@@ -2454,7 +2454,7 @@ static void hz_old(u64 cpu, u64 len) { write_pages_stamp(&g_uma.live, cpu, len, 
 static void gpu_wrote(u64 cpu, u64 n) {
     u64 done = atomic_load_explicit(&g_uma.hz_done, memory_order_relaxed), dummy;
     if (!n) return;
-    vk_mirror_runtime_wrote(cpu, n); /* its pages go with the mirror's next sync (gpu_mirror_sync) */
+    vk_mirror_runtime_wrote(cpu, n); /* its pages go with the mirror's next sync */
     /* the LIVE stamps of the regions there, under lk (their tables go only under it), when a region holds a window
        of it or one that went may still. A stamp stored as this reads it may be missed: its submit is one the write
        did not need to wait for */

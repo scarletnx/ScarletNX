@@ -2392,6 +2392,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     u32 xfb_components[32][4] = {{0}}, xfb_position[4] = {0};
     u32 stream_capture[4][128] = {{0}};
     int xfb_on = 0, xfb_stores = 0;
+    u32 xfb_copy_at = 32; /* the location of the captured position's copy, 32 none */
     memset(xfb_buf, 0xFF, sizeof xfb_buf);
     u32 clip_output = 0, clip_count = 0, point_size_in = 0, clip_input = 0;
     u32 depth_output = 0, interfaces[1024], count = 0;
@@ -2517,6 +2518,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             }
             while (copy_at < 32 && outputs_used[copy_at]) copy_at++;
             if (!xfb_stores && !passthrough && copy_at < 32) {
+                xfb_copy_at = copy_at;
                 for (u32 k = 0; k < 4; k++) {
                     if (xfb_buf[28 + k] == 0xFF) continue;
                     xfb_position[k] = spv_emit_output_component(&c->emit, c->f32_type, copy_at, k);
@@ -3097,6 +3099,13 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             c->dx_in = spv_emit_input_vec4(&c->emit, c->u32_type, dl, 1); /* flat */
             interfaces[count++] = c->dx_in;
         }
+    } else if (g_spirv_translate.draw_index && g_spirv_translate.cb_address &&
+               (stage == ST_VS || stage == ST_TES || stage == ST_GS) && !(si->clip_enable & SNX_SH_NOT_LAST) &&
+               !outputs_used[dl] && xfb_copy_at != dl) {
+        /* the last stage before the rasterizer with no block place to give declares the generic all the same, never
+           written: the fragment program's input there needs an output in the stage before it (VUID-RuntimeSpirv-
+           OpEntryPoint-08743). Its SH_SPEC_DRAW_VARYING is then 0, so it reads push.x, not the input */
+        interfaces[count++] = spv_emit_output_vec4(&c->emit, c->u32_type, dl);
     }
     if (base_vertex) {
         c->dp_push = push;

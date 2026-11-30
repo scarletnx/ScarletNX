@@ -385,7 +385,8 @@ static int check_uma_constants(void) {
 
 /* Where vertices and constant buffers are read in place (uma_copies=1), the fast path binds them before the buffer
    cache is looked at: a draw fetches none of the cache's entries ahead (vk_buf_prefetch). Where they are copied
-   (uma_copies=2), the cache looks them up, and the draw fetches its entries. Each draw reads its constant buffer */
+   (uma_copies=2), the cache looks them up, and the draw fetches its entries where it makes prefetches at all
+   (draw_state_check=1). Each draw reads its constant buffer */
 #define UMA_CP  (HEAP_BASE + 0x29c00000)
 #define UMA_GCP 0x5fe000000ull
 static int check_uma_prefetch(void) {
@@ -410,13 +411,17 @@ static int check_uma_prefetch(void) {
     g_settings.guest_buffers_copied = copies;
     CHECK(!uma_constants_done(channel, UMA_CP));
     g_renderer->mem_may_have_changed();
-    if (!inplace || fetched_inplace || !fetched_copied)
+    /* the prefetches are made only with draw_state_check, where the mirror does not serve the draw's ranges
+       (render.c's buf_prefetch_used): elsewhere the draw that copies fetches none either */
+    const int want = g_settings.draw_state_check;
+    if (!inplace || fetched_inplace || !fetched_copied != !want)
         fprintf(stderr,
                 "buffer cache prefetch: read in place %d, %llu entries fetched ahead for its draw (0 expected), %llu "
-                "for the draw that copies (some expected)\n",
-                inplace, (unsigned long long)fetched_inplace, (unsigned long long)fetched_copied);
-    CHECK(inplace && !fetched_inplace && fetched_copied);
-    printf("in place: a draw fetches no entry of the buffer cache ahead, and one that copies fetches them\n");
+                "for the draw that copies (%s expected)\n",
+                inplace, (unsigned long long)fetched_inplace, (unsigned long long)fetched_copied, want ? "some" : "0");
+    CHECK(inplace && !fetched_inplace && !fetched_copied == !want);
+    printf("in place: a draw fetches no entry of the buffer cache ahead, and one that copies fetches them %s\n",
+           want ? "(draw_state_check=1)" : "only with draw_state_check=1");
     return 0;
 }
 
@@ -519,6 +524,10 @@ static int check_uma_constants_windows(void) {
     g_renderer->mem_may_have_changed();
     if (!g_spirv_translate.cb_windows) {
         printf("in place: constant buffers bound one by one, no window to place\n");
+        return 0;
+    }
+    if (g_spirv_translate.cb_address) { /* the program reads the bank by device address, from no window or import */
+        printf("in place: constant banks read by device address, no window to place\n");
         return 0;
     }
     /* one search for each chunk made meanwhile at most, which could have taken the handle of a buffer gone */

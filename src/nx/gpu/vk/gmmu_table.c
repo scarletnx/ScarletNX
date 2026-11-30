@@ -9,7 +9,7 @@
    reads as gmmu_translate answers for it: a queued map's run where the table has no entry yet, and no page where
    guest memory under a mapping was freed.
 
-   With gpu_resolve_check=1, each bank that a draw reads by address (render.c's cb_address) is a record: its guest GPU
+   With draw_state_check=1, each bank that a draw reads by address (render.c's cb_address) is a record: its guest GPU
    range, the CPU's answer (the mirror's address that the draw took, or its copy's), and the count of the write log's
    entries before it. The log has the submission's writes over guest memory, each with its bytes:
    - the runtime's (vk_mirror_runtime_wrote);
@@ -48,7 +48,7 @@ enum {
 };
 typedef struct {
     u64 gva, expect;
-    u64 block; /* gpu_resolve: the device address of the bank's word in its draw's block */
+    u64 block; /* the GPU resolve: the device address of the bank's word in its draw's block */
     u32 size, log, served, flags;
 } GtRec;
 /* GtEnt.pad0 */
@@ -132,7 +132,7 @@ static int make(void) {
         const DevMemWant want = {.at = DM_CACHED, .mapped = 1, .own = 1};
         DevMemInfo info;
         if (!VK_OK(vk_buffer_create(&bi, &want, &g_gt.buf[k], &g_gt.mem[k], &info)) || !info.ptr) {
-            LOG("vulkan: gpu_resolve_check is off (no host memory for the GPU MMU's table)\n");
+            LOG("vulkan: the GPU resolve is off (no host memory for the GPU MMU's table)\n");
             return 0;
         }
         ptr[k] = info.ptr;
@@ -152,7 +152,7 @@ static int make(void) {
         !VK_OK(snx_vk_compute_pipeline(g_vk.dev, vk_pipeline_cache(), g_gt.layout, gmmu_resolve_spv,
                                        gmmu_resolve_spv_size, &g_gt.pipe)))
         fatal("vulkan: cannot make the GPU MMU table's resolve");
-    LOG("vulkan: gpu_resolve_check: the GPU MMU's table on the GPU, %u blocks of %u\n", g_gt.nblocks, GT_BLOCKS);
+    LOG("vulkan: the GPU resolve: the GPU MMU's table on the GPU, %u blocks of %u\n", g_gt.nblocks, GT_BLOCKS);
     g_gt.on = 1;
     return 1;
 }
@@ -213,8 +213,9 @@ static void log_scanned(u64 cpu, u64 n) {
     g_gt.scanned += n / 4096;
     log_add(cpu, n, 1);
 }
+int vk_gmmu_resolve_on(void) { return vk_mirror_sync_on() && make(); }
 void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
-    if (!(g_settings.gpu_resolve_check || g_settings.gpu_resolve) || !make()) return;
+    if (!vk_gmmu_resolve_on()) return;
     if (g_gt.nrec == g_gt.caprec) {
         const u32 c = g_gt.caprec ? g_gt.caprec * 2 : 4096;
         GtRec* grown = realloc(g_gt.rec, (size_t)c * sizeof *grown);
@@ -222,7 +223,7 @@ void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
         g_gt.rec = grown;
         g_gt.caprec = c;
     }
-    if (!g_settings.gpu_resolve_check) { /* the address alone */
+    if (!g_settings.draw_state_check) { /* the address alone */
         g_gt.rec[g_gt.nrec++] =
             (GtRec){.gva = gva, .expect = expect, .block = block, .size = size, .served = served != 0};
         return;
@@ -292,12 +293,12 @@ void vk_gmmu_resolve_submit(void) {
     g_gt.nrec = 0;
     g_gt.nstaged = 0;
     if (!p) {
-        if (nrec && g_settings.gpu_resolve) fatal("vulkan: no staging for the GPU resolve's %u records", nrec);
+        if (nrec) fatal("vulkan: no staging for the GPU resolve's %u records", nrec);
         return;
     }
     g_gt.staged = vk_buffer_address(sb) + so;
     g_gt.nstaged = nrec;
-    if (!g_settings.gpu_resolve_check) return;
+    if (!g_settings.draw_state_check) return;
     const GtParams pc = {.l1 = g_gt.addr[0],
                          .pool = g_gt.addr[1],
                          .recs = g_gt.staged,
@@ -320,7 +321,7 @@ void vk_gmmu_resolve_submit(void) {
     rec_CmdPipelineBarrier2(cb, &d);
 }
 void vk_gmmu_resolve_blocks(VkCommandBuffer up) {
-    if (g_gt.on <= 0 || !g_settings.gpu_resolve || !g_gt.nstaged) return;
+    if (g_gt.on <= 0 || !g_gt.nstaged) return;
     const u32 nrec = g_gt.nstaged;
     g_gt.nstaged = 0;
     const GtParams pc = {.l1 = g_gt.addr[0],
@@ -359,7 +360,7 @@ void vk_gmmu_log(double presents) {
     const GtCounts c = *g_gt.counts, s = g_gt.seen;
     g_gt.seen = c;
 #define D(f) ((double)(c.f - s.f) / presents)
-    LOG("vulkan: gpu_resolve_check: a present: banks the mirror served: the same address %.0f, another %.0f, under a "
+    LOG("vulkan: the GPU resolve check: a present: banks the mirror served: the same address %.0f, another %.0f, under a "
         "write of the log %.0f (of them composed with another word %.0f); banks copied: composed the same %.0f, "
         "differing %.0f (%.0f words), kept on the copy path %.0f, not compared %.0f, through the whole log %.0f (the "
         "last that differed at GPU 0x%llx); the log %.0f writes, %.0f pages the CPU wrote; %u table blocks, %llu "

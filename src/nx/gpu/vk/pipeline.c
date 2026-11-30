@@ -858,29 +858,27 @@ void vk_pipeline_init(void) {
        the push is plain: descriptor heaps take push words of their own */
     const int cb_address_push = g_shader_sm86 || (!g_vk.has_descriptor_heap_support &&
                                                   g_vk.props.limits.maxPushConstantsSize >= SH_PUSH_BYTES_TABLE);
-    g_spirv_translate.cb_address = g_settings.constant_banks_by_address && cb_address_push &&
-                                   g_spirv_translate.cb_windows && g_vk.has_gbuf_address;
-    if (g_settings.constant_banks_by_address)
-        LOG("vulkan: cb_address=1: %s\n", g_spirv_translate.cb_address
-                                              ? "constant banks read by device address from the draw's block"
-                                              : "off, as it needs constant buffer windows, bufferDeviceAddress and "
-                                                "shaderInt64, and for Maxwell programs a plain push of 240 bytes");
+    g_spirv_translate.cb_address = cb_address_push && g_spirv_translate.cb_windows && g_vk.has_gbuf_address;
+    LOG("vulkan: constant banks %s\n", g_spirv_translate.cb_address
+                                           ? "read by device address from the draw's block"
+                                           : "in windows, as the reads by address need constant buffer windows, "
+                                             "bufferDeviceAddress and shaderInt64, and for Maxwell programs a plain "
+                                             "push of 240 bytes");
     /* runs of draws as one indirect draw (render.c's draw runs): each vertex program's block by DrawIndex */
-    g_spirv_translate.draw_index = g_settings.merge_draws && g_spirv_translate.cb_address &&
-                                   g_vk.has_shader_draw_parameters && g_vk.feat.multiDrawIndirect;
-    if (g_settings.merge_draws)
-        LOG("vulkan: draw_merge=1: %s\n", g_spirv_translate.draw_index
-                                              ? "draws in a row become one indirect draw, each block found by DrawIndex"
-                                              : "off, as it needs cb_address=1, shaderDrawParameters "
-                                                "and multiDrawIndirect");
+    g_spirv_translate.draw_index =
+        g_spirv_translate.cb_address && g_vk.has_shader_draw_parameters && g_vk.feat.multiDrawIndirect;
+    LOG("vulkan: draw runs %s\n", g_spirv_translate.draw_index
+                                      ? "on: draws in a row become one indirect draw, each block found by DrawIndex"
+                                      : "off, as they need the constant banks by address, shaderDrawParameters and "
+                                        "multiDrawIndirect");
     /* SM86 programs' plain textures through the texture table (table.c), a set after the stages' sets: where the
        constant buffers are in windows (the words take one), and the device pushes the words' offsets and binds one
        more set. With descriptor buffers the table has a buffer of its own, which lasts from frame to frame: without
        it, each frame wrote its stages' tables of textures again (785k of 805k texture tables a 600 presents in one
        game's world were the same as an earlier frame's) */
     g_spirv_translate.tex_table = 0;
-    /* and Maxwell programs' where the setting asks (the translator keeps descriptors for a program it can't give it) */
-    if (g_shader_sm86 || g_settings.maxwell_texture_table) {
+    /* and Maxwell programs' (the translator keeps descriptors for a program it can't give it) */
+    {
         const u32 table_set = g_spirv_translate.split_sets ? 10 : g_vk_stage_sets;
         char why[160] = "";
         const char* no = !g_spirv_translate.cb_windows ? "constant buffers are not bound as windows"
@@ -953,9 +951,9 @@ void vk_pipeline_init(void) {
         LOG("vulkan: SM86 vertex attributes %s%s\n", no ? "through vertex input, as " : "fetched by the vertex program",
             no ? no : "");
     }
-    /* and Maxwell vertex programs' where the setting asks: their record has only the scratch words and the attributes'
+    /* and Maxwell vertex programs': their record has only the scratch words and the attributes'
        words, before their texture words. A program the translator can't give it keeps vertex input */
-    if (!g_shader_sm86 && g_settings.maxwell_vertex_fetch) {
+    if (!g_shader_sm86) {
         const char* no = !g_spirv_translate.tex_table           ? "no texture table"
                          : !g_vk.has_gbuf_address               ? "the device has no buffer device address or 64-bit integers"
                          : g_vk.mem_model == VK_MEM_UMA         ? "the device shares the system's memory"
@@ -2076,11 +2074,12 @@ static void pipe_info(const PipeKey* k, VkShaderModule fs, PipeInfo* o) {
     /* the states every draw pipeline takes as dynamic, and those of the device and the key (pipeline_parts.c): the
        feedback loop's without its pipeline flag (k->feedback), a binding's stride where vkCmdBindVertexBuffers2 sets
        it (a draw without vertex buffers never calls it, so a pipeline without bindings leaves it out), the vertex
-       layout with dynamic vertex input, and with pipeline libraries the pre-rasterization state of g_vk.dyn_pr */
+       layout with dynamic vertex input (also for a program that fetches its own attributes: the draw sets its empty
+       layout), and with pipeline libraries the pre-rasterization state of g_vk.dyn_pr */
     o->dyn = (PipeDynIn){.dyn_pr = g_vk.dyn_pr,
                          .feedback_dynamic = g_vk.has_feedback_dynamic,
                          .stride = l->nbind && g_vk.has_dynamic_stride,
-                         .vertex_input = g_vk.vertex_input_dynamic && !k->fetch,
+                         .vertex_input = g_vk.vertex_input_dynamic,
                          .tess = k->tes != VK_NULL_HANDLE,
                          .mesh = k->mesh != 0,
                          .clamp_range = g_vk.has_depth_clamp_range,
