@@ -2204,11 +2204,16 @@ void vk_render_stats_log(void) {
             p[VK_POOL_TSC_CHANGED]);
     }
     LOG("vulkan: texture memo checks a present: headers after an epoch %.1f kept by their generations, %.1f checked; "
-        "results added %.1f kept by the generations, %.1f checked\n",
+        "results added %.1f kept by the generations, %.1f checked; kept textures %.1f kept by their events (tex_events) "
+        "with no check, %.1f checked, %.1f crossed with a check (%.2f of them changed)\n",
         (double)(n->gens[VK_GENS_HEADERS_KEPT] - w->gens[VK_GENS_HEADERS_KEPT]) / (double)presents,
         (double)(n->gens[VK_GENS_HEADERS_CHECKED] - w->gens[VK_GENS_HEADERS_CHECKED]) / (double)presents,
         (double)(n->gens[VK_GENS_RESULTS_KEPT] - w->gens[VK_GENS_RESULTS_KEPT]) / (double)presents,
-        (double)(n->gens[VK_GENS_RESULTS_CHECKED] - w->gens[VK_GENS_RESULTS_CHECKED]) / (double)presents);
+        (double)(n->gens[VK_GENS_RESULTS_CHECKED] - w->gens[VK_GENS_RESULTS_CHECKED]) / (double)presents,
+        (double)(n->gens[VK_GENS_EVENTS_KEPT] - w->gens[VK_GENS_EVENTS_KEPT]) / (double)presents,
+        (double)(n->gens[VK_GENS_EVENTS_CHECKED] - w->gens[VK_GENS_EVENTS_CHECKED]) / (double)presents,
+        (double)(n->gens[VK_GENS_EVENTS_CROSSED] - w->gens[VK_GENS_EVENTS_CROSSED]) / (double)presents,
+        (double)(n->gens[VK_GENS_EVENTS_WRONG] - w->gens[VK_GENS_EVENTS_WRONG]) / (double)presents);
     LOG("vulkan: constant buffers copied from the CPU in the last %llu presents: %.1f KB a present, %.3f ms a "
         "present\n",
         (unsigned long long)presents, (double)g_cb_copied_bytes / 1024.0 / (double)presents,
@@ -2259,6 +2264,11 @@ typedef struct {
        and whether they told anything */
     u32 tgen;
     u8 tgen_ok;
+    /* tex_events: the sum of ADDR_GENS_TEX over the headers and the texture's memory (tex_events_gen), read before the
+       last check that kept t, and that check's present and epoch. e_ok 0: no such check yet, or what it read told
+       nothing */
+    u32 egen, e_present, e_epoch, e_wgen;
+    u8 e_ok;
     u32 tic[8], tsc[8];
     Surf* t;
     int rt;   /* t is the render target itself, read whole */
@@ -2392,7 +2402,6 @@ static int tex_memo_image_pending(TexMemo* m) {
    check runs as before, and the counts say which claims it contradicted (it loaded pieces, took a drawn target, or
    gave another texture) */
 static struct {
-    int watching;
     u64 claims, claims_wrong, unclaimed_changed, unclaimed_same, untold;
     u64 was[5];
     /* why the generations told nothing: no host run, too many granules, a change taken in, no CPU gens, a first check */
@@ -2427,13 +2436,35 @@ static int tex_texel_gens(const Surf* t, u32* g) {
     *g = a + b + c;
     return 1;
 }
+/* the GPU side's writes counted by address from now on (once) */
+static void tex_events_watch(void) {
+    static _Atomic int watching;
+    if (atomic_load_explicit(&watching, memory_order_relaxed) ||
+        atomic_exchange_explicit(&watching, 1, memory_order_relaxed))
+        return;
+    gpu_set_gva_watch(tex_events_gva);
+}
+/* Item 7b's events (tex_events): what a kept texture's checks ask, within a present and a write tracking epoch, moves
+   only with an event over its headers or its memory, and every such event bumps ADDR_GENS_TEX there: a GPU-side
+   write published (the watch), a result added or taken away (pending_pages.c, the storage images and compute results
+   included), the take count of a target over it moved (a target drawn after a search found it, made or parked:
+   tex_take_drawn asks the same), a surface made or freed. A write into the texture itself moves its write generation
+   (TexMemo.e_wgen). The CPU's writes come in at an epoch alone (vk_ww_epoch). The sum over the two headers and every
+   level and layer of t: 1, or 0 where it tells nothing (too many granules, or results past the tables, which pend_hit
+   reads as over every page) */
+static int tex_events_gen(const Surf* t, u64 tic_at, u64 tsc_at, u32* gen) {
+    u32 a = 0, b = 0, c = 0;
+    if (atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed) ||
+        !addr_gens_read(ADDR_GENS_TEX, tic_at, 32, &a) || !addr_gens_read(ADDR_GENS_TEX, tsc_at, 32, &b) ||
+        !addr_gens_read(ADDR_GENS_TEX, t->gva, t->size, &c))
+        return 0;
+    *gen = a + b + c;
+    return 1;
+}
 /* m's texture checked again (vk_tex_recheck), judged with the setting on */
 static Surf* tex_recheck_judged(TexMemo* m) {
     if (!g_settings.texture_events_shadow) return vk_tex_recheck(m->t);
-    if (!g_tex_ev.watching) {
-        gpu_set_gva_watch(tex_events_gva);
-        g_tex_ev.watching = 1;
-    }
+    tex_events_watch();
     u32 g = 0;
     const int ok = tex_texel_gens(m->t, &g), claim = ok && m->tgen_ok && g == m->tgen;
     Surf* before = m->t;
@@ -2539,6 +2570,42 @@ static int tex_resolve_memo(const DsState* ds, u32 handle, TexRes* x) {
        targets and writes storage images in the same frame re-resolved every texture of every draw. Nor does the
        texture's own surface written as a storage image: it samples those writes where they are. A released one stays
        pending across the frame (vk_gfx_image_put_aside), and one game's draws resolved it again 57 times a frame */
+    /* tex_events: a texture kept in this present and epoch with no event over its headers or memory since gives the
+       same answer with no check. The generations are read before the checks below, which keep them if they pass */
+    u32 egen = 0;
+    int egen_ok = 0;
+    if (m && !m->rt && !m->over && m->t && !m->t->host && g_settings.texture_events) {
+        tex_events_watch();
+        egen_ok = tex_events_gen(m->t, tic_at, tsc_at, &egen);
+        const int same = egen_ok && m->e_ok && m->egen == egen && m->e_present == g_vk_present &&
+                         m->e_epoch == epoch && m->surf_epoch == vk_surf_epoch_at(m->t_gva) && m->t->quiet &&
+                         m->t->upload_valid && m->t->wgen == m->e_wgen;
+        g_stats.n.gens[!same ? VK_GENS_EVENTS_CHECKED : state_check() ? VK_GENS_EVENTS_CROSSED : VK_GENS_EVENTS_KEPT]++;
+        if (same && state_check()) { /* checked in full as well: a change is an event the model missed */
+            Surf* before = m->t;
+            const u32 wgen = before->wgen, takes = before->takes;
+            Surf* t = vk_tex_recheck(before);
+            if (t != before || (t && (t->wgen != wgen || t->takes != takes))) {
+                g_stats.n.gens[VK_GENS_EVENTS_WRONG]++;
+                WARN_LIMIT(16,
+                           "vulkan: draw_state_check=1: tex_events: the %ux%ux%u texture at %llx changed (%s) where no "
+                           "event over it moved\n",
+                           before->w, before->h, before->layers, (unsigned long long)before->gva,
+                           t != before              ? "another texture"
+                           : t && t->takes != takes ? "a drawn target taken"
+                                                    : "loaded again");
+            }
+            m->e_ok = 0; /* the rest of the way as before, which keeps them again */
+        } else if (same) {
+            m->used = ++g_tex_memo[t_rc].use;
+            memcpy(x->tic, m->tic, sizeof x->tic);
+            memcpy(x->tsc, m->tsc, sizeof x->tsc);
+            x->memo = set_at * TEX_MEMO_WAYS + (u32)(m - set) + 1;
+            x->t = m->t;
+            g_stats.n.tex[VK_TEX_KEPT]++;
+            return 2;
+        }
+    }
     /* the first condition that fails, in the order they are asked (the log's counts of misses by cause) */
     int miss = !m                                                   ? (same_handle ? MEMO_STATE : MEMO_WAY)
                : m->surf_epoch != vk_surf_epoch_at(m->t_gva)        ? MEMO_SURFACE
@@ -2604,11 +2671,18 @@ static int tex_resolve_memo(const DsState* ds, u32 handle, TexRes* x) {
             x->memo = 0;
             miss = MEMO_UNDEFINED;
         } else {
+            Surf* const was = m->t;
             x->t = tex_recheck_judged(m);
             if (!x->t) {
                 m->t = NULL;
                 x->memo = 0;
             }
+            /* the generations read before the checks, which passed: kept while none moves (tex_events) */
+            m->e_ok = (u8)(egen_ok && x->t == was && x->t->quiet && x->t->upload_valid);
+            m->egen = egen;
+            m->e_present = g_vk_present;
+            m->e_epoch = epoch;
+            m->e_wgen = x->t ? x->t->wgen : 0;
             g_stats.n.tex[VK_TEX_KEPT]++;
             return x->t ? 2 : 0;
         }
@@ -2652,7 +2726,7 @@ static int tex_resolve_memo(const DsState* ds, u32 handle, TexRes* x) {
             m->surf_epoch--; /* not the bucket's: a miss next time */
         m->ww_epoch = epoch;
         m->wseen = now;
-        m->cgen_ok = m->pgen_ok = m->tgen_ok =
+        m->cgen_ok = m->pgen_ok = m->tgen_ok = m->e_ok =
             0; /* the first check after goes the full way, and takes the generations */
         memcpy(m->tic, x->tic, sizeof m->tic);
         memcpy(m->tsc, x->tsc, sizeof m->tsc);

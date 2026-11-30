@@ -3946,8 +3946,20 @@ enum {
 enum { VK_POOL_TIC_WRITTEN, VK_POOL_TSC_WRITTEN, VK_POOL_TIC_CHANGED, VK_POOL_TSC_CHANGED, VK_POOL_N };
 /* The texture memo's checks after a write tracking epoch (tex_memo_unwritten) and after a result added anywhere
    (tex_memo_unpended): kept by the generations of the addresses the memo read (addr_gens.h), with no other check, or
-   checked as before (the generations moved, were not taken yet, or tell nothing) */
-enum { VK_GENS_HEADERS_KEPT, VK_GENS_HEADERS_CHECKED, VK_GENS_RESULTS_KEPT, VK_GENS_RESULTS_CHECKED, VK_GENS_N };
+   checked as before (the generations moved, were not taken yet, or tell nothing). A kept texture's lookup with
+   tex_events: kept by its events with no check, checked (a new present or epoch, or an event moved), or with
+   draw_state_check=1 kept and checked as well, and of those the ones the check changed */
+enum {
+    VK_GENS_HEADERS_KEPT,
+    VK_GENS_HEADERS_CHECKED,
+    VK_GENS_RESULTS_KEPT,
+    VK_GENS_RESULTS_CHECKED,
+    VK_GENS_EVENTS_KEPT,
+    VK_GENS_EVENTS_CHECKED,
+    VK_GENS_EVENTS_CROSSED,
+    VK_GENS_EVENTS_WRONG,
+    VK_GENS_N
+};
 /* An indexed draw's highest index (render.c's draw_last_vertex): kept from an earlier draw of the range, found by
    scanning its indices again, or not known */
 enum { VK_TOP_KEPT, VK_TOP_SCANNED, VK_TOP_UNKNOWN, VK_TOP_N };
