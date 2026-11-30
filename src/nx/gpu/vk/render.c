@@ -8448,6 +8448,7 @@ typedef struct {
    same storage map (SNX_VKB_SMAP), the only storage descriptor of its set */
 typedef struct {
     int ok;
+    u32 kept; /* draw_timing=1: the packet_keep calls of the entry, for the probe of PKT_T_NONE */
     u64 submit, frame;
     float scale;
     const VkSh *vs, *fs;
@@ -10874,8 +10875,13 @@ enum {
     PKT_R_N
 };
 enum { PKT_T_NONE, PKT_T_TIME, PKT_T_PROGRAMS, PKT_T_BLOCK, PKT_T_WORDS, PKT_T_SMAP, PKT_T_N };
+/* draw_timing=1: why packet_keep made no template (the draw's own refusal, no sets, a slot the full path found not
+   cold, the words window of the vertex or fragment record, the fragment record with global memory), and the
+   PKT_T_NONE draws whose entry had no packet_keep yet */
+enum { PKT_K_WHY, PKT_K_SETS, PKT_K_TEX, PKT_K_WORDS_VS, PKT_K_WORDS_FS, PKT_K_FS_GBUF, PKT_K_N };
 static struct {
     u64 gated, drawn, drawn_gbuf, why[PKT_R_N], tmpl[PKT_T_N], made, checked, differs;
+    u64 keep_no[PKT_K_N], none_new, none_why[PKT_R_N];
     u64 present; /* g_vk_present at the window's start */
 } g_pkt;
 /* the inputs of a packet draw, from render_draw_main */
@@ -10984,7 +10990,10 @@ static int pkt_map(const DsState* ds, const VkSh* s) {
 }
 /* whether t holds for the draw, else why not (PKT_T_*) */
 static int pkt_holds(const PacketTmpl* t, const PktDraw* p) {
-    if (!t || !t->ok) return PKT_T_NONE;
+    if (!t || !t->ok) {
+        if (g_settings.draw_timing && (!t || !t->kept)) g_pkt.none_new++;
+        return PKT_T_NONE;
+    }
     if (t->submit != vk_submit_number() || t->frame != vk_frame_id() || t->scale != g_vk_scale) return PKT_T_TIME;
     if (t->vs != p->vs || t->fs != p->fs || t->vs_bind != p->vs_bind) return PKT_T_PROGRAMS;
     if (t->block_b != g_draw_block[t_rc].b || t->block_base != g_draw_block[t_rc].base ||
@@ -11230,8 +11239,25 @@ static u64 pkt_words_hash(const u32* w, u32 n) {
 /* After a full setup's stage sets: the template of its entry (t), where its sets hold nothing of its own. Its record
    of each stage must be in the window its set binds */
 static void packet_keep(PacketTmpl* t, const PktDraw* p, int why, VkDescriptorSet vset, VkDescriptorSet fset) {
-    t->ok = 0;
-    if (why >= 0 || !vset || !fset || g_pk.tex_why) return;
+    t->kept++;
+    const int timed = g_settings.draw_timing;
+    /* packet_tmpl_keep=1: a draw that cannot make one for its own reason leaves the template of the entry's last
+       packet-ready draw. That template binds only windows (no bank, texture or storage descriptor of a draw), and
+       pkt_holds and pkt_words_place check them at each packet draw */
+    const int own = why >= 0 || g_pk.tex_why;
+    if (!own || !g_settings.packet_tmpl_keep) t->ok = 0;
+    if (why >= 0) {
+        if (timed) g_pkt.keep_no[PKT_K_WHY]++, g_pkt.none_why[why]++;
+        return;
+    }
+    if (!vset || !fset) {
+        if (timed) g_pkt.keep_no[PKT_K_SETS]++;
+        return;
+    }
+    if (g_pk.tex_why) {
+        if (timed) g_pkt.keep_no[PKT_K_TEX]++;
+        return;
+    }
     const u64 frame = vk_frame_id() + 1;
     const VkSh* const st[2] = {p->vs, p->fs};
     for (int v = 0; v < 2; v++) {
@@ -11242,8 +11268,10 @@ static void packet_keep(PacketTmpl* t, const PktDraw* p, int why, VkDescriptorSe
         const u32 bytes = (tw->n * 4 + 15) & ~15u;
         if (tw->frame != frame || w->b != tw->b || w->frame != frame || tw->o < w->base ||
             tw->o + bytes > w->base + w->range ||
-            g_cb_offsets[t_rc][v][CB_WINDOW_WORDS] != (u16)((tw->o - w->base) >> 4))
+            g_cb_offsets[t_rc][v][CB_WINDOW_WORDS] != (u16)((tw->o - w->base) >> 4)) {
+            if (timed) g_pkt.keep_no[v ? PKT_K_WORDS_FS : PKT_K_WORDS_VS]++;
             return;
+        }
         t->words[v] = *w;
     }
     t->submit = vk_submit_number();
@@ -11271,7 +11299,10 @@ static void packet_keep(PacketTmpl* t, const PktDraw* p, int why, VkDescriptorSe
         t->smap_n[v] = g ? p->storage->map_size[stage_of[v]] : 0;
     }
     if (pkt_gbuf(p->fs)) {
-        if (!t->rec[1] || t->fs_n < SH_RECORD_GBUF || t->fs_n > SH_RECORD_GBUF + SH_MAXTEX) return;
+        if (!t->rec[1] || t->fs_n < SH_RECORD_GBUF || t->fs_n > SH_RECORD_GBUF + SH_MAXTEX) {
+            if (timed) g_pkt.keep_no[PKT_K_FS_GBUF]++;
+            return;
+        }
         memcpy(t->fs_tex, g_table_words[t_rc][1].words + SH_RECORD_GBUF,
                (t->fs_n - SH_RECORD_GBUF) * sizeof *t->fs_tex);
     }
@@ -11373,6 +11404,19 @@ static void pkt_log(void) {
         (double)t[PKT_T_NONE] / p, (double)t[PKT_T_TIME] / p, (double)t[PKT_T_PROGRAMS] / p, (double)t[PKT_T_BLOCK] / p,
         (double)t[PKT_T_WORDS] / p, (double)t[PKT_T_SMAP] / p, (unsigned long long)g_pkt.checked,
         (unsigned long long)g_pkt.differs);
+    if (g_settings.draw_timing) {
+        const u64* k = g_pkt.keep_no;
+        const u64* r = g_pkt.none_why;
+        LOG("vulkan:   templates not made a present: %.1f the draw refused (%.1f banks, %.1f slot not cold, %.1f "
+            "fragment program, %.1f kind, %.1f other), %.1f no sets, %.1f a slot the full path found not cold, %.1f "
+            "the vertex words window, %.1f the fragment words window, %.1f the fragment record with global memory; "
+            "no template: %.1f in an entry with no keep yet\n",
+            (double)k[PKT_K_WHY] / p, (double)r[PKT_R_BANKS] / p, (double)r[PKT_R_SLOT] / p,
+            (double)r[PKT_R_FRAGMENT] / p, (double)r[PKT_R_KIND] / p,
+            (double)(k[PKT_K_WHY] - r[PKT_R_BANKS] - r[PKT_R_SLOT] - r[PKT_R_FRAGMENT] - r[PKT_R_KIND]) / p,
+            (double)k[PKT_K_SETS] / p, (double)k[PKT_K_TEX] / p, (double)k[PKT_K_WORDS_VS] / p,
+            (double)k[PKT_K_WORDS_FS] / p, (double)k[PKT_K_FS_GBUF] / p, (double)g_pkt.none_new / p);
+    }
     g_pkt = (typeof(g_pkt)){.present = g_vk_present};
 }
 static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o, const DrawTexture* texture,

@@ -2122,6 +2122,17 @@ setting Packet draws
     help program can also read global memory by device address (slice 5.3): the draw takes each global buffer as the
     help full setup does, and writes its address and length into its own record. 0 = none of it
 
+setting Packet tmpl keep
+    key packet_tmpl_keep
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = with packet_draws, a full setup that cannot make a packet template for its own reason (a bank not by
+    help address, a slot that is not cold) keeps the entry's template from its last packet-ready draw. The next packet
+    help draw of the entry still checks that template for its submission, frame, scale, programs, block window and
+    help storage map (docs/dev/named-draws.md, step 5). 0 = such a draw ends the entry's template
+
 setting Constant buffer window epochs
     key vk_cb_window_epochs
     int 0 1
