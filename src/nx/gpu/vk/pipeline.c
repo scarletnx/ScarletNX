@@ -1688,6 +1688,23 @@ int vk_shader_cb_hold(const DsState* ds, const VkSh* s) {
     return vk_cb_folds_hold(&s->cbr, sh_cb_read, sh_cb_bytes);
 }
 
+/* draw_slots=3 (render.c's fold seals): a sum of what binds each bank whose words s's translation read (its guest
+   address and size, or its inline block and the block's generation). Another binding is another sum */
+u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s) {
+    const int st = sh_bind_stage(s->stage);
+    u64 h = VK_FIB_MULT;
+    u32 seen = 0;
+    for (u32 k = 0; k < s->cbr.n; k++) {
+        const u32 i = s->cbr.r[k].idx;
+        if (i >= 18 || (seen >> i & 1)) continue;
+        seen |= 1u << i;
+        const DsCbBlock in = ds_cb_inline(ds, st, i);
+        const u64 w[3] = {i, in.bytes ? (u64)(uintptr_t)in.bytes : ds->bind.cb_addr[st][i],
+                          in.bytes ? ds_cb_inline_gen(ds, st, i) : ds->bind.cb_size[st][i]};
+        for (u32 j = 0; j < 3; j++) h = (h ^ w[j]) * VK_FIB_MULT;
+    }
+    return h;
+}
 VkShaderModule vk_module_spv(const u32* spv, size_t nw) {
     VkShaderModuleCreateInfo mi = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = spv};

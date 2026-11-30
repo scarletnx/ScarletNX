@@ -142,7 +142,7 @@ static int check_cb_slots(void) {
     u64 ro;
     const int place = vk_uma() && !vk_uma_imports_dear() && vk_buf_get_input(b1, 256, 4, &rb, &ro) &&
                       vk_uma_read(b1, 0x200, 16, &rb, &ro);
-    u64 before[14], after[14];
+    u64 before[30], after[30];
     vk_render_slot_counts(before);
     int bad = cbs_draw(channel, state, c0, b1, b2);
     vk_render_end();
@@ -251,5 +251,123 @@ static int check_slot_events(void) {
     CHECK(mem_unmap(cpu, 0x200000) == 0);
     printf("PASS slot events: kept while nothing moved, past a write in place elsewhere, past one over its pages (with "
            "a barrier) and past a new submission; ended by the pages mapped again\n");
+    return 0;
+}
+
+/* A translation that holds constant buffer words (a BRX's jump table, read when it is translated: VkSh.cbr), kept by
+   its draw's fold seal (draw_slots=3, gpu/vk/render.c fold_seal_holds). The fragment program loads entry 0 of a table
+   in bank 1 and jumps through it: entry 0 = 0 jumps to a store of 0xa, 48 to a store of 0xb, through the result buffer
+   that c[0][0x130] names. Three draws in one epoch, each with its store a result added, which ends a seal. Then the CPU writes 48 into
+   the table, a new epoch takes the write in, and the next draw must store 0xb */
+static int fold_program(u64 address) {
+    const u64 ops[] = {cba_mov_c(6, 0, 0x130), cba_mov_c(7, 0, 0x134),
+                       0xEF94000000070000ull | 1ull << 36 | 0xffull << 8 | 13, /* LDC.B32 R13, c[1][RZ] */
+                       0x50B0000000070F00ull,                                  /* NOP */
+                       0xE250000000070D0Full,                                  /* BRX R13 */
+                       0x010000000007100Aull | 0xaull << 20,                   /* MOV32I R10, 0xa */
+                       cba_stg(0, 10), 0xE30000000007000Full, 0x50B0000000070F00ull,
+                       0x010000000007100Aull | 0xbull << 20, /* MOV32I R10, 0xb */
+                       cba_stg(0, 10), 0xE30000000007000Full};
+    const u32 n = sizeof ops / sizeof *ops;
+    u64 code[40] = {0};
+    u32 at = 10;
+    code[3] = 0xff;
+    code[9] = 15;
+    for (u32 i = 0; i < n; i++) {
+        if (!(i % 3)) code[at++] = 0x001f8000fc0007e0ull;
+        code[at++] = ops[i];
+    }
+    u8 bytes[sizeof code];
+    for (u32 i = 0; i < at; i++) snx_st_le64(bytes + i * 8, code[i]);
+    CHECK(!gmem_write(address, bytes, (u64)at * 8));
+    return 0;
+}
+static int check_fold_seal(void) {
+    if (g_settings.draw_slots < 3 || !g_vk.feat.fragmentStoresAndAtomics) {
+        puts("SKIP fold seals: draw_slots is under 3, or the device has no stores in fragment programs");
+        return 0;
+    }
+    const u64 gpu = 0x8f3000000ull, cpu = HEAP_BASE + 0x13a00000;
+    const u64 fs = 0x1000, stream = gpu + 0x8000, target = gpu + 0x50000, c0 = gpu + 0x3000, table = gpu + 0x10000,
+              res = gpu + 0x48000;
+    CHECK(mem_map(cpu, 0x200000, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(gpu, cpu, 0x200000);
+    g_renderer->mem_may_have_changed();
+    g_cbs_gpu = gpu;
+    g_cbs_cpu = cpu;
+    GpuChannel* channel = calloc(1, sizeof *channel);
+    CHECK(channel);
+    channel->id = 163;
+    const u64 vertex[] = {0xefd9ff800807ff00ull, 0xeff1ff800707ff00ull, 0xe30000000007000full};
+    const float position[12] = {-1, -1, 0, 1, 1, -1, 0, 1, -1, 1, 0, 1};
+    CHECK(!gmem_write(stream, position, sizeof position));
+    CHECK(mesh_program(gpu, vertex, sizeof vertex / sizeof *vertex, 0));
+    CHECK(!fold_program(gpu + fs));
+    const u32 desc[3] = {(u32)res, (u32)(res >> 32), 4}, entries[2] = {0, 0x7ffffff8u};
+    cbs_words(c0 + 0x130, desc, 3);
+    cbs_words(table, entries, 2);
+    vk_ww_new_epoch();
+    u32* r = channel->r3d;
+    r[0x582] = (u32)(gpu >> 32);
+    r[0x583] = (u32)gpu;
+    r[0x810] = r[0x850] = 1;
+    r[0x851] = fs;
+    r[0x64b] = 1;
+    r[0x286] = 0x6420;
+    r[0x3fd] = r[0x3fe] = CBS_SIDE << 16;
+    r[0x680] = 0x1111;
+    r[MAXWELL3D_RASTERIZE_ENABLE] = 1;
+    all_samples(r);
+    const float transform[6] = {CBS_SIDE / 2, CBS_SIDE / 2, 0.5f, CBS_SIDE / 2, CBS_SIDE / 2, 0.5f};
+    memcpy(r + 0x280, transform, sizeof transform);
+    r[0x458] = 1u << 21 | 7u << 27;
+    r[0x700] = 0x1000 | 16;
+    r[0x701] = (u32)(stream >> 32);
+    r[0x702] = (u32)stream;
+    r[0x7c0] = (u32)((stream + sizeof position - 1) >> 32);
+    r[0x7c1] = (u32)(stream + sizeof position - 1);
+    g_renderer->method_barrier(5);
+    vk_lock();
+    rt_clear_format(channel, target, CBS_SIDE, CBS_SIDE, 0, 0, 0xc0);
+    channel->r3d_dirty = ~0u;
+    mx_draw_state_sync(channel);
+    DsState* state = &channel->ds;
+    state->blend.en[0] = 0;
+    state->blend.mask[0] = 15;
+    u64 before[30], mid[30], after[30];
+    vk_render_slot_counts(before);
+    const u64 kept0 = g_vk_draw_kept;
+    /* the first draw makes the kept entry, the second reads the words and seals them. Each draw's store is a result
+       added, which ends the seal: the later draws read the words again */
+    int bad = 0;
+    for (int k = 0; k < 3; k++) bad |= cbs_draw(channel, state, c0, table, table);
+    vk_render_end();
+    vk_finish();
+    vk_render_slot_counts(mid);
+    vk_unlock();
+    const u32 first = snx_ld_le32(GP(cpu + (res - gpu)));
+    const u32 jump_b = 48;
+    cbs_words(table, &jump_b, 1);
+    vk_ww_new_epoch(); /* the guest's submission after the write */
+    vk_lock();
+    bad |= cbs_draw(channel, state, c0, table, table);
+    vk_render_end();
+    vk_finish();
+    vk_render_slot_counts(after);
+    vk_unlock();
+    const u32 second = snx_ld_le32(GP(cpu + (res - gpu)));
+    const u64 held = mid[VK_SLOT_N_TEST_SEAL_KEPT] - before[VK_SLOT_N_TEST_SEAL_KEPT],
+              read = mid[VK_SLOT_N_TEST_SEAL_KEPT + 1] - before[VK_SLOT_N_TEST_SEAL_KEPT + 1],
+              wrong = after[VK_SLOT_N_TEST_WRONG] - before[VK_SLOT_N_TEST_WRONG];
+    if (first != 0xa || second != 0xb)
+        fprintf(stderr, "fold seals: the draws stored %#x and %#x, expected 0xa and 0xb\n", first, second);
+    if (!read) fprintf(stderr, "fold seals: the kept draws read no words (%llu kept)\n",
+                       (unsigned long long)(g_vk_draw_kept - kept0));
+    CHECK(!bad && first == 0xa && second == 0xb && read && !wrong);
+    free(channel);
+    CHECK(mem_unmap(cpu, 0x200000) == 0);
+    printf("PASS fold seals: the CPU's write of the jump table taken at the next epoch (%llu seals held, %llu words "
+           "read: each draw's store is a result, which ends a seal)\n",
+           (unsigned long long)held, (unsigned long long)read);
     return 0;
 }

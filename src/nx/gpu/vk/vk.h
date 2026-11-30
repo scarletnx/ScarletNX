@@ -711,7 +711,8 @@ int vk_uma_written_since_barrier(u64 cpu, u64 len);
 /* draw_slots' counts since the start (render.c's SLOT_*: constant buffers kept, read in place, inline, looked up; tables
    taken whole, the same as the last, staged; slots found wrong; vertex streams and index buffers kept, read in place,
    looked up; read-only storage kept, read in place, looked up), for the tests */
-void vk_render_slot_counts(u64 n[14]);
+void vk_render_slot_counts(u64 n[30]);
+enum { VK_SLOT_N_TEST_WRONG = 7, VK_SLOT_N_TEST_SEAL_KEPT = 25 }; /* rows of vk_render_slot_counts the tests read */
 /* a slot of the tests read in place (draw_slots=2's): 2 where it held, 1 where it was read again, 0 where it is not read
    in place (vk_lock held) */
 int vk_render_slot_probe(u64 gva, u64 len, VkBuffer* buf, u64* off);
@@ -3517,6 +3518,8 @@ int vk_shader_code_quiet(const VkSh* s, u64 gva, u64 gva_a, u32 wseen, u64 gw);
 /* counts the translations put in the shader table: after a new one, vk_shader_get can give another translation of
    a program than it gave before */
 u32 vk_shader_fold_gen(void);
+/* draw_slots=3's fold seals (render.c): a sum of what binds the banks whose words a translation read */
+u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s);
 /* whether no other translation of s's program folds more constant buffer words than s (cb_fold.h) */
 int vk_shader_fold_top(const VkSh* s);
 /* whether s is the translation of its program that vk_shader_get takes for ds: it holds, and no translation that
