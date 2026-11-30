@@ -1980,6 +1980,8 @@ enum { SLOT_KEPT, SLOT_PLACE, SLOT_INLINE, SLOT_LOOKUP, SLOT_TABLE_KEPT, SLOT_TA
        /* nvn_binds: the reads in place that took the bind's translation (2), that found it the same as their own walk
           of the GMMU (1), and that had none (none made, or of other mappings) */
        SLOT_B_TAKEN, SLOT_B_AGREE, SLOT_B_NONE,
+       /* the kept draws' vertex formats held by their id, and compared (vertex_format_holds) */
+       SLOT_VF_BY_ID, SLOT_VF_COMPARED,
        SLOT_N };
 static u64 g_slot_n[SLOT_N];
 static alignas(64) typeof(g_slot_n) w_g_slot_n;
@@ -2377,7 +2379,8 @@ void vk_render_stats_log(void) {
             "texture slots %llu kept, %llu looked up; fragment keys %llu from the table, %llu made, %llu entries "
             "stale; fold seals %llu held, %llu words read; stage sets %llu by their writes' fields, %llu by their key; "
             "chosen translations %llu held, %llu asked; texture slots' views %llu and samplers %llu kept; the binds' "
-            "translations (nvn_binds) %llu taken, %llu the same as a walk of the GMMU, %llu reads with none\n",
+            "translations (nvn_binds) %llu taken, %llu the same as a walk of the GMMU, %llu reads with none; kept draws' "
+            "vertex formats %llu answered by their id, %llu compared\n",
             (unsigned long long)presents, (unsigned long long)n[SLOT_KEPT], (unsigned long long)n[SLOT_PLACE],
             (unsigned long long)n[SLOT_INLINE], (unsigned long long)n[SLOT_LOOKUP],
             (unsigned long long)n[SLOT_TABLE_KEPT], (unsigned long long)n[SLOT_TABLE_SAME],
@@ -2394,7 +2397,8 @@ void vk_render_stats_log(void) {
             (unsigned long long)n[SLOT_SET_FIELDS], (unsigned long long)n[SLOT_SET_KEYED],
             (unsigned long long)n[SLOT_CHOSEN_KEPT], (unsigned long long)n[SLOT_CHOSEN_ASKED],
             (unsigned long long)n[SLOT_VIEW_KEPT], (unsigned long long)n[SLOT_SMP_KEPT],
-            (unsigned long long)n[SLOT_B_TAKEN], (unsigned long long)n[SLOT_B_AGREE], (unsigned long long)n[SLOT_B_NONE]);
+            (unsigned long long)n[SLOT_B_TAKEN], (unsigned long long)n[SLOT_B_AGREE], (unsigned long long)n[SLOT_B_NONE],
+            (unsigned long long)n[SLOT_VF_BY_ID], (unsigned long long)n[SLOT_VF_COMPARED]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -7753,6 +7757,9 @@ typedef struct {
        what was read kept 66% of its draws where the register groups alone kept 60% */
     DsVertexFormat vfmt;
     u32 vstreams; /* the streams the attributes the vertex program reads name */
+    /* nvn_binds: the ids of the last vertex formats that held for the entry and that did not (DsVertexFormat.id), 0
+       none: a format's answer depends on its bytes and the entry alone */
+    u32 vf_held, vf_failed;
     /* draw_slots=3: each used shader's fold seal (fold_seal_holds): the bindings of the banks its translation read
        words of, and the write tracking's epoch and clock and the GPU-side writes' generation when its words held */
     struct {
@@ -7958,8 +7965,24 @@ static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u3
     if (e->k.heaps != (u32)vk_heaps()) return hold_no(HOLD_HEAPS);
     if (e->key.owner != ds->owner || e->key.topology != topology) return hold_no(HOLD_KEY);
     if (e->gen[DS_VFORMAT] != ds->gen[DS_VFORMAT]) { /* the vertex format changed: what the state read may not have */
-        if (!vertex_format_holds(&ds->vfmt, e)) return hold_no(HOLD_VFORMAT);
+        /* nvn_binds: a format of the id that held before is the same bytes, and holds again with no compare. With
+           nvn_binds=1 or draw_state_check, it is compared all the same */
+        const u32 id = g_settings.nvn_binds ? ds->vfmt.id : 0;
+        const int by_id = id && (id == e->vf_held || id == e->vf_failed);
+        int holds = id && id == e->vf_held;
+        if (by_id) CNT(g_slot_n)[SLOT_VF_BY_ID]++;
+        if (!by_id || g_settings.nvn_binds == 1 || g_settings.draw_state_check) {
+            CNT(g_slot_n)[SLOT_VF_COMPARED]++;
+            const int made = vertex_format_holds(&ds->vfmt, e);
+            if (by_id && made != holds) slot_wrong("vertex format id");
+            holds = made;
+        }
+        if (!holds) {
+            e->vf_failed = id;
+            return hold_no(HOLD_VFORMAT);
+        }
         e->gen[DS_VFORMAT] = ds->gen[DS_VFORMAT];
+        e->vf_held = id;
     }
     if (s->xfb_on != xfb_wanted(ds->prog.xfb_on)) return hold_no(HOLD_XFB); /* capture began or ended */
     if (s->window_xy != !ds->vp.transform_on) return hold_no(HOLD_WINDOW);  /* the viewports' group keys no shader */
@@ -8084,6 +8107,8 @@ static u32 draw_keep(const DsState* ds, const DrawKey* key, u32 found, u32 epoch
     e->pipe = pipe;
     memcpy(e->gen, ds->gen, sizeof e->gen);
     e->vfmt = ds->vfmt;
+    e->vf_held = ds->vfmt.id;
+    e->vf_failed = 0;
     e->vstreams = 0;
     for (u32 m = sh->vs->si.in_mask; m; m &= m - 1) e->vstreams |= 1u << ds->vfmt.stream[snx_ctz32(m)];
     return slot;
