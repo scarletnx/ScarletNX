@@ -1,7 +1,7 @@
 #version 460
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* gpu_mirror_sync=2: a binding's words in the mirror compared with the same words of guest memory, staged at the
+/* draw_state_check=1: a binding's words in the mirror compared with the same words of guest memory, staged at the
    binding's setup, at the binding's place in the stream (vk/mirror.c's vk_mirror_track). The words that differ are added to a
    total in host memory, and the first invocation of a dispatch that finds one counts the binding and names its guest
    address. The generation of the dispatch in its slot tells that first invocation apart, so no slot is cleared.

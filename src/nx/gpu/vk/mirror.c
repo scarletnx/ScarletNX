@@ -114,8 +114,8 @@ int vk_mirror_on(void) {
                                        VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
                                        VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                                        /* SM86 programs' global memory read by address (gbuf_address), and the
-                                          sync's indirect copies (gpu_mirror_sync) */
-                                       (g_vk.has_gbuf_address || (g_settings.gpu_mirror_sync && g_vk.has_copy_indirect)
+                                          sync's indirect copies */
+                                       (g_vk.has_gbuf_address || g_vk.has_copy_indirect
                                             ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                                             : 0),
                               .sharingMode = fam[0] != fam[1] ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
@@ -161,6 +161,42 @@ u64 vk_mirror_system(void) { return g_mir_system; }
    ordered against a command buffer, so the two can't share a timeline */
 static VkHostTimeline g_mir_bound, g_mir_landed;
 
+/* The granules let go whose unbinds may still be to come: gran_release puts the unbind in the batch of sparse binds
+   ahead of the next submission (memory.c), and gran_bind binds on the queue at once. A granule bound again before
+   that batch ran lost its new memory to the old unbind, and the mirror read zeros there: a vertex stream that the
+   mirror served drew from zeros, its granule let go and taken again in one submission (vk_memory=1 in the tests) */
+#define MIR_GONE 64
+static struct {
+    u64 g, batch;
+} g_mir_gone[MIR_GONE];
+static u32 g_mir_ngone;
+static void gone_add(u64 g, u64 batch) {
+    if (g_mir_ngone == MIR_GONE) { /* those that the GPU did leave, else all wait */
+        const u64 done = vk_sparse_batch_done();
+        u32 k = 0;
+        for (u32 i = 0; i < g_mir_ngone; i++)
+            if (g_mir_gone[i].batch > done) g_mir_gone[k++] = g_mir_gone[i];
+        g_mir_ngone = k;
+    }
+    if (g_mir_ngone == MIR_GONE) {
+        u64 last = 0;
+        for (u32 i = 0; i < g_mir_ngone; i++) last = g_mir_gone[i].batch > last ? g_mir_gone[i].batch : last;
+        if (!vk_sparse_batch_wait(last)) fatal("vulkan: could not unbind a granule of the GPU mirror");
+        g_mir_ngone = 0;
+    }
+    g_mir_gone[g_mir_ngone].g = g;
+    g_mir_gone[g_mir_ngone++].batch = batch;
+}
+/* granule g's unbind done before it is bound again */
+static void gone_wait(u64 g) {
+    for (u32 i = 0; i < g_mir_ngone; i++) {
+        if (g_mir_gone[i].g != g) continue;
+        if (!vk_sparse_batch_wait(g_mir_gone[i].batch)) fatal("vulkan: could not unbind a granule of the GPU mirror");
+        g_mir_gone[i] = g_mir_gone[--g_mir_ngone];
+        return;
+    }
+}
+
 /* memory for granule g bound into the mirror and its mask, the mask cleared; 0 out of memory */
 static Gran* gran_bind(u64 g) {
     Gran* r = calloc(1, sizeof *r);
@@ -200,6 +236,7 @@ static Gran* gran_bind(u64 g) {
     VkSparseBufferMemoryBindInfo bb[2] = {{g_mir.buf, 1, &b[0]}, {g_mir.mask, 1, &b[1]}};
     /* bound before any work that reads it is submitted: once a granule, so a wait is no cost */
     VkBindSparseInfo bi = {.sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, .bufferBindCount = 2, .pBufferBinds = bb};
+    gone_wait(g);
     int ok = vk_host_bind_sparse(&g_mir_bound, &bi);
     if (!ok) fatal("vulkan: could not bind memory into the GPU mirror");
     /* the mask's new granule cleared in the upload command buffer, which the submission runs before the frame's: no
@@ -1467,8 +1504,9 @@ static int gran_release(u64 g) {
     VkSparseMemoryBind b[2] = {{.resourceOffset = g * MIR_G, .size = MIR_G},
                                {.resourceOffset = g * MIR_MASK_G, .size = MIR_MASK_G}};
     if (!vk_buffer_sparse_bind(g_mir.buf, &b[0], r->mem, MIR_G, 1)) return 0; /* no batch to put it in: it stays */
-    if (!vk_buffer_sparse_bind(g_mir.mask, &b[1], r->mask, MIR_MASK_G, 1))
-        fatal("vulkan: could not unbind a granule of the GPU mirror's mask");
+    const u64 batch = vk_buffer_sparse_bind(g_mir.mask, &b[1], r->mask, MIR_MASK_G, 1); /* the later of the two */
+    if (!batch) fatal("vulkan: could not unbind a granule of the GPU mirror's mask");
+    gone_add(g, batch);
     pm_lock(&g_mir_land_lk); /* a landing without vk_lock may be in vk_mirror_landed */
     atomic_store_explicit(&g_mir.gran[g], NULL, memory_order_release);
     pm_unlock(&g_mir_land_lk);
@@ -1528,7 +1566,7 @@ void vk_mirror_stats(u64* granules, u64* harvests, u64* pages, u64* landed, u64*
     *room = g_mir_room;
 }
 
-/* ---- the sync at each submit on the GPU (gpu_mirror_sync, docs/dev/gpu-draw-path.md step 1) ----
+/* ---- the sync at each submit on the GPU (docs/dev/gpu-draw-path.md step 1) ----
    The draws' bindings mark their pages held. At each submit the CPU names the held pages written since the last sync
    (the write tracking for the game's CPU, the write watch for the runtime's own writes) and the pages held for the
    first time. The CPU copies those pages whole into staging, with no compare and no shadow, as no program of these
@@ -1553,7 +1591,7 @@ typedef struct {
     u64 clean[MIR_PAGES / 64];
     u32 clean_epoch, clean_clock;
     int listed;
-    u32 scan_clock; /* gpu_resolve_check: the write tracking's clock before the last scan of submission scan_sub */
+    u32 scan_clock; /* draw_state_check: the write tracking's clock before the last scan of submission scan_sub */
     u64 scan_sub;
 } SyncG;
 #define SYNC_SLOTS 4096u
@@ -1633,18 +1671,18 @@ static void sync_pend_watch(u64 first, u64 last) {
 static int sync_on(void) {
     if (g_sync.on >= 0) return g_sync.on;
     g_sync.on = 0;
-    if (!g_settings.gpu_mirror_sync || !vk_mirror_on()) return 0;
+    if (!vk_mirror_on()) return 0;
     const char* why = !g_vk.has_copy_indirect        ? "no VK_KHR_copy_memory_indirect"
                       : g_settings.draw_batches == 2 ? "draw_batches=2"
                                                      : NULL;
     if (why) {
-        LOG("vulkan: gpu_mirror_sync is off (%s)\n", why);
+        LOG("vulkan: the GPU mirror sync is off (%s)\n", why);
         return 0;
     }
     g_sync.leaf = calloc(g_mir.granules, sizeof *g_sync.leaf);
     if (!g_sync.leaf) fatal("Out of memory for the GPU mirror's sync table");
     g_sync.mirror_addr = vk_buffer_address(g_mir.buf);
-    if (g_settings.gpu_mirror_sync == 2) {
+    if (g_settings.draw_state_check) {
         const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                        .size = sizeof(SyncCounts),
                                        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -1660,12 +1698,10 @@ static int sync_on(void) {
         g_sync.counts_addr = vk_buffer_address(g_sync.cbuf);
         pipe_init(&g_sync.pipe, mirror_check_spv, mirror_check_spv_size, 0, sizeof(SyncCheckParams), "check");
     }
-    LOG("vulkan: gpu_mirror_sync=%d: the pages the draws read are kept in the mirror, copied on the GPU at each "
+    LOG("vulkan: the GPU mirror sync: the pages the draws read are kept in the mirror, copied on the GPU at each "
         "submit%s\n",
-        g_settings.gpu_mirror_sync,
-        g_settings.gpu_mirror_sync == 2   ? ", the bindings it serves compared with their lookups"
-        : g_settings.gpu_mirror_sync == 3 ? ", and the draws bind it where it serves them"
-                                          : "");
+        g_settings.draw_state_check ? ", the bindings it serves compared with their lookups (draw_state_check=1)"
+                                    : ", and the draws bind it where it serves them");
     g_sync.on = 1;
     atomic_store_explicit(&g_sync_pub, g_sync.leaf, memory_order_release);
     /* the runtime's writes: through uma.c's watch where guest memory has its page model, which calls this one */
@@ -1673,6 +1709,7 @@ static int sync_on(void) {
     pend_set_any_watch(sync_pend_watch);
     return 1;
 }
+int vk_mirror_sync_on(void) { return sync_on(); }
 static SyncG* sync_leaf(u64 g) {
     SyncG* s = atomic_load_explicit(&g_sync.leaf[g], memory_order_relaxed);
     if (!s) {
@@ -1779,7 +1816,7 @@ static void sync_cmd(u64 src, u64 cpu, u64 n) { copy_add(&g_sync.cmd, &g_sync.nc
    landing of an owner's bytes, mark the page dirty, which the mirror refuses until the next sync, as before. A page
    not mapped does not go: the sync copies it */
 static u64 sync_first(u64 g, SyncG* s, u32 w, u64 bits) {
-    if (g_settings.gpu_mirror_sync != 3 || vk_share_on()) return 0;
+    if (g_settings.draw_state_check || vk_share_on()) return 0;
     const u64 base = g * MIR_G + (u64)w * 64 * 4096;
     u64 went = 0;
     while (bits) {
@@ -1843,7 +1880,7 @@ static void sync_stage(void) {
 void vk_mirror_runtime_wrote(u64 cpu, u64 n) {
     SyncG* _Atomic* leaf = atomic_load_explicit(&g_sync_pub, memory_order_acquire);
     if (!leaf || !n || cpu + n > AS_SIZE) return;
-    if (g_settings.gpu_resolve_check) vk_gmmu_log_write(cpu, n);
+    if (g_settings.draw_state_check) vk_gmmu_log_write(cpu, n);
     for (u64 pg = cpu >> 12, pe = (cpu + n - 1) >> 12; pg <= pe;) {
         const u64 g = pg / MIR_PAGES, gend = (g + 1) * MIR_PAGES;
         SyncG* s = atomic_load_explicit(&leaf[g], memory_order_acquire);
@@ -2021,7 +2058,7 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
     }
     return 1;
 }
-/* The memo of served constant banks and vertex streams (mirror_memo). About 79% of the banks that a present's draws
+/* The memo of served constant banks and vertex streams. About 79% of the banks that a present's draws
    read are banks that an earlier draw of the same present read. A draw's vertex streams asked the check for each of
    their two or three ranges, about 180 ns a draw on the race with draw_batches=0, where the vertex memo of the split
    runs (vin_lookup) is not used. A bank that the check served keeps its answer while nothing it read
@@ -2059,13 +2096,7 @@ static int memo_valid(const BankMemo* m, u32 epoch) {
 }
 int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
 int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
-    const int memo = g_settings.mirror_memo;
-    if (!memo) {
-        if (!vk_mirror_read(gva, len, 4, kind, 1, cpu)) return 0;
-        if (!vk_uma_pending(gva, len)) return 1;
-        vk_mirror_read_pending(kind);
-        return 0;
-    }
+    const int memo = g_settings.draw_state_check ? 2 : 1; /* 2: the memo's answer checked against the full one */
     if (!sync_on() || !len || len > (64u << 20) || vk_rec_listing()) return 0;
     const u32 gen = memo_gen(), epoch = vk_ww_epoch();
     BankMemo* m = &g_memo.e[(u32)(((gva ^ (u64)len << 44) * 0x9E3779B97F4A7C15ull) >> (64 - MEMO_BITS))];
@@ -2089,7 +2120,7 @@ int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
         vk_mirror_read_pending(kind);
         ok = 0;
     }
-    if (hit) { /* mirror_memo=2: the memo's answer against the check's */
+    if (hit) { /* draw_state_check=1: the memo's answer against the check's */
         if (!ok || *cpu != m->cpu) {
             if (!g_memo.wrong++)
                 WARN("vulkan: mirror memo: range %llx of kind %d (%u bytes) kept as served at %llx, the check says %s at %llx\n",
@@ -2133,7 +2164,7 @@ int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu) {
         return 0;
     }
     SyncServe* sv = &g_sync.st.serve[kind];
-    int serve = ask && g_settings.gpu_mirror_sync >= 2;
+    int serve = ask;
     if (serve) {
         sv->asked++;
         if (align > 1 && *cpu % align) {
@@ -2170,7 +2201,7 @@ void vk_mirror_track(u64 gva, u64 len) {
 /* the check (2): a binding that the mirror serves, compared on the GPU with the bytes that its lookup bound (b at o),
    at the binding's place in the stream, once a submission: an eighth of them, the same ones each time */
 void vk_mirror_compare(u64 cpu, u64 len, VkBuffer b, u64 o, int kind) {
-    if (g_sync.on <= 0 || g_settings.gpu_mirror_sync != 2 || !b || len < 4) return;
+    if (g_sync.on <= 0 || !g_settings.draw_state_check || !b || len < 4) return;
     const u64 sub = vk_submit_number(), key = cpu ^ (len << 40);
     if (g_sync.seen_sub != sub) {
         memset(g_sync.seen, 0, sizeof g_sync.seen);
@@ -2289,7 +2320,7 @@ void vk_mirror_submit_sync(void) {
         g_sync.st.copies += g_sync.nfirst;
         g_sync.nfirst = 0;
     }
-    if (g_settings.gpu_resolve) vk_gmmu_resolve_blocks(vk_cmd_upload(1)); /* after the first copies, before the draws */
+    vk_gmmu_resolve_blocks(vk_cmd_upload(1)); /* after the first copies, before the draws */
     sync_stage();
     VkCommandBuffer cb = VK_NULL_HANDLE;
     if (g_sync.ncmd) {
@@ -2345,7 +2376,7 @@ void vk_mirror_sync_log(void) {
             (double)t->sync_ns / 1e6 / P, (double)t->copies / P, (double)t->bytes / 1048576.0 / P,
             (double)t->cpu_pages / P, (double)t->owned / P, (double)t->unmapped / P, g_sync.nlist, (double)held * 4096.0 / 1048576.0);
         vk_gmmu_log(P);
-        if (g_settings.mirror_memo) {
+        {
             LOG("vulkan: mirror memo: a present: %.0f banks from the memo, %.0f checked (%.0f kept, %.0f past one word "
                 "of bits, %.0f changed since), %.0f the check served otherwise\n",
                 (double)g_memo.hits / P, (double)g_memo.misses / P, (double)g_memo.kept / P, (double)g_memo.wide / P,
@@ -2363,7 +2394,7 @@ void vk_mirror_sync_log(void) {
                 (double)v->served / P, (double)v->asked / P, kinds[k], (double)v->pending / P, (double)v->align / P,
                 (double)v->fresh / P, (double)v->dirty / P, (double)v->written / P, (double)v->owned / P);
         }
-        if (g_settings.gpu_mirror_sync == 2) {
+        if (g_settings.draw_state_check) {
             vk_devmem_invalidate(g_sync.cmem, 0, VK_WHOLE_SIZE);
             const u32 words = g_sync.counts->words, ranges = g_sync.counts->ranges;
             const u64 last = (u64)g_sync.counts->last_lo | (u64)g_sync.counts->last_hi << 32;
