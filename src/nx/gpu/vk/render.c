@@ -1971,6 +1971,8 @@ enum { SLOT_KEPT, SLOT_PLACE, SLOT_INLINE, SLOT_LOOKUP, SLOT_TABLE_KEPT, SLOT_TA
        SLOT_TX_KEPT, SLOT_TX_RESOLVED, /* the fragment key's texture slots: kept, and looked up (draw_slots=3) */
        /* the fragment keys past the draw before's: from the table, made (its textures resolved), found stale */
        SLOT_FK_TABLE, SLOT_FK_MADE, SLOT_FK_STALE,
+       /* the kept shaders' fold seals: held with no read, and the words read (an event, or no seal yet) */
+       SLOT_SEAL_KEPT, SLOT_SEAL_READ,
        SLOT_N };
 static u64 g_slot_n[SLOT_N];
 static alignas(64) typeof(g_slot_n) w_g_slot_n;
@@ -2366,7 +2368,7 @@ void vk_render_stats_log(void) {
             "(draw_state_check); kept slots' stamps asked again for a submission %llu, a barrier %llu, a write in place "
             "%llu; slots ended by their region or pages %llu, a region gone %llu, the mappings %llu; the fragment key's "
             "texture slots %llu kept, %llu looked up; fragment keys %llu from the table, %llu made, %llu entries "
-            "stale\n",
+            "stale; fold seals %llu held, %llu words read\n",
             (unsigned long long)presents, (unsigned long long)n[SLOT_KEPT], (unsigned long long)n[SLOT_PLACE],
             (unsigned long long)n[SLOT_INLINE], (unsigned long long)n[SLOT_LOOKUP],
             (unsigned long long)n[SLOT_TABLE_KEPT], (unsigned long long)n[SLOT_TABLE_SAME],
@@ -2378,7 +2380,8 @@ void vk_render_stats_log(void) {
             (unsigned long long)n[SLOT_EV_REGION], (unsigned long long)n[SLOT_EV_GONE],
             (unsigned long long)n[SLOT_EV_MAP], (unsigned long long)n[SLOT_TX_KEPT],
             (unsigned long long)n[SLOT_TX_RESOLVED], (unsigned long long)n[SLOT_FK_TABLE],
-            (unsigned long long)n[SLOT_FK_MADE], (unsigned long long)n[SLOT_FK_STALE]);
+            (unsigned long long)n[SLOT_FK_MADE], (unsigned long long)n[SLOT_FK_STALE],
+            (unsigned long long)n[SLOT_SEAL_KEPT], (unsigned long long)n[SLOT_SEAL_READ]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -6023,10 +6026,11 @@ enum { CBS_PLACE = 1, CBS_INLINE };
    the count of writes in place it saw, and the submission and the barrier its read's stamps are of */
 typedef struct {
     VkUmaHold hold;
-    u64 rclock, writes, sub, bar;
+    u64 rclock, writes, sub, bar, owned; /* owned: own_gen() it saw */
 } SlotLife;
 static SlotLife slot_life(const VkUmaHold* h, u64 rclock, u64 writes) {
-    return (SlotLife){.hold = *h, .rclock = rclock, .writes = writes, .sub = vk_submit_number(), .bar = vk_uma_barrier_no()};
+    return (SlotLife){.hold = *h, .rclock = rclock, .writes = writes, .sub = vk_submit_number(),
+                      .bar = vk_uma_barrier_no(), .owned = own_gen()};
 }
 typedef struct {
     u64 a, gen, dev, off;
@@ -6044,9 +6048,11 @@ static struct {
         u32 stage, banks;
     } table[5]; /* each set's last table: made in that frame of the stage's slots, while all of them held */
 } g_slots[RC_SLOTS];
-void vk_render_slot_counts(u64 n[14]) {
-    for (u32 k = 0; k < 14 && k < SLOT_N; k++) n[k] = g_slot_total[k] + g_slot_n[k] + w_g_slot_n[k];
+void vk_render_slot_counts(u64 n[30]) {
+    for (u32 k = 0; k < 30; k++) n[k] = k < SLOT_N ? g_slot_total[k] + g_slot_n[k] + w_g_slot_n[k] : 0;
 }
+_Static_assert(SLOT_N <= 30 && SLOT_WRONG == VK_SLOT_N_TEST_WRONG && SLOT_SEAL_KEPT == VK_SLOT_N_TEST_SEAL_KEPT,
+               "vk_render_slot_counts' rows, as vk.h numbers them for the tests");
 static void slot_wrong(const char* what) {
     CNT(g_slot_n)[SLOT_WRONG]++;
     draw_differs(what);
@@ -6105,6 +6111,16 @@ static int slot_in_place_holds(SlotLife* l, u64 len) {
         }
         l->rclock = r;
     }
+    /* pages the GPU took since: where some of its own are owned, guest memory has not their newest bytes */
+    const u64 og = own_gen();
+    if (l->owned != og) {
+        u64 h;
+        if (own_any() && own_hash(l->hold.cpu, len, &h)) {
+            CNT(g_slot_n)[SLOT_EV_REGION]++;
+            return 0;
+        }
+        l->owned = og;
+    }
     int stamp = 0;
     if (l->writes != w) {
         if (vk_uma_written_since_barrier(l->hold.cpu, len)) stamp = SLOT_EV_WRITE;
@@ -6148,8 +6164,9 @@ static int cb_slot(const DsState* ds, int stage, int i, u32 sz, CbSlot* e, u64* 
        draw. The counts the slot saw are taken before it too, and its stamps after it (its own barrier) */
     const u64 clock = sl->clock, writes = vk_uma_writes(), rclock = vk_uma_region_clock();
     VkUmaHold hold;
+    u64 oh;
     if (a && clock && g_settings.draw_batches != 2 && vk_uma() && !vk_uma_imports_dear() &&
-        vk_uma_read_at(a, sz, 16, &b, &o, &hold)) {
+        vk_uma_read_at(a, sz, 16, &b, &o, &hold) && !(own_any() && own_hash(hold.cpu, sz, &oh))) {
         *e = (CbSlot){.a = a, .sz = sz, .kind = CBS_PLACE, .buf = b, .off = o, .life = slot_life(&hold, rclock, writes),
                       .dev = vk_buffer_address(b) + o};
         if (vk_uma_slot_clock() == clock) sl->valid[stage] |= bit;
@@ -6267,7 +6284,9 @@ static int in_slot_try(InSlots* sl, u32 i, u64 gva, u64 len, u64 align, const ch
     if (!clock) return 0;
     const u64 writes = vk_uma_writes(), rclock = vk_uma_region_clock();
     VkUmaHold hold;
+    u64 oh;
     if (!vk_uma_read_at(gva, len, align, buf, off, &hold)) return 0;
+    if (own_any() && own_hash(hold.cpu, len, &oh)) return 0; /* the GPU owns some of its pages: the old lookup */
     *e = (InSlot){.gva = gva, .len = len, .off = *off, .buf = *buf, .life = slot_life(&hold, rclock, writes)};
     if (vk_uma_slot_clock() == clock) sl->valid |= bit;
     CNT(g_slot_n)[k + 1]++;
@@ -7583,6 +7602,12 @@ typedef struct {
        what was read kept 66% of its draws where the register groups alone kept 60% */
     DsVertexFormat vfmt;
     u32 vstreams; /* the streams the attributes the vertex program reads name */
+    /* draw_slots=3: each used shader's fold seal (fold_seal_holds): the bindings of the banks its translation read
+       words of, and the write tracking's epoch and clock and the GPU-side writes' generation when its words held */
+    struct {
+        u64 bind, gw, adds;
+        u32 epoch, ok;
+    } seal[6];
 } DrawKept;
 /* a group's hash at a generation (g_draw[t_rc].group) */
 typedef struct {
@@ -7746,6 +7771,26 @@ static int draw_code_quiet(const DrawKept* e, const DsState* ds) {
     vk_share_unlock();
     return quiet;
 }
+/* draw_slots=3: the words a kept shader's translation folds (its constant buffer reads) hold with no read of them
+   while no event moved: the same bindings of their banks, the same write tracking epoch (the CPU's writes come in at
+   an epoch's intake), no GPU-side write and no result added (one pending over the words is newer than guest memory,
+   and the read lands it). Any of those reads the words again (vk_shader_cb_hold) and seals them anew. The write
+   tracking's pages cannot tell more inside an epoch: a page written before the seal still counts as written since it
+   until its scan takes it in. With draw_state_check, a seal that holds is checked against the words themselves */
+static int fold_seal_holds(DrawKept* e, int i, const DsState* ds, const VkSh* s, u32 epoch) {
+    __typeof__(e->seal[0])* f = &e->seal[i];
+    const u64 bind = vk_shader_cb_bind_sum(ds, s), gw = gpu_mem_generation(), adds = cb_adds();
+    if (f->ok && f->bind == bind && f->epoch == epoch && f->gw == gw && f->adds == adds) {
+        CNT(g_slot_n)[SLOT_SEAL_KEPT]++;
+        if (g_settings.draw_state_check && !vk_shader_cb_hold(ds, s)) slot_wrong("folded constant buffer words");
+        return 1;
+    }
+    CNT(g_slot_n)[SLOT_SEAL_READ]++;
+    f->ok = 0;
+    if (!vk_shader_cb_hold(ds, s)) return 0;
+    *f = (__typeof__(*f)){.ok = 1, .bind = bind, .gw = gw, .adds = adds, .epoch = epoch};
+    return 1;
+}
 /* whether entry e, whose groups' bytes are this draw's, holds for this draw of ds, as far as what is checked before
    drawing tells */
 static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u32 epoch) {
@@ -7775,7 +7820,8 @@ static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u3
         if (!used[i]) continue;
         if (e->not_top >> i & 1) {
             if (!vk_shader_chosen(ds, used[i])) return hold_no(HOLD_CHOSEN);
-        } else if (used[i]->cbr.n && !vk_shader_cb_hold(ds, used[i]))
+        } else if (used[i]->cbr.n &&
+                   !(g_settings.draw_slots >= 3 ? fold_seal_holds(e, i, ds, used[i], epoch) : vk_shader_cb_hold(ds, used[i])))
             return hold_no(HOLD_CB);
     }
     return 1;
@@ -7868,6 +7914,7 @@ static u32 draw_keep(const DsState* ds, const DrawKey* key, u32 found, u32 epoch
     const VkSh* used[6];
     used_shaders(e, used);
     e->not_top = 0;
+    memset(e->seal, 0, sizeof e->seal); /* a new entry's shaders: no seal yet */
     vk_share_lock(); /* one take for the shaders (draw_batches=2), not one for each */
     for (int i = 0; i < 6; i++)
         if (used[i] && !vk_shader_fold_top(used[i])) e->not_top |= 1u << i;

@@ -59,6 +59,9 @@ static _Atomic u64 g_own_adds; /* own_adds */
 static _Thread_local int t_own_window;
 #define OWN_REGION_SHIFT 16 /* the 64 KiB regions of g_own.region (OwnState.region) */
 static void cover_nl(const Own* o, u32 d) {
+    if (d == 1) /* pages the GPU owns now: own_gen moves (render.c's slots ask their own pages then) */
+        atomic_store_explicit(&g_own.gen, atomic_load_explicit(&g_own.gen, memory_order_relaxed) + 1,
+                              memory_order_release);
     if (!g_own.region || o->hi <= o->lo) return;
     for (u64 r = o->lo >> OWN_REGION_SHIFT, e = (o->hi - 1) >> OWN_REGION_SHIFT; r <= e && r < g_own.nregion; r++)
         atomic_fetch_add_explicit(&g_own.region[r], d, memory_order_release);
@@ -1386,6 +1389,7 @@ void own_drop(u64 addr, u64 size) {
     if (g_own.hooks.dropped) g_own.hooks.dropped(lo, hi - lo);
     res_release(&rel);
 }
+u64 own_gen(void) { return atomic_load_explicit(&g_own.gen, memory_order_acquire); }
 u64 own_landings(void) { return atomic_load_explicit(&g_own.lands, memory_order_relaxed); }
 u64 own_faults(void) { return atomic_load_explicit(&g_own.faults, memory_order_relaxed); }
 u64 own_land_bytes(void) { return atomic_load_explicit(&g_own.land_bytes, memory_order_relaxed); }
