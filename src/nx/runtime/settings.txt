@@ -1589,7 +1589,7 @@ setting Draw state check
 setting Draw slots
     key draw_slots
     int 0 3
-    default 0
+    default 3
     startup
     words Off|Constants|Inputs|Textures
     help 1 = the draw path of docs/dev/draw-path-rewrite.md, option A: each binding slot of a draw keeps the host
