@@ -5370,7 +5370,7 @@ static int cb_table(const DsState* ds, int stage, const VkSh* s, int set) {
     const int memo = !g_settings.draw_state_check && (u32)stage < DS_GFX_STAGES;
     CbTableKey k;
     u32 same = 0;
-    const u32 bytes = (32 - (u32)__builtin_clz(banks)) * SH_CB_TABLE_ENTRY;
+    const u32 bytes = (32 - snx_clz32(banks)) * SH_CB_TABLE_ENTRY;
     if (memo) {
         cb_table_key(ds, stage, s, banks, &k);
         same = cb_table_key_same(&last->key, &k);
