@@ -2092,13 +2092,13 @@ void vk_render_stats_log(void) {
     g_ib_binds = g_ib_kept = 0;
     static u64 dset_new_was;
     LOG("vulkan: new descriptor sets in the last %llu presents: %llu, %llu of them the same as a set of the frame but "
-        "for their buffers' offsets\n",
+        "for their buffers' offsets (with draw_timing=1)\n",
         (unsigned long long)presents, (unsigned long long)(g_vk_dset_new - dset_new_was),
         (unsigned long long)g_dset_offset_only);
     dset_new_was = g_vk_dset_new;
     g_dset_offset_only = 0;
     LOG("vulkan: new descriptor sets in the last %llu presents by kind: %llu of the stages' (%llu an earlier frame made), "
-        "%llu texture sets (%llu an earlier frame made)\n",
+        "%llu texture sets (%llu an earlier frame made, with draw_timing=1)\n",
         (unsigned long long)presents, (unsigned long long)g_dset_new_kind[0], (unsigned long long)g_dset_earlier[0],
         (unsigned long long)g_dset_new_kind[1], (unsigned long long)g_dset_earlier[1]);
     memset(g_dset_new_kind, 0, sizeof g_dset_new_kind);
@@ -4669,7 +4669,7 @@ static VkDescriptorSet desc_set_cached_(VkDescriptorSetLayout layout, DescWrites
     }
     if (!set) {
         /* for the statistics (the GPU plan's M3c): a set an earlier frame made with these writes */
-        for (u32 i = 0; i < 2; i++)
+        for (u32 i = 0; i < 2 && g_settings.draw_timing; i++)
             if (DSE(i, frame) != frame && DSE(i, h1) == hash[0] && DSE(i, h2) == hash[1]) {
                 CNT(g_dset_earlier)[(u32)stage >= DS_GFX_STAGES]++;
                 break;
@@ -4689,8 +4689,12 @@ static VkDescriptorSet desc_set_cached_(VkDescriptorSetLayout layout, DescWrites
         if (!set) return VK_NULL_HANDLE;
         CNT(g_vk_dset_new)++;
         dset_put(e, hash[0], hash[1], frame, set);
-        dset_moved_note(stage, d->w, d->n);
-        dset_offset_note(key, words, d->w, d->n, frame); /* last: it zeroes the key's offsets */
+        /* the statistics of new sets, with draw_timing alone: a hash of the key and a table of 256 KiB for each new
+           set, about 1,800 a present in one game's world */
+        if (g_settings.draw_timing) {
+            dset_moved_note(stage, d->w, d->n);
+            dset_offset_note(key, words, d->w, d->n, frame); /* last: it zeroes the key's offsets */
+        }
     }
     if (keep) {
         g_dset[t_rc].last[stage].frame = frame;
@@ -4740,8 +4744,14 @@ typedef struct {
 } TexPart;
 static TexPart g_tex_part[RC_SLOTS][DS_GFX_STAGES];
 /* the parts skipped, and made in full where one could be kept, by thread (0 the renderer thread, 1 the worker):
-   the renderer thread's log reads and clears the worker's */
+   the renderer thread's log reads each row's growth since its last read */
 static _Atomic u64 g_tex_part_n[2][2];
+static u64 g_tex_part_read[2][2]; /* what the log read of them last */
+/* one more of a thread's count k: only that thread writes its row, so no locked add (one at each stage set) */
+static void tex_part_count(u32 k) {
+    _Atomic u64* c = &g_tex_part_n[t_rc != 0][k];
+    atomic_store_explicit(c, atomic_load_explicit(c, memory_order_relaxed) + 1, memory_order_relaxed);
+}
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
                                   const ScreenSlots* screen, const XfbBind* xfb);
@@ -5564,10 +5574,10 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                 if (recorded && !addressed && !fetch) memset(rec, 0, SH_RECORD_GBUF * sizeof *rec);
                 rec_n = tex_at + (u32)nt;
             }
-            atomic_fetch_add_explicit(&g_tex_part_n[t_rc != 0][0], 1, memory_order_relaxed);
+            tex_part_count(0);
             goto tex_part_done;
         }
-        atomic_fetch_add_explicit(&g_tex_part_n[t_rc != 0][1], 1, memory_order_relaxed);
+        tex_part_count(1);
         tp->key = 0; /* made again below: only the counts, as the arrays are written before they are read */
         tp->nt = (u32)nt;
         tp->nw = tp->nuse = tp->nbp = 0;
@@ -8088,8 +8098,11 @@ static void vk_render_prep_log(void) {
             }
         u64 part[2][2];
         for (u32 w = 0; w < 2; w++)
-            for (u32 k = 0; k < 2; k++)
-                part[w][k] = atomic_exchange_explicit(&g_tex_part_n[w][k], 0, memory_order_relaxed);
+            for (u32 k = 0; k < 2; k++) {
+                const u64 now = atomic_load_explicit(&g_tex_part_n[w][k], memory_order_relaxed);
+                part[w][k] = now - g_tex_part_read[w][k];
+                g_tex_part_read[w][k] = now;
+            }
         if (part[0][0] + part[0][1] + part[1][0] + part[1][1])
             LOG("vulkan: stage sets' textures parts over the last 600 presents: the renderer thread %llu kept of %llu, "
                 "the worker %llu kept of %llu\n",
@@ -10161,7 +10174,8 @@ resolved:
        preparation thread, which runs while this draw records its binds, dynamic state and command: that code touches
        nothing the resolve does (prep.c). Not a draw with commits that record after it (transform feedback, late
        depth, writes that land, the pre-draw capture, storage images) */
-    if (g_draw_depth == 1 && !g_ph.at[2]) {
+    /* the draws in a row of the same pipeline and sets: draw_timing's statistics (ph_now is 0 without it) */
+    if (g_draw_depth == 1 && !g_ph.at[2] && g_settings.draw_timing) {
         g_ph.at[2] = ph_now();
         const u64 key[8] = {(u64)(uintptr_t)pipe, (u64)(uintptr_t)vset, (u64)(uintptr_t)fset, (u64)(uintptr_t)bset[0],
                             (u64)(uintptr_t)bset[1], (u64)(uintptr_t)bset[2], g_vk_passes, vk_cb_begun()};
