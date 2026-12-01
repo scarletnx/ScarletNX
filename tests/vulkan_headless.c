@@ -842,6 +842,47 @@ static int check_rings_budget_share(void) {
     return 0;
 }
 
+/* The pixels of the rendering passes begun are work a submission holds, as its draws are (cmd.c's gpu_starved,
+   submit_work.h): a frame's last passes, a draw each over a whole target, go to an idle GPU as they are recorded, not
+   all with the frame's last submission. With vk_submit_every at 512 an idle GPU gets what was recorded from 128 of
+   work on: four draws that each begin a 1920x1080 pass (63 of work each) send one such submission, at the fourth
+   draw's start, and the same four draws with no pass send none */
+static int check_idle_submit_by_passes(void) {
+    const int every = g_settings.submit_every;
+    u64 went[2];
+    g_settings.submit_every = 512;
+    for (int passes = 0; passes < 2; passes++) {
+        VkBuffer rb;
+        vk_finish(); /* the GPU has nothing left to run: what is recorded next finds it idle */
+        vk_frame_next();
+        const u64 went0 = vk_submits(VK_SUB_IDLE);
+        const u8* result = vk_readback_buffer(4 * 16, &rb);
+        CHECK(result);
+        for (u32 i = 0; i < 4; i++) {
+            VkBuffer buffer;
+            u64 offset;
+            vk_frame_check(); /* a draw's start */
+            u8* data = vk_stream_upload(16, 16, &buffer, &offset);
+            CHECK(data);
+            memset(data, (int)(i + 1), 16);
+            VkBufferCopy copy = {offset, i * 16ull, 16};
+            rec_CmdCopyBuffer(vk_cmd(), buffer, rb, 1, &copy);
+            if (passes) vk_frame_pass(1920, 1080); /* as render.c does when the draw's pass begins */
+        }
+        went[passes] = vk_submits(VK_SUB_IDLE) - went0;
+        vk_finish();
+        vk_readback_ready();
+        for (u32 i = 0; i < 4 * 16; i++) CHECK(result[i] == i / 16 + 1);
+    }
+    g_settings.submit_every = every;
+    vk_frame_next();
+    printf("4 draws with the GPU idle: %llu submissions for it with no pass begun, %llu with a 1920x1080 pass each\n",
+           (unsigned long long)went[0], (unsigned long long)went[1]);
+    CHECK(went[0] == 0);
+    CHECK(went[1] == 1);
+    return 0;
+}
+
 /* The stream's chunks are memory the caches budget too (cmd.c's vk_stream_upload): where the GPU shares the system's
    memory, what was recorded goes to the GPU once the stream wrote an eighth of the budget, not VK_FRAME_RING_CAPS
    allocations. With allocations of 1 MiB and a budget of 16 MiB that is every 2 MiB rather than every 4: 64 draws of a
@@ -9339,6 +9380,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_rings_without_present());
     CHECK(!check_rings_budget_share());
     CHECK(!check_stream_budget_share());
+    CHECK(!check_idle_submit_by_passes());
     CHECK(!check_fresh_frame_kept());
     CHECK(!check_stats_gpu_time());
     CHECK(!check_staging_burst());

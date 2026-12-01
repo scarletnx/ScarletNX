@@ -166,6 +166,7 @@ static void rp_record(void) {
     vk_predraw_pass_begin(cb);
     /* the renderer thread's passes alone are timed: gpuprof holds one open pass (g_in_pass) */
     if (!t_rc) vk_gpuprof_pass_begin(cb, g_rp[t_rc].n ? g_rp[t_rc].rt[0] : NULL, g_rp[t_rc].zt);
+    if (!t_rc) vk_frame_pass(g_rp[t_rc].ext.width, g_rp[t_rc].ext.height); /* cmd.c's counts are that thread's too */
     rec_CmdBeginRendering(cb, &ri);
     g_rp[t_rc].begun = 1;
     g_vk_passes++;

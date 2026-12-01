@@ -971,6 +971,7 @@ void vk_zt_forget(void);
 extern u64 g_vk_finishes, g_vk_finish_ns; /* statistics: vk_finish calls and their wait (the GPU thread idles) */
 void vk_frame_next(void);                 /* ends the frame (a present): the next records in the other slot */
 void vk_frame_check(void); /* at the start of a draw or dispatch, between a copy's bands: ends a frame grown too big */
+void vk_frame_pass(u32 w, u32 h); /* a rendering pass of w x h begun: its pixels are work a submission holds (cmd.c) */
 u64 vk_ring_bytes(void);                  /* the rings' memory: the slots' chunks and big buffers, the pool's */
 u64 vk_ring_made(void);                   /* the rings' chunks and big buffers made since the start */
 /* a buffer for GPU -> host copies: record the copy into it, vk_finish(), vk_readback_ready(), then read */

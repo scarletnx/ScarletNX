@@ -21,6 +21,7 @@
 #include "nx/gpu/vk/descriptor_heaps.h"
 #include "nx/gpu/vk/texture_arrays.h"
 #include "nx/gpu/vk/uma_budget.h"
+#include "nx/gpu/vk/submit_work.h"
 #include "nx/runtime/platform/plat.h"
 #include "common/utilities/common.h"
 #include "nx/runtime/platform/backend.h"
@@ -143,6 +144,10 @@ static struct {
     u64 cap, cap_rings, cap_caps;
     u32 cap_gen;
     u64 submits[VK_SUB_N]; /* submissions since the start, by why (statistics, tests) */
+    /* the area of the rendering passes begun since the last submission (vk_frame_pass), and the work at gpu_starved's
+       last ask since then, 0 for none (submit_work.h) */
+    u64 work_px;
+    u32 work_asked;
     u32 stage_told; /* the staging ring's memory type is in the log */
     /* bus transfers crossing host/mapped memory over 600 presents by size bucket: [0] uploads, [1] readbacks; by
        draw slot, as g_xfer, for a split run's worker takes from its own rings */
@@ -1429,6 +1434,8 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
                           memory_order_relaxed); /* read by the stall report too */
     g_cmd.submits[why]++;
     g_work = 0;
+    g_cmd.work_px = 0;
+    g_cmd.work_asked = 0;
     g_work_rings = frame_rings(f);
     f->recording = 0;
     f->icb++;
@@ -1725,7 +1732,11 @@ static u64 frame_ring_cap(u64 rings) {
    the count gives it, as on a Steam Deck each costs about 150 us in the kernel */
 static int gpu_starved(void) {
     const u32 every = (u32)g_settings.submit_every, quarter = every / 4;
-    if (!every || !g_gsem || g_work < quarter || (g_work - quarter) % 32) return 0;
+    /* the passes' pixels are work as the draws are (submit_work.h): a frame's last passes, a draw each over a whole
+       target, go to an idle GPU as they are recorded and not all with the frame's last submission */
+    const u32 work = snx_vk_submit_work(g_work, g_cmd.work_px);
+    if (!every || !g_gsem || !snx_vk_submit_ask(work, quarter, g_cmd.work_asked)) return 0;
+    g_cmd.work_asked = work;
     u64 done = 0;
     return gsem_done(&done) && done + 1 >= atomic_load_explicit(&g_gval, memory_order_relaxed);
 }
@@ -1761,6 +1772,7 @@ static void frame_check(void) {
     else if (f->recording && gpu_starved())
         submit(NULL, NULL, 1, VK_SUB_IDLE);
 }
+void vk_frame_pass(u32 w, u32 h) { g_cmd.work_px += (u64)w * h; }
 void vk_frame_check(void) {
     u64 ended = vk_submit_number(); /* the earlier draws' and dispatches' last, before any submit here */
     frame_check();
