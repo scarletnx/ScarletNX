@@ -37,5 +37,11 @@ void vf_component(const VfTypes* t, u32 f, const u32* aw, u32 k, u32* r, u32* wd
    component) and the attribute's type: an integer attribute its integer's bits, else a float. A missing component
    is 0, and 1 as the last */
 u32 vf_decode(const VfTypes* t, u32 r, u32 wd, u32 type, u32 k, int integer);
+/* word j from address al on, 0 where it starts at or past lim (vf_words for one word) */
+u32 vf_word(const VfTypes* t, u32 al, u32 lim, u32 scratch, u32 j);
+/* component k's raw bits r and width wd when the size is known only as the program runs: cb bytes a component (0
+   for a packed format), pk the packed format (1 A2B10G10R10, 2 B10G11R11, else 0) and nc the components, as values;
+   wd is 0 for a component the format lacks */
+void vf_component_dyn(const VfTypes* t, u32 cb, u32 pk, u32 nc, const u32* aw, u32 k, u32* r, u32* wd);
 
 #endif

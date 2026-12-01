@@ -465,11 +465,13 @@ static u32 fetch_flag(DirectCtx* c, u32 info, u32 bit) {
 static void maxwell_fetch_prologue(DirectCtx* c, const ShaderInfo* si, const VfTypes* vt, u32 mask, const u32* inputs,
                                    const u32* input_vec_type, u32 vertex_index, u32 instance_index,
                                    u32 base_instance, u32 u32_ptr) {
-    u32 raw[4], width[4];
-    for (u32 k = 0; k < 4; k++) {
-        raw[k] = spv_emit_function_variable_init(&c->emit, u32_ptr, c->zero);
-        width[k] = spv_emit_function_variable_init(&c->emit, u32_ptr, c->zero);
-    }
+    /* the format's shape (cb bytes a component, pk the packed format, nc components) and the attribute's words */
+    const u32 cbv = spv_emit_function_variable_init(&c->emit, u32_ptr, c->zero),
+              pkv = spv_emit_function_variable_init(&c->emit, u32_ptr, c->zero),
+              ncv = spv_emit_function_variable_init(&c->emit, u32_ptr, c->zero);
+    u32 wv[5];
+    for (u32 j = 0; j < 5; j++) wv[j] = spv_emit_function_variable_init(&c->emit, u32_ptr, c->zero);
+    const u32 elem = spv_emit_function_variable_init(&c->emit, u32_ptr, c->zero);
     const u32 t64 = vt->t_u64;
     const u32 scratch = fetch_pair64(c, t64, fetch_word(c, SH_RECORD_SCRATCH), fetch_word(c, SH_RECORD_SCRATCH + 1));
     const u32 vertex = spv_emit_load(&c->emit, c->u32_type, vertex_index);
@@ -491,11 +493,19 @@ static void maxwell_fetch_prologue(DirectCtx* c, const ShaderInfo* si, const VfT
         u32 divisor = fetch_word(c, rec + 4);
         divisor = fetch_select(c, SPV(&c->emit, SPV_OP_I_EQUAL, c->bool_type, divisor, c->zero),
                                shader_u32(c, 1), divisor);
-        const u32 element =
-            fetch_select(c, instanced,
-                         spv_emit_iadd_u32(&c->emit, c->u32_type, first,
-                                           SPV(&c->emit, SPV_OP_U_DIV, c->u32_type, since, divisor)),
-                         vertex);
+        /* the division only for an attribute stepped per instance: the flag is the draw's, the same in every lane */
+        spv_emit_store(&c->emit, elem, vertex);
+        const u32 per_instance = spv_emit_id(&c->emit), stepped = spv_emit_id(&c->emit);
+        spv_emit_selection_merge(&c->emit, stepped);
+        spv_emit_branch_conditional(&c->emit, instanced, per_instance, stepped);
+        spv_emit_label(&c->emit, per_instance);
+        spv_emit_store(
+            &c->emit, elem,
+            spv_emit_iadd_u32(&c->emit, c->u32_type, first, SPV(&c->emit, SPV_OP_U_DIV, c->u32_type, since, divisor)));
+        spv_emit_branch(&c->emit, stepped);
+        spv_emit_label(&c->emit, stepped);
+        const u32 element = spv_emit_load(&c->emit, c->u32_type, elem);
+        const int integer = si->attr_int_mask >> i & 1;
         const u32 at = SPV(&c->emit, SPV_OP_I_ADD, t64, addr,
                                        SPV(&c->emit, SPV_OP_I_MUL, t64,
                                                        SPV(&c->emit, SPV_OP_U_CONVERT, t64, element),
@@ -507,42 +517,69 @@ static void maxwell_fetch_prologue(DirectCtx* c, const ShaderInfo* si, const VfT
             SPV(&c->emit, SPV_OP_BITWISE_AND, c->u32_type,
                             SPV(&c->emit, SPV_OP_U_CONVERT, c->u32_type, at), shader_u32(c, 3)),
             shader_u32(c, 3));
-        for (u32 k = 0; k < 4; k++) spv_emit_store(&c->emit, width[k], c->zero);
+        /* the shape of the attribute's format, the same in every lane: the switch only sets three numbers. An
+           attribute marked constant takes the default, a format of no component */
+        spv_emit_store(&c->emit, cbv, c->zero);
+        spv_emit_store(&c->emit, pkv, c->zero);
+        spv_emit_store(&c->emit, ncv, c->zero);
         u32 merge = spv_emit_id(&c->emit), literals[VF_SIZES], labels[VF_SIZES];
         for (u32 f = 0; f < VF_SIZES; f++) {
             literals[f] = g_vf_sizes[f].code;
             labels[f] = spv_emit_id(&c->emit);
         }
-        /* an attribute marked constant takes the default, where no case writes a component */
         const u32 selector = fetch_select(c, constant, c->zero, size);
         spv_emit_selection_merge(&c->emit, merge);
         spv_emit_switch_u32(&c->emit, selector, merge, literals, labels, VF_SIZES);
         for (u32 f = 0; f < VF_SIZES; f++) {
-            const u32 bytes = g_vf_sizes[f].bytes;
-            const u32 n = (bytes + 6) / 4, m = (bytes + 3) / 4; /* the words that hold the bytes at any sh */
-            u32 w[5], aw[4];
+            const u32 code = g_vf_sizes[f].code;
             spv_emit_label(&c->emit, labels[f]);
-            vf_words(vt, al, lim, scratch, n, w);
-            vf_align(vt, w, n, sh, m, aw);
-            for (u32 k = 0; k < g_vf_sizes[f].n; k++) {
-                u32 r, wd;
-                vf_component(vt, f, aw, k, &r, &wd);
-                spv_emit_store(&c->emit, raw[k], r);
-                spv_emit_store(&c->emit, width[k], shader_u32(c, wd));
-            }
+            spv_emit_store(&c->emit, cbv, shader_u32(c, g_vf_sizes[f].comp));
+            spv_emit_store(&c->emit, pkv, shader_u32(c, code == 0x30 ? 1u : code == 0x31 ? 2u : 0u));
+            spv_emit_store(&c->emit, ncv, shader_u32(c, g_vf_sizes[f].n));
             spv_emit_branch(&c->emit, merge);
         }
         spv_emit_label(&c->emit, merge);
-        u32 r[4], wd[4];
-        for (u32 k = 0; k < 4; k++) {
-            r[k] = spv_emit_load(&c->emit, c->u32_type, raw[k]);
-            wd[k] = spv_emit_load(&c->emit, c->u32_type, width[k]);
+        const u32 cb = spv_emit_load(&c->emit, c->u32_type, cbv), pk = spv_emit_load(&c->emit, c->u32_type, pkv),
+                  nc = spv_emit_load(&c->emit, c->u32_type, ncv);
+        /* the first four words in one load of 16 bytes where the stream holds them, else word by word (a word past
+           its end 0); the fifth only for an attribute that does not start on a word */
+        const u32 whole = SPV(&c->emit, SPV_OP_U_LESS_THAN_EQUAL, c->bool_type,
+                              SPV(&c->emit, SPV_OP_I_ADD, t64, al, spv_emit_constant64(&c->emit, t64, 16)), lim);
+        const u32 by_vec = spv_emit_id(&c->emit), by_word = spv_emit_id(&c->emit), loaded = spv_emit_id(&c->emit);
+        spv_emit_selection_merge(&c->emit, loaded);
+        spv_emit_branch_conditional(&c->emit, whole, by_vec, by_word);
+        spv_emit_label(&c->emit, by_vec);
+        /* the stream holds all 16 bytes: four plain loads, no word checked against its end (a 16-byte load of a
+           uvec4 aligned to 4 crashed RADV's compiler in Mesa 26.2.6) */
+        for (u32 j = 0; j < 4; j++) {
+            const u32 at = j ? SPV(&c->emit, SPV_OP_I_ADD, t64, al, spv_emit_constant64(&c->emit, t64, 4u * j)) : al;
+            spv_emit_store(&c->emit, wv[j],
+                           spv_emit_load_aligned(&c->emit, c->u32_type,
+                                                 spv_emit_address_pointer(&c->emit, c->u32_type, at), 4, 0));
         }
+        spv_emit_branch(&c->emit, loaded);
+        spv_emit_label(&c->emit, by_word);
+        for (u32 j = 0; j < 4; j++) spv_emit_store(&c->emit, wv[j], vf_word(vt, al, lim, scratch, j));
+        spv_emit_branch(&c->emit, loaded);
+        spv_emit_label(&c->emit, loaded);
+        spv_emit_store(&c->emit, wv[4], c->zero);
+        const u32 fifth = spv_emit_id(&c->emit), have = spv_emit_id(&c->emit);
+        /* the condition before the merge: OpSelectionMerge must be the block's second-to-last instruction */
+        const u32 unaligned = SPV(&c->emit, SPV_OP_I_NOT_EQUAL, c->bool_type, sh, c->zero);
+        spv_emit_selection_merge(&c->emit, have);
+        spv_emit_branch_conditional(&c->emit, unaligned, fifth, have);
+        spv_emit_label(&c->emit, fifth);
+        spv_emit_store(&c->emit, wv[4], vf_word(vt, al, lim, scratch, 4));
+        spv_emit_branch(&c->emit, have);
+        spv_emit_label(&c->emit, have);
+        u32 w[5], aw[4], r[4], wd[4];
+        for (u32 j = 0; j < 5; j++) w[j] = spv_emit_load(&c->emit, c->u32_type, wv[j]);
+        vf_align(vt, w, 5, sh, 4, aw);
+        for (u32 k = 0; k < 4; k++) vf_component_dyn(vt, cb, pk, nc, aw, k, &r[k], &wd[k]);
         /* BGRA8: the first and third components swap */
         const u32 x = r[0];
         r[0] = fetch_select(c, bgra, r[2], x);
         r[2] = fetch_select(c, bgra, x, r[2]);
-        const int integer = si->attr_int_mask >> i & 1;
         /* the private vec4 of the attribute's Input type: a float's bits as a float, an integer's as they are */
         const u32 comp_type = integer ? ((si->attr_sint_mask >> i & 1) ? vt->t_i32 : c->u32_type) : c->f32_type;
         u32 value[4];
