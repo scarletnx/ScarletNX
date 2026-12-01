@@ -7540,9 +7540,12 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                                                      : tex_handle(ds, stage, tcb, &s->si, i);
     TexPart* const tp = (u32)stage < DS_GFX_STAGES ? &g_tex_part[t_rc][stage] : NULL;
     /* also a program that reads the pool map, while no slot learns, and under draw_state_check a kept part is made
-       again and compared (part_check) */
-    int part_keep = tp && nt && !g_predraw[t_rc].phase && !g_predraw[t_rc].probe && !g_capture_draw.images &&
-                    !gpu_spec() && g_settings.shadows && !g_settings.pool_map_shadow && (!mapped || vk_pool_gpu_gen());
+       again and compared (part_check). Under the pre-draw probe too (g_predraw.probe, each draw's where a draw that
+       samples its target is drawn two times): the probe notes the slots that sample one of the draw's targets in
+       place, which is no plain slot, and a part is kept only with every slot plain and for the same targets and
+       handles, so a part that is taken has no slot for the probe to note */
+    int part_keep = tp && nt && !g_predraw[t_rc].phase && !g_capture_draw.images && !gpu_spec() && g_settings.shadows &&
+                    !g_settings.pool_map_shadow && (!mapped || vk_pool_gpu_gen());
     int part_check = 0;
     u64 own_set = 0, own_clr = 0; /* the own bits this part sets and clears, made in full (part_check) */
     TexPart part_was;
