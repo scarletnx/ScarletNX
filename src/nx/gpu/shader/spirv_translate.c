@@ -484,9 +484,13 @@ static void maxwell_fetch_prologue(DirectCtx* c, const ShaderInfo* si, const VfT
         const u32 addr = fetch_pair64(c, t64, fetch_word(c, rec), fetch_word(c, rec + 1));
         const u32 lim = SPV(&c->emit, SPV_OP_I_ADD, t64, addr,
                                         SPV(&c->emit, SPV_OP_U_CONVERT, t64, fetch_word(c, rec + 2)));
-        const u32 info = fetch_word(c, rec + 3);
+        const u32 word = fetch_word(c, rec + 3);
         const u32 stride =
-            SPV(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, info, shader_u32(c, SH_ATTR_STRIDE_MASK));
+            SPV(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, word, shader_u32(c, SH_ATTR_STRIDE_MASK));
+        /* the format: the pipeline's where it names the attribute's (SH_SPEC_FETCH), so that the driver compiles
+           the fetch of that format alone, else the record's, any format a draw has */
+        const u32 named = spv_emit_spec_constant_u32(&c->emit, c->u32_type, SH_SPEC_FETCH + i, 0);
+        const u32 info = fetch_select(c, fetch_flag(c, named, SH_FETCH_KNOWN), named, word);
         const u32 size = fetch_bits(c, info, SH_ATTR_SIZE_SHIFT, 6), type = fetch_bits(c, info, SH_ATTR_TYPE_SHIFT, 3);
         const u32 instanced = fetch_flag(c, info, SH_ATTR_INSTANCED), constant = fetch_flag(c, info, SH_ATTR_CONSTANT),
                   bgra = fetch_flag(c, info, SH_ATTR_BGRA);
@@ -3689,6 +3693,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         if (c->spec[id]) spec |= 1u << id;
     /* the mark of a vertex program that writes the block's place, and of a fragment program that can take it */
     if (c->dx_out || c->dx_in) spec |= 1u << SH_SPEC_DRAW_VARYING;
+    if (fetch_mask) spec |= SH_SPEC_FETCH_DECLARED;
     spv_emit_destroy(&c->emit);
     char lone_why[sizeof si->first_unsupported] = "";
     int lone_wrong = c->notes && !shader_lone_lane_gives(flow, crs_static || !has_stack ? pop_targets : NULL, &notes,
