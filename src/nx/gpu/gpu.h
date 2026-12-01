@@ -642,6 +642,21 @@ extern void (*g_gpu_mem_changed)(u64 cpu_addr, u64 len); /* the renderer's side 
    results overlap (size > 0), and before anything the game can observe (gpu_signal_point, size 0). whole: the caller
    writes every byte of [gva, gva + size) (gmem_write, gmem_before_write's own argument) */
 extern void (*g_gpu_before_write)(u64 gva, u64 size, int whole);
+/* The renderer's side of a run of n inline constant buffer writes (gmem_write_cb_run, gmem_write_cb_now), each
+   size[i] bytes at src[i] for gva[i]. after 0: before the write of guest memory, 1 when the renderer took them (guest
+   memory is not written now). after 1: after that write, for a renderer that takes them also where it writes guest
+   memory (its check). NULL where the renderer has none */
+extern int (*g_gpu_cb_write)(u32 n, const u64* gva, const u8* const* src, const u64* size, int after);
+/* The renderer's read of [gva, gva + size) into dst where it holds inline constant buffer writes there that guest
+   memory does not have: 1 when it read them, 0 when the caller reads as it would (which lands them) */
+extern int (*g_gpu_cb_read)(u64 gva, void* dst, u64 size);
+/* The renderer's side of a write of guest memory [cpu, cpu + size) that the runtime is about to make itself (not
+   through gmem_write and its gmem_before_write): the inline constant buffer writes that it holds there land first, as
+   the runtime's write is the newer. site is the code that writes. NULL where the renderer has none */
+extern void (*g_gpu_cb_land)(u64 cpu, u64 size, const void* site);
+/* call before the runtime writes guest memory [cpu, cpu + size) directly, with memcpy to GP() and a
+   gpu_mem_written_cpu after it */
+void gpu_mem_will_write_cpu(u64 cpu, u64 size);
 extern _Atomic int g_gpu_releases; /* the renderer holds releases waiting to happen (renderer.h release_need) */
 /* what a change of backing changes (g_gpu_mapping_begin's kind) */
 enum {

@@ -864,6 +864,7 @@ static void descriptor_write(u64 dp, i32 id, u64 slot, const u32 desc[8]) {
         nvn_copy_wait_over(gpu, NVN_DESCRIPTOR_SIZE); /* the queued copies over the slot, with no lane to order it */
     nvn_replay_finish_all();
     kthread_host_wait_end();
+    gpu_mem_will_write_cpu(slot, NVN_DESCRIPTOR_SIZE);
     memcpy(GP(slot), desc, NVN_DESCRIPTOR_SIZE); /* guest memory: every byte the game sees */
     gpu_mem_written_cpu(slot, NVN_DESCRIPTOR_SIZE);
 }

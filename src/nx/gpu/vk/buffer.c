@@ -1353,7 +1353,14 @@ static void mem_need_reason(u64 gva, u64 len, int reason) {
     range_map_free(&rm);
     vk_unlock();
 }
-void vk_buf_mem_need(u64 gva, u64 len) { mem_need_reason(gva, len, WB_READ); }
+void vk_buf_mem_need(u64 gva, u64 len) {
+    mem_need_reason(gva, len, WB_READ);
+    if (atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) { /* last: newer than the results above (cbver.c) */
+        vk_lock();
+        vk_cbv_land_gva(gva, len, VK_CBV_LAND_READ, __builtin_return_address(0));
+        vk_unlock();
+    }
+}
 int vk_buf_pending_any(void) { return atomic_load_explicit(&g_gfx_any, memory_order_relaxed); }
 u64 vk_buf_adds(void) { return atomic_load_explicit(&g_out_pages.adds, memory_order_acquire); }
 int vk_buf_pending_unsubmitted(void) {
@@ -4748,6 +4755,13 @@ static int buf_get_(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 a
     u32 i = 0, epoch = vk_ww_epoch(); /* before anything is checked or read */
     Vb* e = NULL;
     if (!len || len > 0xFFFFFFFFull) return 0; /* no buffer the GPU reads is 4 GB */
+    /* the inline constant buffer writes the renderer keeps there land: the paths below read guest memory, and land
+       only the other kinds of what is pending (cbver.c). The constant banks take their versions before this */
+    if (atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) {
+        vk_lock();
+        vk_cbv_land_gva(gva, len, VK_CBV_LAND_READ, __builtin_return_address(0));
+        vk_unlock();
+    }
     /* With unified memory's page model, a range in one region with no page whose newer bytes are elsewhere (a pending
        result of any kind, a storage image, a queued release, the mirror's writes, a page the runtime wrote: its blk
        bit) is guest memory itself: bound in place with none of the checks below (uma.c's vk_uma_read). A

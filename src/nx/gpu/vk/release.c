@@ -403,6 +403,11 @@ static void release(Release* r) {
                        (unsigned long long)atomic_load_explicit(&r->gate, memory_order_relaxed));
     }
     int freed = 0; /* the stream's hold ended for the queue: the release thread may perform the rest */
+    /* a full queue ends the stream's hold below: the constant buffer writes kept land first (cbver.c). Only the
+       release thread moves the tail, so a queue read full may only have become less full */
+    if (atomic_load_explicit(&g_rhead, memory_order_relaxed) - atomic_load_explicit(&g_rtail, memory_order_relaxed) ==
+        RQ_N)
+        vk_cbv_land_all(VK_CBV_LAND_RELEASE);
     pm_lock(&g_rlock);
     if (atomic_load_explicit(&g_rhead, memory_order_relaxed) - atomic_load_explicit(&g_rtail, memory_order_relaxed) ==
         RQ_N) { /* full: the oldest goes now, held or not */
@@ -486,6 +491,7 @@ void vk_release_submit(void) {
                       (unsigned long long)us, held);
         SNX_PLOT("vk submit lock wait us", (double)us);
     }
+    vk_cbv_land_all(VK_CBV_LAND_RELEASE); /* before the guest can see the releases (cbver.c) */
     pm_lock(&g_rlock);
     hold_inplace(g_rheld, atomic_load_explicit(&g_rhead, memory_order_relaxed));
     g_rheld = atomic_load_explicit(&g_rhead,
@@ -667,6 +673,7 @@ static void release_match(u64 gva, u64 len, u32 id, int all) {
     }
     Backing range = {0};
     if (len && !all) backing_of(&range, gva, len);
+    vk_cbv_land_all(VK_CBV_LAND_RELEASE); /* before the guest can see the releases (cbver.c) */
     pm_lock(&g_rlock);
     hold_inplace(g_rheld, atomic_load_explicit(&g_rhead, memory_order_relaxed));
     g_rheld = atomic_load_explicit(&g_rhead, memory_order_relaxed); /* needed now: the stream holds them no longer */
@@ -767,6 +774,7 @@ static int read_queued(u64 gva, void* dst, u64 len, SamplesCount* counts, u32 ma
             if (nmsg > 0) SNX_MSG(stall_msg, (size_t)(nmsg < (int)sizeof stall_msg ? nmsg : (int)sizeof stall_msg - 1));
         }
         u64 t_stall = snx_tracy_attached() ? plat_ns() : 0; /* a plot's alone */
+        vk_cbv_land_all(VK_CBV_LAND_RELEASE); /* before the guest can see the releases (cbver.c) */
         pm_lock(&g_rlock);
         hold_inplace(g_rheld, atomic_load_explicit(&g_rhead, memory_order_relaxed));
         g_rheld = atomic_load_explicit(&g_rhead, memory_order_relaxed);
@@ -836,6 +844,7 @@ void vk_release_drain(void) {
 void vk_release_drain_gpu(u64 gva, u64 size) {
     const int scan = size && !vk_result_landing(); /* a landing in progress drains nothing, as in release_match */
     vk_lock();
+    vk_cbv_land_all(VK_CBV_LAND_RELEASE); /* before the guest can see the releases (cbver.c) */
     pm_lock(&g_rlock);
     i64 last = -1;
     for (u64 i = atomic_load_explicit(&g_rtail, memory_order_relaxed);

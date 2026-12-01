@@ -3041,6 +3041,94 @@ void vk_mirror_compare(u64 cpu, u64 len, VkBuffer b, u64 o, int kind);
 void vk_mirror_runtime_wrote(u64 cpu, u64 n);
 void vk_mirror_submit_sync(void);
 void vk_mirror_sync_log(void);
+/* cbver.c: the versions of the pages that inline constant buffer writes gave, kept out of guest memory until they
+   land (G2 of docs/dev/named-draws.md). All with vk_lock held */
+enum {
+    VK_CBV_LAND_SUBMIT, /* a submission, before the mirror's sync */
+    VK_CBV_LAND_RELEASE, /* a release or a syncpoint increment that the stream holds no more */
+    VK_CBV_LAND_WRITE,   /* another write over the bytes (vkr_before_write) */
+    VK_CBV_LAND_READ,    /* a read that lands what is pending (vkr_gfx_mem_need) */
+    VK_CBV_LAND_GAIN,    /* another result or a render target gained the pages */
+    VK_CBV_LAND_OWN,     /* an owner or a watch comes on the pages (owned.c) */
+    VK_CBV_LAND_MAP,     /* a mapping change */
+    VK_CBV_LAND_FULL,    /* the table is full */
+    VK_CBV_LAND_OFF,     /* the way of guest memory no longer copies the banks */
+    VK_CBV_LAND_SIGNAL,  /* a point the game can observe (gpu_signal_point, a syncpoint wait) */
+    VK_CBV_LAND_RUNTIME, /* the runtime writes guest memory itself (gpu_mem_will_write_cpu) */
+    VK_CBV_LAND_N
+};
+void vk_cbv_init(void); /* the hooks of gpu.c and pending_pages.c */
+int vk_cbv_way(void);   /* 1 where the writes are kept as versions: the banks are copied */
+void vk_cbv_land(u64 cpu, u64 len, int why); /* the entries over guest memory [cpu, cpu + len) land (len ~0: all) */
+void vk_cbv_land_all(int why);
+/* those behind GPU range [gva, gva + len); site: the code that asked, for the log (its return address) */
+void vk_cbv_land_gva(u64 gva, u64 len, int why, const void* site);
+/* draw_state_check: this thread writes guest memory for a run that the entries take after it (cbv_write) */
+int vk_cbv_twin(void);
+/* [gva, gva + len) read with the entries' words where they are alone there (vk_lock held): 1 when read, 0 when the
+   caller reads guest memory as before */
+int vk_cbv_read(u64 gva, void* dst, u64 len);
+int vk_cbv_covers(u64 cpu, u64 len);              /* an entry is on a page of [cpu, cpu + len) */
+/* an entry is there and nothing else holds newer bytes of the range: its version is the guest bytes with the entries'
+   words over them (vk_cbv_patch) */
+int vk_cbv_alone(u64 gva, u64 cpu, u64 len);
+u64 vk_cbv_wgen(void);  /* moves at each write into an entry */
+u64 vk_cbv_lands(void); /* moves at each landing */
+int vk_cbv_since(u64 cpu, u64 len, u64 wgen); /* an entry on a page of the range was written after wgen */
+void vk_cbv_patch(u64 cpu, u64 len, u8* dst); /* the entries' words over [cpu, cpu + len) into dst, its copy */
+/* a bank taken from a version, made now or from the memo; with draw_state_check, bytes compared with guest memory */
+void vk_cbv_version_made(int made, u64 cpu, u64 len, const u8* bytes);
+void vk_cbv_log(void);
+/* the entries' table of pending pages: the mirror does not count it as a GPU result (mirror.c) */
+const struct PendPages* vk_cbv_pend_table(void);
+/* whether the mirror may serve guest range [cpu, cpu + len) as for the entries there: 1 with none, 2 when each one's
+   words are in a copy recorded into the mirror with no write since, 0 when not (vk_lock held) */
+int vk_cbv_mirror_ready(u64 cpu, u64 len);
+void vk_cbv_mirror_served(void); /* counts a range the mirror served over copied entries */
+/* the words written into the entries since their last copy, into the mirror: one copy, in cb outside a pass, before
+   the pass that it begins (render.c, before vk_predraw_pass_begin) */
+void vk_cbv_mirror_copy(VkCommandBuffer cb);
+/* whether the mirror has memory bound under guest range [cpu, cpu + len) */
+int vk_mirror_bound(u64 cpu, u64 len);
+/* n regions {offset from so in sb, guest address, bytes} copied from staging buffer sb into the mirror, in cb outside a
+   pass, with the barriers before and after (mirror.c) */
+void vk_mirror_copy_in(VkCommandBuffer cb, VkBuffer sb, u64 so, const u64 (*r)[3], u32 n);
+/* Part 3 (cbver.c): the ring of bank copies. Why a bank did not come from the ring (vk_mirror_ring_source's causes,
+   then cbver.c's own) */
+enum {
+    VK_RING_FB_OFF,      /* no mirror sync */
+    VK_RING_FB_UNMAPPED, /* not mapped in one run */
+    VK_RING_FB_ALIGN,    /* not on a word */
+    VK_RING_FB_FRESH,    /* the mirror has no copy of a page yet */
+    VK_RING_FB_RESULT,   /* under a GPU result */
+    VK_RING_FB_DIRTY,    /* the runtime wrote since the sync */
+    VK_RING_FB_WRITTEN,  /* the CPU wrote since the sync */
+    VK_RING_FB_OWNED,    /* owned by the GPU */
+    VK_RING_FB_INPLACE,  /* a write in place pending */
+    VK_RING_FB_SLOT,     /* no slot or no device address */
+    VK_RING_FB_N
+};
+/* whether the mirror holds guest bytes of [gva, gva + len) for a ring copy, the inline constant buffer writes there
+   aside: 0 with the guest address in *cpu, else a VK_RING_FB_ cause plus one (mirror.c) */
+int vk_mirror_ring_source(u64 gva, u64 len, u64* cpu);
+/* draw_state_check=1, under vk_lock: the check's twin write of an inline constant buffer run (cbver.c) over guest page
+   `page`, before it and after it (changed: the page's bytes are not those before with the run over them), and a
+   landing of the entries of a page. The ring source of a check run then takes the pages the twin alone wrote */
+void vk_mirror_twin_begin(u64 page);
+void vk_mirror_twin_end(u64 page, int changed);
+void vk_mirror_cbv_landed(u64 page);
+/* the check (draw_state_check=1): the ring slot at device address at, compared on the GPU with the bytes b holds at o
+   (the old path's), at the draw's place (mirror.c) */
+void vk_mirror_compare_ring(u64 cpu, u64 len, u64 at, VkBuffer b, u64 o);
+/* the version of bank [cpu, cpu + sz) into the ring slot at off of buf: a copy from the mirror and the entries' words
+   now over it, recorded at the submission's sync (vk_cbv_ring_flush). 1 when listed */
+int vk_cbv_ring(u64 cpu, u32 sz, VkBuffer buf, u64 off);
+void vk_cbv_ring_refused(int why); /* counts a bank that the ring did not take, by VK_RING_FB_ cause */
+/* the ring's copies of the submission, into up (the upload command buffer), after the mirror's first copies */
+void vk_cbv_ring_flush(VkCommandBuffer up);
+/* the bank path's count and time: kind 0 a CPU version made, 1 one from the memo, 2 a ring version; ns 0 when not
+   timed (one in 16 is, its time counted 16 times) */
+void vk_cbv_bank_note(int kind, u64 ns);
 u64 vk_mirror_released(void);
 /* the bytes of a result at res a writer logged (n sorted runs that don't meet, from addr), into guest memory: as
    vk_write_changed lands what it finds changed. The runs whose guest pages the CPU wrote since the write tracking

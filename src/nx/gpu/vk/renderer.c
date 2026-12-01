@@ -92,6 +92,12 @@ static void vkr_before_write(u64 gva, u64 size, int whole) {
     g_vk_finish_who = "a guest write over a render target's bytes";
     vk_rt_before_write(gva, size, whole);
     g_vk_finish_who = was;
+    /* last: each word of an inline constant buffer write the renderer keeps is newer than the results above */
+    if (size) {
+        /* not the check's own write of a run the entries take after it (cbver.c's twin) */
+        if (!vk_cbv_twin()) vk_cbv_land_gva(gva, size, VK_CBV_LAND_WRITE, __builtin_return_address(0));
+    } else
+        vk_cbv_land_all(VK_CBV_LAND_SIGNAL);
     vk_unlock();
 }
 /* pending compute and graphics results, storage images and queued releases all count their pages in g_pend_any
@@ -124,6 +130,11 @@ static void vkr_gfx_mem_need(u64 gva, u64 size) {
     g_vk_finish_who = "a read of guest memory a storage image covers";
     vk_gfx_image_mem_need(gva, size);
     g_vk_finish_who = was;
+    if (atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) { /* last, as in vkr_before_write */
+        vk_lock();
+        vk_cbv_land_gva(gva, size, VK_CBV_LAND_READ, __builtin_return_address(0));
+        vk_unlock();
+    }
 }
 /* the GPU range a mapping change is changing, from its begin to its end (size 0 for a change of guest memory) */
 static u64 g_mapping_gva, g_mapping_size;
@@ -189,6 +200,8 @@ static void vkr_mapping_begin(u64 gva, u64 size, int kind) {
     }
     g_mapping_gva = full ? 0 : gva;
     g_mapping_size = full ? 0 : size;
+    /* the inline constant buffer writes kept: their pages and their GPU addresses are those of the mappings now */
+    vk_cbv_land_all(VK_CBV_LAND_MAP);
     if (full) {
         /* A change of guest memory changes only its own guest pages, and a result pending elsewhere lands there as
            before. So the queued releases (their payloads count in g_pend_any), the buffer and compute results land,
@@ -257,6 +270,7 @@ static int vkr_start(void) {
     vk_pipeline_init();
     vk_own_init(); /* GPU engines' results stay on the GPU where guest memory can be trapped (memory/own.c) */
     g_gpu_before_write = vkr_before_write;
+    vk_cbv_init(); /* inline constant buffer writes as versions of their pages (G2) */
     g_gpu_mapping_begin = vkr_mapping_begin;
     g_gpu_mapping_end = vkr_mapping_end;
     g_gpu_mem_changed = vk_mem_changed;
@@ -504,6 +518,9 @@ static void vkr_before_syncwait(void) {
     vk_buf_land_syncwait();
     vk_gfx_image_land();
     vk_compute_land();
+    vk_lock();
+    vk_cbv_land_all(VK_CBV_LAND_SIGNAL);
+    vk_unlock();
 }
 static void vkr_stream_incr(u32 id) { vk_release_incr(id); }
 
@@ -1321,6 +1338,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
             vk_lock_log();
             vk_mirror_diff_log();
             vk_mirror_sync_log();
+            vk_cbv_log();
             {
                 /* what the caches hold, which vk_mem_trim keeps within the budget */
                 u32 nrt, ntex, nbuf, parked, none;

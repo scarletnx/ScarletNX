@@ -119,6 +119,16 @@ int own_hash(u64 addr, u64 size, u64* h) { return (void)addr, (void)size, (void)
 u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) { return (void)addr, (void)size, (void)out, (void)max, 0; }
 u32 own_stage(u64 addr, u64 size, u8* dst, OwnRange* out, u32 max) { return (void)addr, (void)size, (void)dst, (void)out, (void)max, 0; }
 int own_traps(void) { return 1; }
+/* cbver.c and renderer.c: no inline constant buffer writes are kept here, so the versions' table stays empty */
+_Atomic int g_cbv_any;
+static PendPages g_cbv_none;
+const PendPages* vk_cbv_pend_table(void) { return &g_cbv_none; }
+int vk_cbv_mirror_ready(u64 cpu, u64 len) { return (void)cpu, (void)len, 1; }
+void vk_cbv_mirror_served(void) {}
+void vk_cbv_ring_flush(VkCommandBuffer up) { (void)up; }
+int vk_cbv_twin(void) { return 0; }
+u64 vk_hash(const void* p, u64 size) { return (void)p, (void)size, 0; }
+int vk_lock_held(void) { return 1; }
 void rec_CmdBindDescriptorSets(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipelineLayout layout, u32 first, u32 n,
                                const VkDescriptorSet* sets, u32 ndyn, const u32* dyn) { (void)cb, (void)bp, (void)layout, (void)first, (void)n, (void)sets, (void)ndyn, (void)dyn; }
 void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe) { (void)cb, (void)bp, (void)pipe; }

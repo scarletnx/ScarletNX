@@ -148,6 +148,7 @@ static void rp_record(void) {
         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
         .shadingRateAttachmentTexelSize = g_vk.vrs_texel};
     if (g_rp[t_rc].rate) ri.pNext = &rate;
+    vk_cbv_mirror_copy(cb); /* the inline constant buffer words written since the last pass, outside it */
     vk_predraw_pass_begin(cb);
     /* the renderer thread's passes alone are timed: gpuprof holds one open pass (g_in_pass) */
     if (!t_rc) vk_gpuprof_pass_begin(cb, g_rp[t_rc].n ? g_rp[t_rc].rt[0] : NULL, g_rp[t_rc].zt);
@@ -668,6 +669,7 @@ static int render_begin_empty_area(VkExtent2D ext, u32 layers) {
     vk_surf_written_flush(vk_cmd(), NULL, 0, NULL); /* the barriers at the writer, outside the pass */
     async_tell(0); /* no attachment: what its draws keep is only what they store, which no target tells */
     VkRenderingInfo ri = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, ext}, .layerCount = layers};
+    vk_cbv_mirror_copy(vk_cmd()); /* the inline constant buffer words written since the last pass, outside it */
     vk_predraw_pass_begin(vk_cmd());
     vk_gpuprof_pass_begin(vk_cmd(), NULL, NULL);
     rec_CmdBeginRendering(vk_cmd(), &ri);
@@ -4793,6 +4795,75 @@ static u32 cb_page(int stage, int i) {
     if (g_settings.constant_buffer_window_epochs) return 0;
     return (u32)stage < DS_GFX_STAGES && (u32)i < DS_CBUFS ? 1 + (u32)stage * DS_CBUFS + (u32)i : 0;
 }
+/* G2 (cbver.c): bank i of a stage over pages that hold inline constant buffer writes the renderer keeps, and nothing
+   else newer than guest memory: its version, the guest bytes with those writes' words over them, copied into the bank's
+   part of the frame's ring as a copy from guest memory is. The draw reads it at its place in the stream, by device
+   address or by the descriptor's offset. Its memo holds while no write comes on the bank's pages, nothing lands, and
+   neither the GPU side's writes, the results added nor the write tracking's epoch move. Not with draw_state_check,
+   which compares each version with guest memory, which the check's records write too */
+typedef struct {
+    CbEntry e;
+    u64 cpu, wgen, lands, gw, adds;
+    u32 epoch;
+} CbvMemo;
+static CbvMemo g_cbv_memo[RC_SLOTS][DS_GFX_STAGES][DS_CBUFS];
+static int cbv_bank(int stage, int i, u64 a, u64 cpu, u32 sz, u64 align, int windowed, VkBuffer* buf, u64* off) {
+    if ((u32)stage >= DS_GFX_STAGES || (u32)i >= DS_CBUFS || !vk_cbv_alone(a, cpu, sz)) return 0;
+    static u32 timed; /* one call in 16 is timed (vk_cbv_bank_note) */
+    const u64 t0 = ++timed % 16 ? 0 : plat_ns();
+    CbvMemo* m = &g_cbv_memo[t_rc][stage][i];
+    const u64 lands = vk_cbv_lands(), gw = gpu_mem_generation(), adds = cb_adds();
+    const u32 epoch = vk_ww_epoch();
+    if (!g_settings.draw_state_check && m->cpu == cpu && m->e.sz == sz && m->lands == lands && m->gw == gw &&
+        m->adds == adds && m->epoch == epoch && cb_lives(&m->e) && !(m->e.off % align) &&
+        !cb_epoch_refuses(m->e.buf, m->e.off) && !cb_window_refuses(stage, i, m->e.buf, m->e.off, sz, windowed) &&
+        !vk_cbv_since(cpu, sz, m->wgen)) {
+        *buf = m->e.buf;
+        *off = m->e.off;
+        vk_cbv_version_made(0, cpu, sz, NULL);
+        vk_cbv_bank_note(1, t0 ? plat_ns() - t0 : 0);
+        return 1;
+    }
+    /* Part 3: the version from the GPU where the mirror holds the bank's other bytes. The slot is the bank's part of
+       the upload ring, as a CPU version's, which the CPU does not write: the copies at the submission's sync fill it,
+       before the frame's command buffer runs (cbver.c's vk_cbv_ring_flush) */
+    u64 mcpu = 0;
+    const int why = vk_mirror_ring_source(a, sz, &mcpu);
+    if (!why && mcpu == cpu) {
+        u8* p = vk_stage_upload_own(sz, align, cb_page(stage, i), buf, off);
+        if (p && vk_cbv_ring(cpu, sz, *buf, *off)) {
+            *m = (CbvMemo){.e = {.sz = sz, .buf = *buf, .off = *off}, .cpu = cpu, .wgen = vk_cbv_wgen(),
+                           .lands = lands, .gw = gw, .adds = adds, .epoch = epoch};
+            cb_life(&m->e, CB_FRAME);
+            if (g_settings.draw_state_check) {
+                /* the bytes of a CPU version at this place: guest memory (with the check's twin writes, the old
+                   path's bytes) and the entries' words over it */
+                VkBuffer qb;
+                u64 qo;
+                u8* q = vk_stage(sz, 16, &qb, &qo);
+                if (q) {
+                    memcpy(q, GP(cpu), sz);
+                    vk_cbv_patch(cpu, sz, q);
+                    vk_mirror_compare_ring(cpu, sz, vk_buffer_address(*buf) + *off, qb, qo);
+                }
+            }
+            vk_cbv_bank_note(2, t0 ? plat_ns() - t0 : 0);
+            return 1;
+        }
+        if (!p) vk_cbv_ring_refused(VK_RING_FB_SLOT);
+    } else
+        vk_cbv_ring_refused(why ? why - 1 : VK_RING_FB_UNMAPPED);
+    u8* p = vk_stage_upload_own(sz, align, cb_page(stage, i), buf, off);
+    if (!p) return 0;
+    memcpy(p, GP(cpu), sz); /* no owner there (vk_cbv_alone) */
+    vk_cbv_patch(cpu, sz, p);
+    vk_cbv_version_made(1, cpu, sz, p);
+    *m = (CbvMemo){.e = {.sz = sz, .buf = *buf, .off = *off}, .cpu = cpu, .wgen = vk_cbv_wgen(), .lands = lands,
+                   .gw = gw, .adds = adds, .epoch = epoch};
+    cb_life(&m->e, CB_FRAME);
+    vk_cbv_bank_note(0, t0 ? plat_ns() - t0 : 0);
+    return 1;
+}
 static int cb_get_(const DsState* ds, int stage, int i, u32 sz, int windowed, VkBuffer* buf, u64* off) {
     const u64 align = windowed ? 16 : vk_stage_align();
     int check = g_settings.draw_state_check != 0;
@@ -4868,6 +4939,12 @@ static int cb_get_(const DsState* ds, int stage, int i, u32 sz, int windowed, Vk
     int pending = a && ((atomic_load_explicit(&g_gfx_any, memory_order_relaxed) && vk_buf_pending(a, sz)) ||
                         vk_uma_pending(a, sz) || /* written in place too */
                         pend_hit(&g_pend_any, a, sz));
+    /* pending where the only newer bytes are inline constant buffer writes the renderer keeps: their version */
+    if (pending && whole && atomic_load_explicit(&g_cbv_any, memory_order_relaxed) &&
+        cbv_bank(stage, i, a, cpu, sz, align, windowed, buf, off)) {
+        e->a = 0; /* as for any pending bank: no entry by address */
+        return 1;
+    }
     if (!pending && ((cb_kept(e, a, sz, 0, epoch) && !(e->off % align) && !cb_epoch_refuses(e->buf, e->off) &&
                       !cb_window_refuses(stage, i, e->buf, e->off, sz, windowed)) ||
                      (cb_kept(x, a, sz, 0, epoch) && !(x->off % align) && !cb_epoch_refuses(x->buf, x->off) &&
@@ -5423,12 +5500,21 @@ static int tex_tables_set(const DsState* ds, int stage, const VkSh* s, const int
     return 1;
 }
 
+/* the inline constant buffer writes that the renderer keeps are alone over [gva, gva + len) (cbver.c): gmem_read
+   reads their version there, and a need of the range, which lands them, is not asked. Each draw's need of its global
+   buffer descriptors landed the entries over bank 0 before */
+static int cbv_alone_at(u64 gva, u64 len) {
+    u64 cpu = 0;
+    return atomic_load_explicit(&g_cbv_any, memory_order_relaxed) && gmmu_run(gva, len, &cpu) == len &&
+           vk_cbv_alone(gva, cpu, len);
+}
 /* the words of global buffer desc's descriptor (SH_GBUF_*) into v: NVN's descriptors in cbuf 0 (the address and the
    size), or one of the program's own constant buffers (a bare address) */
 static void gbuf_words(const DsState* ds, int stage, u32 desc, u32 v[3]) {
     DsCbBlock in = ds_cb_inline(ds, stage, SH_GBUF_BANK(desc));
     u64 cb = in.bytes ? 0 : ds->bind.cb_addr[stage][SH_GBUF_BANK(desc)];
-    if (cb && SH_GBUF_BANK(desc)) vk_buf_mem_need(cb + SH_GBUF_OFFSET(desc), 8);
+    if (cb && SH_GBUF_BANK(desc) && !cbv_alone_at(cb + SH_GBUF_OFFSET(desc), 8))
+        vk_buf_mem_need(cb + SH_GBUF_OFFSET(desc), 8);
     if (cb) { /* words of a constant buffer, not a header: a pending write there is waited for */
         gmem_read(cb + SH_GBUF_OFFSET(desc), v, SH_GBUF_BANK(desc) ? 8 : 12);
         snx_le32_array(v, SH_GBUF_BANK(desc) ? 2 : 3);
@@ -5485,7 +5571,7 @@ static void draw_storage_read(const DsState* ds, VkDrawStorage* draw, VkSh* cons
         int stage = s;
         u64 cb0 = ds_cb_inline(ds, stage, 0).bytes ? 0 : ds->bind.cb_addr[stage][0];
         draw->n[s] = sh[s]->si.ngbuf < 16 ? sh[s]->si.ngbuf : 16;
-        if (cb0 && draw->n[s]) vk_buf_mem_need(cb0, 0x610);
+        if (cb0 && draw->n[s] && !cbv_alone_at(cb0, 0x610)) vk_buf_mem_need(cb0, 0x610);
         u32 table = 0; /* the parent + 1 whose windows tw_ holds */
         u64 tw_base[SH_GBUF_TABLE_MAX];
         u32 tw_len[SH_GBUF_TABLE_MAX];
@@ -6407,15 +6493,19 @@ static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_siz
         g_cb_rec_mask[t_rc][vs_fs] |= 1u << i;
     }
     const u32 reads = sz < guest_size ? sz : guest_size;
-    if (!g_settings.draw_state_check && a && g_draw_depth == 1 && vk_mirror_bank(a, sz, &cpu)) {
+    /* draw_state_check: a bank that the mirror serves is bound from its lookup (the path before), and the mirror's
+       bytes at the draw's place are compared with it (vk_mirror_compare, kind 0) */
+    const int served = a && g_draw_depth == 1 && vk_mirror_bank(a, sz, &cpu);
+    if (!g_settings.draw_state_check && served) {
         at = vk_mirror_address() + cpu;
-        if (g_settings.draw_state_check || block) vk_gmmu_rec(a, reads, at, 1, block);
+        if (block) vk_gmmu_rec(a, reads, at, 1, block);
     } else {
         VkBuffer b;
         u64 o;
         if (!cb_get(ds, stage, i, sz, 0, &b, &o)) return 0;
         at = cb_buffer_address(b) + o;
         if ((g_settings.draw_state_check && a) || block) vk_gmmu_rec(a, reads, at, 0, block);
+        if (served) vk_mirror_compare(cpu, reads, b, o, 0);
     }
     g_cb_base[t_rc][vs_fs][i] = at;
     g_cb_base_mask[t_rc][vs_fs] |= 1u << i;

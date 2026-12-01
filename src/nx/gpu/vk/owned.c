@@ -1247,6 +1247,7 @@ int vk_own_watch(u64 cpu, u64 size) {
        trapped one */
     const int region = vk_uma_region_held(cpu, size);
     if (!region && vk_uma_held(cpu, size)) return -1;
+    vk_cbv_land(cpu, size, VK_CBV_LAND_OWN); /* no trap over the constant buffer writes kept (cbver.c) */
     if (region) {
         const u64 page = plat_vm_page();
         vk_ww_watching(cpu & ~(page - 1), (cpu + size + page - 1) & ~(page - 1));
@@ -1273,6 +1274,7 @@ static int publish_in_place(u64 cpu, u64 size, VkBuffer src, u64 off) {
 }
 
 static void own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off, int in_place) {
+    vk_cbv_land(cpu, size, VK_CBV_LAND_OWN); /* the constant buffer writes kept there are older (cbver.c) */
     OwnRange o;
     u8* d;
     if (!size) return;
