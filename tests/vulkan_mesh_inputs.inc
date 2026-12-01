@@ -15,7 +15,8 @@ static int mesh_program(u64 address, const u64* ops, u32 count, int fragment) {
     return invalidate_write_code(address, code, 64);
 }
 
-static int mesh_pixel_check(GpuChannel* channel, u64 target, u32 instance, const u8 expected[4], u32 mask) {
+/* one triangle's draw over the cleared 4x4 target, and the pixel at (1, 1) it left */
+static int mesh_pixel_read(GpuChannel* channel, u64 target, u32 instance, u8 got[4]) {
     u64 drawn = vk_drawn();
     vk_lock();
     rt_clear(channel, target, 4, 4, 0, 0);
@@ -36,6 +37,14 @@ static int mesh_pixel_check(GpuChannel* channel, u64 target, u32 instance, const
     rec_CmdCopyImageToBuffer(vk_cmd(), surface->img, VK_LAYOUT(TRANSFER_SRC_OPTIMAL), buffer, 1, &copy);
     vk_finish();
     vk_readback_ready();
+    memcpy(got, data, 4);
+    vk_unlock();
+    return 0;
+}
+
+static int mesh_pixel_check(GpuChannel* channel, u64 target, u32 instance, const u8 expected[4], u32 mask) {
+    u8 data[4];
+    CHECK(!mesh_pixel_read(channel, target, instance, data));
     int matches = 1;
     for (u32 i = 0; i < 4; i++)
         if ((mask & (1u << i)) && data[i] != expected[i]) matches = 0;
@@ -44,7 +53,6 @@ static int mesh_pixel_check(GpuChannel* channel, u64 target, u32 instance, const
                 data[0], data[1], data[2], data[3], expected[0], expected[1], expected[2], expected[3]);
         CHECK(matches);
     }
-    vk_unlock();
     return 0;
 }
 
