@@ -186,11 +186,21 @@ static int check_cb_slots(void) {
         fprintf(stderr, "constant buffer slots: draw_state_check found %llu slots wrong\n",
                 (unsigned long long)(after[7] - before[7]));
     CHECK(!wrong && (kept || !place) && after[7] == before[7]);
+    /* where guest memory is copied and the GPU mirror keeps it, a bank that no one wrote since the mirror's last sync
+       (bank 2, from the second submission on) is taken at the mirror's address, not looked up and copied again */
+    const u64 mirrored = after[VK_SLOT_N_TEST_MIRROR] - before[VK_SLOT_N_TEST_MIRROR];
+    const int mirror = !place && !g_settings.draw_state_check && vk_mirror_on();
+    if (mirror && !mirrored)
+        fprintf(stderr,
+                "constant buffer slots: the GPU mirror is on and served 0 banks of %llu looked up at the draw\n",
+                (unsigned long long)(after[3] - before[3]));
+    CHECK(!mirror || mirrored);
     free(channel);
     CHECK(mem_unmap(cpu, 0x200000) == 0); /* the window back for the checks after this one */
     printf("PASS constant buffer slots: the CPU's writes between submissions read, %s, %llu slots kept in a "
-           "submission, %llu read in place, %llu looked up at the draw\n",
-           place ? "guest memory in a region" : "guest memory copied (no slot kept)", (unsigned long long)kept, (unsigned long long)(after[1] - before[1]),
+           "submission, %llu read in place, %llu served by the GPU mirror, %llu looked up at the draw\n",
+           place ? "guest memory in a region" : "guest memory copied (no slot kept)", (unsigned long long)kept,
+           (unsigned long long)(after[1] - before[1]), (unsigned long long)mirrored,
            (unsigned long long)(after[3] - before[3]));
     return 0;
 }
