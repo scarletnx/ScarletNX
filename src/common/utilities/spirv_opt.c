@@ -1293,6 +1293,38 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
                 }
             }
         }
+        /* A compare and select of its operands is a min or a max (ucas's rule): x < y ? x : y is min(x, y), and so
+           on for <=, >, >= and the operands the other way, unsigned or signed as the compare is. GLSL.std.450's
+           instruction is a word wider than the select: it takes the words of the compare, when the compare is the
+           instruction just before and only the select reads it */
+        if (how == SPV_OPT_FOLD_NONE && op == SPV_OP_SELECT && width == 6 && prev && glsl && is[w[1]] & SPV_OPT_INT &&
+            !sign[w[2]]) {
+            uint32_t* p = module + prev;
+            const uint32_t compare = p[0] & 0xffff;
+            if (p[0] >> 16 == 5 && compare >= SPV_OP_U_GREATER_THAN && compare <= SPV_OP_S_LESS_THAN_EQUAL &&
+                p[2] == w[3] && uses[p[2]] == 2 && !sign[p[2]] && !(is[p[2]] & SPV_OPT_PINNED) && w[4] != w[5] &&
+                ((p[3] == w[4] && p[4] == w[5]) || (p[3] == w[5] && p[4] == w[4])) && p[3] < bound && p[4] < bound &&
+                type_of[p[3]] == w[1] && type_of[p[4]] == w[1]) {
+                /* the opcodes run U>, S>, U>=, S>=, U<, S<, U<=, S<=: the signed ones are odd */
+                const int is_signed = compare & 1, less = compare >= SPV_OP_U_LESS_THAN, straight = p[3] == w[4];
+                const int min = less == straight;
+                const uint32_t type = w[1], result = w[2], x = p[3], y = p[4], gone = p[2];
+                p[0] = 4u << 16 | SPV_OPT_OP_NOP;
+                p[4] = 7u << 16 | SPV_OP_EXT_INST;
+                p[5] = type;
+                p[6] = result;
+                p[7] = glsl;
+                p[8] =
+                    min ? (is_signed ? SPV_GLSL_S_MIN : SPV_GLSL_U_MIN) : (is_signed ? SPV_GLSL_S_MAX : SPV_GLSL_U_MAX);
+                p[9] = x;
+                p[10] = y;
+                is[gone] = SPV_OPT_GONE;
+                def[result] = (uint32_t)prev + 4;
+                before = i = prev + 4;
+                any = 1;
+                continue;
+            }
+        }
         if (how == SPV_OPT_FOLD_VALUE) {
             uint32_t k = constant_slot(constant, (uint32_t)known - 1, type_of, value, w[1], folded);
             if (constant[k]) {
