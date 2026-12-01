@@ -111,7 +111,7 @@ void addr_gens_bump(int space, u64 a, u64 size) {
         for (u64 g = first; n--; g++) atomic_fetch_add_explicit(&slot[slot_of(g)], 1, memory_order_release);
 }
 int addr_gens_tex_events(void) {
-    return g_settings.texture_events || g_settings.texture_events_shadow || g_settings.tic_state;
+    return g_settings.texture_events || g_settings.tic_state;
 }
 /* a read of space over [a, a + size): its count, and the count on each region it touches (addr_gens_read_since) */
 static void read_note(int space, u64 a, u64 size) {

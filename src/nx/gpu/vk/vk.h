@@ -1471,7 +1471,7 @@ typedef struct Surf {
     u8 written_batched;
     u64 last_used;
     u32 wgen;    /* render targets: bumped when drawn to */
-    u32 takes;   /* textures: the drawn targets copied into it (texture.c mark_copied), for tex_events_shadow */
+    u32 takes;   /* textures: the drawn targets copied into it (texture.c mark_copied), for the texture events */
     /* Render targets as views of their textures (docs/dev/one-image.md, where the device has unified image layouts). A target that a
        texture hosts draws into a level and layers of the texture's image: img is the host's, it has no memory of its
        own (mem 0), and host_level and host_layer are where it is in that image. The host's state (layout, stage,
@@ -1937,10 +1937,7 @@ int vk_rt_drawn_fresh(Surf* s);          /* no guest-memory write has replaced t
 /* the same for its bytes [at, at + size) alone (a texture's level in one of its layers that the target gives): a
    write past them, in the rows that a taller block height puts after the level, leaves the level as it was */
 int vk_rt_drawn_fresh_in(Surf* s, u64 at, u64 size);
-/* the counts of item 7b's events in shadow (render.c, tex_events_shadow), with the render statistics */
-void vk_tex_events_log(u64 presents);
-/* whether the writers bump the texture events by address (ADDR_GENS_WRITE): tex_events, tex_events_shadow or
-   tic_state on */
+/* whether the writers bump the texture events by address (ADDR_GENS_WRITE): tex_events or tic_state on */
 int vk_tex_events_on(void);
 /* the counts of the state of each TIC (render.c, tic_state), with the render statistics */
 void vk_tic_state_log(u64 presents);

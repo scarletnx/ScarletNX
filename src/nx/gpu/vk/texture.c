@@ -1333,7 +1333,6 @@ static void tex_image_swap(Surf* t, VkImage img, DevMem mem, u64 bytes, VkFormat
     atomic_fetch_add_explicit(&g_tex_frees, 1, memory_order_relaxed);
     t->img = img;
     t->mem = mem;
-    vk_pool_map_swapped(t);
     if (t->took_drawn) vk_devmem_priority(mem, DM_PRIO_MID); /* new memory has the low class of its owner */
     if (t->movable) vk_devmem_owner(mem, t);
     vk_surf_bytes(t, bytes);

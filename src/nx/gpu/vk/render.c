@@ -2293,8 +2293,6 @@ void vk_render_stats_log(void) {
     if (!presents) presents = 1;
     memo_miss_log(presents);
     fs_count_log(n, w, presents);
-    vk_pool_map_log(presents);
-    vk_tex_events_log(presents);
     vk_tic_state_log(presents);
     vk_pool_gpu_log(presents);
     if ((g_settings.writer_barriers || g_spirv_translate.pool_map) && g_vk.has_unified_layouts) {
@@ -2605,10 +2603,6 @@ typedef struct {
        generations tell nothing */
     u32 cgen, pgen;
     u8 cgen_ok, pgen_ok;
-    /* tex_events_shadow: the generations by address of the texture's memory (tex_texel_gens) when it was last checked,
-       and whether they told anything */
-    u32 tgen;
-    u8 tgen_ok;
     /* tex_events: the sum of ADDR_GENS_TEX over the headers and the texture's memory (tex_events_gen), read before the
        last check that kept t, and that check's present and epoch. e_ok 0: no such check yet, or what it read told
        nothing */
@@ -2767,46 +2761,8 @@ static int tex_memo_image_pending(TexMemo* m) {
     m->img_adds = adds;
     return 0;
 }
-/* Item 7b's events in shadow (tex_events_shadow): each kept texture's check is judged by the generations by address of
-   the writes over its memory. A claim is that they did not move since its last check, so its texels are current. The
-   check runs as before, and the counts say which claims it contradicted (it loaded pieces, took a drawn target, or
-   gave another texture) */
-static struct {
-    u64 claims, claims_wrong, unclaimed_changed, unclaimed_same, untold;
-    u64 was[5];
-    /* why the generations told nothing: no host run, too many granules, a change taken in, no CPU gens, a first check */
-    u64 why[5], why_was[5];
-} g_tex_ev;
 static void tex_events_gva(u64 gva, u64 n) { addr_gens_bump(ADDR_GENS_WRITE, gva, n); }
 int vk_tex_events_on(void) { return addr_gens_tex_events(); }
-/* the sum of the generations of t's memory: the GPU side's writes, draws and surfaces there (ADDR_GENS_WRITE), the
-   results pending (ADDR_GENS_GPU) and the CPU's writes taken in (ADDR_GENS_CPU). 0 where they tell nothing (memory in
-   more than one run, more granules than a read adds up, or the write tracking can't say) */
-static int tex_texel_gens(const Surf* t, u32* g) {
-    const u64 size = t->size; /* every level and layer, as tex_check reads them (rt_bytes is level 0's alone) */
-    u32 a = 0, b = 0, c = 0;
-    int why =
-        !addr_gens_read(ADDR_GENS_WRITE, t->gva, size, &a) || !addr_gens_read(ADDR_GENS_GPU, t->gva, size, &b) ? 1 : -1;
-    /* the CPU's, run by run of the guest memory behind it (a page with none: its mapping's change is a write above) */
-    for (u64 o = 0; why < 0 && o < size;) {
-        u64 cpu = 0, n = gmmu_run(t->gva + o, size - o, &cpu);
-        if (!n) {
-            o += 0x1000 - ((t->gva + o) & 0xFFF);
-            continue;
-        }
-        const u8* host = gmem_host(t->gva + o, n);
-        u32 run = 0;
-        why = !host ? 0 : vk_ww_take(host, n) != 0 ? 2 : !vk_ww_gen(host, n, &run) ? 3 : -1;
-        c += run;
-        o += n;
-    }
-    if (why >= 0) {
-        g_tex_ev.why[why]++;
-        return 0;
-    }
-    *g = a + b + c;
-    return 1;
-}
 /* the GPU side's writes counted by address from now on (once) */
 static void tex_events_watch(void) {
     static _Atomic int watching;
@@ -2831,57 +2787,6 @@ static int tex_events_gen(const Surf* t, u64 tic_at, u64 tsc_at, u32* gen) {
         return 0;
     *gen = a + b + c;
     return 1;
-}
-/* m's texture checked again (vk_tex_recheck), judged with the setting on */
-static Surf* tex_recheck_judged(TexMemo* m) {
-    if (!g_settings.texture_events_shadow) return vk_tex_recheck(m->t);
-    tex_events_watch();
-    u32 g = 0;
-    const int ok = tex_texel_gens(m->t, &g), claim = ok && m->tgen_ok && g == m->tgen;
-    Surf* before = m->t;
-    const u32 wgen = before->wgen, takes = before->takes;
-    Surf* t = vk_tex_recheck(m->t);
-    const int changed = t != before || (t && (t->wgen != wgen || t->takes != takes));
-    if (!ok || !m->tgen_ok) {
-        g_tex_ev.untold++;
-        if (ok) g_tex_ev.why[4]++;
-    } else if (claim && changed) {
-        g_tex_ev.claims_wrong++;
-        if (g_settings.draw_state_check)
-            WARN_LIMIT(16,
-                       "vulkan: tex_events_shadow: the %ux%ux%u texture at %llx changed (%s) where no event over its "
-                       "memory moved\n",
-                       before->w, before->h, before->layers, (unsigned long long)before->gva,
-                       t != before              ? "another texture"
-                       : t && t->takes != takes ? "a drawn target taken"
-                                                : "loaded again");
-    } else if (claim)
-        g_tex_ev.claims++;
-    else if (changed)
-        g_tex_ev.unclaimed_changed++;
-    else
-        g_tex_ev.unclaimed_same++;
-    m->tgen = g; /* read before the check: a write during it moves them again */
-    m->tgen_ok = (u8)ok;
-    return t;
-}
-void vk_tex_events_log(u64 presents) {
-    if (!g_settings.texture_events_shadow || !presents) return;
-    const u64 now[5] = {g_tex_ev.claims, g_tex_ev.claims_wrong, g_tex_ev.unclaimed_changed, g_tex_ev.unclaimed_same,
-                        g_tex_ev.untold};
-    const double p = (double)presents;
-    LOG("vulkan: texture events (shadow), a present: %.1f kept textures claimed current, %.2f of them changed by their "
-        "check (missed events); not claimed: %.1f changed, %.1f the same (needless); %.1f with no generations to tell\n",
-        (double)(now[0] - g_tex_ev.was[0]) / p, (double)(now[1] - g_tex_ev.was[1]) / p,
-        (double)(now[2] - g_tex_ev.was[2]) / p, (double)(now[3] - g_tex_ev.was[3]) / p,
-        (double)(now[4] - g_tex_ev.was[4]) / p);
-    memcpy(g_tex_ev.was, now, sizeof now);
-    LOG("vulkan: texture events (shadow), why nothing told, a present: %.1f no single host run, %.1f too many granules, "
-        "%.1f the write tracking took a change in, %.1f no CPU generations, %.1f their first check\n",
-        (double)(g_tex_ev.why[0] - g_tex_ev.why_was[0]) / p, (double)(g_tex_ev.why[1] - g_tex_ev.why_was[1]) / p,
-        (double)(g_tex_ev.why[2] - g_tex_ev.why_was[2]) / p, (double)(g_tex_ev.why[3] - g_tex_ev.why_was[3]) / p,
-        (double)(g_tex_ev.why[4] - g_tex_ev.why_was[4]) / p);
-    memcpy(g_tex_ev.why_was, g_tex_ev.why, sizeof g_tex_ev.why);
 }
 /* tex_resolve through the memo: what x is of it, 2 a way found, 1 a way kept for the next lookup, 4 and 3 the same of
    a texture over a target (TexMemo.over), -1 none but its headers as memory has them, 0 none */
@@ -3004,7 +2909,7 @@ static int tex_resolve_memo(const DsState* ds, u32 handle, TexRes* x) {
             note_read(m->over); /* as tex_from_tic notes a read of the target */
             m->t->last_used = g_vk_present; /* in use: rt_copy frees the copies unused for 60 presents */
         }
-        x->t = m->copy ? m->t : tex_recheck_judged(m);
+        x->t = m->copy ? m->t : vk_tex_recheck(m->t);
         if (state_check()) { /* resolved again in full, and that one taken */
             u32 tic[8];
             const u32 crop_gen = m->copy ? m->t->crop_gen : 0;
@@ -3045,7 +2950,7 @@ static int tex_resolve_memo(const DsState* ds, u32 handle, TexRes* x) {
             miss = MEMO_UNDEFINED;
         } else {
             Surf* const was = m->t;
-            x->t = tex_recheck_judged(m);
+            x->t = vk_tex_recheck(m->t);
             if (!x->t) {
                 m->t = NULL;
                 x->memo = 0;
@@ -3099,7 +3004,7 @@ static int tex_resolve_memo(const DsState* ds, u32 handle, TexRes* x) {
             m->surf_epoch--; /* not the bucket's: a miss next time */
         m->ww_epoch = epoch;
         m->wseen = now;
-        m->cgen_ok = m->pgen_ok = m->tgen_ok = m->e_ok =
+        m->cgen_ok = m->pgen_ok = m->e_ok =
             0; /* the first check after goes the full way, and takes the generations */
         memcpy(m->tic, x->tic, sizeof m->tic);
         memcpy(m->tsc, x->tsc, sizeof m->tsc);
@@ -3137,24 +3042,6 @@ static TexOver tex_over_of(const TexRes* x) {
 static int tex_over_holds(const TexOver* o) {
     return o->rt->wgen == o->wgen && vk_surf_layout(o->rt) != VK_IMAGE_LAYOUT_UNDEFINED;
 }
-/* A slot's resolve x of handle, for the pool map in shadow mode (pool_map.h, pool_map_shadow): view the one bound of
-   x's own texture, or none, as the slot reads it (want, num). A record may hold what the memo keeps: a texture, a
-   target, or one over a target with that target as the memo kept it */
-static void pool_shadow(const DsState* ds, u32 handle, const TexRes* x, VkImageView view, VkImageViewType want,
-                        int num) {
-    const TexMemo* m =
-        x->memo ? &g_tex_memo[t_rc].set[(x->memo - 1) / TEX_MEMO_WAYS][(x->memo - 1) % TEX_MEMO_WAYS] : NULL;
-    const TexOver over = tex_over_of(x);
-    const PoolSlot slot = {.t = x->t,
-                           .tic = x->tic,
-                           .tsc = x->tsc,
-                           .over = over.rt,
-                           .over_wgen = over.wgen,
-                           .keepable = m && x->t && m->t == x->t && (!m->over || over.rt),
-                           .view = view,
-                           .view_kind = (u32)want | (u32)num << 8};
-    vk_pool_map_slot(ds->bind.tex_pool, ds->bind.tex_max, ds->bind.smp_pool, ds->bind.smp_max, handle, &slot);
-}
 /* The memo's last answers by handle, with what every check of a memo hit reads, taken before the lookup: while none
    of those moved, the same way is found again and each of its checks says the same (the surface table's epoch moves
    with any bucket's, the stream's with any write epoch, and the counts of pending results, storage images and GPU
@@ -3184,10 +3071,7 @@ typedef struct {
     u32 present;
     u64 take;
 } TexRecent;
-/* two ways for each set: way 1 only with tex_recent_ranges, and g_tex_recent_mru the way of each set that a lookup
-   found or filled last */
-static TexRecent g_tex_recent[RC_SLOTS][1u << TEX_RECENT_BITS][2];
-static u8 g_tex_recent_mru[RC_SLOTS][1u << TEX_RECENT_BITS];
+static TexRecent g_tex_recent[RC_SLOTS][1u << TEX_RECENT_BITS];
 /* whether t's last check left it quiet in this present and write tracking epoch (texture.c's tex_check, Surf.quiet):
    its next check is one compare and gives t again. A texture that isn't (memory no granule watch covers, a failed
    upload, Auto's turn to BC7 pending) is checked in full at each lookup, whose answer a cache can't keep */
@@ -3252,57 +3136,21 @@ static void tex_probe_log(void) {
     g_tex_probe.presents = g_tex_probe.sum_handles = g_tex_probe.sum_entries = g_tex_probe.sum_pools = 0;
     g_tex_probe.sum_resolves = g_tex_probe.max_handles = g_tex_probe.max_entries = 0;
 }
-/* tex_recent_ranges: no GPU write since r's stamp to r's headers or to the memory of its texture, and of the target
-   that a texture over one is kept over. The other stamps of r still hold the rest of its answer (the surface table
-   keeps its Surf, the targets' takes, the results, the CPU's writes): a texture's check (tex_check) gives the same
-   answer for GPU writes outside its memory, and the memo's hit asks no more than the headers. The stamp moves to gw,
-   which was read before this check, so a write after the read is newer than it */
-/* draw_state_check with tex_recent_ranges: the entries kept over a GPU write elsewhere that were compared, and those
-   that differed */
-static _Atomic u64 g_tex_recent_chk[2];
-/* the entries that held over a GPU write elsewhere, and those that a GPU write to their ranges dropped */
-static _Atomic u64 g_tex_recent_ranges[2];
-static int tex_recent_unwritten(TexRecent* r, u64 gw) {
-    const u64 tic_at = r->tic_base + (r->x.handle & 0xFFFFF) * 32ull,
-              tsc_at = r->tsc_base + ((r->x.handle >> 20) & 0xFFF) * 32ull;
-    const Surf* t = r->kind == TEX_RECENT_HEADERS ? NULL : r->x.t;
-    const Surf* o = r->kind == TEX_RECENT_OVER ? r->over.rt : NULL;
-    const int held = !gpu_mem_dirty_since(r->gw, tic_at, 32) && !gpu_mem_dirty_since(r->gw, tsc_at, 32) &&
-                     !(t && gpu_mem_dirty_since(r->gw, t->gva, vk_surf_guest_size(t))) &&
-                     !(o && o != t && gpu_mem_dirty_since(r->gw, o->gva, vk_surf_guest_size(o)));
-    atomic_fetch_add_explicit(&g_tex_recent_ranges[!held], 1, memory_order_relaxed);
-    if (held) r->gw = gw;
-    return held;
-}
 static void tex_resolve_(const DsState* ds, u32 handle, TexRes* x) {
     tex_probe(ds, handle);
     const DsBindings* b = &ds->bind;
     const u32 set_at = (u32)(((u64)handle * VK_FIB_MULT) >> (64 - TEX_RECENT_BITS));
-    TexRecent* const set = g_tex_recent[t_rc][set_at];
-    const int ranges = g_settings.texture_recent_ranges;
-    /* the way that holds the handle, else the one to fill: way 0 only without tex_recent_ranges */
-    const int way = !ranges                                    ? 0
-                    : set[0].kind && set[0].x.handle == handle ? 0
-                    : set[1].kind && set[1].x.handle == handle ? 1
-                                                               : !g_tex_recent_mru[t_rc][set_at];
-    TexRecent* r = &set[way];
-    g_tex_recent_mru[t_rc][set_at] = (u8)way;
+    TexRecent* r = &g_tex_recent[t_rc][set_at];
     /* the results added count the writes in place too, as the memo's do */
     const u64 gw = gpu_mem_generation(),
               adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + vk_uma_writes(),
               img_adds = vk_gfx_image_adds();
     const u32 surf_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed), ww_epoch = vk_ww_epoch();
     const u64 take = vk_rt_take_gen();
-    const int gw_moved = r->gw != gw;
     const int holds = r->kind && r->x.handle == handle && r->ds == gpu_ds_canonical(ds) && r->tic_base == b->tex_pool &&
                       r->tsc_base == b->smp_pool && r->tex_max == b->tex_max && r->smp_max == b->smp_max &&
                       r->adds == adds && r->img_adds == img_adds && r->surf_epoch == surf_epoch &&
-                      r->ww_epoch == ww_epoch && !b->smp_mode &&
-                      (!gw_moved || (ranges && tex_recent_unwritten(r, gw)));
-    /* under draw_state_check, an entry that held over a GPU write elsewhere is compared with the memo's answer */
-    const int range_check = holds && gw_moved && state_check();
-    const TexRes was = range_check ? r->x : (TexRes){0};
-    const int was_kind = r->kind;
+                      r->ww_epoch == ww_epoch && !b->smp_mode && r->gw == gw;
     if (holds && !state_check()) {
         Surf* t = r->x.t;
         if (r->kind == TEX_RECENT_HEADERS && gpu_spec()) {
@@ -3353,18 +3201,6 @@ static void tex_resolve_(const DsState* ds, u32 handle, TexRes* x) {
     /* a way just kept is asked about the storage images pending over its texture at its next lookup only */
     const int memo = tex_resolve_memo(ds, handle, x);
     x->over = memo >= 3;
-    if (range_check) {
-        const int same = !memcmp(was.tic, x->tic, sizeof was.tic) && !memcmp(was.tsc, x->tsc, sizeof was.tsc) &&
-                         (was_kind == TEX_RECENT_HEADERS || was.t == x->t);
-        atomic_fetch_add_explicit(&g_tex_recent_chk[0], 1, memory_order_relaxed);
-        if (!same) {
-            atomic_fetch_add_explicit(&g_tex_recent_chk[1], 1, memory_order_relaxed);
-            WARN_LIMIT(16,
-                       "vulkan: draw_state_check: texture handle %08x, kept over a GPU write elsewhere (kind %d), is not "
-                       "the one the memo gives\n",
-                       handle, was_kind);
-        }
-    }
     if (!memo || ((memo == 1 || memo == 3) && atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed))) return;
     const TexOver over = memo >= 3 ? tex_over_of(x) : (TexOver){0};
     if (memo >= 3 && !over.rt) return;
@@ -3667,21 +3503,6 @@ static int fs_last_keepable(const TexRes* res, int nt, TexOver* over) {
     return 1;
 }
 static void draw_differs(const char* what);
-/* fs_cold (docs/dev/named-draws.md step 4, items 5 and 6): the fragment key takes a slot whose TIC state holds
-   (tic_state) from that state, with no resolve of its own. The counts of the stats line (vk_tic_state_log): the slots
-   taken so, the keys made by resolve with each slot so, the memo ends that only such slots' handles made and that
-   were kept (the fragment key's memo, the kept resolve), and the slots made in full too (draw_state_check=1) and
-   those that came out other */
-typedef struct {
-    u64 slots, calls, all, memo, kr, checked, differ;
-} FsColdCounts;
-static struct {
-    FsColdCounts n, was;
-} g_fs_cold;
-static int fs_cold_on(const DsState* ds, const VkSh* s0);
-static int is_target(Surf* s, Surf** rt, Surf* zt, u32 n);
-static int fs_slot_cold(const DsState* ds, const ShaderInfo* si, int i, u32 handle, Surf** rt, Surf* zt, u32 n,
-                        TexRes* out);
 /* the bits of fk that slot i of s0, the fragment program, keys with its resolution r. nd: the depth compares of color
    textures keyed before it, which number its function in fk->df */
 static void fs_slot_bits(const VkSh* s0, int i, const TexRes* r, FsKey* fk, u32* nd) {
@@ -3730,70 +3551,6 @@ static void fs_slot_bits(const VkSh* s0, int i, const TexRes* r, FsKey* fk, u32*
         return;
     }
     if (reduce) fk->minmax |= (1u | (reduce == 2 ? 1u << SH_MINMAX_SLOTS : 0)) << i;
-}
-/* whether fk has no bit of slot i (fs_slot_bits): no depth compare of it, so no function of it in fk->df either */
-static int fs_slot_bitless(const FsKey* fk, int i) {
-    return !((fk->tm | fk->ts | fk->dm | fk->rect) >> i & 1) && !fk->query[i] &&
-           !(i < SH_MINMAX_SLOTS && (fk->minmax >> i & (1u | 1u << SH_MINMAX_SLOTS)));
-}
-/* fs_cold: the slots whose handles are not those of f, the fragment key's memo, each a cold slot (fs_slot_cold) that
-   keys no bit, in place of a slot that keyed none in fk either, and whose texture the memo keeps: those slots' handles
-   and resolutions taken into f, and into kr_fres where it is not NULL (the kept resolve's). A slot of neither is a
-   target of the draw (rt, zt, n), as predraw_choose and the blend check ask of fres. 0 where one is not: f is then
-   no longer valid where a slot before it was taken in */
-static int fs_cold_swap(FsLast* f, const FsKey* fk, const DsState* ds, const VkSh* s0, const u32* handles, Surf** rt,
-                        Surf* zt, u32 n, TexRes* kr_fres) {
-    if (!fs_cold_on(ds, s0)) return 0;
-    int swapped = 0;
-    for (int i = 0; i < f->nt; i++) {
-        if (f->handles[i] == handles[i]) continue;
-        TexRes r;
-        FsKey z = {0};
-        u32 nd = 0;
-        TexOver o;
-        int ok = fs_slot_bitless(fk, i) && fs_slot_bitless(&f->fk, i) &&
-                 !(f->res[i].t && is_target(f->res[i].t, rt, zt, n)) &&
-                 !(kr_fres && kr_fres[i].t && is_target(kr_fres[i].t, rt, zt, n)) &&
-                 fs_slot_cold(ds, &s0->si, i, handles[i], rt, zt, n, &r);
-        if (ok) {
-            fs_slot_bits(s0, i, &r, &z, &nd);
-            ok = fs_slot_bitless(&z, i) && fs_last_keepable(&r, 1, &o) && !o.rt;
-        }
-        if (!ok) {
-            if (swapped) f->valid = 0;
-            return 0;
-        }
-        f->handles[i] = handles[i];
-        f->res[i] = r;
-        f->over[i] = (TexOver){0};
-        if (kr_fres) kr_fres[i] = r;
-        swapped = 1;
-    }
-    if (swapped) (kr_fres ? &g_fs_cold.n.kr : &g_fs_cold.n.memo)[0]++;
-    return swapped;
-}
-/* draw_state_check=1: a cold slot's resolution c against the one made in full, r, and the bits each keys */
-static void fs_cold_compare(const VkSh* s0, int i, const TexRes* c, const TexRes* r, u32 nd) {
-    g_fs_cold.n.checked++;
-    FsKey a = {0}, b = {0};
-    u32 na = nd, nb = nd;
-    fs_slot_bits(s0, i, c, &a, &na);
-    fs_slot_bits(s0, i, r, &b, &nb);
-    const char* why = !r->have || r->handle != c->handle  ? "no resolution of the handle"
-                      : r->t != c->t                      ? "another texture"
-                      : memcmp(r->tic, c->tic, sizeof r->tic) ? "other texture header words"
-                      : memcmp(r->tsc, c->tsc, sizeof r->tsc) ? "other sampler header words"
-                      : r->over != c->over                ? "a texture kept over a target"
-                      : a.tm != b.tm || a.ts != b.ts || a.dm != b.dm || a.df != b.df || a.rect != b.rect ||
-                              a.minmax != b.minmax || a.query[i] != b.query[i] || na != nb
-                          ? "other bits of the fragment key"
-                          : NULL;
-    if (!why) return;
-    g_fs_cold.n.differ++;
-    WARN_LIMIT(16,
-               "vulkan: draw_state_check: fs_cold: slot %d of a fragment program (handle %08x) took its TIC's state, "
-               "and the full path gives %s\n",
-               i, c->handle, why);
 }
 /* draw_state_check=1: the last draw's key, which this draw would have kept, against the one made again in full: the
    same variant and, slot by slot, the same headers and texture, or the difference is counted and warned of */
@@ -4502,7 +4259,7 @@ static void fs_last_store(const DsState* ds, const VkSh* s0, int nt, u32 last_ou
 }
 /* resolves the textures of s0, the fragment program, into res (SH_MAXTEX entries, for stage_set), and fills fk with
    the variant they and the targets (rt_int, rt_sint) key. last_out: the generic outputs the stage before rasterization
-   writes. rt, zt, n: the draw's targets, whose slots take no TIC state (fs_cold) */
+   writes. rt, zt, n: the draw's targets */
 static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out, u32 rt_int, u32 rt_sint, Surf** rt,
                    Surf* zt, u32 n, FsKey* fk) {
     u32 nd = 0;
@@ -4531,9 +4288,7 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
                     : g_fs_last[t_rc].surf_epoch != surf_epoch                               ? VK_FS_SURFACES
                     : g_fs_last[t_rc].ww_epoch != ww_epoch                                   ? VK_FS_EPOCH
                     : g_fs_last[t_rc].present != g_vk_present                                ? VK_FS_PRESENT
-                    : memcmp(g_fs_last[t_rc].handles, handles, (size_t)nt * sizeof *handles) &&
-                            !fs_cold_swap(&g_fs_last[t_rc], &g_fs_last[t_rc].fk, ds, s0, handles, rt, zt, n, NULL)
-                        ? VK_FS_HANDLES
+                    : memcmp(g_fs_last[t_rc].handles, handles, (size_t)nt * sizeof *handles) ? VK_FS_HANDLES
                     : !fs_last_holds(g_fs_last[t_rc].res, g_fs_last[t_rc].over, nt, ww_epoch)      ? VK_FS_QUIET
                                                                                        : VK_FS_KEPT;
     g_stats.n.fs[why]++;
@@ -4569,26 +4324,12 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
         return;
     }
     if (table) CNT(g_slot_n)[SLOT_FK_MADE]++;
-    /* fs_cold: a slot whose TIC state holds takes it, with no resolve. Under draw_state_check=1 it is made in full
-       too, and the full one is taken */
-    const int cold_on = fs_cold_on(ds, s0), cold_chk = cold_on && state_check();
-    int ncold = 0;
     for (int i = 0; i < nt; i++) {
-        TexRes c;
-        const int cold = cold_on && fs_slot_cold(ds, &s0->si, i, handles[i], rt, zt, n, &c);
-        ncold += cold;
-        if (cold && !cold_chk) res[i] = c;
-        else if (g_settings.draw_slots >= 3 && g_settings.draw_batches != 2) /* the slot's, where it holds */
+        if (g_settings.draw_slots >= 3 && g_settings.draw_batches != 2) /* the slot's, where it holds */
             tex_slot_resolve(ds, i, handles[i], &res[i]);
         else
             tex_resolve(ds, handles[i], &res[i]);
-        if (cold && cold_chk) fs_cold_compare(s0, i, &c, &res[i], nd);
         fs_slot_bits(s0, i, &res[i], fk, &nd);
-    }
-    if (cold_on) {
-        g_fs_cold.n.slots += (u64)ncold;
-        g_fs_cold.n.calls++;
-        g_fs_cold.n.all += (u64)(nt && ncold == nt);
     }
     fk->rm &= s0->si.sph[18] ? 0xFF : 0;
     fk->rs &= fk->rm;
@@ -6509,8 +6250,7 @@ static void tex_part_count(u32 k) {
    - the results added (g_pend_any): the generations by GPU address of the headers and the texture, else no result
      pending over them now (pend_hit, as tex_memo_unpended asks);
    - the storage images added: none pending over the texture's memory (as the memo asks);
-   - the GPU-side writes (gpu_mem_generation): none to the headers or the texture since its stamp (write_pages.c, as
-     tex_recent_ranges asks);
+   - the GPU-side writes (gpu_mem_generation): none to the headers or the texture since its stamp (write_pages.c);
    - the targets taken (vk_rt_take_gen): no draw or write into a surface over the texture's memory (ADDR_GENS_WRITE,
      the texture events, which tic_state turns on);
    - the CPU's write epoch and the present: the headers in memory the same words, and the texture's own check
@@ -6560,7 +6300,7 @@ typedef struct {
     TicNow at;     /* the global stamps it was checked with last (img_adds plus one, 0 for none) */
     u32 handle, how, tex_max, smp_max, lod;
     u32 tic[8], tsc[8];
-    u32 memo; /* the resolve's way of the memo (TexRes.memo), for a resolution made of the state (fs_slot_cold) */
+    u32 memo; /* the resolve's way of the memo (TexRes.memo), for a resolution made of the state */
     u32 bucket, pgen, wgen;
     u8 ok, pgen_ok, wgen_ok;
     u8 hot; /* the reason plus one, 0 for none */
@@ -6762,37 +6502,6 @@ static void tic_make(TicState* st, const TicPre* pre, const DsState* ds, u32 han
                                                                                : 0;
     st->ok = !st->hot;
 }
-/* fs_cold: whether the fragment key of s0 may take its slots from their TIC states. As stage_set_'s tic_on asks: the
-   renderer thread with the pool map, not a split (draw_batches=2), a save draw or a capture, and the sampler pool by
-   index. Not a program with a texture only a TXQ names, whose variant may number its slots otherwise (fs_slot_res) */
-static int fs_cold_on(const DsState* ds, const VkSh* s0) {
-    return g_settings.fragment_cold_slots && g_settings.tic_state && g_spirv_translate.pool_map && !t_rc &&
-           !vk_share_on() && !gpu_spec() && !g_predraw[t_rc].phase && !g_predraw[t_rc].probe &&
-           !g_capture_draw.images && !g_settings.pool_map_shadow && !ds->bind.smp_mode && !s0->si.tex_query_mask;
-}
-/* fs_cold: whether slot i of si (the fragment program's), with handle, takes its TIC state (out, the resolution that
-   tex_resolve gives while the state holds), else 0. Not a slot that samples a target of the draw (rt, zt, n), or one
-   that the other half of a split writes: those take the path of today. A state that does not hold is left as it is,
-   for the slot's stage set to make again */
-static int fs_slot_cold(const DsState* ds, const ShaderInfo* si, int i, u32 handle, Surf** rt, Surf* zt, u32 n,
-                        TexRes* out) {
-    if (!tic_slot_plain(si, i, &ds->bind, handle)) return 0;
-    const ShTex* sl = &si->tex[i];
-    const int num = sl->flags & 1                                     ? 1
-                    : sl->shadow || !((si->tex_int_mask >> i) & 1)    ? 0
-                    : ((si->tex_sint_mask >> i) & 1)                  ? 2
-                                                                      : 1;
-    const u32 how = tic_how_of(si, i, vk_tex_view_type(sl), num);
-    TicState* st = tic_state_at(handle, how);
-    if (!st) return 0;
-    if (tic_holds(st, ds, handle, how, NULL) != TIC_COLD) return 0;
-    if (is_target(st->t, rt, zt, n) || rdep_meets(st->t) || jn_meets(st->t)) return 0;
-    if (st->t->is_rt) note_read(st->t); /* as a target's lookup notes its read (TexRecent), its layout defined */
-    *out =(TexRes){.handle = handle, .have = 1, .t = st->t, .memo = st->memo};
-    memcpy(out->tic, st->tic, sizeof out->tic);
-    memcpy(out->tsc, st->tsc, sizeof out->tsc);
-    return 1;
-}
 /* draw_state_check=1: a cold slot made in full too, against what its state gave (was, and the map's slot) */
 static void tic_compare(const TicState* was, u32 was_slot, int took, const Surf* t, VkImageView view, VkSampler smp,
                         u32 slot, int stage, int i, u32 handle) {
@@ -6834,16 +6543,6 @@ void vk_tic_state_log(u64 presents) {
         m[TIC_MADE_TAKE], m[TIC_MADE_HOT], (double)(c->checked - w->checked) / p,
         (double)(c->differ - w->differ) / p);
     g_tic.was = g_tic.n;
-    if (!g_settings.fragment_cold_slots) return;
-    const FsColdCounts* fc = &g_fs_cold.n;
-    const FsColdCounts* fw = &g_fs_cold.was;
-    LOG("vulkan: fs cold, a present: %.1f fragment slots from their TIC state, %.1f fragment keys with each slot so "
-        "(of %.1f keys made by resolve), %.1f memo ends kept for cold handles (%.1f of the fragment key, %.1f of the "
-        "kept resolve); the check: %.1f compared, %.2f different\n",
-        (double)(fc->slots - fw->slots) / p, (double)(fc->all - fw->all) / p, (double)(fc->calls - fw->calls) / p,
-        (double)(fc->memo + fc->kr - fw->memo - fw->kr) / p, (double)(fc->memo - fw->memo) / p,
-        (double)(fc->kr - fw->kr) / p, (double)(fc->checked - fw->checked) / p, (double)(fc->differ - fw->differ) / p);
-    g_fs_cold.was = g_fs_cold.n;
 }
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
@@ -8144,7 +7843,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     /* the slots whose memo's entry gave their view, sampler and word (TexMemo.slot), and those whose entry the words
        fill after the loop. Not with the pool map, which takes the slots another way, nor where a check makes each
        again */
-    const int slot_entries = !t_rc && table && !mapped && !g_settings.draw_state_check && !g_settings.pool_map_shadow &&
+    const int slot_entries = !t_rc && table && !mapped && !g_settings.draw_state_check &&
                              !g_predraw[t_rc].phase && !g_capture_draw.images;
     const u64 slot_frame = vk_frame_id() + 1;
     u64 slot_given = 0, slot_fill = 0;
@@ -8169,7 +7868,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
        place, which is no plain slot, and a part is kept only with every slot plain and for the same targets and
        handles, so a part that is taken has no slot for the probe to note */
     int part_keep = tp && nt && !g_predraw[t_rc].phase && !g_capture_draw.images && !gpu_spec() && g_settings.shadows &&
-                    !g_settings.pool_map_shadow && (!mapped || vk_pool_gpu_gen());
+                    (!mapped || vk_pool_gpu_gen());
     int part_check = 0;
     u64 own_set = 0, own_clr = 0; /* the own bits this part sets and clears, made in full (part_check) */
     TexPart part_was;
@@ -8262,7 +7961,6 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
        split (draw_batches=2), where the other thread changes the surface table between a state's stamps */
     const int tic_on = g_settings.tic_state && mapped && !t_rc && !vk_share_on() && g_map_draw.state == 1 &&
                        !gpu_spec() && !g_predraw[t_rc].phase && !g_predraw[t_rc].probe && !g_capture_draw.images &&
-                       !g_settings.pool_map_shadow &&
                        (images->sampled_general || g_vk.has_unified_layouts) /* the slot's layout is GENERAL */ &&
                        !ds->bind.smp_mode;
     for (int i = 0; i < nt; i++) {
@@ -8394,7 +8092,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                       "texels stored as they are: it reads zeros\n",
                       x->tic[0], x->tic[2], x->tic[4]);
         VkImageView view = VK_NULL_HANDLE;
-        int own_view = 0; /* view is one tex_bind_view made of the resolve's texture (pool_shadow) */
+        int own_view = 0; /* view is one tex_bind_view made of the resolve's texture */
         VkImageLayout layout = images->sampled_general ? VK_IMAGE_LAYOUT_GENERAL : VK_LAYOUT(SHADER_READ_ONLY_OPTIMAL);
         /* sampling the depth target needs it read-only: no depth writes, and no stencil writes on either face */
         int sten_w = zt && zt->f.stencil && ds->dyn.stencil_test &&
@@ -8547,7 +8245,6 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                     st->shadow ? "a depth of 1.0 to compare" : "zeros");
         }
         if (!view) return VK_NULL_HANDLE;
-        if (g_settings.pool_map_shadow && !predrawn) pool_shadow(ds, handle, x, own_view ? view : VK_NULL_HANDLE, want, num);
         VkSampler smp = slot_given >> i & 1
                             ? slot_memo[i]->slot.smp
                             : tex_bind_sampler(x, st, num, sampled, want, (int)(s->si.tex_minmax_mask >> i & 1));
@@ -9247,7 +8944,6 @@ void vk_render_draws_forget(void) {
                     g_tex_memo[slot].set[i][w].slot.frame = 0;
     /* and the caches in front of them, which keep Surfs, buffers and words by those addresses too */
     memset(g_tex_recent, 0, sizeof g_tex_recent); /* TEX_RECENT_NONE */
-    memset(g_tex_recent_mru, 0, sizeof g_tex_recent_mru);
     for (u32 slot = 0; slot < RC_SLOTS; slot++) g_fs_last[slot].valid = 0;
     memset(g_storage_recent, 0, sizeof g_storage_recent);
     memset(g_cb_windows, 0, sizeof g_cb_windows);
@@ -11041,18 +10737,14 @@ static void kr_call(const DrawCall* dc, DrawCall* out) {
     out->indirect_count = dc->indirect_count != 0;
     out->xfb_control = dc->xfb_control != 0;
 }
-/* whether the fragment program's handles, read again from the banks, are the memo's, and its textures quiet. fs_cold:
-   handles that changed only in cold slots that key no bit are taken into the memo and the kept resolve
-   (fs_cold_swap), where the resolve's slots are the program's own (res_at 0) */
+/* whether the fragment program's handles, read again from the banks, are the memo's, and its textures quiet */
 static int kr_handles_hold(KeptResolve* r, const DsState* ds, FsLast* f) {
     const VkSh* s0 = r->p.sh.fs0;
     if (!s0) return 1;
     if (!f->valid || f->s0 != s0 || f->ds != gpu_ds_canonical(ds) || f->nt != r->p.nf) return 0;
     u32 h[SH_MAXTEX];
     tex_handles(ds, 4, ds->bind.tex_bank, &s0->si, f->nt, h);
-    if (memcmp(h, f->handles, (size_t)f->nt * sizeof *h) &&
-        (r->p.res_at != 0 || !fs_cold_swap(f, &r->p.fk, ds, s0, h, r->p.rt, r->p.zt, r->p.n, r->p.fres)))
-        return 0;
+    if (memcmp(h, f->handles, (size_t)f->nt * sizeof *h)) return 0;
     return fs_last_holds(f->res, f->over, f->nt, vk_ww_epoch());
 }
 /* whether the kept resolve holds for this draw of ds, whose kept entry (draw_find) is found, ke; last0 the last
@@ -11280,15 +10972,6 @@ static void vk_render_prep_log(void) {
         if (chk)
             LOG("vulkan: draw_state_check: %llu kept textures parts made again in full, %llu came out other\n",
                 (unsigned long long)chk, (unsigned long long)chk_bad);
-        const u64 rk = atomic_exchange_explicit(&g_tex_recent_ranges[0], 0, memory_order_relaxed),
-                  rd = atomic_exchange_explicit(&g_tex_recent_ranges[1], 0, memory_order_relaxed),
-                  rc = atomic_exchange_explicit(&g_tex_recent_chk[0], 0, memory_order_relaxed),
-                  rc_bad = atomic_exchange_explicit(&g_tex_recent_chk[1], 0, memory_order_relaxed);
-        if (rk + rd)
-            LOG("vulkan: texture handles' last answers over the last 600 presents (tex_recent_ranges): %llu held over a "
-                "GPU write elsewhere, %llu dropped by a write to their headers or texture; draw_state_check compared "
-                "%llu, %llu came out other\n",
-                (unsigned long long)rk, (unsigned long long)rd, (unsigned long long)rc, (unsigned long long)rc_bad);
         if (tick_ns && kicks)
             LOG("vulkan: draw_prep's thread: %.0f ns from a kick to its take, %.0f ns of work a draw given; %llu joins "
                 "waited for it, %.0f ns each\n",
