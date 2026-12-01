@@ -3705,20 +3705,60 @@ static void cb_check_note(CbEntry* e, u64 a, const u8* in, u32 n, u32 ws) {
     } else
         e->chk_have = cb_source_hash(a, e->sz, &e->chk);
 }
+/* draw_state_check=1: the kept entries whose guest bytes differed in the epoch they were made in, with no write that
+   the epoch's scans had taken in (cb_check). A scan takes a leaf in once an epoch (buffer.c), so a CPU write after it
+   shows only in the next epoch, and is for the next epoch: an entry is kept within its epoch alone (cb_kept). Each is
+   compared again once a later epoch's scans can show that write (cb_check_later). In two Ounce games every byte
+   difference that the old check reported was such a write, which the next epoch's scans showed */
+typedef struct {
+    u64 a, cpu, chk, gw;
+    u32 sz, epoch, wseen;
+} CbLater;
+static struct {
+    CbLater e[16];
+    u32 n;
+} g_cb_later[RC_SLOTS];
+/* the entries noted in an earlier epoch: a difference where the CPU wrote nothing that a scan saw since the entry was
+   made, no GPU-side write and no result came over them, and the same pages are mapped there */
+static void cb_check_later(void) {
+    __typeof__(g_cb_later[0])* l = &g_cb_later[t_rc];
+    const u32 epoch = vk_ww_epoch();
+    for (u32 k = 0; k < l->n;) {
+        const CbLater c = l->e[k];
+        if (c.epoch == epoch) {
+            k++;
+            continue;
+        }
+        l->e[k] = l->e[--l->n];
+        u64 cpu = 0, h;
+        if (gmmu_run(c.a, c.sz, &cpu) == c.sz && cpu == c.cpu && vk_written_since(GP(cpu), c.sz, c.wseen) == 0 &&
+            !gpu_mem_dirty_since(c.gw, c.a, c.sz) && !pend_hit(&g_pend_any, c.a, c.sz) &&
+            cb_source_hash(c.a, c.sz, &h) && h != c.chk)
+            draw_differs("constant buffer's bytes, with no write that a later epoch's scans saw");
+    }
+}
 /* draw_state_check=1, for a draw that keeps e: its bytes made again and compared, those of n bytes of the inline block
-   in, or those of the guest memory at a where the CPU wrote nothing since (a write in the same epoch is for the next
-   epoch to show). No result of any kind may be pending over a: a lookup made again binds that */
+   in, or those of the guest memory at a where the CPU wrote nothing since. A write in the same epoch is for the next
+   epoch to show: a difference with no write seen yet is compared again in a later epoch (cb_check_later). No result of
+   any kind may be pending over a: a lookup made again binds that */
 static void cb_check(const CbEntry* e, u64 a, const u8* in, u32 n) {
     u64 h, cpu = 0;
+    cb_check_later();
     if (a && pend_hit(&g_pend_any, a, e->sz)) draw_differs("constant buffer, with a result pending over it");
     if (!e->chk_have) return;
     if (in) {
         if (vk_hash(in, n) != e->chk) draw_differs("constant buffer's inline bytes");
         return;
     }
-    if (gmmu_run(a, e->sz, &cpu) == e->sz && vk_written_since(GP(cpu), e->sz, e->wseen) == 0 &&
-        cb_source_hash(a, e->sz, &h) && h != e->chk)
-        draw_differs("constant buffer's bytes");
+    __typeof__(g_cb_later[0])* l = &g_cb_later[t_rc];
+    if (!(gmmu_run(a, e->sz, &cpu) == e->sz && vk_written_since(GP(cpu), e->sz, e->wseen) == 0 &&
+          cb_source_hash(a, e->sz, &h) && h != e->chk))
+        return;
+    for (u32 k = 0; k < l->n; k++)
+        if (l->e[k].a == a && l->e[k].sz == e->sz && l->e[k].chk == e->chk) return; /* noted already */
+    if (l->n < sizeof l->e / sizeof l->e[0])
+        l->e[l->n++] = (CbLater){.a = a, .cpu = cpu, .chk = e->chk, .gw = e->gw, .sz = e->sz, .epoch = vk_ww_epoch(),
+                                 .wseen = e->wseen};
 }
 /* e holds a's bytes, sz of them at least, for this draw: checked as it is cached, and with adds, with no result added
    since (none can cover it, and only a write of its memory leaves the copy stale) */
