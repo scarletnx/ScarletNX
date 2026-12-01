@@ -25,6 +25,7 @@
   * [Steps, each with its test](#steps-each-with-its-test-1)
   * [Risk](#risk-1)
   * [Where option B stands](#where-option-b-stands)
+  * [Option B's texture step: host objects by pool index](#option-bs-texture-step-host-objects-by-pool-index)
 * [Option C: a cache of translated recordings](#option-c-a-cache-of-translated-recordings)
   * [Architecture](#architecture-2)
   * [Prior art](#prior-art-2)
@@ -326,7 +327,7 @@ only after option A is complete.
 
 ### Where option B stands
 
-Built on option A (`draw_slots=3`), on branch `rewrite/nvn-binds`, each step behind its own setting:
+Built on option A (`draw_slots=3`), on branch `rewrite/option-b`, each step behind its own setting:
 
 1. **The pool index and the buffer binds at the bind** (`nvn_binds`). The NVN front end translates each constant
    buffer slot, vertex stream and the index buffer of each draw to its guest address on the GPU thread
@@ -350,6 +351,47 @@ Built on option A (`draw_slots=3`), on branch `rewrite/nvn-binds`, each step beh
    compares a window before, 0.93 million after (0.88 million answered by the id); the kept draws' vertex format
    failures stay at about 1.25 million, as each is a real difference from the entry's format. About 1.3 ids a
    present are given. The draw's time did not move outside the noise (2,334 ns off, 2,376 on, one run each).
+3. **Textures by their pool index** (`tex_ix`). See the next section.
+
+### Option B's texture step: host objects by pool index
+
+The two steps above moved the buffer binds and gave almost no time back. The textures are where the draw still
+works: in game-0f645a44's open world (option A, 600 presents) the fragment key is made in full for about 470,000 of
+1.9 million draws, at about 810 ns each, and the key table's entries go stale about 200,000 times. Each make resolves
+every slot again through the texture memo. Option A keeps a texture by the slot's number (one handle for each slot),
+and only within one present and one write tracking epoch (`tex_slot_holds`): a draw that binds another handle in a
+slot, or the first draw after a present, asks the memo again, which reads and decodes the TIC and TSC words. Yet the
+draws of a present name only about 1,100 handles, and almost all of them were named in the present before.
+
+The design:
+
+- **An entry for each pool index.** The renderer thread keeps a table by the handle that the NVN bind names (its TIC
+  index and its TSC index, with the pools of the draw state): the texture (`Surf`), the TIC and TSC words that gave it,
+  and the view and sampler made from them, as a fragment slot keeps them now. The fragment key's slots, the key table
+  and the stage sets take a texture from its entry. A slot that binds another handle finds the entry of that handle,
+  and decodes nothing. The host objects stay on the renderer thread, as the texture cache and the views do: the bind
+  gives the index, and the renderer goes to its entry with no search.
+- **Valid until an event moves the entry, also over presents and epochs.** An entry keeps the stamps that it was
+  checked at. While no global stamp moved since (the GPU side's writes, results added, storage images added, the
+  surface table, a target taken, the write tracking epoch, the present and the GPU's mappings), the entry holds with
+  one compare of each. When one moved, only the events over the entry's own memory are asked:
+  - pool writes: the CPU's write generations of the two headers' pages (`vk_ww_gen`). Where a page was written, the
+    64 bytes are compared with the entry's, as the memo does, so a write to another header of the page keeps it;
+  - mapping changes and GPU ownership: `ADDR_GENS_TEX` over the two headers and the texture's range, which moves for a
+    result added or landed (pending pages, storage images, compute results), a GPU-side write, a change of the GPU's
+    mappings there, a target drawn over it, and a surface made or freed there;
+  - the surface: the surface table's epoch at the texture's address (a surface made, freed or moved), asked before any
+    read of the `Surf`;
+  - the texels: the texture's own check once in each present and epoch (`tex_quiet_now`, else `vk_tex_recheck`), which
+    takes the CPU's writes into it in. Only a check that gives the same `Surf` keeps the entry.
+
+  If one fails, the slot resolves in full as now and makes the entry again. A target, a texture over a target, or a
+  texture on the host is not kept, as in option A.
+- **Proof.** With `draw_state_check=1`, each texture taken from an entry is resolved again in full and compared (the
+  texture, the TIC and the TSC). A difference counts as a slot found wrong. Counters every 600 presents: entries taken
+  by the stamps, taken by their events, made, and failed by each event.
+
+The setting `tex_ix` turns it on.
 
 ## Option C: a cache of translated recordings
 
