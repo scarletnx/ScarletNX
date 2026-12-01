@@ -63,20 +63,29 @@ static u32 cbuf_window(DirectCtx* c, u32 bank, u32 element) {
 }
 /* where the per-draw block (SNX_VKB_DRAW) starts in its window, in 16-byte units: z of the push block's member
    words_member (SH_PUSH_BLOCK_AT). With draw_index, a vertex program adds DrawIndex blocks to it, and a fragment
-   program takes the vertex program's place where SH_SPEC_DRAW_VARYING says the vertex program gives it */
-u32 shader_block_at(DirectCtx* c) {
+   program takes the vertex program's place where SH_SPEC_DRAW_VARYING says the vertex program gives it: its code's
+   parameter where the code is a function of the place (block_place), else each invocation's own (shader_block_lane) */
+u32 shader_block_at(DirectCtx* c) { return c->block_place ? c->block_place : shader_block_lane(c); }
+u32 shader_block_lane(DirectCtx* c) {
+    if (c->lane_place && c->lane_place_block == c->emit.block) return c->lane_place;
     const u32 at = spv_emit_push_component_f32(&c->emit, c->cbw_pointer, c->cbw_push, shader_u32(c, c->words_member),
                                                shader_u32(c, 2), c->u32_type);
+    u32 place = at;
     if (c->dx_id)
-        return spv_emit_iadd_u32(&c->emit, c->u32_type, at,
-                                 spv_emit_binary(&c->emit, SPV_OP_I_MUL, c->u32_type,
-                                                 spv_emit_load(&c->emit, c->u32_type, c->dx_id),
-                                                 shader_u32(c, SH_DRAW_STRIDE)));
-    if (!c->dx_in) return at;
-    const u32 on = spv_emit_binary(&c->emit, SPV_OP_I_NOT_EQUAL, c->bool_type, shader_spec(c, SH_SPEC_DRAW_VARYING, 0),
-                                   c->zero);
-    const u32 place = spv_emit_unary(&c->emit, SPV_OP_CONVERT_F_TO_U, c->u32_type, spv_emit_load(&c->emit, c->f32_type, c->dx_in));
-    return spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, on, place, at);
+        place = spv_emit_iadd_u32(&c->emit, c->u32_type, at,
+                                  spv_emit_binary(&c->emit, SPV_OP_I_MUL, c->u32_type,
+                                                  spv_emit_load(&c->emit, c->u32_type, c->dx_id),
+                                                  shader_u32(c, SH_DRAW_STRIDE)));
+    else if (c->dx_in) {
+        const u32 on = spv_emit_binary(&c->emit, SPV_OP_I_NOT_EQUAL, c->bool_type,
+                                       shader_spec(c, SH_SPEC_DRAW_VARYING, 0), c->zero);
+        const u32 given = spv_emit_unary(&c->emit, SPV_OP_CONVERT_F_TO_U, c->u32_type,
+                                         spv_emit_load(&c->emit, c->f32_type, c->dx_in));
+        place = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, on, given, at);
+    }
+    c->lane_place = place;
+    c->lane_place_block = c->emit.block;
+    return place;
 }
 /* word component of the push block's member member, as a type (a float or a u32): from the push, or with draw_index
    from the block's copy of the draw's push words (render.c copies pc[] there), as a run's draws share one push */
@@ -124,8 +133,7 @@ static u32 cbuf_address_load(DirectCtx* c, u32 bank, u32 element, u32 component)
         spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, t64, spv_emit_int_convert(&c->emit, t64, safe, 0),
                         spv_emit_constant64(&c->emit, t64, 2));
     const u32 at = spv_emit_iadd_u32(&c->emit, t64, base, offset);
-    const u32 value =
-        spv_emit_load_aligned(&c->emit, c->u32_type, spv_emit_address_pointer(&c->emit, c->u32_type, at), 4, 0);
+    const u32 value = spv_emit_load_address_readonly(&c->emit, c->u32_type, at);
     return spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, inside, value, c->zero);
 }
 static int cbuf_by_address(const DirectCtx* c, u32 bank) { return bank < 18 && (c->cba_banks >> bank & 1); }

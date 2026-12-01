@@ -3214,7 +3214,18 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
                             needs_f64 && can_preserve_f64);
     if (needs_f16 && (g_spirv_translate.half_rounding & 1))
         spv_emit_half_rounding(&c->emit, fn, !!(g_spirv_translate.half_rounding & 2));
-    spv_emit_function_void(&c->emit, void_type, fn, fn_type);
+    /* A fragment program that takes its block's place from the vertex program (dx_in) reads a place of its own in
+       each invocation: every word it read through the block, its banks' words among them, was a load for each
+       invocation, where a program that reads its push loads once for all of them. Its code is a function of the
+       place, which the entry point calls with the place of the subgroup's first invocation where every invocation
+       has that one (a subgroup of one draw's fragments: the compiler then loads once again), and else with each
+       invocation's own. Not a program of the pixel interlock, whose begin and end are the entry point's */
+    const int by_place = c->dx_in && can_subgroup && !(advanced_blend || si->late_depth || predraw);
+    const u32 code_fn = by_place ? spv_emit_id(&c->emit) : fn;
+    if (by_place)
+        c->block_place = spv_emit_function_void_of(&c->emit, void_type, code_fn, c->u32_type);
+    else
+        spv_emit_function_void(&c->emit, void_type, fn, fn_type);
     spv_emit_label(&c->emit, label);
     c->emit.block_end = shader_var_flush;
     c->emit.block_end_user = c;
@@ -3685,6 +3696,27 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         advanced_blend_epilogue(c, si, vec4, i32_type, fragcoord, layer_input, coverage, sample_mask_output,
                                  frontface, depth_buffer, advanced_blend ? outputs[0] : 0, blend_image, blend_image_type);
     spv_emit_function_end(&c->emit);
+    if (by_place) { /* the entry point: the code with the subgroup's one place, or with each invocation's */
+        c->emit.block_end = NULL; /* the code's variables are its own */
+        c->block_place = 0;
+        spv_emit_function_void(&c->emit, void_type, fn, fn_type);
+        spv_emit_label(&c->emit, spv_emit_id(&c->emit));
+        const u32 lane = shader_block_lane(c);
+        const u32 first = spv_emit_subgroup_first(&c->emit, c->u32_type, c->u32_type, lane);
+        const u32 one = spv_emit_subgroup_all_equal(&c->emit, c->bool_type, c->u32_type, lane);
+        const u32 shared = spv_emit_id(&c->emit), own = spv_emit_id(&c->emit), done = spv_emit_id(&c->emit);
+        spv_emit_selection_merge(&c->emit, done);
+        spv_emit_branch_conditional(&c->emit, one, shared, own);
+        spv_emit_label(&c->emit, shared);
+        spv_emit_call_void_of(&c->emit, void_type, code_fn, first);
+        spv_emit_branch(&c->emit, done);
+        spv_emit_label(&c->emit, own);
+        spv_emit_call_void_of(&c->emit, void_type, code_fn, lane);
+        spv_emit_branch(&c->emit, done);
+        spv_emit_label(&c->emit, done);
+        spv_emit_return(&c->emit);
+        spv_emit_function_end(&c->emit);
+    }
     u32* result = spv_emit_finish(&c->emit, word_count);
     SNX_ZONE_END(z_snx_emit);
     if (phase) phase[PH_EMIT] += plat_ns() - pt;
