@@ -1947,6 +1947,14 @@ enum { TX_IX_STAMPS, TX_IX_EVENTS, TX_IX_MADE, TX_IX_UNKEPT, TX_IX_RACED, TX_IX_
        TX_IX_N };
 static u64 g_tx_ix_n[TX_IX_N];
 static alignas(64) typeof(g_tx_ix_n) w_g_tx_ix_n;
+/* tex_ix's causes, for finding which events end its entries (the log's "why" line): by the space and range whose
+   generations moved, the texture's check split, the stamps that moved during a resolve, and the kinds of entry made */
+enum { TW_HDR_GPU, TW_HDR_WRITE, TW_HDR_TAKE, TW_TEX_GPU, TW_TEX_WRITE, TW_TEX_TAKE, TW_GENS_RT, TW_TEX_RECHECK,
+       TW_TEX_WGEN, TW_R_GW, TW_R_ADDS, TW_R_IMG, TW_R_TAKE, TW_R_PRESENT, TW_R_SURF, TW_R_WW, TW_R_MAP, TW_R_EGEN,
+       TW_MADE_RT, TW_MADE_WRITTEN, TW_MADE_PLAIN, TW_HDR_COMPARED, TW_HDR_KEPT, TW_R_OVERFLOW, TW_TEX_ASKED, TW_TEX_HELD,
+       TW_WRONG_TAKE, TW_WRONG_TABLE, TW_N };
+static u64 g_tx_why[TW_N];
+static alignas(64) typeof(g_tx_why) w_g_tx_why;
 static u64 g_slot_total[SLOT_N]; /* since the start: the statistics line zeroes g_slot_n */
 /* with cb_bda, the stages' constant buffer tables staged, and those the same as the stage's last in the frame (cb_table) */
 static u64 g_cb_tables_staged, g_cb_tables_kept, g_cb_tables_memo; /* memo: taken with no lookup */
@@ -2280,6 +2288,31 @@ void vk_render_stats_log(void) {
             (unsigned long long)n[TX_IX_EV_CLEARED], (unsigned long long)n[TX_IX_EV_ALL],
             (unsigned long long)n[TX_IX_UNINDEXED], (unsigned long long)n[TX_IX_EV_MISSED],
             (unsigned long long)n[TX_IX_EV_SWEPT]);
+    }
+    if (g_settings.tex_ix) {
+        u64 w[TW_N];
+        for (int k = 0; k < TW_N; k++) w[k] = g_tx_why[k] + w_g_tx_why[k];
+        memset(g_tx_why, 0, sizeof g_tx_why);
+        memset(w_g_tx_why, 0, sizeof w_g_tx_why);
+        LOG("vulkan: tex_ix why, the last %llu presents: entries ended by their generations, the headers' results or "
+            "mappings %llu, GPU-side writes %llu, takes %llu; the texture's results or mappings %llu, GPU-side writes "
+            "(draws to targets, surfaces made or freed) %llu, takes %llu; %llu of them targets; by the texture's check "
+            "%llu, a write into the texture %llu; resolves dropped as the stamps moved: GPU writes %llu, results %llu, "
+            "images %llu, takes %llu, a present %llu, the surface table %llu, an epoch %llu, the mappings %llu, no "
+            "generations %llu (the pending results' tables full %llu); entries made of targets %llu, of textures the GPU "
+            "wrote %llu, of other textures %llu; headers compared %llu, kept by their bytes %llu; textures asked again "
+            "after their granules moved %llu, held %llu; draw_state_check: entries wrong %llu, table keys wrong %llu\n",
+            (unsigned long long)presents, (unsigned long long)w[TW_HDR_GPU], (unsigned long long)w[TW_HDR_WRITE],
+            (unsigned long long)w[TW_HDR_TAKE], (unsigned long long)w[TW_TEX_GPU], (unsigned long long)w[TW_TEX_WRITE],
+            (unsigned long long)w[TW_TEX_TAKE], (unsigned long long)w[TW_GENS_RT], (unsigned long long)w[TW_TEX_RECHECK],
+            (unsigned long long)w[TW_TEX_WGEN], (unsigned long long)w[TW_R_GW], (unsigned long long)w[TW_R_ADDS],
+            (unsigned long long)w[TW_R_IMG], (unsigned long long)w[TW_R_TAKE], (unsigned long long)w[TW_R_PRESENT],
+            (unsigned long long)w[TW_R_SURF], (unsigned long long)w[TW_R_WW], (unsigned long long)w[TW_R_MAP],
+            (unsigned long long)w[TW_R_EGEN], (unsigned long long)w[TW_R_OVERFLOW], (unsigned long long)w[TW_MADE_RT],
+            (unsigned long long)w[TW_MADE_WRITTEN], (unsigned long long)w[TW_MADE_PLAIN],
+            (unsigned long long)w[TW_HDR_COMPARED], (unsigned long long)w[TW_HDR_KEPT],
+            (unsigned long long)w[TW_TEX_ASKED], (unsigned long long)w[TW_TEX_HELD], (unsigned long long)w[TW_WRONG_TAKE],
+            (unsigned long long)w[TW_WRONG_TABLE]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -3429,7 +3462,9 @@ typedef struct {
     u64 t_gva;
     u32 tex_max, smp_max;
     u32 surf_epoch;     /* the surface table's at t_gva */
-    u32 egen, wgen;     /* ADDR_GENS_TEX over the headers and the texture, and the texture's write generation */
+    u32 hgen, egen, wgen; /* the generations over the headers and over the texture (tex_ix_gen), and the texture's
+                             write generation */
+    u8 hdr_moved;         /* tex_ix=2: an event logged over the headers' granules, which the next check compares */
     u32 hdr_epoch, wseen, cgen; /* the headers' CPU writes (headers_unwritten) */
     u8 cgen_ok, ok;
     u8 rt; /* the texture is a render target read whole, as the memo keeps one (TexMemo.rt) */
@@ -3437,6 +3472,7 @@ typedef struct {
        made (ev_ok). serial: its make, which the index's nodes name */
     u8 indexed, ev_ok;
     u32 serial;
+    u32 sp[6]; /* tex_ix_spaces at its make, for the why line */
     u32 used;
 } TexIx;
 static struct {
@@ -3452,7 +3488,7 @@ static struct {
    each check as before */
 #define TEX_IX_NODES 131072
 #define TEX_IX_SPAN  64
-enum { TEX_EV_ANY, TEX_EV_GPU };
+enum { TEX_EV_ANY, TEX_EV_GPU, TEX_EV_HDR };
 static struct {
     int started;
     u64 tail;
@@ -3494,14 +3530,17 @@ static int tex_ix_is(const TexIx* e, const DsState* ds, u32 handle) {
 /* the events over an entry's memory: for a plain texture, tex_events_gen over the headers and the texture. For a
    render target read whole, ADDR_GENS_TEX over the headers and ADDR_GENS_GPU over the target (a result or a change of
    the mappings there): the target's own draws change its pixels on the GPU, not what the slot binds */
-static int tex_ix_gen(const Surf* t, int rt, u64 tic_at, u64 tsc_at, u32* gen) {
-    if (!rt) return tex_events_gen(t, tic_at, tsc_at, gen);
+/* Apart: the headers' in hgen and the texture's in tgen. A header's granule (ADDR_GENS_SHIFT) holds the pool around
+   it, and in some games the targets and buffers the GPU writes too: there the headers' generations move at most draws
+   while the 64 bytes stay, which tex_ix_headers_same then compares */
+static int tex_ix_gen(const Surf* t, int rt, u64 tic_at, u64 tsc_at, u32* hgen, u32* tgen) {
     u32 a = 0, b = 0, c = 0;
     if (atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed) ||
         !addr_gens_read(ADDR_GENS_TEX, tic_at, 32, &a) || !addr_gens_read(ADDR_GENS_TEX, tsc_at, 32, &b) ||
-        !addr_gens_read(ADDR_GENS_GPU, t->gva, vk_surf_guest_size(t), &c))
+        !addr_gens_read(rt ? ADDR_GENS_GPU : ADDR_GENS_TEX, t->gva, rt ? vk_surf_guest_size(t) : t->size, &c))
         return 0;
-    *gen = a + b + c;
+    *hgen = a + b;
+    *tgen = c;
     return 1;
 }
 /* a target an entry keeps, at each take: defined (else memory has its texels, and the full resolve reads them), and
@@ -3510,6 +3549,18 @@ static int tex_ix_target_take(Surf* t) {
     if (vk_surf_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED) return 0;
     note_read(t);
     return 1;
+}
+/* the generations of the three spaces ADDR_GENS_TEX sums, over the headers (0 to 2) and over the texture (3 to 5) */
+static void tex_ix_spaces(const Surf* t, int rt, u64 tic_at, u64 tsc_at, u32* g) {
+    static const int sp[3] = {ADDR_GENS_GPU, ADDR_GENS_WRITE, ADDR_GENS_TAKE};
+    for (int k = 0; k < 3; k++) {
+        u32 a = 0, b = 0, c = 0;
+        addr_gens_read(sp[k], tic_at, 32, &a);
+        addr_gens_read(sp[k], tsc_at, 32, &b);
+        addr_gens_read(sp[k], t->gva, rt ? vk_surf_guest_size(t) : t->size, &c);
+        g[k] = a + b;
+        g[3 + k] = c;
+    }
 }
 static TexIx* tex_ix_entry(u32 k) { return &g_tex_ix[t_rc].e[0][0] + k; }
 static void tex_ev_node_free(u32 k) {
@@ -3532,6 +3583,11 @@ static void tex_ev_event(u32 slot, u32 kind, void* ctx) {
         TexIx* e = tex_ix_entry(ev->node[k].entry);
         const int live = e->serial == ev->node[k].serial && e->ev_ok;
         if (live && ev->node[k].kind == TEX_EV_GPU && kind != ADDR_GENS_LOG_GPU) { /* a target's own draws */
+            at = &ev->node[k].next;
+            continue;
+        }
+        if (live && ev->node[k].kind == TEX_EV_HDR) { /* the headers' granules: compared at the next check */
+            e->hdr_moved = 1;
             at = &ev->node[k].next;
             continue;
         }
@@ -3579,7 +3635,7 @@ static int tex_ev_index(TexIx* e, u32 k, u64 tic_at, u64 tsc_at, const Surf* t, 
     n += addr_gens_slots(tsc_at, 32, slots + n, 1);
     const u32 nt = n == 2 ? addr_gens_slots(t->gva, rt ? vk_surf_guest_size(t) : t->size, slots + 2, TEX_IX_SPAN) : 0;
     if (!nt) return 0;
-    for (u32 i = 0; i < 2 + nt; i++) kinds[i] = i >= 2 && rt ? TEX_EV_GPU : TEX_EV_ANY;
+    for (u32 i = 0; i < 2 + nt; i++) kinds[i] = i < 2 ? TEX_EV_HDR : rt ? TEX_EV_GPU : TEX_EV_ANY;
     n = 2 + nt;
     if (!ev->free && ev->fresh + n > TEX_IX_NODES) tex_ev_sweep();
     for (u32 i = 0; i < n; i++) {
@@ -3599,6 +3655,30 @@ static int tex_ev_index(TexIx* e, u32 k, u64 tic_at, u64 tsc_at, const Surf* t, 
     }
     return 1;
 }
+/* A plain texture's granules moved (a GPU-side write, a result, a target taken or a surface there, or only another
+   surface in the same granule): what the memo's hit asks then, as its checks hold for a texture the memo keeps. No
+   result and no storage image pending over its memory, no target at its address, and its own check gives it again
+   (vk_tex_recheck, which takes in a target drawn over it). Targets are not asked again */
+static int tex_ix_texture_holds(const TexIx* e, Surf* t) {
+    const u64 size = vk_surf_guest_size(t);
+    CNT(g_tx_why)[TW_TEX_ASKED]++;
+    /* a target made at its address since: the full lookup takes the target (as an entry is made only of a texture with
+       none there) */
+    if (e->rt || vk_rt_find(t->gva) || pend_hit(&g_pend_any, t->gva, size)) return 0;
+    if (atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed) && vk_gfx_image_pending_besides(t->gva, size, t))
+        return 0;
+    if (vk_tex_recheck(t) != t) return 0;
+    CNT(g_tx_why)[TW_TEX_HELD]++;
+    return 1;
+}
+/* the headers in memory now, the same 64 bytes as e's: read after their generations, so a write those count is in them */
+static int tex_ix_headers_same(const TexIx* e, u64 tic_at, u64 tsc_at) {
+    u32 tic[8], tsc[8];
+    vk_gmem_words(tic_at, tic, 8);
+    vk_gmem_words(tsc_at, tsc, 8);
+    CNT(g_tx_why)[TW_HDR_COMPARED]++;
+    return !memcmp(tic, e->sl.res.tic, sizeof tic) && !memcmp(tsc, e->sl.res.tsc, sizeof tsc);
+}
 /* whether e, an entry of handle for ds, still gives its texture: by the stamps, else by the events over it */
 static int tex_ix_holds(TexIx* e, const DsState* ds, u32 handle, const TexStamps* now) {
     Surf* t = e->sl.res.t;
@@ -3614,29 +3694,53 @@ static int tex_ix_holds(TexIx* e, const DsState* ds, u32 handle, const TexStamps
     int fail = -1;
     const u64 tic_at = ds->bind.tex_pool + (handle & 0xFFFFF) * 32ull,
               tsc_at = ds->bind.smp_pool + ((handle >> 20) & 0xFFF) * 32ull;
-    u32 egen = 0;
+    u32 hgen = 0, egen = 0;
     if (e->surf_epoch != vk_surf_epoch_at(e->t_gva)) /* before any read of t, which can be freed since */
         fail = TX_IX_F_SURFACE;
     else if (t->is_rt != e->rt || t->host || rdep_meets(t) || jn_meets(t))
         fail = TX_IX_F_KIND;
     else if (e->indexed ? !e->ev_ok || atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed)
-                        : (tex_events_watch(), !tex_ix_gen(t, e->rt, tic_at, tsc_at, &egen) || egen != e->egen))
+                        : (tex_events_watch(), !tex_ix_gen(t, e->rt, tic_at, tsc_at, &hgen, &egen) ||
+                           (egen != e->egen && !tex_ix_texture_holds(e, t))))
         fail = TX_IX_F_GENS;
-    else if (e->indexed && state_check() && (!tex_ix_gen(t, e->rt, tic_at, tsc_at, &egen) || egen != e->egen) &&
-             (tex_ev_drain(), e->ev_ok)) { /* drained again: a bump logged after the first drain is no miss */
-        CNT(g_tx_ix_n)[TX_IX_EV_MISSED]++; /* the generations moved where the index cleared nothing */
+    else if (e->indexed && state_check() && (!tex_ix_gen(t, e->rt, tic_at, tsc_at, &hgen, &egen) || egen != e->egen ||
+                                             (hgen != e->hgen && !e->hdr_moved)) &&
+             (tex_ev_drain(), e->ev_ok && (egen != e->egen || !e->hdr_moved))) {
+        /* drained again: a bump logged after the first drain is no miss */
+        CNT(g_tx_ix_n)[TX_IX_EV_MISSED]++; /* the generations moved where the index told nothing */
         slot_wrong("texture's event index");
         fail = TX_IX_F_GENS;
     } else if (e->indexed && state_check() && !e->ev_ok)
         fail = TX_IX_F_GENS;
-    else if (!headers_unwritten(e->sl.res.tic, e->sl.res.tsc, (HdrSeen){&e->hdr_epoch, &e->wseen, &e->cgen, &e->cgen_ok},
-                                tic_at, tsc_at, now->ww_epoch, vk_ww_now()))
+    /* the headers' granules moved (an event counted, or one logged): their bytes are compared, not taken as written */
+    else if ((e->indexed ? e->hdr_moved : hgen != e->hgen) && !tex_ix_headers_same(e, tic_at, tsc_at))
+        fail = TX_IX_F_HEADERS;
+    if (fail < 0 && !e->indexed) e->egen = egen; /* the texture held after its granules moved */
+    if (fail < 0 && (e->indexed ? e->hdr_moved : hgen != e->hgen)) {
+        CNT(g_tx_why)[TW_HDR_KEPT]++;
+        e->hgen = hgen; /* read before the bytes: a later write moves it again */
+        e->hdr_moved = 0;
+        if (e->indexed && state_check()) tex_ix_gen(t, e->rt, tic_at, tsc_at, &e->hgen, &egen);
+    }
+    if (fail >= 0) {
+    } else if (!headers_unwritten(e->sl.res.tic, e->sl.res.tsc,
+                                  (HdrSeen){&e->hdr_epoch, &e->wseen, &e->cgen, &e->cgen_ok}, tic_at, tsc_at,
+                                  now->ww_epoch, vk_ww_now()))
         fail = TX_IX_F_HEADERS;
     else if (e->rt ? !tex_ix_target_take(t)
-                   : !tex_quiet_now(t, now->ww_epoch) && (vk_tex_recheck(t) != t || !tex_quiet_now(t, now->ww_epoch)))
+                   : !tex_quiet_now(t, now->ww_epoch) && (vk_tex_recheck(t) != t || !tex_quiet_now(t, now->ww_epoch))) {
         fail = TX_IX_F_TEXTURE;
-    else if (!e->rt && t->wgen != e->wgen) /* a write into the texture itself, as the memo's events ask */
+        CNT(g_tx_why)[TW_TEX_RECHECK]++;
+    } else if (!e->rt && t->wgen != e->wgen) { /* a write into the texture itself, as the memo's events ask */
         fail = TX_IX_F_TEXTURE;
+        CNT(g_tx_why)[TW_TEX_WGEN]++;
+    }
+    if (fail == TX_IX_F_GENS && !e->indexed) { /* which space and range moved */
+        u32 g[6];
+        tex_ix_spaces(t, e->rt, tic_at, tsc_at, g);
+        for (int k = 0; k < 6; k++) CNT(g_tx_why)[TW_HDR_GPU + k] += g[k] != e->sp[k];
+        CNT(g_tx_why)[TW_GENS_RT] += (u64)e->rt;
+    }
     if (fail >= 0) {
         CNT(g_tx_ix_n)[fail]++;
         e->ok = 0;
@@ -3682,8 +3786,19 @@ static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
         if (state_check()) { /* resolved again in full: the same texture and headers */
             TexRes full;
             tex_resolve(ds, handle, &full);
-            if (full.t != x->t || memcmp(full.tic, x->tic, sizeof full.tic) || memcmp(full.tsc, x->tsc, sizeof full.tsc))
+            if (full.t != x->t || memcmp(full.tic, x->tic, sizeof full.tic) || memcmp(full.tsc, x->tsc, sizeof full.tsc)) {
+                CNT(g_tx_why)[TW_WRONG_TAKE]++;
+                LOG_LIMIT(8,
+                          "vulkan: draw_state_check=1: tex_ix: handle %08x gave the %s %ux%u at %llx, the full resolve "
+                          "the %s %ux%u at %llx; headers %s\n",
+                          handle, x->t && x->t->is_rt ? "target" : "texture", x->t ? x->t->w : 0, x->t ? x->t->h : 0,
+                          (unsigned long long)(x->t ? x->t->gva : 0), full.t && full.t->is_rt ? "target" : "texture",
+                          full.t ? full.t->w : 0, full.t ? full.t->h : 0, (unsigned long long)(full.t ? full.t->gva : 0),
+                          memcmp(full.tic, x->tic, sizeof full.tic) || memcmp(full.tsc, x->tsc, sizeof full.tsc)
+                              ? "differ"
+                              : "the same");
                 slot_wrong("texture by its pool index");
+            }
         }
         return;
     }
@@ -3699,15 +3814,25 @@ static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
     }
     const u64 tic_at = ds->bind.tex_pool + (handle & 0xFFFFF) * 32ull,
               tsc_at = ds->bind.smp_pool + ((handle >> 20) & 0xFFF) * 32ull;
-    u32 egen = 0;
+    u32 hgen = 0, egen = 0;
     tex_events_watch();
-    const int egen_ok = tex_ix_gen(t, rt, tic_at, tsc_at, &egen);
+    const int egen_ok = tex_ix_gen(t, rt, tic_at, tsc_at, &hgen, &egen);
     const u32 surf_epoch = vk_surf_epoch_at(t->gva);
     /* the generations are read after the resolve: kept only where no global stamp moved from before the resolve to
        after them, so that they describe what the resolve read */
     const TexStamps after = tex_stamps_now();
     if (!egen_ok || !tex_stamps_same(&now, &after, rt)) {
         CNT(g_tx_ix_n)[TX_IX_RACED]++;
+        CNT(g_tx_why)[TW_R_EGEN] += !egen_ok;
+        CNT(g_tx_why)[TW_R_OVERFLOW] += atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed) != 0;
+        CNT(g_tx_why)[TW_R_GW] += now.gw != after.gw;
+        CNT(g_tx_why)[TW_R_ADDS] += now.adds != after.adds;
+        CNT(g_tx_why)[TW_R_IMG] += now.img_adds != after.img_adds;
+        CNT(g_tx_why)[TW_R_TAKE] += !rt && now.take != after.take;
+        CNT(g_tx_why)[TW_R_PRESENT] += now.present != after.present;
+        CNT(g_tx_why)[TW_R_SURF] += now.surf_epoch != after.surf_epoch;
+        CNT(g_tx_why)[TW_R_WW] += now.ww_epoch != after.ww_epoch;
+        CNT(g_tx_why)[TW_R_MAP] += now.map != after.map;
         return;
     }
     TexIx* set = tex_ix_set(handle);
@@ -3733,6 +3858,7 @@ static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
                  .tex_max = ds->bind.tex_max,
                  .smp_max = ds->bind.smp_max,
                  .surf_epoch = surf_epoch,
+                 .hgen = hgen,
                  .egen = egen,
                  .wgen = t->wgen,
                  .hdr_epoch = now.ww_epoch,
@@ -3753,6 +3879,8 @@ static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
     e->sl.res.slot = 0;
     x->slot = SH_MAXTEX + 1 + (u32)(e - &g_tex_ix[t_rc].e[0][0]);
     CNT(g_tx_ix_n)[TX_IX_MADE]++;
+    tex_ix_spaces(t, rt, tic_at, tsc_at, e->sp);
+    CNT(g_tx_why)[rt ? TW_MADE_RT : t->wgen ? TW_MADE_WRITTEN : TW_MADE_PLAIN]++;
 }
 /* slot i's texture of handle into x: its slot where that holds, else tex_resolve */
 static void tex_slot_resolve(const DsState* ds, int i, u32 handle, TexRes* x) {
@@ -3917,7 +4045,10 @@ static void fs_table_check(const FsEntry* e, const TexRes* res, int nt, const Fs
     for (int i = 0; i < nt && same; i++)
         same = e->res[i].t == res[i].t && !memcmp(e->res[i].tic, res[i].tic, sizeof res[i].tic) &&
                !memcmp(e->res[i].tsc, res[i].tsc, sizeof res[i].tsc);
-    if (!same) slot_wrong("fragment key from the table");
+    if (!same) {
+        CNT(g_tx_why)[TW_WRONG_TABLE]++;
+        slot_wrong("fragment key from the table");
+    }
 }
 /* the key of the draw, which the next draw keeps while nothing moved (FsLast): what it was made of, and the counts read
    before its textures were */
