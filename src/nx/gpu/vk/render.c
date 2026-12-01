@@ -6320,6 +6320,10 @@ typedef struct {
     u64 fixed;     /* the part of the key that a draw's bindings do not move (tex_part_fixed) */
     int mapped;    /* its program reads the pool map: the map's generation is in the key */
     int map_state; /* the draw's map as the key read it (g_map_draw.state) */
+    /* draw_timing: the inputs and handles of the stage's last key, to tell which moved (VkDrawCounts.part_made) */
+    u64 in[VK_PART_INS], in_fixed;
+    u32 in_hs[SH_MAXTEX];
+    int in_nt;
     u32 nw, nuse, nbp, nt;
     u64 scaled[2]; /* the bits the part added to scaled */
     u32 wbind[SH_MAXTEX];
@@ -6354,25 +6358,62 @@ static u64 tex_part_fixed(const VkSh* s, int stage, Surf* const* rt, Surf* zt, u
    handle (hs, 0 for an indexed slot), the draw's map as the stage found it (map_state: g_map_draw.state), the frame
    and the submission, and the stamps of the GPU-side writes, the surfaces (epoch, as the caller read it) and the
    CPU's write epochs that the texture lookups check. Never 0 */
-static u64 tex_part_key(u64 fixed, const DsState* ds, int mapped, int map_state, u32 epoch, const u32* hs, int nt) {
-    const u64 in[] = {(u64)(uintptr_t)gpu_ds_canonical(ds),
-                      ds->bind.tex_pool,
-                      ds->bind.smp_pool,
-                      (u64)ds->bind.tex_max << 32 | ds->bind.smp_max,
-                      (u64)ds->bind.tex_bank << 8 | ds->bind.smp_mode,
-                      gpu_mem_generation(),
-                      atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + vk_uma_writes(),
-                      vk_gfx_image_adds(),
-                      epoch,
-                      vk_ww_epoch(),
-                      vk_rt_take_gen(),
-                      g_vk_present,
-                      vk_frame_id(),
-                      vk_submit_number(),
-                      (u64)(u32)map_state,
-                      mapped ? vk_pool_gpu_gen() : 0};
+/* draw_timing: what made a stage's part be made in full (VkDrawCounts.part_made), the inputs of its key in order and
+   then what is no input, and the slot that kept a part from being one to keep (part_slot) */
+static const char* const g_tex_part_made[VK_PART_N] = {"the draw state",
+                                                       "the texture pool",
+                                                       "the sampler pool",
+                                                       "the pools' sizes",
+                                                       "the texture bank or sampler mode",
+                                                       "a GPU-side write",
+                                                       "a result added",
+                                                       "a write in place",
+                                                       "a storage image",
+                                                       "the surface table",
+                                                       "a write epoch",
+                                                       "a target taken",
+                                                       "the present",
+                                                       "the frame",
+                                                       "the submission",
+                                                       "the map's state",
+                                                       "the map's generation",
+                                                       "the program, the stage or the targets",
+                                                       "a handle",
+                                                       "no part before it",
+                                                       "the part before it had a slot that keeps none",
+                                                       "the same key and a texture of it with a check of its own"};
+static const char* const g_tex_part_slot[VK_PART_SLOT_N] = {
+    "another path than the plain one (a target of the draw, a save, a scaled or placed texture)",
+    "no view",
+    "a target of another size",
+    "a flagged slot",
+    "the depth target read only",
+    "a texture over another",
+    "a resolve with no memo",
+    "a slot the map learns"};
+static void tex_part_inputs(const DsState* ds, int mapped, int map_state, u32 epoch, u64 in[VK_PART_INS]) {
+    const u64 now[VK_PART_INS] = {(u64)(uintptr_t)gpu_ds_canonical(ds),
+                                  ds->bind.tex_pool,
+                                  ds->bind.smp_pool,
+                                  (u64)ds->bind.tex_max << 32 | ds->bind.smp_max,
+                                  (u64)ds->bind.tex_bank << 8 | ds->bind.smp_mode,
+                                  gpu_mem_generation(),
+                                  atomic_load_explicit(&g_pend_any.adds, memory_order_acquire),
+                                  vk_uma_writes(),
+                                  vk_gfx_image_adds(),
+                                  epoch,
+                                  vk_ww_epoch(),
+                                  vk_rt_take_gen(),
+                                  g_vk_present,
+                                  vk_frame_id(),
+                                  vk_submit_number(),
+                                  (u64)(u32)map_state,
+                                  mapped ? vk_pool_gpu_gen() : 0};
+    memcpy(in, now, sizeof now);
+}
+static u64 tex_part_key(u64 fixed, const u64 in[VK_PART_INS], const u32* hs, int nt) {
     u64 key = fixed;
-    for (u32 k = 0; k < sizeof in / sizeof in[0]; k++) key = snx_fnv_step(key, in[k]);
+    for (u32 k = 0; k < VK_PART_INS; k++) key = snx_fnv_step(key, in[k]);
     for (int i = 0; i < nt; i++) key = snx_fnv_step(key, hs[i]);
     return key | 1;
 }
@@ -8104,8 +8145,29 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         part_fixed = tex_part_fixed(s, stage, rt, zt, n,
                                     (u32)images->sampled_general << 2 | (u32)(fb != NULL) << 1 | (u32)(scaled != NULL),
                                     (u32)table << 1 | (u32)(table && recorded && !addressed && !fetch), mapped);
-        part_key = tex_part_key(part_fixed, ds, mapped, g_map_draw.state, part_epoch, hs, nt);
+        u64 part_in[VK_PART_INS];
+        tex_part_inputs(ds, mapped, g_map_draw.state, part_epoch, part_in);
+        part_key = tex_part_key(part_fixed, part_in, hs, nt);
         int held = tex_part_held(tp, part_key, nt, res, hs);
+        if (g_settings.draw_timing) { /* the first input that is not the stage's last key's */
+            if (!held) {
+                u32 why = VK_PART_FIRST;
+                if (tp->key == part_key) {
+                    why = VK_PART_CHECK;
+                } else if (tp->in_nt) {
+                    why = VK_PART_UNKEPT;
+                    if (tp->in_nt != nt || memcmp(tp->in_hs, hs, (size_t)nt * sizeof *hs)) why = VK_PART_HANDLE;
+                    for (u32 k = VK_PART_INS; k-- > 0;)
+                        if (tp->in[k] != part_in[k]) why = k;
+                    if (tp->in_fixed != part_fixed) why = VK_PART_FIXED;
+                }
+                g_stats.n.part_made[why]++;
+            }
+            memcpy(tp->in, part_in, sizeof tp->in);
+            memcpy(tp->in_hs, hs, (size_t)nt * sizeof *hs);
+            tp->in_fixed = part_fixed;
+            tp->in_nt = nt;
+        }
         if (held && state_check()) { /* made again in full, and compared after the loop */
             part_check = 1;
             part_was = *tp;
@@ -8366,7 +8428,17 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
             own_view = t == x->t; /* the resolve's own texture, nothing put in its place */
             plain_path = 1;
         }
-        if (!plain_path || !view || guest || (st->flags & 1) || depth_ro || x->over || !x->memo) part_keep = 0;
+        if (!plain_path || !view || guest || (st->flags & 1) || depth_ro || x->over || !x->memo) {
+            if (part_keep && g_settings.draw_timing)
+                g_stats.n.part_slot[!plain_path     ? 0
+                                    : !view         ? 1
+                                    : guest         ? 2
+                                    : st->flags & 1 ? 3
+                                    : depth_ro      ? 4
+                                    : x->over       ? 5
+                                                    : 6]++;
+            part_keep = 0;
+        }
         const Surf* sampled = view ? t : NULL; /* the texture whose own view is bound, for the sampler */
         if (g_draw_depth == 1) {
             bp_sampled(x->t);
@@ -8535,7 +8607,10 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         }
         if (recorded && !addressed && !fetch) memset(rec, 0, SH_RECORD_GBUF * sizeof *rec);
         rec_n = tex_at + (u32)nt;
-        if (part_keep && learn) part_keep = 0;
+        if (part_keep && learn) {
+            if (g_settings.draw_timing) g_stats.n.part_slot[7]++;
+            part_keep = 0;
+        }
         if (part_keep) memcpy(tp->words, words, (size_t)nt * sizeof *words);
     }
     if (part_keep) { /* each slot took the plain path: kept for the stage's next set */
@@ -11136,6 +11211,28 @@ static void vk_render_prep_log(void) {
                 "the worker %llu kept of %llu\n",
                 (unsigned long long)part[0][0], (unsigned long long)(part[0][0] + part[0][1]),
                 (unsigned long long)part[1][0], (unsigned long long)(part[1][0] + part[1][1]));
+        if (g_settings.draw_timing) { /* this thread's, since the last report (vk_render_stats_log) */
+            char line[1200];
+            int at = 0;
+            for (u32 k = 0; k < VK_PART_N && at < (int)sizeof line - 100; k++) {
+                const u64 made = g_stats.n.part_made[k] - g_stats.was.part_made[k];
+                if (made)
+                    at += snprintf(line + at, sizeof line - (size_t)at, "%s%s %llu", at ? ", " : "", g_tex_part_made[k],
+                                   (unsigned long long)made);
+            }
+            if (at)
+                LOG("vulkan: stage sets' textures parts made in full, by the first input of their key that is not "
+                    "their stage's last: %s\n",
+                    line);
+            at = 0;
+            for (u32 k = 0; k < VK_PART_SLOT_N && at < (int)sizeof line - 140; k++) {
+                const u64 slots = g_stats.n.part_slot[k] - g_stats.was.part_slot[k];
+                if (slots)
+                    at += snprintf(line + at, sizeof line - (size_t)at, "%s%s %llu", at ? ", " : "", g_tex_part_slot[k],
+                                   (unsigned long long)slots);
+            }
+            if (at) LOG("vulkan: stage sets' textures parts not kept for a slot of theirs: %s\n", line);
+        }
         const u64 chk = atomic_exchange_explicit(&g_tex_part_chk[0], 0, memory_order_relaxed),
                   chk_bad = atomic_exchange_explicit(&g_tex_part_chk[1], 0, memory_order_relaxed);
         if (chk)
@@ -14184,8 +14281,9 @@ static int cont_vtex(const DsState* ds) {
     u32 hs[SH_MAXTEX];
     tex_handles(ds, g_cont.vs_bind, ds->bind.tex_bank, &g_cont.vs->si, g_cont.vnt, hs);
     /* the draw's map is the draw before's (cont_draw checked its words), so the state the stage found is too */
-    const u64 key = tex_part_key(tp->fixed, ds, tp->mapped, tp->map_state,
-                                 atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed), hs, g_cont.vnt);
+    u64 in[VK_PART_INS];
+    tex_part_inputs(ds, tp->mapped, tp->map_state, atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed), in);
+    const u64 key = tex_part_key(tp->fixed, in, hs, g_cont.vnt);
     if (!tex_part_held(tp, key, g_cont.vnt, NULL, hs)) return 0;
     /* what a set that takes the kept part does past its descriptors (stage_set_) */
     for (u32 k = 0; k < tp->nbp; k++) bp_sampled(tp->bp[k]);

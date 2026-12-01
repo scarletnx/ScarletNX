@@ -1666,7 +1666,10 @@ static int vertex_texture_continuation_case(GpuChannel* channel, u64 target, u64
     second.first = 3;
     both.count = 6;
     /* each turn: the first draw makes the state's entry, the second keeps its resolve and a continuation, and the
-       third is the next record. Turn 0's third draws both triangles from bank B; turn 1's the second from bank A */
+       third is the next record. Turn 0's third draws both triangles from bank B; turn 1's the second from bank A.
+       With draw_timing, which counts why a stage's textures part is made in full (VkDrawCounts.part_made) */
+    const int timed = g_settings.draw_timing;
+    g_settings.draw_timing = 1;
     for (u32 turn = 0; turn < 2; turn++) {
         channel->ds.bind.cb_addr[0][2] = bank_a;
         vk_lock();
@@ -1691,6 +1694,7 @@ static int vertex_texture_continuation_case(GpuChannel* channel, u64 target, u64
         CHECK(!index_pixels(target, &px[turn]));
         vk_unlock();
     }
+    g_settings.draw_timing = timed;
     r[0x811] = 0;
     r[0x55F] = 0;
     channel->ds.bind.cb_addr[0][2] = 0;
@@ -1712,6 +1716,25 @@ static int vertex_texture_continuation_case(GpuChannel* channel, u64 target, u64
     CHECK(ok);
     puts("continuation draws: a draw of the draw before's vertex texture takes the short setup, one of another "
          "texture the full setup");
+    /* the draw of another texture made its vertex stage's part in full, for the handle alone; the short setup none */
+    u64 made[2] = {0}, handle = counts[1].part_made[VK_PART_HANDLE] - counts[0].part_made[VK_PART_HANDLE];
+    u32 reason = VK_PART_N;
+    for (u32 k = 0; k < VK_PART_N; k++)
+        for (u32 turn = 0; turn < 2; turn++) {
+            const u64 n = counts[turn * 2 + 1].part_made[k] - counts[turn * 2].part_made[k];
+            if (n && !turn && reason == VK_PART_N) reason = k;
+            made[turn] += n;
+        }
+    ok = made[0] == 1 && handle == 1 && !made[1];
+    if (!ok)
+        fprintf(stderr,
+                "textures parts: the draw of another vertex texture made %llu parts in full (1 expected), %llu of "
+                "them for a handle (1 expected; the first reason counted is %u, %u being a handle), and the draw "
+                "that took the short setup %llu (0 expected)\n",
+                (unsigned long long)made[0], (unsigned long long)handle, reason, (u32)VK_PART_HANDLE,
+                (unsigned long long)made[1]);
+    CHECK(ok);
+    puts("textures parts: a draw of another vertex texture makes its stage's part in full, counted for the handle");
     return 0;
 }
 
