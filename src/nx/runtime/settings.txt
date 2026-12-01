@@ -1602,7 +1602,7 @@ setting Draw slots
 setting NVN binds
     key nvn_binds
     int 0 2
-    default 0
+    default 2
     startup
     words Off|Shadow|On
     help 1 = docs/dev/draw-path-rewrite.md, option B's first step: the NVN front end translates each constant buffer,
@@ -1624,7 +1624,7 @@ setting TIC ways
 setting Tex ix
     key tex_ix
     int 0 2
-    default 0
+    default 1
     startup
     words Off|On|Index
     help 1 = with draw_slots=3, docs/dev/draw-path-rewrite.md, option B's texture step: the renderer keeps what each
