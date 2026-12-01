@@ -351,7 +351,7 @@ Built on option A (`draw_slots=3`), on branch `rewrite/option-b`, each step behi
    compares a window before, 0.93 million after (0.88 million answered by the id); the kept draws' vertex format
    failures stay at about 1.25 million, as each is a real difference from the entry's format. About 1.3 ids a
    present are given. The draw's time did not move outside the noise (2,334 ns off, 2,376 on, one run each).
-3. **Textures by their pool index** (`tex_ix`). See the next section. The setting is 0 by default.
+3. **Textures by their pool index** (`tex_ix`). See the next section. `nvn_binds=2` and `tex_ix=1` are the defaults since three pairs against PR 3161.
 
 ### Option B's texture step: host objects by pool index
 
@@ -412,6 +412,15 @@ Game-0f645a44's open world, 600 presents:
 - One quiet pair of the same build, `tex_ix` 0 then 1: 2,320 and 2,269 ns a draw, 88.0 and 89.7 fps.
 - One quiet pair against PR 3161 alone (35321c586) with `nvn_binds=2` and `tex_ix=1`: 2,326 and 2,220 ns a draw, 87.8
   and 91.0 fps (other load on CCD0 under 0.3 cores).
+
+Then the event index (`tex_ix=2`): ADDR_GENS_TEX's bumps go into a log, and an index from address slots to the
+entries clears them, so an indexed entry asks one bit in place of its generations. The shadow found 0 events missed
+by it and 0 slots wrong. One pair against `tex_ix=1`: 2,354 and 2,312 ns a draw, 86.7 and 88.6 fps; too small to
+choose it on one pair, so it stays behind its setting.
+
+Three pairs against PR 3161 at 318bc45bc, in the order 3161 B B 3161 3161 B, B with `nvn_binds=2` and `tex_ix=1`,
+each run with under 1 core of other load on CCD0: the medians are 2,325 ns a draw and 88.4 fps for PR 3161, 2,240 ns
+and 90.2 fps for option B. Those two settings are the defaults since.
 
 What is left: the events check of each slot. A cheaper test of "no event over this entry" (an index from guest
 address to entries that the events clear, as option A's design has it) would make most takes one bit.
