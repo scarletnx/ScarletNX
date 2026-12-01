@@ -1701,7 +1701,7 @@ setting Fragment cold slots
 setting Pool map
     key pool_map
     int 0 1
-    default 1
+    default 0
     startup
     words Off|On
     help 1 = a game's textures, where the GPU has unified image layouts and reads an Ounce game's global memory or a
