@@ -2345,6 +2345,52 @@ static int check_alias_newer_target(void) {
     return 0;
 }
 
+/* The same two addresses, with the older target published (an owner over its span) in place of a write-back: the
+   publish leaves out the bytes of the newer target at the other address, as it does those of one at its own. It went
+   over them and stamped them written, and the newer target's next use loaded the older pixels over its own: one
+   game's world showed old frames' pieces in place of its textures */
+static int check_alias_newer_publish(void) {
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    CHECK(ch);
+    u32* r = ch->r3d;
+    const u64 cpu = HEAP_BASE + 0xA90000, older = 0x9880000ull, newer = 0x9980000ull;
+    CHECK(mem_map(cpu, 0x10000, MS_NORMAL, PERM_RW) == 0);
+    memset(GP(cpu), 0, 0x10000);
+    gmmu_map(older, cpu, 0x10000);
+    gmmu_map(newer, cpu, 0x10000);
+    r[0x487] = 1;
+    r[0x202] = 64; /* 16 RGBA pixels, pitch linear */
+    r[0x203] = 16;
+    r[0x204] = 0xD5; /* A8B8G8R8 */
+    r[0x205] = 0x1000;
+    r[0x206] = 1;
+    const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1};
+    r[0x201] = (u32)older;
+    memcpy(&r[0x360], red, sizeof red);
+    engine_clear(ch, 15 << 2);
+    r[0x201] = (u32)newer;
+    memcpy(&r[0x360], green, sizeof green);
+    engine_clear(ch, 15 << 2);
+    vk_render_end();
+    Surf *a = vk_rt_find(older), *b = vk_rt_find(newer);
+    CHECK(a && b && a != b && b->wseq > a->wseq);
+    vk_lock();
+    vk_surf_publish(a);
+    vk_unlock();
+    vk_rt_note_read(b); /* its next use */
+    u8 px[4];
+    CHECK(vk_rt_find(newer) == b);
+    CHECK(!read_pixel0(b, px));
+    if (px[0] != 0 || px[1] != 255) {
+        fprintf(stderr, "the newer target after an older one's publish at another address: %u %u %u %u, not green\n",
+                px[0], px[1], px[2], px[3]);
+        return 1;
+    }
+    CHECK(mem_unmap(cpu, 0x10000) == 0);
+    free(ch);
+    return 0;
+}
+
 /* A render target whose GPU address the game maps to other memory: its pixels go to the memory it showed, and it goes,
    as it describes memory that is gone. One game unmapped its scene targets, its movie player took their memory for
    VIC's output and the game mapped that at the old targets' addresses: the targets stayed, and each movie frame
@@ -9443,6 +9489,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_present_effects());
     CHECK(!check_clear_load_op());
     CHECK(!check_alias_newer_target());
+    CHECK(!check_alias_newer_publish());
     CHECK(!check_remapped_target());
     CHECK(!check_sparse_while_submitting());
     CHECK(!check_multisample_shader_gate());
