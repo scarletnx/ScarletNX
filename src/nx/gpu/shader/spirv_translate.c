@@ -3258,13 +3258,14 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     c->discarded = (has_flow && stage == ST_FS) || advanced_blend || si->late_depth
                        ? spv_emit_function_variable_init(&c->emit, pred_ptr, c->false_value)
                        : 0;
-    if (cb_bda) cbb_prologue(c, push, cbuf_used);
+    /* the fetch first: its prologue declares the function's variables, which come before any other instruction */
     if (fetch_mask) {
         const VfTypes vt = {&c->emit, c->bool_type, c->u32_type, i32_type, c->f32_type, vec2, u64_type, c->glsl,
                             c->zero};
         maxwell_fetch_prologue(c, si, &vt, fetch_mask, inputs, input_vec_type, vertex_index, instance_index,
                                base_instance, reg_ptr);
     }
+    if (cb_bda) cbb_prologue(c, push, cbuf_used);
     if (capture_output) {
         /* Attachment writes occur only after the guest's discard, alpha and native depth/stencil tests. An
            independent marker is required: source alpha zero is still a valid input to advanced equations. */
