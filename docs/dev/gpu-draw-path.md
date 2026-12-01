@@ -180,7 +180,14 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    run waits in `render.c`, and the next command of any thread records it first (`rec_run_end`). A Maxwell program
    reads each word of its push from the block's copy of the draw's words (`shader_push_read`), and only the block's
    place (`SH_PUSH_BLOCK_AT`) from the push. So a Maxwell draw that can join pushes only that uvec4. A pre-draw
-   capture reads its stamp the same way, so its draws join runs too.
+   capture reads its stamp the same way, so its draws join runs too. The place a Maxwell fragment program takes from
+   the varying is each invocation's own, and every word read through it was a load for each invocation. So its code
+   is a function of the place: the entry point calls it with the place of the subgroup's first invocation where
+   every invocation has that one, and the compiler then loads each word once for the subgroup; else with each
+   invocation's own (`by_place` in `spirv_translate.c`). This needs subgroup operations in fragment programs, and a
+   program of the pixel interlock keeps its code in the entry point. A bank's word by address is read through a
+   block whose word is `NonWritable` (`spv_emit_load_address_readonly`): without it a driver loads the word for
+   each invocation even where the address is the same in all of them.
 6. **Fewer draws after the merge.** Count the Vulkan draw calls a present that remain after step 5, and why each run
    ends: a change of pipeline, of a set, of a render pass, or a barrier. If many remain, find the cause that ends the
    most runs, and cut it. Examples are draws that differ only in a dynamic state that the block can hold, sets that

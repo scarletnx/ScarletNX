@@ -281,7 +281,7 @@ static u32 map_word(DirectCtx* c, u32 index) {
     const u32 offset = spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, t64, spv_emit_int_convert(&c->emit, t64, index, 0),
                                        spv_emit_constant64(&c->emit, t64, 2));
     const u32 at = spv_emit_iadd_u32(&c->emit, t64, shader_draw_address(c, SH_DRAW_MAP), offset);
-    return spv_emit_load_aligned(&c->emit, c->u32_type, spv_emit_address_pointer(&c->emit, c->u32_type, at), 4, 0);
+    return spv_emit_load_address_readonly(&c->emit, c->u32_type, at);
 }
 /* the bits of value from bit first on, count of them */
 static u32 map_bits(DirectCtx* c, u32 value, u32 first, u32 count) {
