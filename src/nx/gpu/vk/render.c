@@ -10252,7 +10252,9 @@ static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0,
             why = KR_CALL;
             DrawCall c;
             kr_call(dc, &c);
-            if (!memcmp(&ds->bind.tex_pool, &r->bind.tex_pool, sizeof r->bind - offsetof(DsBindings, tex_pool)) &&
+            /* the bindings past the constant buffers, but the binds' translations (DsBindings.cpu, nvn_binds): they
+               move with the addresses, which the kept resolve does not compare either */
+            if (!memcmp(&ds->bind.tex_pool, &r->bind.tex_pool, offsetof(DsBindings, cpu) - offsetof(DsBindings, tex_pool)) &&
                 !memcmp(&c, &r->dc, sizeof c)) {
                 why = KR_STAMPS;
                 PrepStamps now;
