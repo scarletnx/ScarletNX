@@ -2098,19 +2098,6 @@ setting GPU split
     help of it (gpu/gpu_queue.c). 0 = the GPU thread does both, one after the other. 2 = each, as it measures faster:
     help the game's work a present on the two threads against on one, with the other tried for a moment now and then
 
-setting Draw prep
-    key draw_prep
-    int 0 2
-    default 0
-    startup
-    words Off|On|Auto
-    help 1 = with the renderer thread, a thread of its own resolves the next draw's shaders, targets,
-    help textures and pipeline (the draw's state an earlier draw kept) while the renderer thread records the binds of
-    help the draw before it (gpu/vk/prep.c). A draw whose resolve needs more, or whose stamps moved, is resolved on the
-    help renderer thread as before. With draw_state_check=1 each result is compared with the renderer's own resolve.
-    help 2 = each, as it measures faster: the renderer thread's time a present with the thread against without it,
-    help with the other tried for a moment now and then (a CPU with few cores may lose time with it)
-
 setting Compute dispatches
     key compute
     int 0 1

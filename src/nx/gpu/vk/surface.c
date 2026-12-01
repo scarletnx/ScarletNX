@@ -3171,10 +3171,6 @@ static void rt_aside_check(Surf* s);
 void vk_rt_note_read(Surf* s) {
     vk_surf_touch(s);
     if (!s->is_rt) return;
-    if (s->aside && gpu_spec()) { /* a resolve ahead of the renderer thread (prep.c) changes no target */
-        gpu_spec_fail("a target put aside");
-        return;
-    }
     if (s->aside) rt_aside_check(s);
     /* a storage image kept over the target's memory (image_out.c), stored into since: a store kept over an owner
        already there moves nothing asked below, and the target kept its old pixels. Published first, it does, as
@@ -3185,10 +3181,6 @@ void vk_rt_note_read(Surf* s) {
     if (s->gw == gpu_mem_generation()) return;
     if (!gpu_mem_dirty_since(s->gw, s->gva, rt_bytes(s))) {
         s->gw = gpu_mem_generation(); /* still unwritten as of now: the next check asks only about later writes */
-        return;
-    }
-    if (gpu_spec()) {
-        gpu_spec_fail("a target to reload");
         return;
     }
     vk_rt_reload(s->gva);

@@ -123,20 +123,7 @@ static void vk_took(void) {
         plat_wake_word(&g_vk_baton);
     }
 }
-/* The resolving thread runs under the renderer thread's hold, which that thread keeps while it waits (vk/prep.c):
-   its own takes of the lock nest in it. A take there means that its work needs the lock for itself, which it can't
-   have: the resolve fails, and the renderer thread does the draw's resolve again */
-static _Thread_local int t_vklent;
-void vk_lock_lend(int on) {
-    t_vklent = on;
-    t_vkdepth = on ? 2 : 0; /* never 1: what the outermost hold does at its end stays the renderer thread's */
-}
 void vk_lock(void) {
-    if (t_vklent == 1) {
-        gpu_spec_fail("vk_lock");
-        LOG_LIMIT(8, "vulkan: draw_prep: a resolve ahead took vk_lock from vk_lock%+lld\n",
-                  (long long)((intptr_t)(uintptr_t)__builtin_return_address(0) - (intptr_t)(uintptr_t)&vk_lock));
-    }
     if (!t_vkdepth++) {
         uintptr_t site = (uintptr_t)__builtin_return_address(0);
         int got = !atomic_load_explicit(&g_vk_baton, memory_order_acquire) && pm_trylock(&g_vklock);

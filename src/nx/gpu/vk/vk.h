@@ -401,15 +401,7 @@ int vk_lock_held(void);  /* this thread holds vk_lock */
    inside another, a thread that waits for the lock, or events that vk_release_events must signal with no lock held.
    The caller then lets go with vk_unlock */
 int vk_lock_keep(void);
-void vk_lock_lend(int on);
-int vk_query_open(void); /* a samples-passed query segment is open (query.c) */ /* this thread runs under another's hold of vk_lock, which waits for it (prep.c) */
-/* the draw preparation thread (prep.c): on, the function it runs for each kick, a kick from the renderer thread, and
-   the join (1: the work ran, 0: taken back before it began), the counts since the last call */
-int vk_prep_on(void);
-void vk_prep_init(void (*ahead)(void));
-int vk_prep_kick(void);
-int vk_prep_join(void);
-void vk_prep_counts(u64* kicks, u64* cancels);
+int vk_query_open(void); /* a samples-passed query segment is open (query.c) */
 struct Surf;
 /* a surface's layout */
 VkImageLayout vk_surf_layout(const struct Surf* s);
@@ -420,7 +412,6 @@ static inline u32 vk_render_slot(void) { return g_vk_slot; }
 static_assert(sizeof g_vk.heaps_off == VK_RC_SLOTS, "a heaps_off for each recording slot");
 /* whether this thread's draw records with descriptor heaps */
 static inline int vk_heaps(void) { return g_vk.has_descriptor_heaps && !g_vk.heaps_off[g_vk_slot]; }
-void vk_prep_times(u64* lat, u64* work, u64* joined, u64* join_wait); /* in counter ticks */
 /* Lets go of vk_lock for work that needs nothing it guards, when this thread holds it once (an outer hold can't be let
    go of here): 1 when it let go. vk_lock_resume(that) takes it again. What the hold saw before can have changed when
    the work ends */
@@ -3122,8 +3113,6 @@ enum {
 /* the aliasing draws so far: those given the atlas and its pages, those bound in place, and each fallback's why */
 void vk_buf_alias_counts(u64* atlas, u64* pages, u64* inplace, u64 why[VK_ALIAS_N]);
 void vk_buf_writable_abort(void);
-void vk_ww_view(int* streaming, u32* epoch);   /* this thread's view of the write epoch (vk_ww_stream) */
-void vk_ww_view_set(int streaming, u32 epoch); /* the same view on another thread (prep.c) */
 int vk_buf_writable_none(void); /* the draw being set up has no write waiting for its commit */
 void vk_buf_writable_commit(void);
 /* the commits that left the host a result to read so far (pending in staging, or an output reused): a dispatch whose
@@ -3735,7 +3724,6 @@ void vk_compute_before_write(u64 gva, u64 size);     /* gpu.c's g_gpu_before_wri
 void vk_compute_mem_need(u64 a, u64 n);              /* a read of [a, a + n): land results there first */
 void vk_compute_mem_need_map(u64 a, u64 n);          /* the GMMU changes [a, a + n): land results there first */
 int vk_compute_pending(u64 a, u64 n);                /* a pending result covers a guest page of [a, a + n) */
-int vk_compute_pending_held(u64 a, u64 n);           /* the same, vk_lock held or borrowed (prep.c) */
 /* compute results recorded so far (pending_pages adds): a check without a hit holds while this is unchanged */
 u64 vk_compute_adds(void);
 /* a pending compute result covering [gva, gva + len): the arena buffer and offset to read it from on the GPU */

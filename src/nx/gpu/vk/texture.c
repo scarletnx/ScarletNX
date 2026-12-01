@@ -5437,30 +5437,8 @@ Surf* vk_tex_from_tic_guest(const u32* tic, int raw) {
     tex_take_drawn(t);
     return t;
 }
-/* vk_tex_recheck for a resolve ahead of the renderer thread (prep.c): only the quiet check, which reads, and a
-   texture that has nothing to take from the targets over it. Anything more fails the resolve, and the renderer
-   thread checks the texture itself */
-static Surf* tex_recheck_ahead(Surf* t) {
-    int why = 0;
-    if (atomic_load_explicit(&g_cs_any, memory_order_relaxed) &&
-        vk_compute_pending_held(t->gva, t->layer_size * t->layers)) {
-        gpu_spec_fail("a texture under compute results");
-        return t;
-    }
-    if (!t->quiet || !t->upload_valid || !quiet_own(t, t->gva, &why)) {
-        gpu_spec_fail("a texture to check in full");
-        return t;
-    }
-    g_tex_checks.checks++;
-    g_tex_checks.quiet++;
-    if (!(!t->is_rt && !(t->f.conv && !t->f.depth)) || (t->take_gen == vk_rt_take_gen() && t->take_wgen == t->wgen))
-        return t;
-    gpu_spec_fail("a texture to take from a target");
-    return t;
-}
 Surf* vk_tex_recheck(Surf* t) {
     g_tex_checks.rechecks++;
-    if (gpu_spec()) return tex_recheck_ahead(t);
     if (atomic_load_explicit(&g_cs_any, memory_order_relaxed)) vk_compute_mem_need(t->gva, t->layer_size * t->layers);
     t = tex_check(t, t->gva);
     tex_take_drawn(t);

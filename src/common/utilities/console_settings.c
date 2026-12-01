@@ -269,7 +269,6 @@ const SnxConsoleSetting g_console_settings[] = {
     {"vk_inplace_loads", OTHERS(NA(SWITCH_GPU))},
     {"vk_record", OTHERS(NA(SWITCH_GPU))},
     {"gpu_split", OTHERS(NA(SWITCH_GPU))},
-    {"draw_prep", OTHERS(NA(SWITCH_GPU))},
     {"compute", OTHERS(NA(SWITCH_GPU))},
     {"hmma_f16", OTHERS(NA(SWITCH_GPU))},
     {"hmma_mode", OTHERS(NA(SWITCH_GPU))},
