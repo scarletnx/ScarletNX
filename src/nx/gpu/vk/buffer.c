@@ -2962,6 +2962,12 @@ int vk_ww_settled(const u8* host, u64 len) {
 }
 int vk_ww_take(const u8* host, u64 len) { return vk_ww_settled(host, len) ? 0 : ww_take(host, len); }
 u32 vk_ww_now(void) { return atomic_load_explicit(&g_wclock, memory_order_acquire); }
+int vk_ww_quiet(u32 epoch, u32 clock) {
+    return ww_state() > 0 && !atomic_load_explicit(&g_wscan_failed, memory_order_acquire) && clock != UINT32_MAX &&
+           atomic_load_explicit(&g_wclock, memory_order_acquire) == clock && vk_ww_epoch() == epoch &&
+           !atomic_load_explicit(&g_wchg_n, memory_order_acquire) &&
+           !atomic_load_explicit(&g_wchg_busy, memory_order_acquire);
+}
 int vk_ww_gen(const u8* host, u64 len, u32* gen) {
     if (!host || host < g_mem) return 0;
     return addr_gens_read(ADDR_GENS_CPU, (u64)(host - g_mem), len, gen);

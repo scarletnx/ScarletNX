@@ -217,6 +217,8 @@ void vk_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, 
 int vk_written_since(const u8* host, u64 len, u32 since) { return (void)host, (void)len, (void)since, 0; }
 u32 vk_ww_epoch(void) { return 1; }
 u32 vk_ww_now(void) { return 1; }
+/* never quiet: each sync scans every granule, as the cases below expect */
+int vk_ww_quiet(u32 epoch, u32 clock) { return (void)epoch, (void)clock, 0; }
 
 /* ------------------------------------------------ the cases */
 /* every page's pending count added up (PendPages.total): a page that two listed ranges hold counts twice */
