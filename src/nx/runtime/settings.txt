@@ -1612,6 +1612,18 @@ setting NVN binds
     help the bind's translation and walk no page table. The front end also gives each vertex format an id, and a kept
     help draw answers a format whose id it saw before with no compare (1: it compares too). 0 = the renderer translates
     help alone
+setting Tex ix
+    key tex_ix
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = with draw_slots=3, docs/dev/draw-path-rewrite.md, option B's texture step: the renderer keeps what each
+    help texture handle a bind names resolved to (the texture, its headers, its view and its sampler) by the handle's
+    help pool indices, for every slot, stage and draw that binds it. An entry holds over presents and write tracking
+    help epochs until an event moves over it: a write to its headers, a change of the GPU's mappings or a result over
+    help its memory, a surface made or freed there, or a change that the texture's own check finds. With
+    help draw_state_check, each texture taken from an entry is resolved again and compared. 0 = option A's slots
 setting Pool map shadow
     key pool_map_shadow
     int 0 1

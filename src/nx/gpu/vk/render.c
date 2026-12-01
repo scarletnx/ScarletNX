@@ -1934,6 +1934,13 @@ enum { SLOT_KEPT, SLOT_PLACE, SLOT_INLINE, SLOT_LOOKUP, SLOT_TABLE_KEPT, SLOT_TA
        SLOT_N };
 static u64 g_slot_n[SLOT_N];
 static alignas(64) typeof(g_slot_n) w_g_slot_n;
+/* tex_ix's counts: entries taken by the stamps and by their events, entries made, resolves not kept and
+   not kept for an event during the resolve, the checks
+   that failed by the first event met */
+enum { TX_IX_STAMPS, TX_IX_EVENTS, TX_IX_MADE, TX_IX_UNKEPT, TX_IX_RACED, TX_IX_F_SURFACE, TX_IX_F_KIND, TX_IX_F_GENS,
+       TX_IX_F_HEADERS, TX_IX_F_TEXTURE, TX_IX_N };
+static u64 g_tx_ix_n[TX_IX_N];
+static alignas(64) typeof(g_tx_ix_n) w_g_tx_ix_n;
 static u64 g_slot_total[SLOT_N]; /* since the start: the statistics line zeroes g_slot_n */
 /* with cb_bda, the stages' constant buffer tables staged, and those the same as the stage's last in the frame (cb_table) */
 static u64 g_cb_tables_staged, g_cb_tables_kept, g_cb_tables_memo; /* memo: taken with no lookup */
@@ -2249,6 +2256,21 @@ void vk_render_stats_log(void) {
             (unsigned long long)n[SLOT_B_TAKEN], (unsigned long long)n[SLOT_B_AGREE], (unsigned long long)n[SLOT_B_NONE],
             (unsigned long long)n[SLOT_VF_BY_ID], (unsigned long long)n[SLOT_VF_COMPARED]);
     }
+    if (g_settings.tex_ix) {
+        u64 n[TX_IX_N];
+        for (int k = 0; k < TX_IX_N; k++) n[k] = g_tx_ix_n[k] + w_g_tx_ix_n[k];
+        memset(g_tx_ix_n, 0, sizeof g_tx_ix_n);
+        memset(w_g_tx_ix_n, 0, sizeof w_g_tx_ix_n);
+        LOG("vulkan: textures by their pool index (tex_ix) in the last %llu presents: %llu taken by the stamps, %llu by "
+            "their events; %llu entries made, %llu resolves not kept, %llu not kept for an event during the resolve; "
+            "failed by the surface %llu, a target or host texture %llu, the events over its memory %llu, the headers "
+            "written %llu, the texture's check %llu\n",
+            (unsigned long long)presents, (unsigned long long)n[TX_IX_STAMPS], (unsigned long long)n[TX_IX_EVENTS],
+            (unsigned long long)n[TX_IX_MADE], (unsigned long long)n[TX_IX_UNKEPT], (unsigned long long)n[TX_IX_RACED],
+            (unsigned long long)n[TX_IX_F_SURFACE], (unsigned long long)n[TX_IX_F_KIND],
+            (unsigned long long)n[TX_IX_F_GENS], (unsigned long long)n[TX_IX_F_HEADERS],
+            (unsigned long long)n[TX_IX_F_TEXTURE]);
+    }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
             "%llu banks of the others taken from their stage's last; %llu staged, %llu the same as their stage's last\n",
@@ -2401,9 +2423,16 @@ static struct {
    that ends, and the CPU writes somewhere in nearly every one. What a handle resolves to comes from its two headers
    alone, with the rest checked at each hit as tex_from_tic checks it (vk_tex_recheck for a texture's texels, the read
    check and the defined contents for a render target), so a memo whose headers weren't written stays (1), with the
-   epoch and the baseline brought up to now. In one game's street the epoch dropped 39% of the lookups */
-static int tex_memo_unwritten(TexMemo* m, u64 tic_at, u64 tsc_at, u32 epoch, u32 now) {
-    if (m->ww_epoch == epoch) return 1;
+   epoch and the baseline brought up to now. In one game's street the epoch dropped 39% of the lookups. The check is
+   of two headers that a keeper (a memo's way, an entry of tex_ix) read as ref_tic and ref_tsc, with the keeper's
+   stamps in hs: 1 where they hold as read, 0 where one changed */
+typedef struct {
+    u32 *ww_epoch, *wseen, *cgen;
+    u8* cgen_ok;
+} HdrSeen;
+static int headers_unwritten(const u32* ref_tic, const u32* ref_tsc, HdrSeen hs, u64 tic_at, u64 tsc_at, u32 epoch,
+                             u32 now) {
+    if (*hs.ww_epoch == epoch) return 1;
     const u8 *tic_host = gmem_host(tic_at, 32), *tsc_host = gmem_host(tsc_at, 32);
     /* The headers' generations by guest address, read once their pages' scans are taken in for this epoch and before
        the stamps and the headers are read: the sum of the last check that passed is no stamp on their pages since,
@@ -2412,34 +2441,38 @@ static int tex_memo_unwritten(TexMemo* m, u64 tic_at, u64 tsc_at, u32 epoch, u32
     u32 g_tic = 0, g_tsc = 0;
     const int gens = vk_ww_take(tic_host, 32) == 0 && vk_ww_take(tsc_host, 32) == 0 && vk_ww_gen(tic_host, 32, &g_tic) &&
                      vk_ww_gen(tsc_host, 32, &g_tsc);
-    if (gens && m->cgen_ok && g_tic + g_tsc == m->cgen) {
+    if (gens && *hs.cgen_ok && g_tic + g_tsc == *hs.cgen) {
         g_stats.n.gens[VK_GENS_HEADERS_KEPT]++;
-        m->ww_epoch = epoch;
-        m->wseen = now;
+        *hs.ww_epoch = epoch;
+        *hs.wseen = now;
         return 1;
     }
     g_stats.n.gens[VK_GENS_HEADERS_CHECKED]++;
     /* A written page holds 128 headers: the game writes a few of its pool's every frame, and in one battle that dropped
        about 340 lookups a frame whose own headers were as kept. Where the tracking saw a write, the headers' 64 bytes
        are compared with m's */
-    const int tic_written = vk_written_since(tic_host, 32, m->wseen) != 0,
-              tsc_written = vk_written_since(tsc_host, 32, m->wseen) != 0;
+    const int tic_written = vk_written_since(tic_host, 32, *hs.wseen) != 0,
+              tsc_written = vk_written_since(tsc_host, 32, *hs.wseen) != 0;
     if (tic_written || tsc_written) {
         u32 tic[8], tsc[8];
         vk_gmem_words(tic_at, tic, 8);
         vk_gmem_words(tsc_at, tsc, 8);
-        const int tic_changed = memcmp(tic, m->tic, sizeof tic) != 0, tsc_changed = memcmp(tsc, m->tsc, sizeof tsc) != 0;
+        const int tic_changed = memcmp(tic, ref_tic, sizeof tic) != 0, tsc_changed = memcmp(tsc, ref_tsc, sizeof tsc) != 0;
         g_stats.n.pool[VK_POOL_TIC_WRITTEN] += (u64)tic_written;
         g_stats.n.pool[VK_POOL_TSC_WRITTEN] += (u64)tsc_written;
         g_stats.n.pool[VK_POOL_TIC_CHANGED] += (u64)(tic_written && tic_changed);
         g_stats.n.pool[VK_POOL_TSC_CHANGED] += (u64)(tsc_written && tsc_changed);
         if (tic_changed || tsc_changed) return 0;
     }
-    m->ww_epoch = epoch;
-    m->wseen = now;
-    m->cgen = g_tic + g_tsc;
-    m->cgen_ok = (u8)gens;
+    *hs.ww_epoch = epoch;
+    *hs.wseen = now;
+    *hs.cgen = g_tic + g_tsc;
+    *hs.cgen_ok = (u8)gens;
     return 1;
+}
+static int tex_memo_unwritten(TexMemo* m, u64 tic_at, u64 tsc_at, u32 epoch, u32 now) {
+    return headers_unwritten(m->tic, m->tsc, (HdrSeen){&m->ww_epoch, &m->wseen, &m->cgen, &m->cgen_ok}, tic_at, tsc_at,
+                             epoch, now);
 }
 /* The results added since m was kept, when any was added anywhere: what m read is its two headers and its texture's
    memory, and while no pending result covers those, it reads them the same (1), with the count brought up to now. The
@@ -3285,11 +3318,12 @@ static int fs_last_holds(const TexRes* res, const TexOver* over, int nt, u32 ww_
     }
     return 1;
 }
+static int tex_ix_gave(const TexRes* x);
 /* whether each slot's texture of res is one the memo keeps, with the target each is kept over into over (by slot) */
 static int fs_last_keepable(const TexRes* res, int nt, TexOver* over) {
     for (int i = 0; i < nt; i++) {
         over[i] = (TexOver){0};
-        if (!res[i].t) continue;
+        if (!res[i].t || tex_ix_gave(&res[i])) continue; /* an entry of tex_ix keeps only plain textures */
         if (!res[i].memo) return 0;
         const TexMemo* m = &g_tex_memo[t_rc].set[(res[i].memo - 1) / TEX_MEMO_WAYS][(res[i].memo - 1) % TEX_MEMO_WAYS];
         if (m->t != res[i].t) return 0;
@@ -3360,8 +3394,201 @@ static int tex_slot_holds(const DsState* ds, u32 handle, const TexRes* r) {
            m->e_epoch == vk_ww_epoch() && m->surf_epoch == vk_surf_epoch_at(m->t_gva) && m->t->quiet &&
            m->t->upload_valid && m->t->wgen == m->e_wgen;
 }
+typedef __typeof__(g_tex_slots[0][0]) TexSlot;
+/* tex_ix (docs/dev/draw-path-rewrite.md, option B's texture step): an entry for each handle that a bind names, by its
+   pool indices (the TIC index and the TSC index, with the pools of the draw state). It keeps what the handle resolved
+   to and the view and sampler made of it, as a fragment slot does (sl), for every slot, stage and draw that binds the
+   handle. It holds also over presents and write tracking epochs, until an event moves over its entry:
+   - while none of the global stamps moved since its last check (at), with one compare of each;
+   - else by the events over its own memory: the surface table at the texture's address (asked first, as the entry
+     keeps a Surf), ADDR_GENS_TEX over the two headers and the texture (results added or landed, GPU-side writes, the
+     GPU's mappings, targets taken, surfaces made or freed there), the CPU's writes to the two headers at a new epoch
+     (headers_unwritten), and the texture's own check once in each present and epoch.
+   Only plain textures: a target, a texture over one or on the host is resolved at each use. TexRes.slot names an
+   entry as SH_MAXTEX + 1 + its number */
+#define TEX_IX_BITS 11
+#define TEX_IX_WAYS 2
+typedef struct {
+    u64 gw, adds, img_adds, take, present;
+    u32 surf_epoch, ww_epoch, map;
+} TexStamps;
+typedef struct {
+    TexSlot sl;
+    TexStamps at; /* the global stamps when its last check passed */
+    u64 t_gva;
+    u32 tex_max, smp_max;
+    u32 surf_epoch;     /* the surface table's at t_gva */
+    u32 egen, wgen;     /* ADDR_GENS_TEX over the headers and the texture, and the texture's write generation */
+    u32 hdr_epoch, wseen, cgen; /* the headers' CPU writes (headers_unwritten) */
+    u8 cgen_ok, ok;
+    u32 used;
+} TexIx;
+static struct {
+    TexIx e[1u << TEX_IX_BITS][TEX_IX_WAYS];
+    u32 use;
+} g_tex_ix[RC_SLOTS];
+static int tex_ix_on(void) {
+    return g_settings.tex_ix && g_settings.draw_slots >= 3 && g_settings.draw_batches != 2 && g_settings.texture_events &&
+           !gpu_spec();
+}
+static TexStamps tex_stamps_now(void) {
+    return (TexStamps){.gw = gpu_mem_generation(),
+                       .adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + vk_uma_writes(),
+                       .img_adds = vk_gfx_image_adds(),
+                       .take = vk_rt_take_gen(),
+                       .present = g_vk_present,
+                       .surf_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed),
+                       .ww_epoch = vk_ww_epoch(),
+                       .map = vk_buf_map_gen()};
+}
+static int tex_stamps_same(const TexStamps* a, const TexStamps* b) {
+    return a->gw == b->gw && a->adds == b->adds && a->img_adds == b->img_adds && a->take == b->take &&
+           a->present == b->present && a->surf_epoch == b->surf_epoch && a->ww_epoch == b->ww_epoch && a->map == b->map;
+}
+static TexIx* tex_ix_set(u32 handle) {
+    return g_tex_ix[t_rc].e[((u64)handle * VK_FIB_MULT) >> (64 - TEX_IX_BITS)];
+}
+static int tex_ix_is(const TexIx* e, const DsState* ds, u32 handle) {
+    const DsBindings* b = &ds->bind;
+    return e->ok && e->sl.handle == handle && e->sl.ds == gpu_ds_canonical(ds) && e->sl.tex_pool == b->tex_pool &&
+           e->sl.smp_pool == b->smp_pool && e->tex_max == b->tex_max && e->smp_max == b->smp_max;
+}
+/* whether e, an entry of handle for ds, still gives its texture: by the stamps, else by the events over it */
+static int tex_ix_holds(TexIx* e, const DsState* ds, u32 handle, const TexStamps* now) {
+    if (tex_stamps_same(&e->at, now)) {
+        CNT(g_tx_ix_n)[TX_IX_STAMPS]++;
+        return 1;
+    }
+    int fail = -1;
+    Surf* t = e->sl.res.t;
+    const u64 tic_at = ds->bind.tex_pool + (handle & 0xFFFFF) * 32ull,
+              tsc_at = ds->bind.smp_pool + ((handle >> 20) & 0xFFF) * 32ull;
+    u32 egen = 0;
+    if (e->surf_epoch != vk_surf_epoch_at(e->t_gva)) /* before any read of t, which can be freed since */
+        fail = TX_IX_F_SURFACE;
+    else if (t->is_rt || t->host || rdep_meets(t) || jn_meets(t))
+        fail = TX_IX_F_KIND;
+    else if (tex_events_watch(), !tex_events_gen(t, tic_at, tsc_at, &egen) || egen != e->egen)
+        fail = TX_IX_F_GENS;
+    else if (!headers_unwritten(e->sl.res.tic, e->sl.res.tsc, (HdrSeen){&e->hdr_epoch, &e->wseen, &e->cgen, &e->cgen_ok},
+                                tic_at, tsc_at, now->ww_epoch, vk_ww_now()))
+        fail = TX_IX_F_HEADERS;
+    else if (!tex_quiet_now(t, now->ww_epoch) && (vk_tex_recheck(t) != t || !tex_quiet_now(t, now->ww_epoch)))
+        fail = TX_IX_F_TEXTURE;
+    else if (t->wgen != e->wgen) /* a write into the texture itself, as the memo's events ask */
+        fail = TX_IX_F_TEXTURE;
+    if (fail >= 0) {
+        CNT(g_tx_ix_n)[fail]++;
+        e->ok = 0;
+        return 0;
+    }
+    e->at = *now;
+    CNT(g_tx_ix_n)[TX_IX_EVENTS]++;
+    return 1;
+}
+/* x from e, an entry that holds */
+static void tex_ix_take(const TexIx* e, TexRes* x) {
+    *x = e->sl.res;
+    x->slot = SH_MAXTEX + 1 + (u32)(e - &g_tex_ix[t_rc].e[0][0]);
+}
+/* whether x came from an entry of tex_ix that still keeps x's texture */
+static int tex_ix_gave(const TexRes* x) {
+    if (x->slot <= SH_MAXTEX || x->slot > SH_MAXTEX + TEX_IX_WAYS * (1u << TEX_IX_BITS)) return 0;
+    const TexIx* e = &g_tex_ix[t_rc].e[0][0] + (x->slot - SH_MAXTEX - 1);
+    return e->ok && e->sl.handle == x->handle && e->sl.res.t == x->t;
+}
+/* handle's entry for ds that holds now, NULL for none */
+static TexIx* tex_ix_find(const DsState* ds, u32 handle, const TexStamps* now) {
+    if ((handle & 0xFFFFF) > ds->bind.tex_max || ((handle >> 20) & 0xFFF) > ds->bind.smp_max || ds->bind.smp_mode)
+        return NULL;
+    TexIx* set = tex_ix_set(handle);
+    for (u32 w = 0; w < TEX_IX_WAYS; w++)
+        if (tex_ix_is(&set[w], ds, handle)) {
+            if (!tex_ix_holds(&set[w], ds, handle, now)) return NULL;
+            set[w].used = ++g_tex_ix[t_rc].use;
+            return &set[w];
+        }
+    return NULL;
+}
+/* handle's texture into x: from its entry where that holds, else tex_resolve, and an entry made of it where x is a
+   plain texture. x then names the entry, which keeps its view and sampler */
+static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
+    const TexStamps now = tex_stamps_now();
+    const TexIx* had = tex_ix_find(ds, handle, &now);
+    if (had) {
+        tex_ix_take(had, x);
+        g_stats.n.tex[VK_TEX_KEPT]++;
+        if (state_check()) { /* resolved again in full: the same texture and headers */
+            TexRes full;
+            tex_resolve(ds, handle, &full);
+            if (full.t != x->t || memcmp(full.tic, x->tic, sizeof full.tic) || memcmp(full.tsc, x->tsc, sizeof full.tsc))
+                slot_wrong("texture by its pool index");
+        }
+        return;
+    }
+    const u32 seen = vk_ww_now(); /* before the headers are read */
+    tex_resolve(ds, handle, x);
+    Surf* t = x->t;
+    if (!t || x->over || t->is_rt || t->host || ds->bind.smp_mode || (handle & 0xFFFFF) > ds->bind.tex_max ||
+        ((handle >> 20) & 0xFFF) > ds->bind.smp_max || !tex_quiet_now(t, now.ww_epoch)) {
+        CNT(g_tx_ix_n)[TX_IX_UNKEPT]++;
+        return;
+    }
+    const u64 tic_at = ds->bind.tex_pool + (handle & 0xFFFFF) * 32ull,
+              tsc_at = ds->bind.smp_pool + ((handle >> 20) & 0xFFF) * 32ull;
+    u32 egen = 0;
+    tex_events_watch();
+    const int egen_ok = tex_events_gen(t, tic_at, tsc_at, &egen);
+    const u32 surf_epoch = vk_surf_epoch_at(t->gva);
+    /* the generations are read after the resolve: kept only where no global stamp moved from before the resolve to
+       after them, so that they describe what the resolve read */
+    const TexStamps after = tex_stamps_now();
+    if (!egen_ok || !tex_stamps_same(&now, &after)) {
+        CNT(g_tx_ix_n)[TX_IX_RACED]++;
+        return;
+    }
+    TexIx* set = tex_ix_set(handle);
+    TexIx* e = &set[0];
+    for (u32 w = 0; w < TEX_IX_WAYS; w++) {
+        if (set[w].sl.handle == handle && set[w].sl.ds == gpu_ds_canonical(ds) && set[w].sl.tex_pool == ds->bind.tex_pool &&
+            set[w].sl.smp_pool == ds->bind.smp_pool) {
+            e = &set[w];
+            break;
+        }
+        if (!set[w].ok || (i32)(set[w].used - e->used) < 0) e = &set[w];
+    }
+    /* the same texture and headers as before: the view and sampler it bound stay (they are made of those alone) */
+    const int same = e->sl.handle == handle && e->sl.res.t == t && !memcmp(e->sl.res.tic, x->tic, sizeof x->tic) &&
+                     !memcmp(e->sl.res.tsc, x->tsc, sizeof x->tsc);
+    const __typeof__(e->sl.view) view = e->sl.view;
+    const __typeof__(e->sl.smp) smp = e->sl.smp;
+    *e = (TexIx){.sl = {.ds = gpu_ds_canonical(ds), .tex_pool = ds->bind.tex_pool, .smp_pool = ds->bind.smp_pool,
+                        .handle = handle, .res = *x},
+                 .at = now,
+                 .t_gva = t->gva,
+                 .tex_max = ds->bind.tex_max,
+                 .smp_max = ds->bind.smp_max,
+                 .surf_epoch = surf_epoch,
+                 .egen = egen,
+                 .wgen = t->wgen,
+                 .hdr_epoch = now.ww_epoch,
+                 .wseen = seen,
+                 .ok = 1,
+                 .used = ++g_tex_ix[t_rc].use};
+    if (same) {
+        e->sl.view = view;
+        e->sl.smp = smp;
+    }
+    e->sl.res.slot = 0;
+    x->slot = SH_MAXTEX + 1 + (u32)(e - &g_tex_ix[t_rc].e[0][0]);
+    CNT(g_tx_ix_n)[TX_IX_MADE]++;
+}
 /* slot i's texture of handle into x: its slot where that holds, else tex_resolve */
 static void tex_slot_resolve(const DsState* ds, int i, u32 handle, TexRes* x) {
+    if (tex_ix_on()) {
+        tex_ix_resolve(ds, handle, x);
+        return;
+    }
     __typeof__(g_tex_slots[0][0])* e = &g_tex_slots[t_rc][i];
     const DsBindings* b = &ds->bind;
     if (e->handle == handle && e->ds == gpu_ds_canonical(ds) && e->tex_pool == b->tex_pool &&
@@ -3428,17 +3655,29 @@ static int fs_entry_is(const FsEntry* e, const DsState* ds, const VkSh* s0, cons
            e->rt_int == rt_int && e->rt_sint == rt_sint && !memcmp(e->handles, handles, (size_t)nt * sizeof *handles);
 }
 /* the table's entry for the draw that holds, NULL for none */
+/* With tex_ix, each slot holds while its handle's entry holds the entry's texture and headers, and got takes the
+   entry's (which keeps the view and sampler) */
 static FsEntry* fs_table_find(const DsState* ds, const VkSh* s0, const u32* handles, int nt, u32 last_out, u32 rt_int,
-                              u32 rt_sint) {
+                              u32 rt_sint, TexRes* got) {
     FsEntry* set = g_fs_table[t_rc].e[fs_table_set(s0, handles, nt)];
+    const int ix = tex_ix_on();
+    const TexStamps now = ix ? tex_stamps_now() : (TexStamps){0};
     for (u32 w = 0; w < FS_TABLE_WAYS; w++) {
         FsEntry* e = &set[w];
         if (!fs_entry_is(e, ds, s0, handles, nt, last_out, rt_int, rt_sint)) continue;
-        for (int i = 0; i < nt; i++)
-            if (!tex_slot_holds(ds, handles[i], &e->res[i])) {
+        for (int i = 0; i < nt; i++) {
+            const TexIx* x = ix ? tex_ix_find(ds, handles[i], &now) : NULL;
+            const int holds = !ix ? tex_slot_holds(ds, handles[i], &e->res[i])
+                              : x && x->sl.res.t == e->res[i].t &&
+                                    !memcmp(x->sl.res.tic, e->res[i].tic, sizeof x->sl.res.tic) &&
+                                    !memcmp(x->sl.res.tsc, e->res[i].tsc, sizeof x->sl.res.tsc);
+            if (!holds) {
                 CNT(g_slot_n)[SLOT_FK_STALE]++;
                 return NULL;
             }
+            if (x) tex_ix_take(x, &got[i]);
+            else got[i] = e->res[i], got[i].slot = 0; /* the table's: its views from the memo */
+        }
         e->used = ++g_fs_table[t_rc].use;
         return e;
     }
@@ -3448,6 +3687,7 @@ static void fs_table_put(const DsState* ds, const VkSh* s0, const u32* handles, 
                          u32 rt_int, u32 rt_sint, const FsKey* fk) {
     for (int i = 0; i < nt; i++) { /* only plain textures, which tex_slot_holds can tell of: not over a target */
         const Surf* t = res[i].t;
+        if (t && tex_ix_gave(&res[i])) continue;
         if (!t || !res[i].memo || res[i].over || t->is_rt || t->host) return;
         const TexMemo* m = &g_tex_memo[t_rc].set[(res[i].memo - 1) / TEX_MEMO_WAYS][(res[i].memo - 1) % TEX_MEMO_WAYS];
         if (m->t != t || m->rt || m->over || m->copy) return;
@@ -3567,7 +3807,8 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
     /* draw_slots=3: a key made before for this program and these handles, from the table */
     const int table = g_settings.draw_slots >= 3 && g_settings.draw_batches != 2 && !s0->si.nimg;
     const u64 stale0 = CNT(g_slot_n)[SLOT_FK_STALE], tf0 = table ? ph_now() : 0;
-    const FsEntry* had = table ? fs_table_find(ds, s0, handles, nt, last_out, rt_int, rt_sint) : NULL;
+    TexRes got[SH_MAXTEX];
+    const FsEntry* had = table ? fs_table_find(ds, s0, handles, nt, last_out, rt_int, rt_sint, got) : NULL;
     const u64 tf1 = tf0 ? ph_now() : 0;
     if (tf0) {
         const int end = had ? 0 : CNT(g_slot_n)[SLOT_FK_STALE] != stale0 ? 1 : 2;
@@ -3575,7 +3816,7 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
         g_ph.fkn[end]++;
     }
     if (had && !state_check()) {
-        for (int i = 0; i < nt; i++) res[i] = had->res[i], res[i].slot = 0; /* the table's: its views from the memo */
+        for (int i = 0; i < nt; i++) res[i] = got[i];
         *fk = had->fk;
         g_stats.n.tex[VK_TEX_KEPT] += (u64)nt;
         CNT(g_slot_n)[SLOT_FK_TABLE]++;
@@ -3908,7 +4149,12 @@ static TexMemo* tex_memo_of(const TexRes* x) {
    one again and compares */
 /* draw_slots=3: x's fragment texture slot, where it gave x and still holds x's texture and headers */
 static __typeof__(g_tex_slots[0][0])* tex_slot_of(const TexRes* x) {
-    if (!x->slot || x->slot > SH_MAXTEX || g_settings.draw_slots < 3) return NULL;
+    if (!x->slot || x->slot > SH_MAXTEX + TEX_IX_WAYS * (1u << TEX_IX_BITS) || g_settings.draw_slots < 3) return NULL;
+    if (x->slot > SH_MAXTEX) { /* an entry of tex_ix */
+        TexIx* ix = &g_tex_ix[t_rc].e[0][0] + (x->slot - SH_MAXTEX - 1);
+        TexSlot* e = &ix->sl;
+        return ix->ok && e->handle == x->handle && e->res.t == x->t && e->res.memo == x->memo ? e : NULL;
+    }
     __typeof__(g_tex_slots[0][0])* e = &g_tex_slots[t_rc][x->slot - 1];
     return e->handle == x->handle && e->res.t == x->t && e->res.memo == x->memo ? e : NULL;
 }
@@ -6634,7 +6880,10 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         TexRes own, *x = predrawn ? &g_predraw[t_rc].tex[predraw_k] : res ? &res[i] : NULL;
         if (!predrawn && (!x || !x->have || x->handle != handle || (x->t && x->t->is_rt))) {
             x = &own;
-            tex_resolve(ds, handle, x);
+            if (tex_ix_on())
+                tex_ix_resolve(ds, handle, x);
+            else
+                tex_resolve(ds, handle, x);
         }
         /* a header with unnormalized coordinates that the program's key doesn't divide (vk_tic_unnormalized: another
            type than 2D, or a stage without the key) is sampled as normalized: said, not hidden */
