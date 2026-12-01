@@ -3115,8 +3115,9 @@ int vk_mirror_bank(u64 gva, u64 len, u64* cpu);
    at its CPU address *cpu, a multiple of 4, with no write in place pending over it: the memo's answer where it holds
    */
 int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu);
-/* step 5e.0 probe: the cycles of the bank memo (memo_gen, hits and their count, misses and their count), then 0 */
-void vk_mirror_memo_cycles(u64 out[5]);
+/* step 5e.0 probe: the cycles of the bank memo (memo_gen, hits and their count, misses and their count), the
+   reasons of the misses (5) and the new generations by counter (3), then 0 */
+void vk_mirror_memo_cycles(u64 out[13]);
 u64 vk_mirror_address(void);
 /* gmmu_table.c (docs/dev/gpu-draw-path.md step 7f, A1 and A2): the GPU's copy of the GPU MMU's table, made again over
    a change of a mapping (under vk_lock); with draw_state_check=1, a bank's record of the CPU's answer (the mirror's

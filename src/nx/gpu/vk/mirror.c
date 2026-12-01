@@ -2110,13 +2110,23 @@ static struct {
     u64 hits, misses, stale, wrong, kept, wide;
     u64 cyc[5]; /* step 5e.0 probe, with draw_timing: the cycles of memo_gen, of the calls that hit and their count, of
                    the calls that missed and their count */
+    /* step 5e.0b probe, with draw_timing, the banks (kind 0) that missed: an empty entry, an entry of another bank of
+       this generation, of another bank of an older generation, the same bank of an older generation, the same bank
+       not valid now (stale); then the new generations, by the counter that moved (the GMMU, the owners, the writes in
+       place) */
+    u64 why[5], bump[3];
 } g_memo;
-void vk_mirror_memo_cycles(u64 out[5]) {
+void vk_mirror_memo_cycles(u64 out[13]) {
     for (int i = 0; i < 5; i++) out[i] = g_memo.cyc[i], g_memo.cyc[i] = 0;
+    for (int i = 0; i < 5; i++) out[5 + i] = g_memo.why[i], g_memo.why[i] = 0;
+    for (int i = 0; i < 3; i++) out[10 + i] = g_memo.bump[i], g_memo.bump[i] = 0;
 }
 static u32 memo_gen(void) {
     const u64 a = gmmu_changes(), b = own_adds(), c = vk_uma_writes();
     if (a != g_memo.gmmu || b != g_memo.own || c != g_memo.uma || !g_memo.gen) {
+        g_memo.bump[0] += a != g_memo.gmmu;
+        g_memo.bump[1] += b != g_memo.own;
+        g_memo.bump[2] += c != g_memo.uma;
         g_memo.gmmu = a;
         g_memo.own = b;
         g_memo.uma = c;
@@ -2158,7 +2168,11 @@ int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
         if (timed) g_memo.cyc[1] += __builtin_readcyclecounter() - k0, g_memo.cyc[2]++;
         return 1;
     }
-    if (timed) g_memo.cyc[4]++;
+    if (timed) {
+        g_memo.cyc[4]++;
+        const int same = m->gva == gva && m->len == len;
+        g_memo.why[!m->gen ? 0 : !same ? (m->gen == gen ? 1 : 2) : m->gen != gen ? 3 : 4]++;
+    }
     int ok = vk_mirror_served_miss(gva, len, kind, cpu, m, hit, gen, epoch);
     if (timed) g_memo.cyc[3] += __builtin_readcyclecounter() - k0;
     return ok;

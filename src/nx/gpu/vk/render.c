@@ -10597,7 +10597,7 @@ static void vk_render_prep_log(void) {
                 g_cba.n[1] ? (double)g_cba.t[3] * tick_ns / (double)g_cba.n[1] : 0.0, (double)g_cba.t[4] * e);
         }
         if (tick_ns && (g_cba.n[0] || g_cba.n[1])) {
-            u64 mc[5];
+            u64 mc[13];
             vk_mirror_memo_cycles(mc);
             LOG("vulkan: banks (step 5e.0): %llu not in guest memory, %llu at a draw depth over 1, %llu the mirror refused; "
                 "no block word: %llu no block, %llu many blocks, %llu resolve off; served after a served bank: %llu in "
@@ -10609,6 +10609,12 @@ static void vk_render_prep_log(void) {
                 mc[2] + mc[4] ? (double)mc[0] * tick_ns / (double)(mc[2] + mc[4]) : 0.0, (unsigned long long)mc[2],
                 mc[2] ? (double)mc[1] * tick_ns / (double)mc[2] : 0.0, (unsigned long long)mc[4],
                 mc[4] ? (double)mc[3] * tick_ns / (double)mc[4] : 0.0);
+            LOG("vulkan: bank memo misses (step 5e.0b): %llu an empty entry, %llu another bank of this generation, "
+                "%llu another bank of an older one, %llu the same bank of an older one, %llu the same bank stale; new "
+                "generations: %llu by the GMMU, %llu by the owners, %llu by the writes in place\n",
+                (unsigned long long)mc[5], (unsigned long long)mc[6], (unsigned long long)mc[7],
+                (unsigned long long)mc[8], (unsigned long long)mc[9], (unsigned long long)mc[10],
+                (unsigned long long)mc[11], (unsigned long long)mc[12]);
         }
         g_cba = (typeof(g_cba)){0};
         memset(g_ph.lk, 0, sizeof g_ph.lk);
