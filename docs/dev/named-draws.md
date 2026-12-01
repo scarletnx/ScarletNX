@@ -87,6 +87,7 @@ a step counts only with its A/B.
 ## Index
 
 * [Roadmap (2026-11-30)](#roadmap-2026-11-30)
+  * [Step 10: the game's syncpoint wait (ideas)](#step-10-the-games-syncpoint-wait-ideas)
 * [The problem](#the-problem)
 * [Why caches in front of the full path did not help](#why-caches-in-front-of-the-full-path-did-not-help)
 * [The design](#the-design)
@@ -100,8 +101,25 @@ a step counts only with its A/B.
 * [Steps and gates](#steps-and-gates)
   * [Step 0: the probes (2026-11-30)](#step-0-the-probes-2026-11-30)
 * [A and B as one step: the work of a TIC, not of a slot](#a-and-b-as-one-step-the-work-of-a-tic-not-of-a-slot)
+  * [What the CPU does for each slot now](#what-the-cpu-does-for-each-slot-now)
   * [What step 0b measured (2026-11-30)](#what-step-0b-measured-2026-11-30)
+  * [The design](#the-design-1)
+  * [The gain](#the-gain)
+  * [Step 4, slice 1: `tic_state` (2026-11-30, built, not committed)](#step-4-slice-1-tic_state-2026-11-30-built-not-committed)
+  * [Step 4, slice 2: `fs_cold` (2026-11-30, built, not committed)](#step-4-slice-2-fs_cold-2026-11-30-built-not-committed)
+  * [What step 0c measured (2026-11-30)](#what-step-0c-measured-2026-11-30)
+  * [What step 0d measured (2026-11-30)](#what-step-0d-measured-2026-11-30)
+  * [What step 0e measured (2026-11-30)](#what-step-0e-measured-2026-11-30)
+  * [Step 1: `tex_recent_ranges` (2026-11-30)](#step-1-tex_recent_ranges-2026-11-30)
+  * [The next step: writers mark, draws compare](#the-next-step-writers-mark-draws-compare)
+  * [What the shadow run of the texture events measured (2026-11-30)](#what-the-shadow-run-of-the-texture-events-measured-2026-11-30)
+  * [The design: writers mark the surfaces](#the-design-writers-mark-the-surfaces)
+  * [Step 2: `tex_events` (2026-11-30)](#step-2-tex_events-2026-11-30)
+  * [Step 3a: read marks for each region (2026-11-30)](#step-3a-read-marks-for-each-region-2026-11-30)
+  * [Step 3b: the CPU part of the read once for each epoch (2026-11-30, not kept)](#step-3b-the-cpu-part-of-the-read-once-for-each-epoch-2026-11-30-not-kept)
+  * [What the probe of the take measured (2026-11-30)](#what-the-probe-of-the-take-measured-2026-11-30)
   * [Further cuts after A and B](#further-cuts-after-a-and-b)
+  * [Risks of this step](#risks-of-this-step)
 * [Risks](#risks)
 
 ## The problem
