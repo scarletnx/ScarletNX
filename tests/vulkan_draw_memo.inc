@@ -631,7 +631,7 @@ static int gens_way_again(GpuChannel* channel, u64 header_cpu) {
     CHECK(!gens_draw(channel, 191, "the first pool again", &d));
     return 0;
 }
-static int memo_gens_cases(GpuChannel* channel) {
+static int memo_gens_cases_(GpuChannel* channel) {
     if (vk_uma()) {
         puts("SKIP memo generations: memory is shared with the CPU, where a dispatch writes in place");
         return 0;
@@ -735,6 +735,15 @@ static int memo_gens_cases(GpuChannel* channel) {
            "texture's memory and header written by the CPU and by a dispatch drawn new\n",
            tracking ? "" : " (the CPU's not: no write tracking)");
     return 0;
+}
+/* The memo's own counts, so with the texture entries of tex_ix (option B, on by default) off: those take a texture
+   with no lookup of the memo */
+static int memo_gens_cases(GpuChannel* channel) {
+    const int ix = g_settings.tex_ix;
+    g_settings.tex_ix = 0;
+    const int r = memo_gens_cases_(channel);
+    g_settings.tex_ix = ix;
+    return r;
 }
 
 /* A draw's fragment key kept from the draw before where its texture lies over a render target without being it
