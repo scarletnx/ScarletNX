@@ -11250,7 +11250,7 @@ static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* 
                       u32 isz, VkIndexType itype, u32 run_off, const u32 run_push[4], u32 tags, u32 n,
                       Surf* const* rt, Surf* zt, u32 writes, int zt_ro, u32 found, u32 block_at,
                       const VkDrawStorage* storage);
-static void cont_compare(int cont, const VkSh* vs, const VkSh* fs, u32 isz, VkIndexType itype, u32 run_off,
+static void cont_compare(int unkept, const VkSh* vs, const VkSh* fs, u32 isz, VkIndexType itype, u32 run_off,
                          const u32 run_push[4], u32 tags, u32 n, Surf* const* rt, Surf* zt, u32 writes, int zt_ro);
 static void draw_commit(const DsState* ds, const DrawOwner* o, const DrawShaders* sh, Surf* const* rt, Surf* zt,
                         u32 n, u32 writes, u32 fb, int zt_ro, int zt_undefined, int capture, u64 programmable_blend,
@@ -13956,7 +13956,7 @@ resolved:
         const int cont = unkept < 0;
         if (!cont && g_draw_depth == 1 && !t_rc) g_cont.unkept[unkept]++;
         if (g_cont.shadow && g_draw_depth == 1)
-            cont_compare(cont, vs, fs, isz, itype, run_off, run_push, tags, n, rt, zt, writes, zt_ro);
+            cont_compare(unkept, vs, fs, isz, itype, run_off, run_push, tags, n, rt, zt, writes, zt_ro);
         const u32 first_index = index_bind(cb, ibuf, ioff, itype, 1);
         if (run_hold)
             run_draw(cb, 1, icount, instances, first_index, voffset, base_instance, block_at, run_can, run_off,
@@ -14165,7 +14165,7 @@ static int cont_pass_same(VkCommandBuffer cb) {
    instance's, and nothing was recorded since the draw before's draw. The check resolves each kept draw in full,
    which the kept resolve does not: at a scene's load that resolve's uploads end the pass in about 1 compare in 500,
    which shows as another pass */
-static void cont_compare(int cont, const VkSh* vs, const VkSh* fs, u32 isz, VkIndexType itype, u32 run_off,
+static void cont_compare(int unkept, const VkSh* vs, const VkSh* fs, u32 isz, VkIndexType itype, u32 run_off,
                          const u32 run_push[4], u32 tags, u32 n, Surf* const* rt, Surf* zt, u32 writes, int zt_ro) {
     (void)tags; /* the tag names where the ranges came from: another lookup may name another */
     g_cont.shadow = 0;
@@ -14174,6 +14174,18 @@ static void cont_compare(int cont, const VkSh* vs, const VkSh* fs, u32 isz, VkIn
     /* the programs, indices, push and targets the same, and the pass or the run ended: by the compared draw's own
        full resolve, which the kept resolve does not make */
     u32 pass_only = 0;
+    static const char* const nk[NK_WHYS] = {"not direct and indexed",
+                                            "in no run",
+                                            "indices not in place",
+                                            "other draw state",
+                                            "vertex textures",
+                                            "banks",
+                                            "other stage parts",
+                                            "resolve not kept (textures)",
+                                            "resolve not kept (fragment variant)",
+                                            "no resolve kept",
+                                            "buffers written",
+                                            "not kept"};
     u32 push[4];
     memcpy(push, g_cont.run_push, sizeof push);
     push[g_cont.push_at] = g_draw_block[t_rc].at;
@@ -14186,7 +14198,8 @@ static void cont_compare(int cont, const VkSh* vs, const VkSh* fs, u32 isz, VkIn
         snx_st_le32(g_cont_shadow_block + SH_PUSH_TEX_WORDS, snx_le32(at));
         if (!g_shader_sm86) push[0] = run_push[0];
     }
-    if (!cont) what = "draw that keeps no continuation";
+    if (unkept >= 0)
+        what = "draw that keeps no continuation";
     else if (vs != g_cont.vs || fs != g_cont.fs) what = "program";
     else if (isz != g_cont.isz || itype != g_cont.itype) what = "index type";
     else if (run_off != g_cont.run_off || memcmp(run_push, push, sizeof push)) what = "push";
@@ -14215,8 +14228,15 @@ static void cont_compare(int cont, const VkSh* vs, const VkSh* fs, u32 isz, VkIn
     if (what) {
         g_cont.differs++;
         g_cont.differs_pass += pass_only;
-        WARN_LIMIT(32, "vulkan: draw_state_check=1: a continuation draw has another %s than its full "
-                       "setup\n", what);
+        /* the pass and run differences apart: about 1 compare in 100 of an open-world game's, which used up the
+           warnings before a difference of the draw's state could be named */
+        if (pass_only)
+            WARN_LIMIT(8, "vulkan: draw_state_check=1: a continuation draw has another %s than its full setup\n", what);
+        else
+            WARN_LIMIT(32,
+                       "vulkan: draw_state_check=1: a continuation draw has another %s than its full setup (the "
+                       "full setup's reason to keep no continuation: %s)\n",
+                       what, unkept >= 0 ? nk[unkept] : "none");
     }
 }
 /* whether ke, an entry of another vertex format than k0's (the draw before's), draws with k0's pipeline, shaders,
