@@ -1626,6 +1626,15 @@ setting Tex ix
     help draw_state_check, each texture taken from an entry is resolved again and compared. 2 = also an index from
     help the entries' guest granules, which the log of the events clears, in place of a read of each entry's
     help generations at its check (with draw_state_check, both, and compared). 0 = option A's slots
+setting TIC ways
+    key tic_ways
+    int 1 2
+    default 2
+    startup
+    help 2 = with tic_state, each TIC index of the pool map keeps two states, each of its own handle (the sampler's
+    help index in it) and way of sampling, so a texture that draws bind with two samplers in turn keeps both
+    help (docs/dev/draw-path-rewrite.md, option B). 1 = one state for each TIC index, made again at each change of
+    help its handle or way of sampling
 setting Pool map shadow
     key pool_map_shadow
     int 0 1

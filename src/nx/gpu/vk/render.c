@@ -6564,6 +6564,7 @@ typedef struct {
     u32 bucket, pgen, wgen;
     u8 ok, pgen_ok, wgen_ok;
     u8 hot; /* the reason plus one, 0 for none */
+    u32 use; /* g_tic.use when a slot last took it (tic_ways) */
     u64 hot_present;
 } TicState;
 /* the stamps read before a make: the global ones, and the sums over the range of the state's last texture */
@@ -6577,14 +6578,26 @@ typedef struct {
     u64 cold, hot[TIC_HOT_N], made[TIC_MADE_N], checked, differ;
 } TicCounts;
 static struct {
-    TicState* page[TIC_PAGES];
+    TicState* page[TIC_PAGES]; /* two ways for each index (tic_state_at) */
+    u32 use;                    /* the clock of the ways' use */
     TicCounts n, was;
 } g_tic;
 
-static TicState* tic_state_at(u32 index) {
-    TicState** p = &g_tic.page[(index & 0xFFFFFu) >> TIC_PAGE_SHIFT];
-    if (!*p && !(*p = calloc(TIC_PAGE, sizeof **p))) return NULL;
-    return &(*p)[index & (TIC_PAGE - 1)];
+/* the state of handle's TIC index for a slot sampled so (how): with tic_ways=2 the index has two, each of its own handle
+   (the TSC index in its high bits) and way of sampling, and a slot takes the one of its key, else the one used longer
+   ago. A game binds one TIC with other samplers, and with one way each made the state again at each change of
+   sampler (option B of docs/dev/draw-path-rewrite.md: the host objects by the pool's indices) */
+static TicState* tic_state_at(u32 handle, u32 how) {
+    TicState** p = &g_tic.page[(handle & 0xFFFFFu) >> TIC_PAGE_SHIFT];
+    if (!*p && !(*p = calloc(2 * TIC_PAGE, sizeof **p))) return NULL;
+    TicState* ways = &(*p)[2 * (handle & (TIC_PAGE - 1))];
+    if (g_settings.tic_ways < 2) return ways;
+    TicState* st = ways[0].handle == handle && ways[0].how == how   ? &ways[0]
+                   : ways[1].handle == handle && ways[1].how == how ? &ways[1]
+                   : (i32)(ways[0].use - ways[1].use) <= 0          ? &ways[0]
+                                                                   : &ways[1];
+    st->use = ++g_tic.use;
+    return st;
 }
 static TicNow tic_now(void) {
     return (TicNow){.gw = gpu_mem_generation(),
@@ -6764,14 +6777,15 @@ static int fs_cold_on(const DsState* ds, const VkSh* s0) {
 static int fs_slot_cold(const DsState* ds, const ShaderInfo* si, int i, u32 handle, Surf** rt, Surf* zt, u32 n,
                         TexRes* out) {
     if (!tic_slot_plain(si, i, &ds->bind, handle)) return 0;
-    TicState* st = tic_state_at(handle);
-    if (!st) return 0;
     const ShTex* sl = &si->tex[i];
     const int num = sl->flags & 1                                     ? 1
                     : sl->shadow || !((si->tex_int_mask >> i) & 1)    ? 0
                     : ((si->tex_sint_mask >> i) & 1)                  ? 2
                                                                       : 1;
-    if (tic_holds(st, ds, handle, tic_how_of(si, i, vk_tex_view_type(sl), num), NULL) != TIC_COLD) return 0;
+    const u32 how = tic_how_of(si, i, vk_tex_view_type(sl), num);
+    TicState* st = tic_state_at(handle, how);
+    if (!st) return 0;
+    if (tic_holds(st, ds, handle, how, NULL) != TIC_COLD) return 0;
     if (is_target(st->t, rt, zt, n) || rdep_meets(st->t) || jn_meets(st->t)) return 0;
     if (st->t->is_rt) note_read(st->t); /* as a target's lookup notes its read (TexRecent), its layout defined */
     *out =(TexRes){.handle = handle, .have = 1, .t = st->t, .memo = st->memo};
@@ -8285,7 +8299,8 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         TicPre tic_pre_now;
         u32 tic_how = 0, tic_slot = 0;
         int tic_mk = 0, tic_chk = 0;
-        if (tic_on && !predrawn && tic_slot_plain(&s->si, i, &ds->bind, handle) && (tic = tic_state_at(handle))) {
+        if (tic_on && !predrawn && tic_slot_plain(&s->si, i, &ds->bind, handle) &&
+            (tic = tic_state_at(handle, tic_how_of(&s->si, i, want, num)))) {
             const u32 cls = shader_map_class(st);
             tic_how = tic_how_of(&s->si, i, want, num);
             const TexRes* fr = res && res[i].have && res[i].handle == handle ? &res[i] : NULL;
