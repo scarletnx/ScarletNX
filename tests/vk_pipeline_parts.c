@@ -290,6 +290,7 @@ enum {
     F_ARRAYS_GS,
     F_FS_SPEC,
     F_FETCH,
+    F_VS_FETCH,
     F_FS,
     F_COUNT
 };
@@ -325,6 +326,7 @@ static const char* const g_fields[F_COUNT] = {"vs",
                                               "arrays (geometry)",
                                               "fs_spec",
                                               "fetch",
+                                              "vs_fetch",
                                               "fs"};
 static void mutate(PipeKey* k, int f) {
     switch (f) {
@@ -360,6 +362,7 @@ static void mutate(PipeKey* k, int f) {
     case F_ARRAYS_GS: k->arrays |= 16u; break;
     case F_FS_SPEC: k->fs_spec = 3; break;
     case F_FETCH: k->fetch = 1; break;
+    case F_VS_FETCH: k->vs_fetch[15] = 0x8000u << 16; break;
     default: k->fs = (VkShaderModule)(uintptr_t)0x2020; break;
     }
 }
@@ -394,7 +397,9 @@ static void check_split(void) {
                 mutate(&k, f);
                 u32 want;
                 switch (f) {
-                case F_VS: case F_TCS: case F_TES: case F_GS: case F_ARRAYS_VS: case F_ARRAYS_GS: want = VK_PART_PR; break;
+                case F_VS: case F_TCS: case F_TES: case F_GS: case F_ARRAYS_VS: case F_ARRAYS_GS: case F_VS_FETCH:
+                    want = VK_PART_PR;
+                    break;
                 case F_PATCH: case F_POLYGON: case F_CLAMP: case F_CLIP: case F_PROVOKING: case F_CONSERVATIVE:
                     want = dynamic ? 0 : VK_PART_PR;
                     break;
@@ -470,6 +475,36 @@ static void check_fs_spec(void) {
               !vk_pipe_fs_spec(1u << SH_SPEC_ALPHA, 0, 3, 0, 1, 0),
           "the test off and the function always are one pipeline, whatever the origin and the run, for a module "
           "with no other");
+}
+
+/* ---- the formats a vertex program fetches in the key (vk_pipe_vs_fetch): each fetched attribute's record word gives
+   the pipeline its format fields back, marked as named, whatever the stride in the word's low bits; an attribute the
+   program does not fetch takes the constant's default, and a program that fetches none leaves the key as it was */
+static void check_vs_fetch(void) {
+    u32 word[32], key[16], values[32];
+    for (u32 round = 0; round < 64; round++) {
+        const u32 mask = round ? 0x9E3779B9u * round : 0;
+        for (u32 i = 0; i < 32; i++) /* every format field's bit in some attribute, and a stride under them */
+            word[i] =
+                ((round * 2654435761u + i * 40503u) & SH_ATTR_FORMAT_MASK) | ((i * 37u + round) & SH_ATTR_STRIDE_MASK);
+        vk_pipe_vs_fetch(mask, word, key);
+        const int any = vk_pipe_vs_fetch_values(key, values);
+        u32 wrong = 0;
+        for (u32 i = 0; i < 32; i++) {
+            const u32 want = mask >> i & 1 ? SH_FETCH_KNOWN | (word[i] & SH_ATTR_FORMAT_MASK) : 0;
+            if (values[i] != want) {
+                fprintf(stderr, "round %u, attribute %u of %#x: the pipeline gives %#x, not %#x\n", round, i, mask,
+                        values[i], want);
+                wrong++;
+            }
+        }
+        CHECK(!wrong, "a pipeline gives each fetched attribute's constant its record word's format");
+        CHECK(any == (mask != 0), "a program that fetches no attribute names no format");
+        for (u32 i = 0; i < 32; i++) word[i] ^= SH_ATTR_STRIDE_MASK; /* another stride is the same pipeline */
+        u32 other[16];
+        vk_pipe_vs_fetch(mask, word, other);
+        CHECK(!memcmp(key, other, sizeof key), "a stream's stride is not in the key");
+    }
 }
 
 static void say(const char* line, int warn) {
@@ -552,6 +587,7 @@ static void check_key_text(void) {
     k.topo_class = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
     k.polygon = VK_POLYGON_MODE_LINE;
     k.fs_spec = 0x5;
+    k.vs_fetch[0] = 0x80008000u; /* attributes 0 and 1 named */
     k.logic_op = VK_LOGIC_OP_XOR + 1;
     k.advanced.operation = VK_BLEND_OP_MULTIPLY_EXT;
     k.alpha_to_coverage = 1;
@@ -563,9 +599,9 @@ static void check_key_text(void) {
     k.feedback = 1;
     vk_pipe_key_text(&k, text, sizeof text);
     CHECK(!strcmp(text, "no color targets, depth 0, stencil 0, 1 sample, topology class 10, 4 control points, polygon "
-                        "mode 1, fragment specialization 0x5, logic op 6, advanced blend 1000148012, alpha to "
-                        "coverage, every sample shaded, conservative, depth clamp, depth clip off, the last vertex "
-                        "provokes, a feedback loop"),
+                        "mode 1, fragment specialization 0x5, 2 fetched attribute formats, logic op 6, advanced "
+                        "blend 1000148012, alpha to coverage, every sample shaded, conservative, depth clamp, depth "
+                        "clip off, the last vertex provokes, a feedback loop"),
           text);
     k.depth_clip = 2;
     vk_pipe_key_text(&k, text, sizeof text);
@@ -678,6 +714,7 @@ int main(void) {
     check_states();
     check_split();
     check_fs_spec();
+    check_vs_fetch();
     check_key_text();
     printf("%s: %u checks, %u failed\n", g_test.failures ? "FAIL" : "PASS", g_test.checks, g_test.failures);
     return g_test.failures != 0;
