@@ -46,14 +46,12 @@ static struct {
     u64 palette[PALETTES]; /* the palettes of id */
 } g_rate;
 /* what the frame's command buffer has bound for the draws: the command buffer (vk_cb_begun), the view, and the
-   palettes of that id (VK_VRS_NV). For each thread: a split run's worker (draw_batches=2) records into its own list,
-   which goes into the command buffer after the renderer thread's commands */
+   palettes of that id (VK_VRS_NV), for each thread */
 static _Thread_local struct {
     u32 cb, bound_id;
     VkImageView bound;
     int bound_set;
 } t_bound;
-void vk_vrs_forget(void) { t_bound.bound_set = 0; }
 
 static int rate_init(void) {
     if (g_rate.pipe) return 1;
@@ -226,14 +224,11 @@ u32 vk_shading_rate(const GpuShadingRate* r) {
 }
 
 VkImageView vk_vrs_attachment(u32 id, VkExtent2D area) {
-    /* the device's kind and a draw with no rate image need no share lock (a split run, draw_batches=2) */
     if (g_vk.vrs != VK_VRS_KHR || !id) return VK_NULL_HANDLE;
-    vk_share_lock();
     VkImageView view = id == g_rate.id ? g_rate.view : VK_NULL_HANDLE;
     /* the attachment covers the render area (VUID-VkRenderingInfo-imageView-06119): a larger pass shades each pixel */
     if ((u64)g_rate.w * g_vk.vrs_texel.width < area.width || (u64)g_rate.h * g_vk.vrs_texel.height < area.height)
         view = VK_NULL_HANDLE;
-    vk_share_unlock();
     return view;
 }
 

@@ -203,7 +203,6 @@ static void ended_unlink(u32 r) {
 }
 static void surf_sys_touch(Surf* s);
 void vk_surf_touch(Surf* s) {
-    vk_shared_note(1);
     u32 r = s->row;
     if (r) ended_unlink(r); /* used: the game has an object there again */
     if (s->demoted) surf_sys_touch(s);
@@ -275,9 +274,8 @@ void vk_surf_census(VkSurfCensus* c) {
     vk_surf_each(VK_LRU_RT, census_one, c);
 }
 int vk_surf_census_log(const char* when) {
-    /* g_rows is owned by vk_lock (and split runs share it under vk_share_lock): skip rather than race or deadlock when
-       another thread logs a lost device */
-    if (!vk_lock_held() || vk_share_on()) return 0;
+    /* g_rows is owned by vk_lock: skip rather than race or deadlock when another thread logs a lost device */
+    if (!vk_lock_held()) return 0;
     VkSurfCensus census;
     vk_surf_census(&census);
     char kinds[1024];
@@ -307,8 +305,7 @@ void vk_surf_textures(void (*fn)(Surf* t, void* ctx), void* ctx) {
 }
 static _Thread_local int g_rt_flushing;
 _Atomic u32 g_vk_surf_epoch;
-/* atomic as g_vk_surf_epoch: a draw of draw_batches=2 reads them with no share lock (share_wrap.h), and the changes
-   come under it */
+/* atomic as g_vk_surf_epoch */
 static _Atomic u32 g_surf_bucket_epoch[SURFH];
 u32 vk_surf_epoch_at(u64 gva) { return atomic_load_explicit(&g_surf_bucket_epoch[hkey(gva)], memory_order_acquire); }
 /* a change of the surface table at gva: of its own bucket (a parked target's high bit leaves it in the same one) */
@@ -319,46 +316,6 @@ static void surf_changed(u64 gva) {
     if (addr_gens_tex_events() && !(gva >> 63)) addr_gens_bump(ADDR_GENS_WRITE, gva, 1);
 }
 void vk_surf_changed(u64 gva) { surf_changed(gva); }
-/* The memo of vk_rt_note_read for draw_batches=2, one for each draw thread. A second read of a surface in the same
-   present, at the same memory generation and epochs, does nothing: the first touched it (last_used and its ended row
-   are this present's), and left it not put aside with s->gw at that generation. The other changes that make a read do
-   something come under the share lock, and each moves g_note_epoch: a row ended, a target put aside, a generation set
-   back. A surface made, freed or moved moves g_vk_surf_epoch. So a hit takes no lock */
-static _Atomic u32 g_note_epoch;
-static void note_changed(void) { atomic_fetch_add_explicit(&g_note_epoch, 1, memory_order_release); }
-#define NOTE_BITS 9
-#define NOTE_MEMO (1u << NOTE_BITS)
-/* 512 slots: with 64, one game's world missed 900 of its 38,000 reads a present for another surface in the slot.
-   By draw thread (vk_render_slot), not thread-local: every thread's thread-local storage comes out of its stack on
-   glibc (tests/runtime_tls.py), and only the draw threads use it. The prep thread keeps none (gpu_spec) */
-typedef struct {
-    const Surf* s;
-    u64 gen;
-    u32 present, epoch, surf_epoch;
-} NoteMemo;
-static NoteMemo g_note[VK_RC_SLOTS][NOTE_MEMO];
-static u32 note_at(const Surf* s) { return (u32)(((uintptr_t)s >> 4) * 0x9E3779B97F4A7C15ull >> (64 - NOTE_BITS)); }
-static void note_keep(const Surf* s, u64 gen) {
-    if (!vk_share_on() || gpu_spec()) return;
-    g_note[vk_render_slot()][note_at(s)] =
-        (NoteMemo){.s = s,
-                   .gen = gen,
-                   .present = g_vk_present,
-                   .epoch = atomic_load_explicit(&g_note_epoch, memory_order_acquire),
-                   .surf_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_acquire)};
-}
-int vk_rt_note_read_plain(const Surf* s) {
-    if (gpu_spec()) return 0;
-    const NoteMemo* m = &g_note[vk_render_slot()][note_at(s)];
-    if (m->s != s || m->present != g_vk_present || m->gen != gpu_mem_generation() ||
-        m->epoch != atomic_load_explicit(&g_note_epoch, memory_order_acquire) ||
-        m->surf_epoch != atomic_load_explicit(&g_vk_surf_epoch, memory_order_acquire) ||
-        atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed))
-        return 0;
-    vk_shared_note(2);
-    vk_shared_note(1);
-    return 1;
-}
 
 /* bytes of a block-linear surface of w_bytes x h, block height 2^bh GOBs (shrunk for small surfaces, as the
    hardware does) */
@@ -541,142 +498,12 @@ void vk_surf_batch_end(void) {
     surf_batch_flush();
     g_surf_batch.on = 0;
 }
-/* The surfaces' state as a worker sees it while it records a batch into its list (parallel draw batches,
-   docs/dev/parallel-draw-batches.md): vk_surf_use there changes this view, ends the pass itself where it predicts a
-   barrier, and defers the real use to the splice (surf_use_splice), where the barrier comes from the real state. The
-   readers of a surface's layout ask vk_surf_layout. A surface in the view is never made over, loaded again or freed
-   before the list's calls ran: vk_surf_before_reset puts the list into the ring first */
-#define SURF_VIEWS 256
-/* one for each draw slot (vk_render_slot), not thread-local: each thread's storage holds every thread-local of the
-   program, at most 16 KiB (the runtime_tls test), and only the threads that set up draws use the views */
-static struct {
-    u32 n;
-    struct {
-        const Surf* s;
-        VkImageLayout layout;
-        VkPipelineStageFlags2 stage;
-        VkAccessFlags2 access;
-    } v[SURF_VIEWS];
-} g_sv[VK_RC_SLOTS];
-#define t_sv (g_sv[vk_render_slot()])
-static int sv_find(const Surf* s) {
-    for (u32 i = 0; i < t_sv.n; i++)
-        if (t_sv.v[i].s == s) return (int)i;
-    return -1;
-}
-VkImageLayout vk_surf_layout(const Surf* s) {
-    const int i = t_sv.n ? sv_find(s) : -1;
-    if (i >= 0) return t_sv.v[i].layout;
-    /* the renderer thread changes a surface's layout, under the share lock while a run is split (draw_batches=2):
-       a worker's uses go to the splice, and a worker that would load, move or free a surface stops the run. So the
-       renderer thread reads it with no lock, and a worker with the lock */
-    if (!vk_rec_listing()) return s->layout;
-    vk_share_lock();
-    const VkImageLayout layout = s->layout;
-    vk_share_unlock();
-    return layout;
-}
-void vk_surf_view_reset(void) { t_sv.n = 0; }
-void vk_surf_before_reset(const Surf* s) {
-    /* a hosted target's uses are in its host's view (vk_surf_use), and its deferred uses name the target: freed or
-       made over, its own and its host's go first */
-    if (!t_sv.n || (sv_find(s) < 0 && (!s->host || sv_find(s->host) < 0))) return;
-    vk_rec_list_flush(); /* the deferred uses of s run now, in their order */
-    t_sv.n = 0;
-}
-static int surf_access_writes(VkAccessFlags2 a) {
-    return (a & (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
-                VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |
-                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)) != 0;
-}
-typedef struct {
-    Surf* s;
-    VkImageLayout layout;
-    VkPipelineStageFlags2 stage;
-    VkAccessFlags2 access;
-    int barrier; /* the worker's prediction: it ended the pass for a barrier here */
-    /* the use was the uploads' command buffer's, not the frame's: it goes there, in its order with the uploads' copies.
-       In the frame's, after them, the copy into an image made in a split ran on it in UNDEFINED, and its draws sampled
-       an image with no texels */
-    int upload;
-} SurfUse;
-static u64 g_surf_mispredicted;
+VkImageLayout vk_surf_layout(const Surf* s) { return s->layout; }
 static void surf_use_now(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
                          VkAccessFlags2 access, int pass_ends);
-/* the real use, at the splice: the pass already ended in the list where the worker predicted a barrier */
-static void surf_use_splice(const void* arg) {
-    SurfUse u;
-    memcpy(&u, arg, sizeof u);
-    const Surf* v = u.s->host ? u.s->host : u.s; /* a hosted target's state is its host's */
-    const int wrote = surf_access_writes(v->access), writes = surf_access_writes(u.access);
-    const int barrier = !(v->layout == u.layout && !writes && !wrote) || (u.stage & ~v->stage);
-    if (barrier != u.barrier && !g_surf_mispredicted++)
-        WARN("vulkan: draw_batches: a deferred surface use needed %s barrier than the worker predicted\n",
-             barrier ? "a" : "no");
-    surf_use_now(u.upload ? vk_cmd_upload(1) : vk_cmd(), u.s, u.layout, u.stage, u.access, 0);
-}
 void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
                  VkAccessFlags2 access) {
-    vk_shared_note(0);
-    if (vk_rec_listing() && !vk_rec_list_names_cb(cb)) {
-        /* a command buffer the list doesn't take (the compute queue's ASTC uploads, made and submitted at once): the
-           use now, before the commands that follow it there, and the worker's view of the image takes it. Deferred to
-           the splice, it came after the copy it was for, which wrote an image in UNDEFINED */
-        vk_share_lock();
-        surf_use_now(cb, s, layout, stage, access, 0);
-        const Surf* v = s->host ? s->host : s;
-        const int i = sv_find(v);
-        if (i >= 0) {
-            t_sv.v[i].layout = v->layout;
-            t_sv.v[i].stage = v->stage;
-            t_sv.v[i].access = v->access;
-        }
-        vk_share_unlock();
-        return;
-    }
-    if (vk_rec_listing()) {
-        /* the same rule as surf_use_now, on the worker's view */
-        if (g_vk.has_unified_layouts && layout == VK_IMAGE_LAYOUT_GENERAL && !surf_access_writes(access)) {
-            stage = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-            access = VK_ACCESS_2_MEMORY_READ_BIT;
-        }
-        /* the share lock (draw_batches=2) only for the first look at s: the rest is this thread's view. A hosted
-           target's view is its host's, whose image its uses share (docs/dev/one-image.md): the splice sends the use
-           there */
-        Surf* v = s->host ? s->host : s;
-        int i = sv_find(v);
-        if (i < 0) {
-            if (t_sv.n == SURF_VIEWS) { /* the view is full: the list's uses go first, the view starts again */
-                vk_rec_list_flush();
-                t_sv.n = 0;
-            }
-            i = (int)t_sv.n++;
-            t_sv.v[i].s = v;
-            vk_share_lock();
-            t_sv.v[i].layout = v->layout;
-            t_sv.v[i].stage = v->stage;
-            t_sv.v[i].access = v->access;
-            vk_share_unlock();
-        }
-        const int same = t_sv.v[i].layout == layout && !surf_access_writes(access) &&
-                         !surf_access_writes(t_sv.v[i].access);
-        const int barrier = !same || (stage & ~t_sv.v[i].stage);
-        if (same) {
-            t_sv.v[i].stage |= stage;
-            t_sv.v[i].access |= access;
-        } else {
-            t_sv.v[i].layout = layout;
-            t_sv.v[i].stage = stage;
-            t_sv.v[i].access = access;
-        }
-        if (barrier) vk_render_end(); /* no barriers on images inside a rendering pass: ended here, in the list */
-        const SurfUse u = {s, layout, stage, access, barrier, cb != vk_cmd()};
-        vk_rec_defer(surf_use_splice, &u, sizeof u);
-        return;
-    }
-    vk_share_lock();
     surf_use_now(cb, s, layout, stage, access, 1);
-    vk_share_unlock();
 }
 static void surf_use_now(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineStageFlags2 stage,
                          VkAccessFlags2 access, int pass_ends) {
@@ -946,8 +773,6 @@ static u64 g_rt_hosted, g_rt_unhosted; /* targets made views of a texture, and g
 static int g_rt_owning;
 void vk_rt_host(Surf* s, Surf* t, u32 level, u32 layer) {
     if (s->host || t->is_rt || s->hosted) return;
-    vk_surf_before_reset(s); /* a worker's deferred uses of its own image first */
-    vk_surf_before_reset(t);
     /* its own image and its views go once the frames that use them are done */
     surf_views_go(s);
     vk_defer_image(s->img, s->mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
@@ -974,8 +799,6 @@ void vk_rt_host(Surf* s, Surf* t, u32 level, u32 layer) {
 }
 void vk_tex_join(Surf* a, Surf* t, u32 level, u32 layer) {
     if (a->host || a->is_rt || t->is_rt || t->host || a == t) return;
-    vk_surf_before_reset(a); /* a worker's deferred uses of the two images, and of a's targets, first */
-    vk_surf_before_reset(t);
     /* a's pixels into its place in t, once: what a loaded and what its targets drew in it */
     vk_render_end();
     VkCommandBuffer cb = vk_cmd();
@@ -1010,7 +833,6 @@ void vk_tex_join(Surf* a, Surf* t, u32 level, u32 layer) {
 int vk_rt_own_(Surf* s, const char* why) {
     Surf* t = s->host;
     if (!t) return 1;
-    vk_surf_before_reset(s); /* a worker's deferred uses of its host's image first */
     LOG_LIMIT(24, "vulkan: the %ux%u %s at %llx, a view of the %ux%ux%u texture at %llx, gets an image of its own again "
                   "for %s\n",
               s->w, s->h, s->is_rt ? "render target" : "storage surface", (unsigned long long)s->gva, t->w, t->h,
@@ -1083,7 +905,6 @@ void vk_rt_host_counts(u64* hosted, u64* unhosted) {
 /* s's image made again where want places it and copied there on cb, as vk_rt_move says; the attachment view made
    again, and the owner set where the memory is the GPU's own (DM_DEVICE), which blocks are emptied of */
 static int rt_move(VkCommandBuffer cb, Surf* s, const DevMemWant* want, u64* bytes) {
-    vk_surf_before_reset(s);
     if (s->host) return -1; /* its image is its host's, a texture's */
     if (vk_gfx_image_holds(s)) return -1; /* a storage result of it still lands in memory from its image */
     VkImageCreateInfo ii;
@@ -1451,7 +1272,6 @@ static void rtx_del(u64 gva) {
     g_rtx[i].s = NULL;
 }
 Surf* vk_rt_find(u64 gva) {
-    vk_shared_note(4);
     if (g_rtx_failed) {
         for (Surf* s = vk_surf_first(gva); s; s = vk_surf_next(s))
             if (s->gva == gva && s->is_rt) return s;
@@ -1566,9 +1386,7 @@ void vk_surf_wrote(Surf* s) {
        (render.c tex_events) asks its own write generation and the take count over it instead, as its check does: a
        bump over a whole target at each draw cost 500 ns a draw */
     if (g_settings.tic_state && !(s->gva >> 63)) ev_bump(s);
-    vk_shared_note(3);
     take_changed(s);
-    s->wgen_prev = s->wgen;
     s->wgen = vk_surf_gen();
     s->wseq = ++g_wseq;
 }
@@ -1787,7 +1605,6 @@ int vk_ms_load(Surf* s) { return vk_ms_moves(s) && (s->bl ? surf_load_bl(s) : su
 static void rt_reload(u64 gva) {
     Surf* s = vk_rt_find(gva);
     if (!s) return;
-    vk_surf_before_reset(s);
     vk_surf_wrote(s); /* the copies of it (crops) are out of date */
     if (s->f.depth || !s->f.raw || !moves_scaled(s)) {
         /* new memory over a target we can't load as is: memory is the truth. Its contents are undefined until it is
@@ -2112,7 +1929,6 @@ static void flush_rebase(Surf* s, u64 size, int kept, u64 gw0) {
     if (kept) {
         gpu_mem_written_by(s->gva, size, GPU_WRITE_TARGET, (u32)s->f.vk, s->gva);
         s->gw = gw0;
-        note_changed();
         s->draw_wseen = 0;
         s->mem_wseen = 0;
         return;
@@ -2300,7 +2116,6 @@ static void flush_land(Surf* s, const u8* p, const u8* original, u64 wgen, u8** 
            the merged guest bytes, even though note_writeback just hashed those same bytes. */
         s->hash ^= 1;
         s->gw = 0;
-        note_changed();
     }
 }
 static int rt_superseded(const Surf* s);
@@ -3354,12 +3169,8 @@ Surf* vk_zt_array(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, u32 layers, u64 laye
 
 static void rt_aside_check(Surf* s);
 void vk_rt_note_read(Surf* s) {
-    vk_shared_note(2);
     vk_surf_touch(s);
-    if (!s->is_rt) {
-        note_keep(s, gpu_mem_generation());
-        return;
-    }
+    if (!s->is_rt) return;
     if (s->aside && gpu_spec()) { /* a resolve ahead of the renderer thread (prep.c) changes no target */
         gpu_spec_fail("a target put aside");
         return;
@@ -3371,13 +3182,9 @@ void vk_rt_note_read(Surf* s) {
     if (vk_gfx_image_pending_besides(s->gva, rt_bytes(s), s)) vk_gfx_image_mem_need(s->gva, rt_bytes(s));
     /* writes the 3D engine's draws don't see: I2M uploads, constant updates and compute results landing there go
        to memory, which DMA and 2D copies would load (vk_rt_reload) but these don't */
-    if (s->gw == gpu_mem_generation()) {
-        if (!s->aside) note_keep(s, s->gw);
-        return;
-    }
+    if (s->gw == gpu_mem_generation()) return;
     if (!gpu_mem_dirty_since(s->gw, s->gva, rt_bytes(s))) {
         s->gw = gpu_mem_generation(); /* still unwritten as of now: the next check asks only about later writes */
-        if (!s->aside) note_keep(s, s->gw);
         return;
     }
     if (gpu_spec()) {
@@ -3862,7 +3669,6 @@ int vk_rt_drawn_in(u64 lo, u64 hi, Surf** out, int max) {
 /* a surface's image and views go when the frame being recorded is done (descriptors in it may name them), the BC7
    image being made for it too */
 static void surf_free(Surf* s) {
-    vk_surf_before_reset(s);
     const u32 r = s->row;
     vk_tex_unhost(s); /* its targets get images of their own first */
     if (s->host) { /* a view of its host's image: the image stays the host's */
@@ -3976,7 +3782,6 @@ static void rt_aside(Surf* s) {
     s->aside_wseen = tracked ? vk_ww_now() : 0;
     s->aside_hash = tracked ? 0 : mem_hash(at, size);
     s->aside = 1;
-    note_changed();
     g_rt_sys.kept++;
 }
 /* s's first use since it was set aside: memory the guest wrote since then is newer than its pixels, which load from
@@ -4147,13 +3952,9 @@ void vk_rt_copy_free(Surf* x) {
    (predraw) */
 static u64 rt_copies_let_go(Surf* s, u32 before, u64 want) {
     u64 freed = 0;
-    const u8 thread = (u8)vk_render_slot();
     for (Surf** pp = &s->crop; *pp && freed < want;) {
         Surf* x = *pp;
-        /* in a split, another draw thread's copy stays (rt_copy's rule): its texture memo can hold the copy and reads it
-           with no lock. A trim reached it from a draw thread's upload or new target in 2 of 950 trims under a 3 GB
-           budget; a later trim takes it */
-        if (x->predraw || (i32)((u32)x->last_used - before) >= 0 || (vk_share_on() && x->crop_thread != thread)) {
+        if (x->predraw || (i32)((u32)x->last_used - before) >= 0) {
             pp = &x->next;
             continue;
         }
@@ -4325,7 +4126,6 @@ static int ended_live(u32 r) {
 /* row r at the head of the list of ended surfaces, ended as `by` says */
 static void ended_link(u32 r, u8 by) {
     g_rows.ended_by[r] = by;
-    note_changed();
     g_rows.ended_at[r] = g_vk_present;
     link_before(g_rows.ended, &g_rows.ended_list, r, g_rows.ended_list.head);
 }
@@ -4508,8 +4308,7 @@ static int room_for(u64* use, u64 bytes, u64 high, u32* coldr, u32 cold, int bw_
         if (got < need) got += vk_buf_reclaim_ended(ended_before, need - got);
         *use = *use > got ? *use - got : 0;
         /* what went may have held the row the walk below goes on from: it starts again at the list's head, where the
-           rows it passed are skipped again. Walked on from a freed row, it read a surface that was gone (a split's
-           draw thread with a 3 GB budget, 1 run in 4) */
+           rows it passed are skipped again. Walked on from a freed row, it read a surface that was gone */
         if (got && *coldr) *coldr = g_rows.lists[VK_LRU_TEX].head;
     }
     while (*use + bytes > high && *coldr) {

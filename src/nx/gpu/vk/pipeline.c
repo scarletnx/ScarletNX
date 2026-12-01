@@ -1488,7 +1488,7 @@ static VkSh* sh_holder(u64 h, int stage, const u32 mask[SH_KEY_WORDS], u32 len, 
     return best;
 }
 static int sh_fold_top(const VkSh* s) {
-    /* with no share lock (vk_shader_fold_top): the head with acquire order, then fields set before the shader went in */
+    /* with no lock (vk_shader_fold_top): the head with acquire order, then fields set before the shader went in */
     for (const VkSh* q = atomic_load_explicit(&g_pipeline.shh[s->hash & 1023], memory_order_acquire); q; q = q->next)
         if (q->nfold > s->nfold && sh_same_program(q, s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a))
             return 0;
@@ -1525,7 +1525,7 @@ VkSh* vk_shader_get(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int_ma
                             unfed, rect, xfb, query_hint, advanced_blend, advanced_mask, img_int, img_sint, 0, 0, 0, 0);
 }
 /* a shader put in shh: render.c reads the count with no lock (vk_shader_fold_gen), and a new count makes the new
-   shader's place in its chain visible to it. Written under the share lock alone */
+   shader's place in its chain visible to it */
 static void fold_gen_bump(void) {
     atomic_store_explicit(&g_pipeline.fold_gen, atomic_load_explicit(&g_pipeline.fold_gen, memory_order_relaxed) + 1,
                           memory_order_release);
@@ -3068,7 +3068,6 @@ static const PipeKey* pipe_drawn_key(const PipeKey* k, PipeKey* dyn) {
    one is still being made is a stand-in too, so that a draw that keeps the handle binds the optimized one once it is
    there */
 VkPipeline vk_pipeline_get_deferred(const PipeKey* k) {
-    vk_shared_note(12);
     PipeKey dyn;
     k = pipe_drawn_key(k, &dyn);
     if (!vk_rec_threaded()) return vk_pipeline_get(k);

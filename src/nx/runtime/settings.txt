@@ -2034,19 +2034,6 @@ setting Constant buffer windows
     help smashes its stack with them. 1 = windows on lavapipe too, which needs Mesa's LP_PERF=no_rast_linear (a test
     help runs it so); a GPU that can't take them binds them one by one and says why. 0 = each constant buffer bound
     help one by one
-setting Draw batches
-    key draw_batches
-    int 0 2
-    default 0
-    startup
-    words Off|On|Split
-    help 1 = with the renderer thread, the draw records that follow a draw go to a worker thread as a batch,
-    help which sets them up into a command list of its own, while the renderer thread waits; the renderer thread then
-    help puts the list into the recording ring. A step to setting batches up in parallel
-    help (docs/dev/parallel-draw-batches.md): it gains nothing yet
-    help 2 = a long run of draw records is split in two: the renderer thread draws the first half, and the worker thread
-    help the second half into its list at the same time. Their calls into the shared parts of the renderer take a
-    help lock in turn. In one game's busiest scene, 2 ran about 6% faster than 0
 setting Draw timing
     key draw_timing
     int 0 1

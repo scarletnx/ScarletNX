@@ -26,8 +26,6 @@ static struct {
     _Alignas(64) _Atomic u32 state;
     _Alignas(64) _Atomic u32 sleeps;
     void (*ahead)(void);
-    void (*job)(void); /* the kick's function: ahead, or a batch's (vk_prep_kick_work) */
-    int lend;           /* vk_lock_lend's mode for the work */
     int started, failed;
     /* the renderer thread's view of the write epoch at the kick (vk_ww_view), which the resolve takes: it is a
        thread's own, and the memos the resolve asks hold their epoch as the renderer thread saw it */
@@ -62,9 +60,9 @@ static void prep_thread(void* arg) {
         }
         const u64 took = __builtin_readcyclecounter();
         g_prep.lat += took - g_prep.kick_at;
-        vk_lock_lend(g_prep.lend);
+        vk_lock_lend(1);
         vk_ww_view_set(g_prep.ww_streaming, g_prep.ww_epoch);
-        g_prep.job();
+        g_prep.ahead();
         g_prep.work += __builtin_readcyclecounter() - took;
         vk_lock_lend(0);
         atomic_store_explicit(&g_prep.state, PREP_DONE, memory_order_release);
@@ -164,21 +162,8 @@ int vk_prep_on(void) {
     return g_pa.on;
 }
 void vk_prep_init(void (*ahead)(void)) { g_prep.ahead = ahead; }
-static int prep_start(void);
 int vk_prep_kick(void) {
     if (!vk_prep_on() || !g_prep.ahead) return 0;
-    g_prep.job = g_prep.ahead;
-    g_prep.lend = 1;
-    return prep_start();
-}
-/* a batch's work on the thread (render.c), which may take vk_lock (lent quietly): 0 when the thread didn't start */
-int vk_prep_kick_work(void (*work)(void)) {
-    g_prep.job = work;
-    g_prep.lend = 2;
-    return prep_start();
-}
-static int prep_start(void) {
-    if (g_prep.failed) return 0;
     if (!g_prep.started) {
         g_prep.started = 1;
         if (plat_thread(prep_thread, NULL, 1u << 20)) { /* 0 when it started */
@@ -217,14 +202,6 @@ void vk_prep_times(u64* lat, u64* work, u64* joined, u64* join_wait) {
     *joined = g_prep.joined;
     *join_wait = g_prep.join_wait;
     g_prep.lat = g_prep.work = g_prep.joined = g_prep.join_wait = 0;
-}
-int vk_prep_done(void) { return atomic_load_explicit(&g_prep.state, memory_order_acquire) == PREP_DONE; }
-void vk_prep_join_wait(void) {
-    const u64 t0 = __builtin_readcyclecounter();
-    while (atomic_load_explicit(&g_prep.state, memory_order_acquire) != PREP_DONE) plat_spin_hint();
-    g_prep.join_wait += __builtin_readcyclecounter() - t0;
-    g_prep.joined++;
-    atomic_store_explicit(&g_prep.state, PREP_IDLE, memory_order_relaxed);
 }
 void vk_prep_counts(u64* kicks, u64* cancels) {
     *kicks = g_prep.kicks;

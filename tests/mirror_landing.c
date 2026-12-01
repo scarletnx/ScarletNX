@@ -173,7 +173,6 @@ VkPipelineCache vk_pipeline_cache(void) { return VK_NULL_HANDLE; }
 void vk_queue_lock(VkQueue q) { (void)q; }
 void vk_queue_unlock(VkQueue q) { (void)q; }
 int vk_rec_unsafe(void) { return 0; }
-int vk_rec_listing(void) { return 0; } /* no thread records into a list here */
 void vk_render_end_at(const char* file, int line) { (void)file, (void)line; }
 void vk_result_begin(void) {}
 void vk_result_end(void) {}
@@ -190,7 +189,6 @@ u8* vk_stage(u64 size, u64 align, VkBuffer* buf, u64* off) { return (void)size, 
 u64 vk_buffer_address(VkBuffer b) { return (void)b, 0; }
 void rec_CmdCopyMemoryIndirectKHR(VkCommandBuffer cb, const VkCopyMemoryIndirectInfoKHR* info) { (void)cb, (void)info; }
 /* the GPU resolve, its write log and the bank memo's clocks: nothing resolves or logs here, and no clock moves */
-_Atomic int g_vk_share_on;
 u64 gmmu_changes(void) { return 0; }
 u64 own_adds(void) { return 0; }
 u64 vk_uma_writes(void) { return 0; }

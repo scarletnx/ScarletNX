@@ -706,8 +706,7 @@ void vk_gpuprof_frame_done(u32 slot) {
     /* one buffer: the recording thread under vk_lock is its only writer, frame_recycle its only reader */
     static u64 ts[GP_QUERIES];
     /* no wait: the slot's submissions are done (frame_recycle waited for them). A query that no command wrote leaves
-       the frame's read not ready: with draw_batches=2 that left out most frames, and the queue line read 0.3 ms busy a
-       present at 56 fps. Then each one's availability is read, and a stamp not written takes the one before it, so its
+       the frame's read not ready, which left out frames. Then each one's availability is read, and a stamp not written takes the one before it, so its
        span counts as empty and the frame stays (gp_missing counts them). A failed submission's results are all
        missing, which leaves its frame out as before */
     if (!g->ops.used || !gp_timed()) {

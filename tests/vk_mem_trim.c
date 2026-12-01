@@ -1181,7 +1181,7 @@ static int census_when_short(void) {
     return once == 1 && same == 1 && later == 2 && unforced == 2;
 }
 
-/* vk_surf_census_log walks g_rows, which vk_lock owns: it logs nothing when called without vk_lock or mid-split */
+/* vk_surf_census_log walks g_rows, which vk_lock owns: it logs nothing when called without vk_lock */
 static int census_requires_lock(void) {
     Surf* s = target(0x41100000, 1 << 20, 1);
     (void)s;
@@ -1190,18 +1190,14 @@ static int census_requires_lock(void) {
     const int unlocked = vk_surf_census_log("the GPU was lost");
     const unsigned after_unlocked = g_census_lines - before;
     g_vk_lock_held = 1;
-    atomic_store_explicit(&g_vk_share_on, 1, memory_order_relaxed);
-    const int split = vk_surf_census_log("the GPU was lost");
-    const unsigned after_split = g_census_lines - before;
-    atomic_store_explicit(&g_vk_share_on, 0, memory_order_relaxed);
     const int locked = vk_surf_census_log("the GPU was lost");
     const unsigned after_locked = g_census_lines - before;
     while (g_rows.lists[VK_LRU_RT].head) surf_evict(g_rows.surf[g_rows.lists[VK_LRU_RT].head]);
     g_deferred = 0;
-    if (unlocked || after_unlocked || split || after_split || !locked || after_locked != 1)
-        fprintf(stderr, "census_requires_lock: ret %d/%d/%d lines %u/%u/%u, want 0/0/1 and 0/0/1\n", unlocked, split,
-                locked, after_unlocked, after_split, after_locked);
-    return !unlocked && !after_unlocked && !split && !after_split && locked && after_locked == 1;
+    if (unlocked || after_unlocked || !locked || after_locked != 1)
+        fprintf(stderr, "census_requires_lock: ret %d/%d lines %u/%u, want 0/1 and 0/1\n", unlocked, locked,
+                after_unlocked, after_locked);
+    return !unlocked && !after_unlocked && locked && after_locked == 1;
 }
 
 int main(void) {
@@ -1265,20 +1261,9 @@ int main(void) {
         "let its copies go but its save copy\n");
     return 0;
 }
-/* the split's lists (draw_batches=2): this test records into no list */
-void vk_shared_note(u32 which) { (void)which; }
-void vk_rec_list_flush(void) {}
-/* the draw slot of this thread (render.c): this test sets up no draws on a worker */
+/* the draw slot of this thread (render.c) */
 _Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
 
-/* the split run's calls (draw_batches=2, render.c and device.c): this test runs no split */
+/* render.c's and device.c's calls: this test makes none of them */
 int gpu_spec(void) { return 0; }
 void gpu_spec_fail(const char* why) { (void)why; }
-int vk_rec_listing(void) { return 0; }
-int vk_rec_list_names_cb(VkCommandBuffer cb) {
-    (void)cb;
-    return 0;
-}
-_Atomic int g_vk_share_on;
-void vk_share_lock(void) {}
-void vk_share_unlock(void) {}

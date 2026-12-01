@@ -408,8 +408,7 @@ int vk_table_words(const VkImageView* views, const VkImageLayout* layouts, const
     return ok;
 }
 /* vk_table_words where each view and sampler is in its near entry: the table makes no entry and forgets none, so the
-   call touches nothing outside the table and its own lock. A draw of draw_batches=2 calls it with no share lock
-   (share_wrap.h), where vk_table_words took it at each draw of the table. 0 where one is not there, with words not
+   call touches nothing outside the table and its own lock. 0 where one is not there, with words not
    all written: vk_table_words then */
 int vk_table_words_near(const VkImageView* views, const VkImageLayout* layouts, const VkSampler* samplers, u32 n,
                         u32* words) {
