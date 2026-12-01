@@ -1549,6 +1549,7 @@ typedef struct {
 typedef struct {
     u64 asked, served, pending, align, fresh, dirty, written, owned;
     u64 entries; /* inline constant buffer writes there not copied into the mirror yet (cbver.c) */
+    u64 restaged; /* served after their pages that the CPU wrote since the sync were staged again (sync_gran) */
 } SyncServe;
 typedef struct {
     u64 tracks, no_run, held_new, held_first, syncs, sync_ns, cmds, copies, bytes, cpu_pages, owned, unmapped, let_go;
@@ -1818,6 +1819,15 @@ static u64 sync_first(u64 g, SyncG* s, u32 w, u64 bits) {
     g_sync.st.held_first += snx_popcount64(went);
     return went;
 }
+/* the held pages [lo, hi) of granule g staged again now and copied before this submission's draws (sync_first): 1
+   when all of them went */
+static int sync_restage(u64 g, SyncG* s, u64 lo, u64 hi) {
+    for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
+        const u64 want = span_bits(w, lo, hi);
+        if (sync_first(g, s, (u32)w, want) != want) return 0;
+    }
+    return 1;
+}
 /* page a into staging at p (src on the GPU), unless the GPU owns bytes of it: 1 when it went */
 static int sync_page(u64 a, u8* p, u64 src) {
     OwnRange o[16];
@@ -2041,10 +2051,17 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
     if (unclean) {
         const u64 base = g * MIR_G, a = base + lo * 4096 > cpu ? base + lo * 4096 : cpu;
         const u64 e = base + hi * 4096 < cpu + len ? base + hi * 4096 : cpu + len;
-        if (vk_written_since(GP(a), e - a, s->clock) != 0) {
+        const int wrote = vk_written_since(GP(a), e - a, s->clock);
+        /* Vertices and indices that the CPU wrote since the sync: their pages staged now and copied before this
+           submission's draws (sync_first), and served, rather than refused for a lookup and a copy of their own. The
+           bytes are those of this binding's setup, as the lookup's copy had them. In one game's world, about 1660
+           ranges a present were refused for a write that the tracking stamped after the last sync, at 142 to 198 ns
+           each. The pages are clean after it, as after the check: a later binding in this clock is served too */
+        if (wrote != 0 && (wrote < 0 || sv != &g_sync.st.serve[1] || !sync_restage(g, s, lo, hi))) {
             sv->written++;
             return 0;
         }
+        if (wrote) sv->restaged++;
         for (u64 w = lo / 64; w < (hi + 63) / 64; w++) s->clean[w] |= span_bits(w, lo, hi);
     }
     return 1;
@@ -2677,10 +2694,10 @@ void vk_mirror_sync_log(void) {
             LOG("vulkan: mirror serve: a present: %.0f of %.0f %s served (not: %.0f under a GPU result, %.0f off "
                 "alignment, %.0f first copied at "
                 "the submission's end, %.0f the runtime wrote since the sync, %.0f the CPU wrote since it, %.0f owned "
-                "by the GPU, %.0f inline writes not copied yet)\n",
+                "by the GPU, %.0f inline writes not copied yet); %.0f staged again for a CPU write since the sync\n",
                 (double)v->served / P, (double)v->asked / P, kinds[k], (double)v->pending / P, (double)v->align / P,
                 (double)v->fresh / P, (double)v->dirty / P, (double)v->written / P, (double)v->owned / P,
-                (double)v->entries / P);
+                (double)v->entries / P, (double)v->restaged / P);
         }
         if (g_settings.draw_state_check) {
             vk_devmem_invalidate(g_sync.cmem, 0, VK_WHOLE_SIZE);
