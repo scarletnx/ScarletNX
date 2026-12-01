@@ -138,7 +138,17 @@ typedef struct {
     /* the pieces of the machine's (region_glue) the region so far begins with: they wait for the block after them,
        or for the next flush, and are assembled with it */
     int pieces;
+    /* the function's regions, each closed where it ends and held (with its HeldUnit) until the function's last one
+       is: then they are assembled in order (assemble_held). A JIT unit's holds none: each is assembled where it ends */
+    SgXHeld held;
 } Unit;
+/* what a region's assembly reads of the unit, as it was where the region was closed: the pins its own stores and
+   loads take (a piece has its own, SgXIns' mpins) and the function's instruction being made, which a failure names */
+typedef struct {
+    SnxU64 dirty, sel;
+    SnxU32 vdirty, vsel;
+    size_t at;
+} HeldUnit;
 
 static void* grow(void* p, size_t* cap, size_t need, size_t each) {
     if (need <= *cap) return p;
@@ -488,7 +498,21 @@ static void qc_pay(Unit* u) {
 }
 
 static void forget(Unit* u);
-/* the region so far assembled, and the block's state forgotten: the next instruction starts a new one */
+/* the closed region the back end holds assembled where the unit's bytes end; then, where the machine's literals have
+   a reach (MG_POOL_REACH), their island if the code is that far past the first that waits: decided here, where the
+   place is known, and not where the region was made */
+static void region_assemble(Unit* u) {
+    glue_count(u);
+    u->glue_off = 1;
+    sgx_region_assemble(&u->a, &u->g->x);
+    u->glue_off = 0;
+    u->glue_at = u->b.n;
+#ifdef MG_POOL_REACH
+    if (u->a.nrips && u->b.n - u->a.rips[0].at > MG_POOL_REACH) mg_pool_island(u);
+#endif
+}
+/* the region so far closed and held for the function's assembly (a JIT unit's assembled here), and the block's state
+   forgotten: the next instruction starts a new one */
 static void flush(Unit* u) {
     SgCtx* g = u->g;
     qc_pay(u);
@@ -496,16 +520,32 @@ static void flush(Unit* u) {
     for (int k = 0; k < g->x.n && !u->host_fp; ++k)
         u->host_fp = MG_HOST_FP_HELPER(g->x.ins[k].sym); /* only a call keeps a symbol */
 #endif
-    glue_count(u);
-    u->glue_off = 1;
-    if (g->x.n) sgx_assemble_region(&u->a, &g->x);
-    u->glue_off = 0;
-    u->glue_at = u->b.n;
-#ifdef MG_POOL_REACH
-    if (u->a.nrips && u->b.n - u->a.rips[0].at > MG_POOL_REACH) mg_pool_island(u);
-#endif
+    if (g->x.n) {
+        sgx_region_close(&g->x);
+        if (g->x.direct)
+            region_assemble(u);
+        else {
+            const HeldUnit as = {u->cur_dirty, u->pin_sel, u->vcur_dirty, u->vpin_sel, u->at};
+            sgx_region_hold(&g->x, &u->held, &as, sizeof as);
+        }
+    }
     u->pieces = 0;
     forget(u);
+}
+/* the function's held regions assembled, in the order they were closed, each with the unit as it was there: the
+   first byte of the function's code is written here, once every region of it is made */
+static void assemble_held(Unit* u) {
+    const HeldUnit now = {u->cur_dirty, u->pin_sel, u->vcur_dirty, u->vpin_sel, u->at};
+    const unsigned char* c = u->held.p;
+    const unsigned char* const end = c + u->held.n;
+    while (c < end) {
+        HeldUnit as;
+        c = sgx_region_take(&u->g->x, c, &as, sizeof as);
+        u->cur_dirty = as.dirty, u->pin_sel = as.sel, u->vcur_dirty = as.vdirty, u->vpin_sel = as.vsel, u->at = as.at;
+        region_assemble(u);
+    }
+    u->held.n = 0;
+    u->cur_dirty = now.dirty, u->pin_sel = now.sel, u->vcur_dirty = now.vdirty, u->vpin_sel = now.vsel, u->at = now.at;
 }
 /* the block's state forgotten: what the next instruction reads, it reads from the guest's state */
 static void forget(Unit* u) {
@@ -3081,6 +3121,7 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     u->f = f;
     u->glue_part = GLUE_OTHER, u->glue_depth = 0, u->glue_off = 0, u->glue_at = u->b.n;
     u->pieces = 0; /* a function left in the middle had some waiting */
+    u->held.n = 0; /* and some held */
     u->index = index;
     u->at = f->count;
     u->nframe = 0;
@@ -3245,6 +3286,7 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     region_glue(u, SGX_FN_JTABS, 0, 0, 0);
 #endif
     flush(u); /* the pieces still waiting */
+    assemble_held(u);
     /* the cold paths (the FP helpers' calls), then the constant pool */
     glue_count(u);
     u->glue_off = 1;
@@ -3654,12 +3696,14 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
     free(u.none);
     free(u.live_buf), free(u.exits_buf), free(u.vlive_buf), free(u.dsync), free(u.vdsync);
     free(u.jtabs), free(u.jslots);
+    free(u.held.p);
     free(u.a.cold.p), free(u.a.pool), free(u.a.rips), free(u.a.cjumps), free(u.a.ccalls);
     if (options->ssa) {
         const struct SgXSeen* seen = &u.g->x.seen;
         options->ssa->instructions += seen->ins;
         options->ssa->bytes += seen->ins * sizeof(SgXIns);
         options->ssa->packed += seen->packed;
+        if (u.held.most > options->ssa->held) options->ssa->held = u.held.most;
         for (i = 0; i < SGX_SEEN_KINDS; ++i) options->ssa->kinds[i] += seen->kind[i];
         options->ssa->code += seen->code;
         options->ssa->regions += seen->bytes;

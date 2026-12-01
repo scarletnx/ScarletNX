@@ -637,6 +637,7 @@ int snx_build_module_a64(SnxProgram* loaded, const SnxCodegenOptions* options, c
         ssa.instructions += s->instructions;
         ssa.bytes += s->bytes;
         ssa.packed += s->packed;
+        if (s->held > ssa.held) ssa.held = s->held;
         ssa.region_count += s->region_count;
         ssa.leaders += s->leaders;
         ssa.after_call += s->after_call;
@@ -659,6 +660,8 @@ int snx_build_module_a64(SnxProgram* loaded, const SnxCodegenOptions* options, c
         puts(line);
         if (ssa.instructions) {
             snx_ssa_line(line, sizeof line, &ssa, guest);
+            puts(line);
+            snx_ssa_held_line(line, sizeof line, &ssa);
             puts(line);
             snx_ssa_kinds_line(line, sizeof line, &ssa, guest);
             puts(line);

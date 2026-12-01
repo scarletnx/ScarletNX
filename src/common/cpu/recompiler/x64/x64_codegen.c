@@ -2,7 +2,8 @@
    Copyright 2026 the ScarletNX contributors */
 /* The x86-64 back end's guest functions. Each
    basic block's instructions are sailgen's x86-64 emitters' (a64_x64.inc), appended to one SSA region (registers read
-   once, flags reused, constants folded) and assembled when the block ends; what joins the blocks is written here: the
+   once, flags reused, constants folded), closed when the block ends and assembled once the function's last region is
+   (a JIT unit's where it ends); what joins the blocks is written here: the
    entry's check, the branches (a backward one polling first), the direct and dynamic calls (the dispatch table read
    inline, as snx_lookup reads it), the returns' checks, SVC, BRK and UNDEF, the dispatch block of a function of several
    leaders. The guest's registers are in the CPU structure at every block's start and end, as a block's stores keep

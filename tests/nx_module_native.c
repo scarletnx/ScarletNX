@@ -252,7 +252,7 @@ static void units(const char* folder) {
           g_nx_module_native.said);
     asked.ssa = NULL;
     const int counted = !strcmp(snx_native_name(), "x86-64") || !strcmp(snx_native_name(), "arm64");
-    /* x86-64 assembles its records in place: none stored */
+    /* x86-64 keeps its records as they are: none stored. Both hold a function's regions until its last is made */
     const int stored = strcmp(snx_native_name(), "x86-64") != 0;
     SnxU64 kinds = 0; /* every instruction is of one kind; a function's code may be all its regions', none between */
     for (size_t k = 0; k < sizeof split.kinds / sizeof *split.kinds; ++k) kinds += split.kinds[k];
@@ -262,14 +262,15 @@ static void units(const char* folder) {
               (!counted ||
                (split.instructions >= 8 && split.region_count &&
                 (stored ? split.packed >= 3 * split.instructions && split.packed < split.bytes : !split.packed) &&
-                split.bytes % split.instructions == 0 && kinds == split.instructions && split.regions &&
-                split.regions + split.cold + split.pool <= split.code &&
+                split.held && split.held < split.bytes + split.packed && split.bytes % split.instructions == 0 &&
+                kinds == split.instructions && split.regions && split.regions + split.cold + split.pool <= split.code &&
                 split.after_call + split.one_way + split.more_ways + split.no_way == split.leaders &&
                 between + split.regions + split.cold + split.pool == split.code)),
           "the module's SSA counted the same at each build and with the unit split: %llu, %llu and %llu instructions, "
-          "%llu bytes as held, %llu packed",
+          "%llu bytes as held, %llu packed, %llu waiting at most",
           (unsigned long long)split.instructions, (unsigned long long)split_again.instructions,
-          (unsigned long long)cut.instructions, (unsigned long long)split.bytes, (unsigned long long)split.packed);
+          (unsigned long long)cut.instructions, (unsigned long long)split.bytes, (unsigned long long)split.packed,
+          (unsigned long long)split.held);
     free(halves);
     /* a ceiling the functions' objects, each one's 1.5 MiB, are over: the first function refused, named */
     asked.unit_bytes = 200;
