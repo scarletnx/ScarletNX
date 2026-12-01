@@ -8014,6 +8014,7 @@ static int check_finish_lets_go(void) {
 #include "vulkan_varying.inc"
 #include "vulkan_perspective_fold.inc"
 #include "vulkan_vertex_restride.inc"
+#include "vulkan_vertex_formats.inc"
 #include "vulkan_msaa.inc"
 #include "vulkan_cross_stage_alias.inc"
 #include "vulkan_draw_texture.inc"
@@ -8990,6 +8991,8 @@ static int run_headless(int argc, char** argv) {
             result = check_mesh_draws();
         else if (!strcmp(name, "vertex_restride"))
             result = check_vertex_restride();
+        else if (!strcmp(name, "vertex_formats"))
+            result = check_vertex_formats();
         else if (!strcmp(name, "heap_shader_objects"))
             result = check_heap_shader_objects();
         else if (!strcmp(name, "cb_address"))
@@ -9486,6 +9489,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_perspective_fold());
     CHECK(!check_rt_other_layout());
     CHECK(!check_vertex_restride());
+    CHECK(!check_vertex_formats());
     CHECK(!check_vertex_input_layouts());
     CHECK(!check_vertex_input_file_key());
     CHECK(!check_hmma_file_key());
