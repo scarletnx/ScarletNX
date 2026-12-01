@@ -9318,6 +9318,7 @@ static void split_pass_again(void) {
 }
 static void render_split_join(void) {
     const u64 tj = ph_now();
+    rec_run_end(); /* the first half's run, before the worker's commands (rec_run_end skips a worker's thread) */
     /* a draw of the first half that wrote the mirror in place (the worker's never do, vk_mirror_write_in_place): its
        writes before the worker's commands, also the ones a worker that took the ring records into it from here. The
        barrier ends the pass: the check below then begins the split's pass again for the worker's commands */
