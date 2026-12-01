@@ -573,9 +573,9 @@ static inline int shader_map_plain(const ShTex* t) {
 #define SH_MAP_FLAG_UNNORMALIZED 4u     /* the header takes coordinates in texels */
 #define SH_MAP_FLAG_SCALED      8u      /* a target at the resolution scale */
 /* Where the map is: the per-draw block's words SH_DRAW_MAP on (after the push constants' SNX_DRAW_WORDS, so a draw
-   that reads the map stages SH_DRAW_BYTES_MAP bytes): the map's device address, low and high, where the program reads
-   its global memory by address (ShCaps.gbuf_address), else the word index of the map's first word in the storage
-   buffer at the table set's binding SNX_TABLE_MAP (the high word 0); the word index of the version's header; the TIC
+   that reads the map stages SH_DRAW_BYTES_MAP bytes): the map's device address, low and high (an SM86 program reads
+   the map only where it reads its global memory by address, ShCaps.gbuf_address); the word index of the version's
+   header; the TIC
    limit (the pool's last index, bits 0-19) and the TSC limit (bits 20-31); then for the vertex stage and for the
    fragment stage the 64 bits (two words, low first) of the plain slots that take the draw's texture words, not the
    map: those whose record the draw could not use */
@@ -606,8 +606,6 @@ static inline int shader_map_plain(const ShTex* t) {
    bitcast gives denormals, which a driver can flush). A program that writes the generic itself writes a float vec4,
    and a u32 input over a float output breaks the interface match of the two stages */
 #define SH_DRAW_INDEX_LOCATION 24u
-#define SNX_TABLE_MAP           2u
-#define SH_MAP_WINDOW           (16u << 20) /* the bytes of the storage buffer the program declares */
 #define SNX_TABLE_IMAGES        65536u
 #define SNX_TABLE_SAMPLERS      4096u
 #define SNX_TABLE_SAMPLER_SHIFT 20

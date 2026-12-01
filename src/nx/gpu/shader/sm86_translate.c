@@ -111,7 +111,6 @@ typedef struct {
     u32 push, push_ptr; /* a compute dispatch's push constant vec4 (push_component): a task program's first workgroup */
     /* with tex_table: the words' uniform buffer, the samplers' table, and each kind of image's table (table_kind) */
     u32 tex_words, tex_words_ptr, table_samplers;
-    u32 map, map_ptr; /* with pool_map and no device address: the map's storage buffer (map_word) */
     u32 table_kinds, table_kind_key[32], table_kind_var[32], table_kind_sampled[32];
     u32 tex_images[SH_MAXTEX]; /* a table slot's image table, 0 for a slot of its own variable */
     u32 centroid_mask;  /* the inputs decorated Centroid */
@@ -3062,34 +3061,25 @@ static u32 record_word(Ctx* c, u32 k) {
 }
 /* ---- the pool map (ShCaps.pool_map, shader.h's SH_MAP_*) ---- */
 
-/* word index of the draw's map: by its device address where the program reads global memory by address, else in the
-   storage buffer at the table set's SNX_TABLE_MAP, from the word the per-draw block names. A map holds every index
+/* word index of the draw's map, by its device address in the per-draw block (SH_DRAW_MAP). A map holds every index
    its directories name (map_slots clamps the others to 0), so the reads stay in it */
 static u32 map_word(Ctx* c, u32 index) {
-    if (gbuf_by_address(c)) {
-        const u32 t64 = u64_type(c);
-        u32 base = pair64(c, to_u(c, draw_component(c, SH_DRAW_MAP)), to_u(c, draw_component(c, SH_DRAW_MAP + 1)));
-        u32 at = op2(c, SPV_OP_I_ADD, t64, base, op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, t64, to64(c, index), c64(c, 2)));
-        return spv_emit_load_aligned(&c->e, c->t_u32, spv_emit_address_pointer(&c->e, c->t_u32, at), 4, 0);
-    }
-    if (!c->map) {
-        c->map = spv_emit_readonly_vec4_array(&c->e, c->t_v4u, c->t_u32, c->t_u32, g_spirv_translate.table_set,
-                                              SNX_TABLE_MAP, SH_MAP_WINDOW / 16, &c->map_ptr);
-        add_interface(c, c->map);
-    }
-    u32 at = spv_emit_iadd_u32(&c->e, c->t_u32, to_u(c, draw_component(c, SH_DRAW_MAP)), index);
-    return spv_emit_uniform_component(&c->e, c->map_ptr, c->map, c->zero,
-                                      spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, at, cu(c, 2)),
-                                      spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32, at, cu(c, 3)), c->t_u32);
+    const u32 t64 = u64_type(c);
+    u32 base = pair64(c, to_u(c, draw_component(c, SH_DRAW_MAP)), to_u(c, draw_component(c, SH_DRAW_MAP + 1)));
+    u32 at = op2(c, SPV_OP_I_ADD, t64, base, op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, t64, to64(c, index), c64(c, 2)));
+    return spv_emit_load_aligned(&c->e, c->t_u32, spv_emit_address_pointer(&c->e, c->t_u32, at), 4, 0);
 }
 /* the 16-bit field half (0 low, 1 high) of map word index */
 static u32 map_half(Ctx* c, u32 index, u32 half) {
     return ubits(c, map_word(c, index), 16u * half, 16);
 }
-/* whether the pool map gives slot's view and sampler: a plain slot, its handle one word of a constant buffer */
+/* whether the pool map gives slot's view and sampler: a plain slot, its handle one word of a constant buffer, in a
+   program that reads global memory by address. The renderer puts only the map's device address in the per-draw
+   block. A program that reads its global memory through descriptors (a renderer set up for Maxwell programs, or no
+   constant buffer windows) takes the draw's texture words */
 static int map_slot(const Ctx* c, int slot) {
     const ShTex* t = &c->si->tex[slot];
-    return g_spirv_translate.pool_map && shader_map_plain(t);
+    return g_spirv_translate.pool_map && gbuf_by_address(c) && shader_map_plain(t);
 }
 /* slot's word as the draw's texture words hold one (image slot | sampler slot << SNX_TABLE_SAMPLER_SHIFT), from the
    pool map: the handle the slot's constant buffer word holds, its TIC index (bits 0-19) and its TSC index (20-31),
