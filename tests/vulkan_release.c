@@ -61,6 +61,8 @@ void vk_query_pred_drop(u32);
 int vk_query_pred_compare(u64, u32*);
 int vk_render_predicate(u64 a, int equal, u32* pred);
 void vk_render_predicate_drop(u32 pred);
+enum { VK_CBV_LAND_RELEASE = 1 }; /* vk.h's */
+void vk_cbv_land_all(int why);
 typedef struct {
     u32 counter, at, len;
     u64 first, end;
@@ -357,6 +359,8 @@ int vk_query_pred_compare(u64 a, u32* slot) {
     return 1;
 }
 void vk_query_pred_hold(u32 slot) { pred_refs[slot]++; }
+/* no inline constant buffer writes are kept here: nothing to land (cbver.c) */
+void vk_cbv_land_all(int why) { (void)why; }
 void vk_query_pred_drop(u32 slot) {
     assert(pred_refs[slot]);
     pred_refs[slot]--;

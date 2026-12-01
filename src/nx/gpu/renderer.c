@@ -24,6 +24,9 @@ _Alignas(64) _Atomic int g_uma_any;
    allocation counter there; a dispatch that could not take the mirror read the counter in guest memory while the
    dispatch before it had written it in the mirror, and handed out the same records twice */
 _Alignas(64) _Atomic int g_mir_any;
+/* The inline constant buffer writes that guest memory doesn't have yet (gpu/vk/cbver.c): their bytes are in the
+   renderer's versions of the pages until they land */
+_Alignas(64) _Atomic int g_cbv_any;
 
 /* The renderer's copy of each front end's draw state, which the renderer reads in place of the front end's own, and
    of each owner (DrawOwner). A front end gives a group a new generation whenever its bytes change (DsState.gen), so a

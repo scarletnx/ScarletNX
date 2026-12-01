@@ -500,6 +500,7 @@ static void present_run(const void* arg, u64 bytes) {
    would wait for the renderer's lock */
 static void write_land(u64 gva, const u8* data, u32 len) {
     if (own_any()) own_acquire(gva, len);
+    gpu_mem_will_write_cpu(gva, len); /* held inline constant buffer writes there are older */
     memcpy(GP(gva), data, len);
     gpu_mem_written_cpu(gva, len);
 }

@@ -76,5 +76,19 @@ u64 pend_guest_group(const PendPages* t, u64 g);
    vk_lock and pend_lock held: uma.c's page tables keep which pages of a region some other place holds newer bytes of,
    and the mirror's sync which pages it must not serve (mirror.c). Two watches at most */
 void pend_set_any_watch(void (*fn)(u64 first, u64 last));
+/* gain(first, last) before another table than own gains the guest pages first to last (addresses >> 12), and
+   gain_va(gva, size) before it gains GPU range [gva, gva + size) by address (pend_add_va), while own counts a page.
+   With vk_lock and pend_lock held, before the counts change: cbver.c lands its pages there first. One watch */
+void pend_set_gain_watch(PendPages* own, void (*gain)(u64 first, u64 last), void (*gain_va)(u64 gva, u64 size));
+/* nonzero when t counts more than than on a guest page first to last: a result that than does not count is there.
+   With vk_lock or pend_lock held */
+int pend_hit_beyond(const PendPages* t, const PendPages* than, u64 first, u64 last);
+/* how deep this thread holds pend_lock: 0 when it does not */
+int pend_lock_depth(void);
+/* pend_guest_group's bits of t less the pages where than counts as much as t: a result that than does not count is
+   there. With vk_lock or pend_lock held */
+u64 pend_guest_group_beyond(const PendPages* t, const PendPages* than, u64 g);
+/* in a watch of pend_set_any_watch: the table whose pages changed (the one given to the add), else NULL */
+const PendPages* pend_watch_table(void);
 
 #endif

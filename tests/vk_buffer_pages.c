@@ -157,6 +157,7 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) { abort();
 int vk_guest_read_ahead(u64 gva, u64 size, VkBuffer buf, u64 at) { abort(); }
 int vk_guest_read_device(u64 gva, u64 size, VkBuffer buf, u64 at) { abort(); }
 u64 vk_hash(const void* p, u64 size) { abort(); }
+_Atomic int g_cbv_any; /* renderer.c's: no inline constant buffer writes are kept here */
 u64 vk_hash_copy(void* dst, const void* src, u64 size) { abort(); }
 void vk_land_through(u64 value) { abort(); }
 u64 vk_last_submit(void) { abort(); }
