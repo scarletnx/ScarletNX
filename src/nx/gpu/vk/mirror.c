@@ -1581,6 +1581,9 @@ typedef struct {
     _Atomic u64 held[MIR_PAGES / 64];  /* pages a binding marked */
     _Atomic u64 dirty[MIR_PAGES / 64]; /* held pages to copy at the next sync: new ones, and those written (any thread) */
     u64 synced[MIR_PAGES / 64];        /* held pages whose copy a sync recorded: the check compares only those */
+    /* held pages that a binding asked for since the last sync. A synced page that the CPU wrote again with none is let
+       go at the sync, not copied (vk_mirror_submit_sync) */
+    _Atomic u64 bound[MIR_PAGES / 64];
     /* pages that a GPU result (g_pend_blk) covered at the last sync or gained or lost since: the bytes that the sync
        copied there may not be the result's, so a draw doesn't read the mirror there (vk_mirror_read). The pending
        pages' watch sets them (sync_pend_watch), and each sync sets them anew from the results left */
@@ -1615,7 +1618,7 @@ typedef struct {
     u64 asked, served, pending, align, fresh, dirty, written, owned;
 } SyncServe;
 typedef struct {
-    u64 tracks, no_run, held_new, held_first, syncs, sync_ns, cmds, copies, bytes, cpu_pages, owned, unmapped;
+    u64 tracks, no_run, held_new, held_first, syncs, sync_ns, cmds, copies, bytes, cpu_pages, owned, unmapped, let_go;
     u64 checks, check_same, check_skip, check_unaligned;
     SyncServe serve[3];
 } SyncStats;
@@ -1740,6 +1743,7 @@ static void sync_granule_gone(u64 g) {
         atomic_store_explicit(&s->held[w], 0, memory_order_relaxed);
         atomic_store_explicit(&s->dirty[w], 0, memory_order_relaxed);
         atomic_store_explicit(&s->pend[w], 0, memory_order_relaxed);
+        atomic_store_explicit(&s->bound[w], 0, memory_order_relaxed);
         s->synced[w] = 0;
     }
 }
@@ -2013,6 +2017,8 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
     int fresh = 0, pend = 0, dirty = 0, unclean = 0;
     for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
         const u64 want = span_bits(w, lo, hi);
+        if ((atomic_load_explicit(&s->bound[w], memory_order_relaxed) & want) != want)
+            atomic_fetch_or_explicit(&s->bound[w], want, memory_order_relaxed);
         const u64 held = atomic_load_explicit(&s->held[w], memory_order_relaxed), new_ = want & ~held;
         if (new_) {
             /* held, then those copied now (sync_first), then dirty for the rest: the watch marks only held pages, so a
@@ -2291,9 +2297,25 @@ void vk_mirror_submit_sync(void) {
         }
         s->clock = now;
         for (u32 w = 0; w < MIR_PAGES / 64; w++) {
+            const u64 bound = atomic_load_explicit(&s->bound[w], memory_order_relaxed)
+                                  ? atomic_exchange_explicit(&s->bound[w], 0, memory_order_relaxed)
+                                  : 0;
             const u64 d = atomic_exchange_explicit(&s->dirty[w], 0, memory_order_relaxed);
             if (!d) continue;
-            sync_bits(g, s, w, d);
+            /* Pages that the sync copied before, that the CPU wrote again, and that no binding asked for since the
+               last sync are let go, not copied. Their next binding holds them anew and copies them (sync_first), as
+               it does a page that was never held. In one game's world, 94% of the pages that a sync copied were
+               copied again with no binding between: the CPU rewrites them each frame. That was 45 MB a present from
+               staging over the bus, at 71 syncs a present behind a barrier on all commands, and the passes after the
+               syncs waited 3.2 ms a frame for them on an RTX 4090 */
+            const u64 idle = d & s->synced[w] & ~bound;
+            if (idle) {
+                atomic_fetch_and_explicit(&s->held[w], ~idle, memory_order_relaxed);
+                s->synced[w] &= ~idle;
+                s->clean[w] &= ~idle;
+                g_sync.st.let_go += (u64)snx_popcount64(idle);
+            }
+            if (d & ~idle) sync_bits(g, s, w, d & ~idle);
         }
         /* the pages still under a result: the bytes copied there now are not the result's */
         for (u32 w = 0; w < MIR_PAGES / 64; w++)
@@ -2376,12 +2398,13 @@ void vk_mirror_sync_log(void) {
         const SyncStats* t = &g_sync.st;
         LOG("vulkan: mirror sync: a present: %.0f bindings (%.0f not one run), %.0f pages held anew, %.0f pages "
             "copied before the draws, %.1f syncs in "
-            "%.3f ms, %.1f copies of %.2f MB (%.0f pages the CPU wrote, %.0f owned by the GPU, %.0f unmapped); %u "
-            "granules, %.0f MB held\n",
+            "%.3f ms, %.1f copies of %.2f MB (%.0f pages the CPU wrote, %.0f owned by the GPU, %.0f unmapped, %.0f "
+            "let go with no binding since the last sync); %u granules, %.0f MB held\n",
             (double)t->tracks / P, (double)t->no_run / P, (double)t->held_new / P, (double)t->held_first / P,
             (double)t->syncs / P,
             (double)t->sync_ns / 1e6 / P, (double)t->copies / P, (double)t->bytes / 1048576.0 / P,
-            (double)t->cpu_pages / P, (double)t->owned / P, (double)t->unmapped / P, g_sync.nlist, (double)held * 4096.0 / 1048576.0);
+            (double)t->cpu_pages / P, (double)t->owned / P, (double)t->unmapped / P, (double)t->let_go / P,
+            g_sync.nlist, (double)held * 4096.0 / 1048576.0);
         vk_gmmu_log(P);
         {
             LOG("vulkan: mirror memo: a present: %.0f banks from the memo, %.0f checked (%.0f kept, %.0f past one word "
