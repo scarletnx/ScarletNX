@@ -1623,16 +1623,18 @@ setting TIC ways
     help its handle or way of sampling
 setting Tex ix
     key tex_ix
-    int 0 1
+    int 0 2
     default 0
     startup
-    words Off|On
+    words Off|On|Index
     help 1 = with draw_slots=3, docs/dev/draw-path-rewrite.md, option B's texture step: the renderer keeps what each
     help texture handle a bind names resolved to (the texture, its headers, its view and its sampler) by the handle's
     help pool indices, for every slot, stage and draw that binds it. An entry holds over presents and write tracking
     help epochs until an event moves over it: a write to its headers, a change of the GPU's mappings or a result over
     help its memory, a surface made or freed there, or a change that the texture's own check finds. With
-    help draw_state_check, each texture taken from an entry is resolved again and compared. 0 = option A's slots
+    help draw_state_check, each texture taken from an entry is resolved again and compared. 2 = also an index from
+    help the entries' guest granules, which the log of the events clears, in place of a read of each entry's
+    help generations at its check (with draw_state_check, both, and compared). 0 = option A's slots
 setting Pool map shadow
     key pool_map_shadow
     int 0 1

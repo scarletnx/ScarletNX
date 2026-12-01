@@ -41,6 +41,16 @@ void addr_gens_bump_all(int space);
 /* the sum of the slots of the granules of [a, a + size) and of all into *gen: 1, or 0 where the range has more than
    ADDR_GENS_READ_MAX granules (or none): then the sum tells nothing */
 int addr_gens_read(int space, u64 a, u64 size, u32* gen);
+/* The log of ADDR_GENS_TEX's bumps, for a reader that keeps entries by address and lets the events clear them (render.c
+   tex_ix, option B of docs/dev/draw-path-rewrite.md). addr_gens_log_start turns it on. addr_gens_log_drain gives fn each
+   bump logged since tail, by slot and kind, and returns the new tail (start from addr_gens_log_head). Where the log
+   cannot tell (written over, or an entry not written yet), fn gets ADDR_GENS_LOG_ALL. From any thread */
+enum { ADDR_GENS_LOG_GPU, ADDR_GENS_LOG_OTHER, ADDR_GENS_LOG_ALL };
+void addr_gens_log_start(void);
+u64 addr_gens_log_head(void);
+u64 addr_gens_log_drain(u64 tail, void (*fn)(u32 slot, u32 kind, void* ctx), void* ctx);
+/* the slots of the granules of [a, a + size) into out: how many, 0 where there are more than cap (or none) */
+u32 addr_gens_slots(u64 a, u64 size, u32* out, u32 cap);
 /* item 7b's events are counted in ADDR_GENS_WRITE: the tex_events, tex_events_shadow or tic_state setting is on */
 int addr_gens_tex_events(void);
 /* the count of the space's reads (addr_gens_read): a writer whose last bump came after the last read can leave out
