@@ -31,7 +31,15 @@ static void vf_words_le(u8* out, const u32* w, u32 n) {
 static int check_vertex_formats(void) {
     const u64 address = 0x48a000000ull, cpu = HEAP_BASE + 0x760000;
     const u64 stream = address + 0x12000, target = address + 0x18000;
-    const u32 stride = 32;
+    /* A program that fetches is drawn with each format four times: named by its pipeline, which the driver compiles
+       the decode of alone, and taken from the draw's record, each with every vertex on a word (strides 32 and 36) and
+       with vertices off it (35 and 33). A stride of its own gives each of the four its own draw state, which no
+       earlier one's kept pipeline serves */
+    static const struct {
+        u32 stride;
+        int unnamed;
+    } rounds[4] = {{32, 0}, {36, 1}, {35, 0}, {33, 1}};
+    const u32 nrounds = g_spirv_translate.vertex_fetch ? 4 : 1;
     static const float position[12] = {-1, -1, 0, 1, 3, -1, 0, 1, -1, 3, 0, 1};
     const u64 vertex[] = {0xefd9ff800807ff00ull, /* ALD R0..3, a[0x80] */
                           0xeff1ff800707ff00ull, /* position */
@@ -110,39 +118,47 @@ static int check_vertex_formats(void) {
     all_samples(r);
     memcpy(r + 0x280, transform, sizeof transform);
     r[0x458] = 0 | 0u << 7 | 1u << 21 | 7u << 27; /* stream 0 at 0: RGBA32F */
-    r[0x700] = 0x1000 | stride;
     r[0x701] = (u32)(stream >> 32);
     r[0x702] = (u32)stream;
-    r[0x7c0] = (u32)((stream + 3 * stride - 1) >> 32);
-    r[0x7c1] = (u32)(stream + 3 * stride - 1);
     u32 wrong = 0;
-    for (u32 i = 0; i < count; i++) {
-        const VfCase* k = &cases[i];
-        u8 bytes[3 * 32];
-        memset(bytes, 0xA5, sizeof bytes);
-        for (u32 v = 0; v < 3; v++) {
-            for (u32 j = 0; j < 4; j++) snx_st_le32(bytes + v * stride + 4 * j, vf_f32(position[4 * v + j]));
-            memcpy(bytes + v * stride + k->offset, k->bytes, k->n);
-        }
-        CHECK(!gmem_write(stream, bytes, sizeof bytes));
-        g_renderer->mem_may_have_changed();
-        r[0x459] = 0 | k->offset << 7 | k->size << 21 | k->type << 27 | k->bgra << 31;
-        u8 got[4];
-        CHECK(!mesh_pixel_read(channel, target, 0, got));
-        int ok = 1;
-        for (u32 c = 0; c < 4; c++)
-            if (abs((int)got[c] - (int)k->color[c]) > k->slack) ok = 0;
-        if (!ok) {
-            fprintf(stderr,
-                    "vertex formats: size 0x%02x, type %u%s at offset %u: got %u,%u,%u,%u, expected %u,%u,%u,%u "
-                    "(%u step(s) of slack)\n",
-                    k->size, k->type, k->bgra ? ", BGRA" : "", k->offset, got[0], got[1], got[2], got[3], k->color[0],
-                    k->color[1], k->color[2], k->color[3], k->slack);
-            wrong++;
+    for (u32 round = 0; round < nrounds; round++) {
+        const u32 stride = rounds[round].stride;
+        g_vk.fetch_unnamed = rounds[round].unnamed;
+        r[0x700] = 0x1000 | stride;
+        r[0x7c0] = (u32)((stream + 3 * stride - 1) >> 32);
+        r[0x7c1] = (u32)(stream + 3 * stride - 1);
+        for (u32 i = 0; i < count; i++) {
+            const VfCase* k = &cases[i];
+            u8 bytes[3 * 36];
+            memset(bytes, 0xA5, sizeof bytes);
+            for (u32 v = 0; v < 3; v++) {
+                for (u32 j = 0; j < 4; j++) snx_st_le32(bytes + v * stride + 4 * j, vf_f32(position[4 * v + j]));
+                memcpy(bytes + v * stride + k->offset, k->bytes, k->n);
+            }
+            CHECK(!gmem_write(stream, bytes, sizeof bytes));
+            g_renderer->mem_may_have_changed();
+            r[0x459] = 0 | k->offset << 7 | k->size << 21 | k->type << 27 | k->bgra << 31;
+            u8 got[4];
+            CHECK(!mesh_pixel_read(channel, target, 0, got));
+            int ok = 1;
+            for (u32 c = 0; c < 4; c++)
+                if (abs((int)got[c] - (int)k->color[c]) > k->slack) ok = 0;
+            if (!ok) {
+                fprintf(stderr,
+                        "vertex formats: size 0x%02x, type %u%s at offset %u of stride %u%s: got %u,%u,%u,%u, expected "
+                        "%u,%u,%u,%u (%u step(s) of slack)\n",
+                        k->size, k->type, k->bgra ? ", BGRA" : "", k->offset, stride,
+                        rounds[round].unnamed ? ", its format from the record" : "", got[0], got[1], got[2], got[3],
+                        k->color[0], k->color[1], k->color[2], k->color[3], k->slack);
+                wrong++;
+            }
         }
     }
-    printf("vertex formats: %u of %u formats drew their color, %s\n", count - wrong, count,
-           g_spirv_translate.vertex_fetch ? "fetched by the vertex program" : "through the device's vertex input");
+    g_vk.fetch_unnamed = 0;
+    printf("vertex formats: %u of %u draws drew their format's color, %s\n", nrounds * count - wrong, nrounds * count,
+           g_spirv_translate.vertex_fetch
+               ? "fetched by the vertex program: the format named and from the record, on a word and off it"
+               : "through the device's vertex input");
     free(channel);
     CHECK(!wrong);
     return 0;
