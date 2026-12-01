@@ -1615,7 +1615,7 @@ setting NVN binds
 setting TIC ways
     key tic_ways
     int 1 2
-    default 2
+    default 1
     startup
     help 2 = with tic_state, each TIC index of the pool map keeps two states, each of its own handle (the sampler's
     help index in it) and way of sampling, so a texture that draws bind with two samplers in turn keeps both
@@ -1657,7 +1657,7 @@ setting Texture events
 setting Texture recent ranges
     key tex_recent_ranges
     int 0 1
-    default 1
+    default 0
     startup
     words Off|On
     help 1 = the renderer's last answer for each texture handle holds over a GPU write elsewhere: it asks whether the
