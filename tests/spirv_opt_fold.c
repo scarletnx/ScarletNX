@@ -1819,6 +1819,44 @@ int main(void) {
     sum_terms();
     implications();
     few_values();
+
+    /* A field put into a word is one bitfield insert: (x & 0xffff) | ((y & 0xffff) << 16), with the shift just before
+       the OR and read by it alone, is OpBitFieldInsert of y into x at bit 16, 16 bits, and stores what it stored */
+    {
+        static const uint32_t k[2] = {0xffff, 16};
+        uint32_t seed = 7;
+        for (int form = 0; form < 5; form++) {
+            /* 0: the form; 1: the OR's operands the other way; 2: the shift read once more; 3: an instruction
+               between the shift and the OR; 4: a mask of 15 bits, not the 16 below the shift */
+            begin(&m, form == 4 ? 0x7fff : 0xffff, 16, 0);
+            put(&m, BITWISE_AND, 4, (uint32_t)U, (uint32_t)P, (uint32_t)X, (uint32_t)KA);
+            put(&m, BITWISE_AND, 4, (uint32_t)U, (uint32_t)Q, (uint32_t)Y, (uint32_t)KA);
+            put(&m, SHIFT_LEFT_LOGICAL, 4, (uint32_t)U, (uint32_t)P + 3, (uint32_t)Q, (uint32_t)KB);
+            if (form == 3) put(&m, BITWISE_AND, 4, (uint32_t)U, (uint32_t)P + 4, (uint32_t)X, (uint32_t)Y);
+            if (form == 1)
+                put(&m, BITWISE_OR, 4, (uint32_t)U, (uint32_t)R, (uint32_t)P + 3, (uint32_t)P);
+            else
+                put(&m, BITWISE_OR, 4, (uint32_t)U, (uint32_t)R, (uint32_t)P, (uint32_t)P + 3);
+            put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)R);
+            if (form == 2) put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)P + 3);
+            if (form == 3) put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)P + 4);
+            end(&m);
+            o = m;
+            left = spv_opt_values(o.words, o.count);
+            const uint32_t* r = result(&o, left, R);
+            if (form < 2)
+                check((r[0] & 0xffff) == BIT_FIELD_INSERT && r[3] == X && r[4] == Y && r[5] == KB && r[6] == KB &&
+                          !result(&o, left, P + 3)[0] && left <= m.count,
+                      form ? "an OR of a shifted field and a masked word, either way round, is one bitfield insert"
+                           : "a masked word OR a field shifted above the mask is one bitfield insert");
+            else
+                check((r[0] & 0xffff) == BITWISE_OR, form == 2 ? "a shift something else reads keeps its OR"
+                                                     : form == 3
+                                                         ? "an OR not just after its shift stays"
+                                                         : "a mask that is not the bits below the shift keeps the OR");
+            check(same_on_samples(&m, k, 2, &seed), "the module stores the same values after the insert's rule");
+        }
+    }
     printf("spirv opt fold: %d checks failed\n", g_failures);
     return g_failures != 0;
 }

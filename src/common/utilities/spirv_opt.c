@@ -973,7 +973,7 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
     assert(ids <= SIZE_MAX / 64 && blocks <= SIZE_MAX / 64 && edges <= SIZE_MAX / 64 && slots <= SIZE_MAX / 64 &&
            known <= SIZE_MAX / 64);
     uint32_t* replace = calloc(
-        1, (15 * ids + 7 * blocks + 2 + 2 * edges + 3 * slots + known + numbered) * sizeof *replace + 2 * ids + count);
+        1, (16 * ids + 7 * blocks + 2 + 2 * edges + 3 * slots + known + numbered) * sizeof *replace + 2 * ids + count);
     if (!replace) abort();
     uint32_t *sign = replace + ids, *block_of = sign + ids, *type_of = block_of + ids, *value = type_of + ids;
     uint32_t *def = value + ids, *zeros = def + ids, *ones = zeros + ids, *idom = ones + ids, *order = idom + blocks;
@@ -984,7 +984,10 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
     /* by id of a Function variable: the value its last whole store put in it, and the era of that store (stored_at
        is the walk's era while no instruction since may have written the variable) */
     uint32_t *stored = table + 4 * ids, *stored_at = stored + ids;
-    uint8_t *is = (uint8_t*)(stored_at + ids), *class_of = is + ids, *count_of = class_of + count;
+    /* by id: how many words of the functions' instructions are its number, its own result among them: 2 for a
+       result one instruction reads once, or more than its real uses when a literal happens to be its number */
+    uint32_t* uses = stored_at + ids;
+    uint8_t *is = (uint8_t*)(uses + ids), *class_of = is + ids, *count_of = class_of + count;
 
     /* the declarations: which ids are decorated and how, the variables no instruction can write, and the integer
        and boolean types with their constants (a type comes before the constants of it) */
@@ -1056,6 +1059,8 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
             n++;
         }
         assert(kind < SPV_OPT_PURE || w[2] < bound);
+        for (uint32_t k = 1; k < width; k++)
+            if (w[k] < bound) uses[w[k]]++;
         if (op == SPV_OP_FUNCTION) {
             entry = 1;
         } else if (op == SPV_OP_LABEL) {
@@ -1149,8 +1154,13 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
     uint32_t mask = (uint32_t)slots - 1;
     int any = 0;
     n = 0;
+    /* where the instruction before this one is: one that only this one reads gives its words to an instruction wider
+       than the one it replaces, as the module never grows */
+    size_t before = 0;
     for (size_t i = first; i < words; i += module[i] >> 16) {
         uint32_t* w = module + i;
+        const size_t prev = before;
+        before = i;
         uint32_t width = w[0] >> 16, op = w[0] & 0xffff, kind = class_of[n] & 7;
         uint32_t literal = class_of[n] >> 3 & 7, more = class_of[n] >> 6 & 1;
         n++;
@@ -1235,6 +1245,53 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
             }
             zeros[w[2]] = zero;
             ones[w[2]] = one;
+        }
+        /* A field put into a word is one bitfield insert (ucas's rule): (base & ((1 << k) - 1)) | (t << k) is
+           OpBitFieldInsert of t's low 32 - k bits into base at bit k, so a mask of those bits on t goes too. The
+           insert is two words wider than the OR: it takes the words of the shift, when the shift is the instruction
+           just before and only the OR reads it, and the count 32 - k has to be a constant of the module already */
+        if (how == SPV_OPT_FOLD_NONE && op == SPV_OP_BITWISE_OR && width == 5 && prev && is[w[1]] & SPV_OPT_INT &&
+            !sign[w[2]]) {
+            uint32_t* p = module + prev;
+            const uint32_t other = w[3] == p[2] ? w[4] : w[3];
+            const uint32_t* a = other < bound && def[other] ? module + def[other] : NULL;
+            if (p[0] == (5u << 16 | SPV_OP_SHIFT_LEFT_LOGICAL) && (w[3] == p[2] || w[4] == p[2]) && other != p[2] &&
+                p[1] == w[1] && uses[p[2]] == 2 && !sign[p[2]] && !(is[p[2]] & SPV_OPT_PINNED) && p[4] < bound &&
+                is[p[4]] & SPV_OPT_CONSTANT && value[p[4]] >= 1 && value[p[4]] <= 31 && a &&
+                a[0] == (5u << 16 | SPV_OP_BITWISE_AND) && a[1] == w[1]) {
+                const uint32_t k = value[p[4]], low = (1u << k) - 1, high = 0xffffffffu >> k;
+                uint32_t base = 0, insert = p[3];
+                if (a[4] < bound && is[a[4]] & SPV_OPT_CONSTANT && value[a[4]] == low)
+                    base = a[3];
+                else if (a[3] < bound && is[a[3]] & SPV_OPT_CONSTANT && value[a[3]] == low)
+                    base = a[4];
+                const uint32_t* t = insert < bound && def[insert] ? module + def[insert] : NULL;
+                if (t && t[0] == (5u << 16 | SPV_OP_BITWISE_AND) && t[1] == w[1]) {
+                    if (t[4] < bound && is[t[4]] & SPV_OPT_CONSTANT && (value[t[4]] & high) == high)
+                        insert = t[3];
+                    else if (t[3] < bound && is[t[3]] & SPV_OPT_CONSTANT && (value[t[3]] & high) == high)
+                        insert = t[4];
+                }
+                const uint32_t slot_of =
+                    constant_slot(constant, (uint32_t)known - 1, type_of, value, type_of[p[4]], 32 - k);
+                const uint32_t count_id = k == 16 ? p[4] : constant[slot_of];
+                if (base && count_id) {
+                    const uint32_t type = w[1], result = w[2], offset = p[4], shift = p[2];
+                    p[0] = 3u << 16 | SPV_OPT_OP_NOP;
+                    p[3] = 7u << 16 | SPV_OP_BIT_FIELD_INSERT;
+                    p[4] = type;
+                    p[5] = result;
+                    p[6] = base;
+                    p[7] = insert;
+                    p[8] = offset;
+                    p[9] = count_id;
+                    is[shift] = SPV_OPT_GONE;
+                    def[result] = (uint32_t)prev + 3;
+                    before = i = prev + 3;
+                    any = 1;
+                    continue;
+                }
+            }
         }
         if (how == SPV_OPT_FOLD_VALUE) {
             uint32_t k = constant_slot(constant, (uint32_t)known - 1, type_of, value, w[1], folded);
