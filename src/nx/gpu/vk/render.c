@@ -3740,9 +3740,12 @@ static struct {
 static void slot_wrong(const char* what);
 static int tex_slot_holds(const DsState* ds, u32 handle, const TexRes* r) {
     const Surf* t = r->t;
-    if (!t || !r->memo || r->over || t->is_rt || t->host || !g_settings.texture_events || rdep_meets(t) || jn_meets(t))
-        return 0;
+    if (!t || !r->memo || r->over || !g_settings.texture_events) return 0;
     const TexMemo* m = &g_tex_memo[t_rc].set[(r->memo - 1) / TEX_MEMO_WAYS][(r->memo - 1) % TEX_MEMO_WAYS];
+    /* a slot keeps t across draws, and the surface can be freed since (surf_free): the memo's epoch of the surface
+       table at t's address moves then (surf_changed). Ask it before the first read of t */
+    if (m->t != t || m->surf_epoch != vk_surf_epoch_at(m->t_gva)) return 0;
+    if (t->is_rt || t->host || rdep_meets(t) || jn_meets(t)) return 0;
     const u64 tic_at = ds->bind.tex_pool + (handle & 0xFFFFF) * 32ull,
               tsc_at = ds->bind.smp_pool + ((handle >> 20) & 0xFFF) * 32ull;
     if (m->t != t || m->handle != handle || m->ds != gpu_ds_canonical(ds) || m->tic_base != ds->bind.tex_pool ||
