@@ -970,7 +970,6 @@ void vk_rt_host(Surf* s, Surf* t, u32 level, u32 layer) {
         surf_att_create(s,
                         s->f.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                         s->f.vk);
-    vk_pool_map_swapped(s);
     g_rt_hosted++;
 }
 void vk_tex_join(Surf* a, Surf* t, u32 level, u32 layer) {
@@ -1005,7 +1004,6 @@ void vk_tex_join(Surf* a, Surf* t, u32 level, u32 layer) {
             surf_att_create(s,
                             s->f.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                             s->f.vk);
-        vk_pool_map_swapped(s);
     }
     vk_rt_host(a, t, level, layer);
 }
@@ -1064,7 +1062,6 @@ int vk_rt_own_(Surf* s, const char* why) {
             vk_devmem_owner(s->mem, s);
         }
     }
-    vk_pool_map_swapped(s);
     g_rt_unhosted++;
     return 1;
 }
@@ -1134,7 +1131,6 @@ static int rt_move(VkCommandBuffer cb, Surf* s, const DevMemWant* want, u64* byt
     s->att = s->att_linear = VK_NULL_HANDLE;
     s->img = img;
     s->mem = mem;
-    vk_pool_map_swapped(s);
     vk_surf_bytes(s, info.size);
     s->layout = copied ? VK_LAYOUT(TRANSFER_DST_OPTIMAL) : VK_IMAGE_LAYOUT_UNDEFINED;
     s->stage = copied ? VK_PIPELINE_STAGE_2_COPY_BIT : 0;
@@ -1566,10 +1562,10 @@ static void take_changed(Surf* s) {
     take_moved(s, s->in_drawn ? s->drawn_from : s->gva);
 }
 void vk_surf_wrote(Surf* s) {
-    /* item 7b's events in shadow: its pixels changed, by a draw or a copy, blit or pack into it. A kept texture
+    /* the TIC states' events: its pixels changed, by a draw or a copy, blit or pack into it. A kept texture
        (render.c tex_events) asks its own write generation and the take count over it instead, as its check does: a
        bump over a whole target at each draw cost 500 ns a draw */
-    if ((g_settings.texture_events_shadow || g_settings.tic_state) && !(s->gva >> 63)) ev_bump(s);
+    if (g_settings.tic_state && !(s->gva >> 63)) ev_bump(s);
     vk_shared_note(3);
     take_changed(s);
     s->wgen_prev = s->wgen;
@@ -3779,8 +3775,8 @@ static u32 rt_own_runs(const Surf* s, u64 size, u64 run[][2], u32 max) {
     return n;
 }
 void vk_rt_drawn(Surf* s) {
-    /* item 7b's events in shadow: what a texture over the target's memory should show changed (vk_surf_wrote) */
-    if ((g_settings.texture_events_shadow || g_settings.tic_state) && !(s->gva >> 63)) ev_bump(s);
+    /* the TIC states' events: what a texture over the target's memory should show changed (vk_surf_wrote) */
+    if (g_settings.tic_state && !(s->gva >> 63)) ev_bump(s);
     take_changed(s);
     linear_note(s);
     s->draw_wseq = s->wseq;

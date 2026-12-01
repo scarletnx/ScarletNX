@@ -13,7 +13,7 @@
    is a load and a store.
    ADDR_GENS_CPU: by guest address (the offset of a host pointer into guest memory). The write tracking (buffer.c)
    bumps it when it stamps pages written, on the scanner thread or on a check's thread.
-   ADDR_GENS_WRITE: by GPU address, with tex_events_shadow on (render.c tex_events_on): each GPU-side write once the
+   ADDR_GENS_WRITE: by GPU address, with tex_events or tic_state on (render.c vk_tex_events_on): each GPU-side write once the
    write record has published it (maxwell3d.c's write watch by GPU address), each draw to a render target, and each
    surface made or freed in the surface table, over their ranges.
    ADDR_GENS_TAKE: by GPU address. surface.c bumps it over a render target's range each time it moves the take count
@@ -51,7 +51,7 @@ u64 addr_gens_log_head(void);
 u64 addr_gens_log_drain(u64 tail, void (*fn)(u32 slot, u32 kind, void* ctx), void* ctx);
 /* the slots of the granules of [a, a + size) into out: how many, 0 where there are more than cap (or none) */
 u32 addr_gens_slots(u64 a, u64 size, u32* out, u32 cap);
-/* item 7b's events are counted in ADDR_GENS_WRITE: the tex_events, tex_events_shadow or tic_state setting is on */
+/* item 7b's events are counted in ADDR_GENS_WRITE: the tex_events or tic_state setting is on */
 int addr_gens_tex_events(void);
 /* the count of the space's reads (addr_gens_read): a writer whose last bump came after the last read can leave out
    the next bump of the same range, as no reader took a sum between them */

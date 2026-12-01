@@ -48,7 +48,7 @@ static unsigned errors;
 void vk_uma_settle(u64 ended) { (void)ended; }
 void vk_table_forget_view(VkImageView view) { (void)view; } /* no texture table here (table.c) */
 VkDeviceSize vk_table_descriptor_bytes(void) { return 0; } /* and no buffer of its own */
-void vk_pool_map_view_gone(VkImageView view) { (void)view; } /* no pool map here (pool_map.c) */
+void vk_pool_gpu_view_gone(VkImageView view) { (void)view; } /* no pool map here */
 int vk_own_make_room(void) { return 0; } /* no kept results here: the device ring finds no room in their pool */
 void vk_draw_run_end(void) {}       /* no draws here (render.c): no merged run to end */
 void vk_mirror_submit_sync(void) {} /* no mirror here (mirror.c): no held pages to copy before a submit */

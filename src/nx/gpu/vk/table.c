@@ -282,7 +282,7 @@ VkDescriptorSet vk_table_set(void) { return g_table.set; }
    first free entry still. Under the lock */
 static void forget_entry(u32 i) {
     const TableView gone = g_table.views[i];
-    vk_pool_map_view_gone(gone.view); /* the pool map's records that name its slot */
+    vk_pool_gpu_view_gone(gone.view); /* the pool map's records that name its slot */
     g_table.free[g_table.nfree++] = gone.slot;
     g_table.slot_view[gone.slot] = (TableView){0};
     TableView* hit = &g_table.near_views[near_view_index(gone.view, gone.layout)];
