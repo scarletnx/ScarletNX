@@ -20,7 +20,7 @@ enum { BOUND_NONE, BOUND_FROM, BOUND_AFTER, BOUND_BEFORE, BOUND_UP_TO };
 typedef struct {
     uint32_t line;                                   /* in the file, from 1 */
     uint32_t at[VK_BAN_FIELDS], size[VK_BAN_FIELDS]; /* each field in g_extension_bans.text */
-    uint32_t driver, low, high, systems, gpus[BAN_GPUS], ngpus;
+    uint32_t driver, low, high, systems, gpus[BAN_GPUS][2], ngpus; /* deviceID ranges, first and last */
     uint32_t low_at, low_size, high_at, high_size; /* the bounds' versions as the table writes them */
     unsigned char off, prefer, low_bound, high_bound, extension, claimed;
     unsigned char ignored, forced; /* gone over: by vulkan_ban_ignore, by the extension's setting set on */
@@ -323,20 +323,31 @@ static int parse_gpus(Ban* b, char* why, size_t n) {
     uint32_t size = b->size[VK_BAN_DEVICES], at = 0, start, item;
     if (field_is(b, VK_BAN_DEVICES, "*")) return 1;
     while (next_item(text, size, &at, &start, &item)) {
-        uint32_t id = 0, i = 2;
-        int hex = item > 2 && item <= 10 && text[start] == '0' && text[start + 1] == 'x';
-        for (; hex && i < item; i++) {
-            char c = text[start + i];
-            int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-            if (digit < 0) hex = 0;
-            id = id << 4 | (uint32_t)(digit & 15);
+        /* 0x2684, or a range of them with its first and last: 0x1e00-0x21ff */
+        uint32_t id[2] = {0}, ids = 0, i = 0;
+        int hex = 1;
+        while (hex && ids < 2 && i < item) {
+            uint32_t digits = 0;
+            hex = item - i > 2 && text[start + i] == '0' && text[start + i + 1] == 'x';
+            for (i += 2; hex && i < item && text[start + i] != '-'; i++, digits++) {
+                char c = text[start + i];
+                int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+                if (digit < 0 || digits == 8) hex = 0;
+                id[ids] = id[ids] << 4 | (uint32_t)(digit & 15);
+            }
+            hex = hex && digits;
+            ids++;
+            if (i < item) i++; /* the '-' */
         }
-        if (!hex || b->ngpus == BAN_GPUS) {
-            snprintf(why, n, "devices \"%.*s\" are not * or up to %d deviceIDs, each 0x and lowercase hex", (int)size,
-                     text, BAN_GPUS);
+        if (!hex || i < item || text[start + item - 1] == '-' || (ids == 2 && id[1] < id[0]) || b->ngpus == BAN_GPUS) {
+            snprintf(why, n,
+                     "devices \"%.*s\" are not * or up to %d deviceIDs or ranges of them (0x1e00-0x21ff), each 0x and "
+                     "lowercase hex",
+                     (int)size, text, BAN_GPUS);
             return 0;
         }
-        b->gpus[b->ngpus++] = id;
+        b->gpus[b->ngpus][0] = id[0];
+        b->gpus[b->ngpus++][1] = ids == 2 ? id[1] : id[0];
     }
     if (!b->ngpus) {
         snprintf(why, n, "devices is empty: *, or the deviceIDs it holds on");
@@ -537,7 +548,8 @@ void vk_bans_device(const VkBanDevice* d) {
 
 static int holds(const Ban* b) {
     uint32_t v = g_extension_bans.driver_version, gpu = !b->ngpus;
-    for (uint32_t i = 0; i < b->ngpus; i++) gpu |= b->gpus[i] == g_extension_bans.device_id;
+    for (uint32_t i = 0; i < b->ngpus; i++)
+        gpu |= g_extension_bans.device_id >= b->gpus[i][0] && g_extension_bans.device_id <= b->gpus[i][1];
     return (!b->driver || b->driver == g_extension_bans.driver_id) && gpu &&
            (!b->systems || (b->systems & g_extension_bans.system)) && (b->low_bound != BOUND_FROM || v >= b->low) &&
            (b->low_bound != BOUND_AFTER || v > b->low) && (b->high_bound != BOUND_BEFORE || v < b->high) &&
@@ -582,8 +594,11 @@ void vk_ban_scope(uint32_t line, char* out, size_t n) {
             ADD("%s%s", first ? " on " : ", ", system_labels[s]);
             first = 0;
         }
-    for (uint32_t i = 0; i < b->ngpus; i++)
-        ADD("%s%#x", i ? ", " : b->ngpus > 1 ? " on the GPUs " : " on the GPU ", b->gpus[i]);
+    for (uint32_t i = 0; i < b->ngpus; i++) {
+        const int range = b->gpus[i][1] != b->gpus[i][0];
+        ADD("%s%#x", i ? ", " : b->ngpus > 1 || range ? " on the GPUs " : " on the GPU ", b->gpus[i][0]);
+        if (range) ADD(" to %#x", b->gpus[i][1]);
+    }
 #undef ADD
 }
 
