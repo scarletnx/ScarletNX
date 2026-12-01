@@ -1193,11 +1193,14 @@ u32 vk_rec_frame_sets(u32 slot);   /* new sets made in the slot since its reset 
 /* A run of draws that render.c holds back to record as one indirect draw (docs/dev/gpu-draw-path.md step
    5): set while one is pending. It is one for the ring, not one for each thread, as each thread that records holds
    vk_lock: the next command of any thread (a pass's end on another, a submit) records the run first (rec_run_end), so
-   the run's draws keep their place. A thread's own run went into a command buffer that another had ended */
+   the run's draws keep their place. A thread's own run went into a command buffer that another had ended.
+   Not a thread that records into a list (a split's worker, draw_batches=2): it holds no vk_lock, and its commands go
+   into the ring only at the splice. It recorded the renderer thread's run into its list, under its own pipeline and
+   push, and the device was lost at the first split. The join ends the run before the splice */
 extern int g_draw_run;
 void vk_draw_run_end(void);
 static inline void rec_run_end(void) {
-    if (g_draw_run) vk_draw_run_end();
+    if (!vk_rec_listing() && g_draw_run) vk_draw_run_end();
 }
 void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe);
 void rec_async_pass(VkCommandBuffer cb, int may_skip); /* async_pipelines may skip the next draws (render.c) */
