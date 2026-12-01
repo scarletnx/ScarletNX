@@ -1513,6 +1513,10 @@ typedef struct {
     u64 clean[MIR_PAGES / 64];
     u32 clean_epoch, clean_clock;
     int listed;
+    /* pages held anew since the last sync, or a scan that could not tell (-1): a sync with the tracking quiet scans
+       this granule still. One granule over imported pages answered -1 at each sync, and kept 53 of 74 syncs a present
+       from the quiet path while it stopped it for every granule */
+    int rescan;
     u32 scan_clock; /* draw_state_check: the write tracking's clock before the last scan of submission scan_sub */
     u64 scan_sub;
     /* held pages made dirty since the last sync by a write other than the check's twin (cbver.c): another runtime
@@ -1548,6 +1552,7 @@ typedef struct {
 } SyncServe;
 typedef struct {
     u64 tracks, no_run, held_new, held_first, syncs, sync_ns, cmds, copies, bytes, cpu_pages, owned, unmapped, let_go;
+    u64 quiet, visits; /* the syncs with the tracking quiet, and the granules that they visited */
     u64 checks, check_same, check_skip, check_unaligned;
     SyncServe serve[3];
     /* the ring's compares (vk_mirror_compare_ring): run, and of those read back when their slot came again, the ones
@@ -1563,6 +1568,12 @@ static struct {
     SyncG* _Atomic* leaf; /* by granule */
     u64* list;            /* the granules with a leaf */
     u32 nlist, caplist;
+    u64* touched; /* the granules touched since the last sync, taken at its start (sync_touched_take) */
+    u32 ntouched, captouched;
+    /* the last sync that scanned every granule: the tracking's epoch and its clock after the scan, and whether it was
+       made. The granules' clock since (list_clock) */
+    u32 full_epoch, full_clock, list_clock;
+    int full_made;
     u64 (*run)[2]; /* the guest runs of the next sync, [cpu, n] */
     u32 nrun, caprun;
     u64 run_bytes;
@@ -1587,6 +1598,20 @@ static struct {
 } g_sync = {.on = -1};
 static _Atomic(SyncG* _Atomic*) g_sync_pub; /* g_sync.leaf once made, for the write watch on any thread */
 static _Atomic u64 g_sync_wrote;            /* the runtime's writes over held pages, any thread */
+/* The granules that a binding, a runtime write, a twin write, a landing of inline writes or a pending result touched
+   since the last sync: a bit a granule, and a bit a word of those (top). A sync with the tracking quiet visits only
+   these (vk_mirror_submit_sync). Made before g_sync_pub is published, so the write watch on any thread finds them. A
+   writer sets its bits after its dirty bit (release), and the sync takes them before it reads the dirty bits
+   (acquire), so a write that the sync misses marks its granule for the next one */
+static _Atomic u64* g_sync_touch;
+static _Atomic u64* g_sync_touch_top;
+static u32 g_sync_touch_tops;
+static void sync_touch(u64 g) {
+    const u64 bit = 1ull << (g % 64);
+    if (atomic_load_explicit(&g_sync_touch[g / 64], memory_order_relaxed) & bit) return;
+    atomic_fetch_or_explicit(&g_sync_touch[g / 64], bit, memory_order_release);
+    atomic_fetch_or_explicit(&g_sync_touch_top[g / 4096], 1ull << (g / 64 % 64), memory_order_release);
+}
 u64 vk_mirror_address(void) { return g_sync.mirror_addr; }
 u64 vk_mirror_sync_wrote(void) { return atomic_load_explicit(&g_sync_wrote, memory_order_relaxed); }
 
@@ -1608,6 +1633,7 @@ static void sync_pend_watch(u64 first, u64 last) {
         const u64 hi = last - base >= MIR_PAGES ? MIR_PAGES : last - base + 1;
         for (u64 w = lo / 64; w < (hi + 63) / 64; w++)
             atomic_fetch_or_explicit(&s->pend[w], span_bits(w, lo, hi), memory_order_relaxed);
+        sync_touch(g); /* the sync sets its pend bits anew from the results left */
     }
 }
 static int sync_on(void) {
@@ -1620,7 +1646,10 @@ static int sync_on(void) {
         return 0;
     }
     g_sync.leaf = calloc(g_mir.granules, sizeof *g_sync.leaf);
-    if (!g_sync.leaf) fatal("Out of memory for the GPU mirror's sync table");
+    g_sync_touch_tops = (u32)((g_mir.granules + 4095) / 4096);
+    g_sync_touch = calloc((size_t)g_sync_touch_tops * 64, sizeof *g_sync_touch);
+    g_sync_touch_top = calloc(g_sync_touch_tops, sizeof *g_sync_touch_top);
+    if (!g_sync.leaf || !g_sync_touch || !g_sync_touch_top) fatal("Out of memory for the GPU mirror's sync table");
     g_sync.mirror_addr = vk_buffer_address(g_mir.buf);
     if (g_settings.draw_state_check) {
         const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -1838,6 +1867,7 @@ void vk_mirror_runtime_wrote(u64 cpu, u64 n) {
             pg = gend;
             continue;
         }
+        int hit = 0;
         for (; pg <= pe && pg < gend; pg++) {
             const u64 p = pg % MIR_PAGES, bit = 1ull << (p % 64);
             if (atomic_load_explicit(&s->held[p / 64], memory_order_relaxed) & bit) {
@@ -1845,8 +1875,10 @@ void vk_mirror_runtime_wrote(u64 cpu, u64 n) {
                 /* the twin's own stamp aside: its window's bytes are checked whole (vk_mirror_twin_end) */
                 if (!vk_cbv_twin()) atomic_fetch_or_explicit(&s->other[p / 64], bit, memory_order_relaxed);
                 atomic_fetch_add_explicit(&g_sync_wrote, 1, memory_order_relaxed);
+                hit = 1;
             }
         }
+        if (hit) sync_touch(g);
     }
 }
 /* the held pages of a written run of a span, to the scan's fn */
@@ -1955,6 +1987,7 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
     }
     r->used = g_vk_present;
     SyncG* s = sync_leaf(g);
+    sync_touch(g); /* its bound bits, which the sync clears */
     int fresh = 0, pend = 0, dirty = 0, unclean = 0;
     for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
         const u64 want = span_bits(w, lo, hi);
@@ -1965,6 +1998,7 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
             /* held, then those copied now (sync_first), then dirty for the rest: the watch marks only held pages, so a
                write after the copy marks its page dirty, and a held page whose copy did not go waits for the sync */
             atomic_fetch_or_explicit(&s->held[w], new_, memory_order_relaxed);
+            s->rescan = 1;
             const u64 rest = new_ & ~(serve ? sync_first(g, s, w, new_) : 0);
             if (rest) {
                 atomic_fetch_or_explicit(&s->dirty[w], rest, memory_order_relaxed);
@@ -2181,6 +2215,7 @@ static SyncG* twin_leaf(u64 page, u64* bit, u64* w) {
         s->twin_hash = calloc(MIR_PAGES, sizeof *s->twin_hash);
         if (!s->twin_hash) fatal("Out of memory for the GPU mirror's check");
     }
+    sync_touch(page / MIR_PAGES); /* its twin and taint bits, which the sync clears */
     return s;
 }
 void vk_mirror_twin_begin(u64 page) {
@@ -2214,13 +2249,16 @@ void vk_mirror_cbv_landed(u64 page) {
     if (page >= AS_SIZE >> 12 || !g_sync.leaf) return;
     SyncG* s = atomic_load_explicit(&g_sync.leaf[page / MIR_PAGES], memory_order_relaxed);
     const u64 p = page % MIR_PAGES, bit = 1ull << (p % 64);
-    if (s && atomic_load_explicit(&s->held[p / 64], memory_order_relaxed) & bit)
+    if (s && atomic_load_explicit(&s->held[p / 64], memory_order_relaxed) & bit) {
         atomic_fetch_or_explicit(&s->other[p / 64], bit, memory_order_relaxed);
+        sync_touch(page / MIR_PAGES);
+    }
 }
 /* whether the pages [lo, hi) of granule s at base, over [a, e), are the mirror's with the twin's words alone over
    them */
 static int twin_ok(SyncG* s, u64 base, u64 lo, u64 hi, u64 a, u64 e) {
     if (!s->twin_hash || !vk_lock_held()) return 0;
+    sync_touch(base / MIR_G); /* its taint bits, which the sync clears */
     for (u64 p = lo; p < hi; p++) {
         const u64 w = p / 64, bit = 1ull << (p % 64), pa = base + p * 4096;
         if (atomic_load_explicit(&s->other[w], memory_order_relaxed) & bit) {
@@ -2402,6 +2440,90 @@ static void compare_at(u64 cpu, u64 len, u64 at, u64 key, VkBuffer b, u64 o, int
     rec_CmdDispatch(cb, groups < 1024 ? groups : 1024, 1, 1);
     g_sync.checked = 1;
 }
+/* the CPU's writes since the last sync over the held pages of granule g, dirty. Where the tracking could not tell,
+   every held page, and the granule stays to scan at each sync (rescan) */
+static void sync_scan_cpu(u64 g, SyncG* s, u32 now) {
+    int neg = 0;
+    /* the CPU's writes since the last sync, over each span of words with held pages */
+    for (u32 w = 0; w < MIR_PAGES / 64;) {
+        if (!atomic_load_explicit(&s->held[w], memory_order_relaxed)) {
+            w++;
+            continue;
+        }
+        u32 we = w;
+        while (we < MIR_PAGES / 64 && atomic_load_explicit(&s->held[we], memory_order_relaxed)) we++;
+        const u64 a = g * MIR_G + (u64)w * 64 * 4096, n = (u64)(we - w) * 64 * 4096;
+        SyncRuns runs = {s, (u64)w * 64, 0};
+        const int written = vk_written_since(GP(a), n, s->clock);
+        if (written > 0)
+            vk_written_runs(GP(a), n, s->clock, sync_run, &runs);
+        else if (written < 0) { /* the tracking can't tell: every held page */
+            sync_run(&runs, 0, n);
+            neg = 1;
+        }
+        g_sync.st.cpu_pages += runs.pages;
+        w = we;
+    }
+    s->clock = now;
+    s->rescan = neg;
+}
+/* granule g's dirty pages to copy or let go, its bound, twin and taint bits cleared, and its pend bits set anew from
+   the results left: 1 where a pend bit stays, so the next sync sets them again */
+static int sync_words(u64 g, SyncG* s, int blk) {
+    for (u32 w = 0; w < MIR_PAGES / 64; w++) {
+        const u64 bound = atomic_load_explicit(&s->bound[w], memory_order_relaxed)
+                              ? atomic_exchange_explicit(&s->bound[w], 0, memory_order_relaxed)
+                              : 0;
+        const u64 d = atomic_exchange_explicit(&s->dirty[w], 0, memory_order_relaxed);
+        /* the sync copies the guest bytes as they are now: the twin record starts again (under vk_lock, as the
+           twin's writes are) */
+        if (atomic_load_explicit(&s->other[w], memory_order_relaxed))
+            atomic_store_explicit(&s->other[w], 0, memory_order_relaxed);
+        s->twin[w] = s->taint[w] = 0;
+        if (!d) continue;
+        /* Pages that the sync copied before, that the CPU wrote again, and that no binding asked for since the
+           last sync are let go, not copied. Their next binding holds them anew and copies them (sync_first), as
+           it does a page that was never held. In one game's world, 94% of the pages that a sync copied were
+           copied again with no binding between: the CPU rewrites them each frame. That was 45 MB a present from
+           staging over the bus, at 71 syncs a present behind a barrier on all commands, and the passes after the
+           syncs waited 3.2 ms a frame for them on an RTX 4090 */
+        const u64 idle = d & s->synced[w] & ~bound;
+        if (idle) {
+            atomic_fetch_and_explicit(&s->held[w], ~idle, memory_order_relaxed);
+            s->synced[w] &= ~idle;
+            s->clean[w] &= ~idle;
+            g_sync.st.let_go += (u64)snx_popcount64(idle);
+        }
+        if (d & ~idle) sync_bits(g, s, w, d & ~idle);
+    }
+    /* the pages still under a result: the bytes copied there now are not the result's */
+    u64 left = 0;
+    for (u32 w = 0; w < MIR_PAGES / 64; w++) {
+        const u64 p = blk ? pend_guest_group_beyond(&g_pend_blk, vk_cbv_pend_table(), g * (MIR_PAGES / 64) + w) : 0;
+        atomic_store_explicit(&s->pend[w], p, memory_order_relaxed);
+        left |= p;
+    }
+    return left != 0;
+}
+/* the granules touched since the last sync into g_sync.touched, their bits cleared */
+static void sync_touched_take(void) {
+    g_sync.ntouched = 0;
+    for (u32 t = 0; t < g_sync_touch_tops; t++) {
+        for (u64 tb = atomic_exchange_explicit(&g_sync_touch_top[t], 0, memory_order_acquire); tb; tb &= tb - 1) {
+            const u64 wi = (u64)t * 64 + snx_ctz64(tb);
+            for (u64 b = atomic_exchange_explicit(&g_sync_touch[wi], 0, memory_order_acquire); b; b &= b - 1) {
+                if (g_sync.ntouched == g_sync.captouched) {
+                    const u32 cap = g_sync.captouched ? g_sync.captouched * 2 : 256;
+                    u64* grown = realloc(g_sync.touched, (size_t)cap * sizeof *grown);
+                    if (!grown) fatal("Out of memory for the GPU mirror's sync table");
+                    g_sync.touched = grown;
+                    g_sync.captouched = cap;
+                }
+                g_sync.touched[g_sync.ntouched++] = wi * 64 + snx_ctz64(b);
+            }
+        }
+    }
+}
 void vk_mirror_submit_sync(void) {
     if (g_sync.on <= 0) return;
     vk_gmmu_resolve_submit();
@@ -2409,65 +2531,52 @@ void vk_mirror_submit_sync(void) {
     const u32 now = vk_ww_now(); /* before the copies read a byte */
     g_sync.st.syncs++;
     const int blk = !pend_empty(&g_pend_blk);
-    for (u32 i = 0; i < g_sync.nlist;) {
-        const u64 g = g_sync.list[i];
-        SyncG* s = atomic_load_explicit(&g_sync.leaf[g], memory_order_relaxed);
-        if (!atomic_load_explicit(&g_mir.gran[g], memory_order_relaxed)) { /* released (gran_release) */
-            s->listed = 0;
-            g_sync.list[i] = g_sync.list[--g_sync.nlist];
-            continue;
+    const u32 epoch = vk_ww_epoch();
+    sync_touched_take(); /* first: a write after it marks its granule for the next sync */
+    /* The tracking quiet since the last full scan (the same epoch, no page stamped, no change waiting): no held page
+       of an untouched granule was written since, so the sync visits only the touched granules. It scans the CPU's
+       writes only where pages were held anew, or where the tracking could not tell (rescan). In one game's world the scan of
+       every held granule at each sync was 1.5 ms a present of the 1.7 ms of the syncs: about 305 granules at 79 syncs
+       a present, and the tracking has about 2 epochs a present */
+    if (g_sync.full_made && vk_ww_quiet(g_sync.full_epoch, g_sync.full_clock)) {
+        g_sync.st.quiet++;
+        for (u32 i = 0; i < g_sync.ntouched; i++) {
+            const u64 g = g_sync.touched[i];
+            SyncG* s = atomic_load_explicit(&g_sync.leaf[g], memory_order_relaxed);
+            /* a granule released stays listed until the next full scan, with nothing held */
+            if (!s || !s->listed || !atomic_load_explicit(&g_mir.gran[g], memory_order_relaxed)) continue;
+            g_sync.st.visits++;
+            if (s->rescan) sync_scan_cpu(g, s, now);
+            if (sync_words(g, s, blk) || s->rescan) sync_touch(g);
         }
-        /* the CPU's writes since the last sync, over each span of words with held pages */
-        for (u32 w = 0; w < MIR_PAGES / 64;) {
-            if (!atomic_load_explicit(&s->held[w], memory_order_relaxed)) {
-                w++;
+        /* the other granules' clocks move as a full scan moves them: no page was stamped between */
+        if (now != g_sync.list_clock) {
+            for (u32 i = 0; i < g_sync.nlist; i++) {
+                SyncG* s = atomic_load_explicit(&g_sync.leaf[g_sync.list[i]], memory_order_relaxed);
+                if (s) s->clock = now;
+            }
+            g_sync.list_clock = now;
+        }
+        /* a scan of pages held anew that marked pages: the next sync scans every granule */
+        if (vk_ww_now() != g_sync.full_clock) g_sync.full_made = 0;
+    } else {
+        for (u32 i = 0; i < g_sync.nlist;) {
+            const u64 g = g_sync.list[i];
+            SyncG* s = atomic_load_explicit(&g_sync.leaf[g], memory_order_relaxed);
+            if (!atomic_load_explicit(&g_mir.gran[g], memory_order_relaxed)) { /* released (gran_release) */
+                s->listed = 0;
+                g_sync.list[i] = g_sync.list[--g_sync.nlist];
                 continue;
             }
-            u32 we = w;
-            while (we < MIR_PAGES / 64 && atomic_load_explicit(&s->held[we], memory_order_relaxed)) we++;
-            const u64 a = g * MIR_G + (u64)w * 64 * 4096, n = (u64)(we - w) * 64 * 4096;
-            SyncRuns runs = {s, (u64)w * 64, 0};
-            const int written = vk_written_since(GP(a), n, s->clock);
-            if (written > 0)
-                vk_written_runs(GP(a), n, s->clock, sync_run, &runs);
-            else if (written < 0) /* the tracking can't tell: every held page */
-                sync_run(&runs, 0, n);
-            g_sync.st.cpu_pages += runs.pages;
-            w = we;
+            g_sync.st.visits++;
+            sync_scan_cpu(g, s, now);
+            if (sync_words(g, s, blk) || s->rescan) sync_touch(g);
+            i++;
         }
-        s->clock = now;
-        for (u32 w = 0; w < MIR_PAGES / 64; w++) {
-            const u64 bound = atomic_load_explicit(&s->bound[w], memory_order_relaxed)
-                                  ? atomic_exchange_explicit(&s->bound[w], 0, memory_order_relaxed)
-                                  : 0;
-            const u64 d = atomic_exchange_explicit(&s->dirty[w], 0, memory_order_relaxed);
-            /* the sync copies the guest bytes as they are now: the twin record starts again (under vk_lock, as the
-               twin's writes are) */
-            if (atomic_load_explicit(&s->other[w], memory_order_relaxed))
-                atomic_store_explicit(&s->other[w], 0, memory_order_relaxed);
-            s->twin[w] = s->taint[w] = 0;
-            if (!d) continue;
-            /* Pages that the sync copied before, that the CPU wrote again, and that no binding asked for since the
-               last sync are let go, not copied. Their next binding holds them anew and copies them (sync_first), as
-               it does a page that was never held. In one game's world, 94% of the pages that a sync copied were
-               copied again with no binding between: the CPU rewrites them each frame. That was 45 MB a present from
-               staging over the bus, at 71 syncs a present behind a barrier on all commands, and the passes after the
-               syncs waited 3.2 ms a frame for them on an RTX 4090 */
-            const u64 idle = d & s->synced[w] & ~bound;
-            if (idle) {
-                atomic_fetch_and_explicit(&s->held[w], ~idle, memory_order_relaxed);
-                s->synced[w] &= ~idle;
-                s->clean[w] &= ~idle;
-                g_sync.st.let_go += (u64)snx_popcount64(idle);
-            }
-            if (d & ~idle) sync_bits(g, s, w, d & ~idle);
-        }
-        /* the pages still under a result: the bytes copied there now are not the result's */
-        for (u32 w = 0; w < MIR_PAGES / 64; w++)
-            atomic_store_explicit(
-                &s->pend[w], blk ? pend_guest_group_beyond(&g_pend_blk, vk_cbv_pend_table(), g * (MIR_PAGES / 64) + w) : 0,
-                memory_order_relaxed);
-        i++;
+        g_sync.full_epoch = epoch;
+        g_sync.full_clock = vk_ww_now();
+        g_sync.full_made = 1;
+        g_sync.list_clock = now;
     }
     if (g_sync.nfirst) { /* the pages held for the first time (sync_first), in the upload command buffer: before the draws */
         VkBuffer lb;
@@ -2544,11 +2653,11 @@ void vk_mirror_sync_log(void) {
         const double P = 600.0;
         const SyncStats* t = &g_sync.st;
         LOG("vulkan: mirror sync: a present: %.0f bindings (%.0f not one run), %.0f pages held anew, %.0f pages "
-            "copied before the draws, %.1f syncs in "
+            "copied before the draws, %.1f syncs (%.1f with the tracking quiet, %.0f granules visited) in "
             "%.3f ms, %.1f copies of %.2f MB (%.0f pages the CPU wrote, %.0f owned by the GPU, %.0f unmapped, %.0f "
             "let go with no binding since the last sync); %u granules, %.0f MB held\n",
             (double)t->tracks / P, (double)t->no_run / P, (double)t->held_new / P, (double)t->held_first / P,
-            (double)t->syncs / P,
+            (double)t->syncs / P, (double)t->quiet / P, (double)t->visits / P,
             (double)t->sync_ns / 1e6 / P, (double)t->copies / P, (double)t->bytes / 1048576.0 / P,
             (double)t->cpu_pages / P, (double)t->owned / P, (double)t->unmapped / P, (double)t->let_go / P,
             g_sync.nlist, (double)held * 4096.0 / 1048576.0);

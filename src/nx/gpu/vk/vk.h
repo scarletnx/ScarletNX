@@ -3368,6 +3368,10 @@ int vk_written_quick(const u8* host, u64 len, u32 since);
    a range vk_written_since(host, len, since) has just found written, so its pages are marked */
 void vk_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, u64), void* user);
 u32 vk_ww_now(void);
+/* nonzero when the tracking can mark nothing new since a query that left the clock at clock in epoch epoch: the same
+   epoch (its leaves taken in stay taken in), the same clock (no page stamped since), and no change waiting to be
+   taken in. A query of a range whose leaves that query took in then finds no page written after clock */
+int vk_ww_quiet(u32 epoch, u32 clock);
 /* the generations by guest address (addr_gens.h) of the pages under [host, host + len) into *gen: 1, or 0 where they
    tell nothing (no host pointer, or a range too wide). They move when the tracking stamps one of those pages written,
    which it does when it takes a scan in (vk_ww_take): take the range in first */
