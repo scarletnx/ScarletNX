@@ -26,4 +26,26 @@ static inline VkGpGap vk_gpuprof_gap(uint64_t last_end, uint64_t cpu0, uint64_t 
     if (e <= b) g.fill = 0;
     return g;
 }
+
+/* The part of a span of the GPU's, [b, e), after t */
+static inline uint64_t vk_gpuprof_after(uint64_t t, uint64_t b, uint64_t e) {
+    return e <= b || e <= t ? 0 : e - (b > t ? b : t);
+}
+
+/* A span of the GPU's by the millisecond around t: bins[VK_GP_BINS_BEFORE] takes its nanoseconds in the millisecond
+   that starts at t, the one before it the millisecond that ends there. What lies before the first bin goes into it,
+   what lies after the last into that one, so the bins always sum to the span */
+enum { VK_GP_BINS_BEFORE = 26, VK_GP_BINS = 32 };
+static inline void vk_gpuprof_bins(uint64_t bins[VK_GP_BINS], uint64_t t, uint64_t b, uint64_t e) {
+    const uint64_t ms = 1000000;
+    for (int i = 0; i < VK_GP_BINS && b < e; i++) {
+        /* the bin ends k ms after t, the last one past any span; a t under the bins' reach starts them at 0 */
+        const int k = i + 1 - VK_GP_BINS_BEFORE;
+        const uint64_t back = k < 0 ? (uint64_t)-k * ms : 0;
+        const uint64_t end = i == VK_GP_BINS - 1 ? e : k < 0 ? (t > back ? t - back : 0) : t + (uint64_t)k * ms;
+        if (end <= b) continue;
+        bins[i] += (end < e ? end : e) - b;
+        b = end < e ? end : e;
+    }
+}
 #endif

@@ -73,6 +73,7 @@ typedef struct {
     u64 gva;
     u32 w, h, fmt;
     u64 ns, passes, draws;
+    u64 tail_ns; /* the part of ns after the present's submission (gp_tail) */
 } GpKey;
 
 /* The slow passes, by what they had: their target and the gap before them (copies and dispatches; a barrier is an
@@ -586,6 +587,7 @@ void vk_gpuprof_pass_end(VkCommandBuffer cb) {
 static void gp_report(void);
 /* the slot's submissions into the sums of busy and idle time, on the CPU's clock: one calibrated pair of the two clocks
    now puts the timestamps on it (they are a frame old at most, and the clocks drift by far less in that time) */
+static void gp_tail(const GpSlot* g, const u64* ts, double period, const u64* pair);
 static void gp_idle(const GpSlot* g, const u64* ts, double period) {
     const int qpc = g_vk.has_calibrated_qpc;
     const VkCalibratedTimestampInfoEXT spec[2] = {
@@ -630,6 +632,97 @@ static void gp_idle(const GpSlot* g, const u64* ts, double period) {
         g_prev_why = s->why;
         g_prev_kind = g_waited[s->value % GP_WAITS].value == s->value ? g_waited[s->value % GP_WAITS].kind : 0;
     }
+    gp_tail(g, ts, period, pair);
+}
+static GpKey* gp_key(const GpPass* p);
+/* The frame's tail: what the GPU still ran after the present's submission. A game that waits for a frame's fence
+   before it submits the next one adds it to every frame, whatever the queue idled earlier in the frame: one open-world
+   game's frame grew by the 1.5 ms its last passes grew by, with the queue idle half of the frame. Summed until the
+   report: the tail, the queue's busy time by the millisecond around that submit, and the last submissions before it,
+   the present's own first */
+#define GP_TAIL_SUBS 6
+static struct {
+    u64 ns, n, bin[VK_GP_BINS];
+    struct {
+        double submit, begin, end; /* ms before the present's submit (submit) and after it (begin, end), summed */
+        u64 passes, n, why[VK_SUB_N];
+    } sub[GP_TAIL_SUBS];
+} g_tail;
+static u64 gp_on_cpu(const u64* pair, u64 t, double period) { return pair[1] - (u64)((double)(pair[0] - t) * period); }
+static void gp_tail(const GpSlot* g, const u64* ts, double period, const u64* pair) {
+    u32 p = g->nsub;
+    u64 last = 0;
+    for (u32 i = 0; i < g->nsub; i++)
+        if (g->sub[i].q1 && g->sub[i].why == VK_SUB_PRESENT) p = i;
+    if (p == g->nsub) return; /* a use of the slot that ended without a present */
+    const u64 t = g->sub[p].cpu;
+    for (u32 i = 0; i <= p; i++) {
+        const GpSub* s = &g->sub[i];
+        if (!s->q1) continue;
+        u64 b = gp_on_cpu(pair, ts[s->q0], period), e = gp_on_cpu(pair, ts[s->q1], period);
+        if (e < b) e = b;
+        if (p - i < GP_TAIL_SUBS) {
+            g_tail.sub[p - i].submit += ((double)t - (double)s->cpu) / 1e6;
+            g_tail.sub[p - i].begin += ((double)b - (double)t) / 1e6;
+            g_tail.sub[p - i].end += ((double)e - (double)t) / 1e6;
+            g_tail.sub[p - i].passes += s->passes;
+            g_tail.sub[p - i].n++;
+            g_tail.sub[p - i].why[s->why]++;
+        }
+        /* begun before the one before it ended: only what runs past that end is the queue's time */
+        if (b < last) b = last;
+        if (e <= last) continue;
+        vk_gpuprof_bins(g_tail.bin, t, b, e);
+        last = e;
+    }
+    g_tail.ns += vk_gpuprof_after(t, 0, last);
+    g_tail.n++;
+    for (u32 i = 0; i < g->npass; i++) {
+        const GpPass* q = &g->pass[i];
+        GpKey* k;
+        const u64 after =
+            vk_gpuprof_after(t, gp_on_cpu(pair, ts[q->qi], period), gp_on_cpu(pair, ts[q->qi + 1], period));
+        if (after && (k = gp_key(q))) k->tail_ns += after;
+    }
+}
+static int tail_cmp(const void* a, const void* b) {
+    u64 x = ((const GpKey*)a)->tail_ns, y = ((const GpKey*)b)->tail_ns;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+/* before the report clears the targets' sums; sorted: room for GP_KEYS of them, the report's own */
+static void gp_tail_report(GpKey* sorted) {
+    char line[512];
+    int at = 0;
+    if (!g_tail.n) return;
+    const double f = (double)g_tail.n;
+    LOG("vulkan: GPU   the frame's tail over %llu presents: the queue ended %.2f ms after the present's submission\n",
+        (unsigned long long)g_tail.n, (double)g_tail.ns / 1e6 / f);
+    memcpy(sorted, g_key, sizeof g_key);
+    qsort(sorted, GP_KEYS, sizeof *sorted, tail_cmp);
+    for (int i = 0; i < 8 && sorted[i].tail_ns; i++)
+        LOG("vulkan: GPU     %.2f ms of it a present in the passes of target %llx %ux%u format %u (%.2f ms a present in "
+            "all)\n",
+            (double)sorted[i].tail_ns / 1e6 / f, (unsigned long long)sorted[i].gva, sorted[i].w, sorted[i].h,
+            sorted[i].fmt, (double)sorted[i].ns / 1e6 / f);
+    for (int i = 0; i < VK_GP_BINS; i++)
+        at = snx_appendf(line, sizeof line, at, "%s %d: %.0f", i ? "," : "", i - VK_GP_BINS_BEFORE,
+                         (double)g_tail.bin[i] / 1e4 / f);
+    LOG("vulkan: GPU     busy share of each millisecond from the present's submission (%d and %d hold what lies past "
+        "them), %%:%s\n",
+        -VK_GP_BINS_BEFORE, VK_GP_BINS - 1 - VK_GP_BINS_BEFORE, line);
+    for (int i = 0; i < GP_TAIL_SUBS && g_tail.sub[i].n; i++) {
+        const double n = (double)g_tail.sub[i].n;
+        at = 0;
+        for (int w = 0; w < VK_SUB_N; w++)
+            if (g_tail.sub[i].why[w])
+                at = snx_appendf(line, sizeof line, at, "%s %s %.2f", at ? "," : "", g_vk_sub_name[w],
+                                 (double)g_tail.sub[i].why[w] / n);
+        LOG("vulkan: GPU     submission %d before the present's: submitted %.2f ms before it, on the queue from %.2f to "
+            "%.2f ms after it, %.1f passes; by why:%s\n",
+            i, g_tail.sub[i].submit / n, g_tail.sub[i].begin / n, g_tail.sub[i].end / n,
+            (double)g_tail.sub[i].passes / n, line);
+    }
+    memset(&g_tail, 0, sizeof g_tail);
 }
 static GpKey* gp_key(const GpPass* p) {
     u64 h = (p->gva >> 8) ^ ((u64)p->w << 40) ^ ((u64)p->h << 20) ^ p->fmt;
@@ -993,6 +1086,7 @@ static void gp_report(void) {
             (double)sorted[i].ns / 1e6 / (double)g_frames, (unsigned long long)sorted[i].passes,
             (unsigned long long)sorted[i].draws, (unsigned long long)sorted[i].gva, sorted[i].w, sorted[i].h,
             sorted[i].fmt);
+    gp_tail_report(sorted);
     memset(g_key, 0, sizeof g_key);
     {
         /* the slowest pass first: the top of this list is where a frame's GPU time goes */
