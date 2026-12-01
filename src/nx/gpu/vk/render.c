@@ -1938,7 +1938,7 @@ static alignas(64) typeof(g_slot_n) w_g_slot_n;
    not kept for an event during the resolve, the checks
    that failed by the first event met */
 enum { TX_IX_STAMPS, TX_IX_EVENTS, TX_IX_MADE, TX_IX_UNKEPT, TX_IX_RACED, TX_IX_F_SURFACE, TX_IX_F_KIND, TX_IX_F_GENS,
-       TX_IX_F_HEADERS, TX_IX_F_TEXTURE, TX_IX_N };
+       TX_IX_F_HEADERS, TX_IX_F_TEXTURE, TX_IX_TABLE, TX_IX_N };
 static u64 g_tx_ix_n[TX_IX_N];
 static alignas(64) typeof(g_tx_ix_n) w_g_tx_ix_n;
 static u64 g_slot_total[SLOT_N]; /* since the start: the statistics line zeroes g_slot_n */
@@ -2264,12 +2264,12 @@ void vk_render_stats_log(void) {
         LOG("vulkan: textures by their pool index (tex_ix) in the last %llu presents: %llu taken by the stamps, %llu by "
             "their events; %llu entries made, %llu resolves not kept, %llu not kept for an event during the resolve; "
             "failed by the surface %llu, a target or host texture %llu, the events over its memory %llu, the headers "
-            "written %llu, the texture's check %llu\n",
+            "written %llu, the texture's check %llu; fragment keys from the table by its stamps %llu\n",
             (unsigned long long)presents, (unsigned long long)n[TX_IX_STAMPS], (unsigned long long)n[TX_IX_EVENTS],
             (unsigned long long)n[TX_IX_MADE], (unsigned long long)n[TX_IX_UNKEPT], (unsigned long long)n[TX_IX_RACED],
             (unsigned long long)n[TX_IX_F_SURFACE], (unsigned long long)n[TX_IX_F_KIND],
             (unsigned long long)n[TX_IX_F_GENS], (unsigned long long)n[TX_IX_F_HEADERS],
-            (unsigned long long)n[TX_IX_F_TEXTURE]);
+            (unsigned long long)n[TX_IX_F_TEXTURE], (unsigned long long)n[TX_IX_TABLE]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -3404,8 +3404,9 @@ typedef __typeof__(g_tex_slots[0][0]) TexSlot;
      keeps a Surf), ADDR_GENS_TEX over the two headers and the texture (results added or landed, GPU-side writes, the
      GPU's mappings, targets taken, surfaces made or freed there), the CPU's writes to the two headers at a new epoch
      (headers_unwritten), and the texture's own check once in each present and epoch.
-   Only plain textures: a target, a texture over one or on the host is resolved at each use. TexRes.slot names an
-   entry as SH_MAXTEX + 1 + its number */
+   Plain textures and targets read whole (each take of a target checks that it is defined and notes the read, and the
+   target's own draws are no event for its entry). A texture over a target or on the host is resolved at each use.
+   TexRes.slot names an entry as SH_MAXTEX + 1 + its number */
 #define TEX_IX_BITS 11
 #define TEX_IX_WAYS 2
 typedef struct {
@@ -3421,6 +3422,7 @@ typedef struct {
     u32 egen, wgen;     /* ADDR_GENS_TEX over the headers and the texture, and the texture's write generation */
     u32 hdr_epoch, wseen, cgen; /* the headers' CPU writes (headers_unwritten) */
     u8 cgen_ok, ok;
+    u8 rt; /* the texture is a render target read whole, as the memo keeps one (TexMemo.rt) */
     u32 used;
 } TexIx;
 static struct {
@@ -3441,8 +3443,9 @@ static TexStamps tex_stamps_now(void) {
                        .ww_epoch = vk_ww_epoch(),
                        .map = vk_buf_map_gen()};
 }
-static int tex_stamps_same(const TexStamps* a, const TexStamps* b) {
-    return a->gw == b->gw && a->adds == b->adds && a->img_adds == b->img_adds && a->take == b->take &&
+/* rt: for a target read whole, which the targets' take count tells nothing of (a read of a target moves it) */
+static int tex_stamps_same(const TexStamps* a, const TexStamps* b, int rt) {
+    return a->gw == b->gw && a->adds == b->adds && a->img_adds == b->img_adds && (rt || a->take == b->take) &&
            a->present == b->present && a->surf_epoch == b->surf_epoch && a->ww_epoch == b->ww_epoch && a->map == b->map;
 }
 static TexIx* tex_ix_set(u32 handle) {
@@ -3453,29 +3456,55 @@ static int tex_ix_is(const TexIx* e, const DsState* ds, u32 handle) {
     return e->ok && e->sl.handle == handle && e->sl.ds == gpu_ds_canonical(ds) && e->sl.tex_pool == b->tex_pool &&
            e->sl.smp_pool == b->smp_pool && e->tex_max == b->tex_max && e->smp_max == b->smp_max;
 }
+/* the events over an entry's memory: for a plain texture, tex_events_gen over the headers and the texture. For a
+   render target read whole, ADDR_GENS_TEX over the headers and ADDR_GENS_GPU over the target (a result or a change of
+   the mappings there): the target's own draws change its pixels on the GPU, not what the slot binds */
+static int tex_ix_gen(const Surf* t, int rt, u64 tic_at, u64 tsc_at, u32* gen) {
+    if (!rt) return tex_events_gen(t, tic_at, tsc_at, gen);
+    u32 a = 0, b = 0, c = 0;
+    if (atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed) ||
+        !addr_gens_read(ADDR_GENS_TEX, tic_at, 32, &a) || !addr_gens_read(ADDR_GENS_TEX, tsc_at, 32, &b) ||
+        !addr_gens_read(ADDR_GENS_GPU, t->gva, vk_surf_guest_size(t), &c))
+        return 0;
+    *gen = a + b + c;
+    return 1;
+}
+/* a target an entry keeps, at each take: defined (else memory has its texels, and the full resolve reads them), and
+   noted read, as the memo's hit notes it */
+static int tex_ix_target_take(Surf* t) {
+    if (vk_surf_layout(t) == VK_IMAGE_LAYOUT_UNDEFINED) return 0;
+    note_read(t);
+    return 1;
+}
 /* whether e, an entry of handle for ds, still gives its texture: by the stamps, else by the events over it */
 static int tex_ix_holds(TexIx* e, const DsState* ds, u32 handle, const TexStamps* now) {
-    if (tex_stamps_same(&e->at, now)) {
+    Surf* t = e->sl.res.t;
+    if (tex_stamps_same(&e->at, now, e->rt)) { /* the surface table's epoch is one of them: t lives */
+        if (e->rt && !tex_ix_target_take(t)) {
+            CNT(g_tx_ix_n)[TX_IX_F_TEXTURE]++;
+            e->ok = 0;
+            return 0;
+        }
         CNT(g_tx_ix_n)[TX_IX_STAMPS]++;
         return 1;
     }
     int fail = -1;
-    Surf* t = e->sl.res.t;
     const u64 tic_at = ds->bind.tex_pool + (handle & 0xFFFFF) * 32ull,
               tsc_at = ds->bind.smp_pool + ((handle >> 20) & 0xFFF) * 32ull;
     u32 egen = 0;
     if (e->surf_epoch != vk_surf_epoch_at(e->t_gva)) /* before any read of t, which can be freed since */
         fail = TX_IX_F_SURFACE;
-    else if (t->is_rt || t->host || rdep_meets(t) || jn_meets(t))
+    else if (t->is_rt != e->rt || t->host || rdep_meets(t) || jn_meets(t))
         fail = TX_IX_F_KIND;
-    else if (tex_events_watch(), !tex_events_gen(t, tic_at, tsc_at, &egen) || egen != e->egen)
+    else if (tex_events_watch(), !tex_ix_gen(t, e->rt, tic_at, tsc_at, &egen) || egen != e->egen)
         fail = TX_IX_F_GENS;
     else if (!headers_unwritten(e->sl.res.tic, e->sl.res.tsc, (HdrSeen){&e->hdr_epoch, &e->wseen, &e->cgen, &e->cgen_ok},
                                 tic_at, tsc_at, now->ww_epoch, vk_ww_now()))
         fail = TX_IX_F_HEADERS;
-    else if (!tex_quiet_now(t, now->ww_epoch) && (vk_tex_recheck(t) != t || !tex_quiet_now(t, now->ww_epoch)))
+    else if (e->rt ? !tex_ix_target_take(t)
+                   : !tex_quiet_now(t, now->ww_epoch) && (vk_tex_recheck(t) != t || !tex_quiet_now(t, now->ww_epoch)))
         fail = TX_IX_F_TEXTURE;
-    else if (t->wgen != e->wgen) /* a write into the texture itself, as the memo's events ask */
+    else if (!e->rt && t->wgen != e->wgen) /* a write into the texture itself, as the memo's events ask */
         fail = TX_IX_F_TEXTURE;
     if (fail >= 0) {
         CNT(g_tx_ix_n)[fail]++;
@@ -3529,8 +3558,10 @@ static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
     const u32 seen = vk_ww_now(); /* before the headers are read */
     tex_resolve(ds, handle, x);
     Surf* t = x->t;
-    if (!t || x->over || t->is_rt || t->host || ds->bind.smp_mode || (handle & 0xFFFFF) > ds->bind.tex_max ||
-        ((handle >> 20) & 0xFFF) > ds->bind.smp_max || !tex_quiet_now(t, now.ww_epoch)) {
+    /* a target read whole is kept as the memo keeps one: the target itself at its address, defined */
+    const int rt = t && t->is_rt && !x->over && vk_rt_find(t->gva) == t && vk_surf_layout(t) != VK_IMAGE_LAYOUT_UNDEFINED;
+    if (!t || x->over || (t->is_rt && !rt) || t->host || ds->bind.smp_mode || (handle & 0xFFFFF) > ds->bind.tex_max ||
+        ((handle >> 20) & 0xFFF) > ds->bind.smp_max || (!rt && !tex_quiet_now(t, now.ww_epoch))) {
         CNT(g_tx_ix_n)[TX_IX_UNKEPT]++;
         return;
     }
@@ -3538,12 +3569,12 @@ static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
               tsc_at = ds->bind.smp_pool + ((handle >> 20) & 0xFFF) * 32ull;
     u32 egen = 0;
     tex_events_watch();
-    const int egen_ok = tex_events_gen(t, tic_at, tsc_at, &egen);
+    const int egen_ok = tex_ix_gen(t, rt, tic_at, tsc_at, &egen);
     const u32 surf_epoch = vk_surf_epoch_at(t->gva);
     /* the generations are read after the resolve: kept only where no global stamp moved from before the resolve to
        after them, so that they describe what the resolve read */
     const TexStamps after = tex_stamps_now();
-    if (!egen_ok || !tex_stamps_same(&now, &after)) {
+    if (!egen_ok || !tex_stamps_same(&now, &after, rt)) {
         CNT(g_tx_ix_n)[TX_IX_RACED]++;
         return;
     }
@@ -3574,6 +3605,7 @@ static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
                  .hdr_epoch = now.ww_epoch,
                  .wseen = seen,
                  .ok = 1,
+                 .rt = (u8)rt,
                  .used = ++g_tex_ix[t_rc].use};
     if (same) {
         e->sl.view = view;
@@ -3633,6 +3665,10 @@ typedef struct {
     u64 tex_pool, smp_pool;
     u32 tex_max, smp_max, smp_mode, tex_bank, last_out, rt_int, rt_sint, used;
     int nt;
+    /* tex_ix: the global stamps when each slot's entry last held for the key, at_ok. While none moved, the slots hold
+       as they did, with no check of each (a target's take is still asked) */
+    int at_ok;
+    TexStamps at;
     u32 handles[SH_MAXTEX];
     TexRes res[SH_MAXTEX];
     FsKey fk;
@@ -3665,6 +3701,17 @@ static FsEntry* fs_table_find(const DsState* ds, const VkSh* s0, const u32* hand
     for (u32 w = 0; w < FS_TABLE_WAYS; w++) {
         FsEntry* e = &set[w];
         if (!fs_entry_is(e, ds, s0, handles, nt, last_out, rt_int, rt_sint)) continue;
+        if (ix && e->at_ok && tex_stamps_same(&e->at, &now, 0)) { /* the surface table's epoch is one: the Surfs live */
+            int held = 1;
+            for (int i = 0; i < nt && held; i++)
+                if (e->res[i].t && e->res[i].t->is_rt) held = tex_ix_target_take(e->res[i].t);
+            if (held) {
+                for (int i = 0; i < nt; i++) got[i] = e->res[i];
+                CNT(g_tx_ix_n)[TX_IX_TABLE]++;
+                e->used = ++g_fs_table[t_rc].use;
+                return e;
+            }
+        }
         for (int i = 0; i < nt; i++) {
             const TexIx* x = ix ? tex_ix_find(ds, handles[i], &now) : NULL;
             const int holds = !ix ? tex_slot_holds(ds, handles[i], &e->res[i])
@@ -3677,6 +3724,11 @@ static FsEntry* fs_table_find(const DsState* ds, const VkSh* s0, const u32* hand
             }
             if (x) tex_ix_take(x, &got[i]);
             else got[i] = e->res[i], got[i].slot = 0; /* the table's: its views from the memo */
+        }
+        if (ix) { /* each slot held by its entry now: kept with the stamps */
+            for (int i = 0; i < nt; i++) e->res[i] = got[i];
+            e->at = now;
+            e->at_ok = 1;
         }
         e->used = ++g_fs_table[t_rc].use;
         return e;
@@ -3701,11 +3753,20 @@ static void fs_table_put(const DsState* ds, const VkSh* s0, const u32* handles, 
         }
         if ((i32)(set[w].used - e->used) < 0) e = &set[w];
     }
+    /* the same key resolved the same again (draw_state_check makes each key in full): its stamps stay, so that the
+       check also covers the keys taken by them */
+    int same = fs_entry_is(e, ds, s0, handles, nt, last_out, rt_int, rt_sint) && e->at_ok;
+    for (int i = 0; i < nt && same; i++)
+        same = e->res[i].t == res[i].t && !memcmp(e->res[i].tic, res[i].tic, sizeof res[i].tic) &&
+               !memcmp(e->res[i].tsc, res[i].tsc, sizeof res[i].tsc);
+    const TexStamps at = e->at;
     const DsBindings* b = &ds->bind;
     *e = (FsEntry){.ds = gpu_ds_canonical(ds), .s0 = s0, .tex_pool = b->tex_pool, .smp_pool = b->smp_pool,
                    .tex_max = b->tex_max, .smp_max = b->smp_max, .smp_mode = b->smp_mode, .tex_bank = b->tex_bank,
                    .last_out = last_out, .rt_int = rt_int, .rt_sint = rt_sint, .used = ++g_fs_table[t_rc].use, .nt = nt,
-                   .fk = *fk};
+                   .fk = *fk,
+                   .at_ok = same,
+                   .at = at};
     memcpy(e->handles, handles, (size_t)nt * sizeof *handles);
     memcpy(e->res, res, (size_t)nt * sizeof *res);
 }
