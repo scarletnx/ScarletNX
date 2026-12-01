@@ -2176,6 +2176,9 @@ static struct {
     VkIndexType type;
 } g_ib[RC_SLOTS];
 static u64 g_ib_binds, g_ib_kept; /* for the statistics */
+/* and why each bind was one: another command buffer, buffer, index type, an earlier offset, another offset that no
+   first index reaches */
+static u64 g_ib_why[5];
 static alignas(64) typeof(g_ib_binds) w_g_ib_binds;
 static alignas(64) typeof(g_ib_kept) w_g_ib_kept;
 static u32 index_bind(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize at, VkIndexType type, int may_move) {
@@ -2185,6 +2188,11 @@ static u32 index_bind(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize at, VkIndex
         CNT(g_ib_kept)++;
         return (u32)((at - g_ib[t_rc].at) / size);
     }
+    g_ib_why[g_ib[t_rc].cb != cb || g_ib[t_rc].begun != vk_cb_begun() ? 0
+             : g_ib[t_rc].buf != buf                                  ? 1
+             : g_ib[t_rc].type != type                                ? 2
+             : at < g_ib[t_rc].at                                     ? 3
+                                                                      : 4]++;
     rec_CmdBindIndexBuffer(cb, buf, at, type);
     g_ib[t_rc].begun = vk_cb_begun();
     g_ib[t_rc].cb = cb;
@@ -2296,9 +2304,14 @@ void vk_render_stats_log(void) {
         (unsigned long long)g_key_kept);
     memset(g_hold_fail, 0, sizeof g_hold_fail);
     g_key_kept = 0;
-    LOG("vulkan: index buffer binds in the last %llu presents: %llu, and %llu draws kept the last binding\n",
-        (unsigned long long)presents, (unsigned long long)g_ib_binds, (unsigned long long)g_ib_kept);
+    LOG("vulkan: index buffer binds in the last %llu presents: %llu, and %llu draws kept the last binding; the binds "
+        "for %llu another command buffer, %llu another buffer, %llu another index type, %llu an earlier offset, %llu "
+        "an offset that no first index reaches\n",
+        (unsigned long long)presents, (unsigned long long)g_ib_binds, (unsigned long long)g_ib_kept,
+        (unsigned long long)g_ib_why[0], (unsigned long long)g_ib_why[1], (unsigned long long)g_ib_why[2],
+        (unsigned long long)g_ib_why[3], (unsigned long long)g_ib_why[4]);
     g_ib_binds = g_ib_kept = 0;
+    memset(g_ib_why, 0, sizeof g_ib_why);
     if (g_spirv_translate.draw_index) {
         LOG("vulkan: draw runs in the last %llu presents: %llu draws in %llu calls (%.1f draws a call)\n",
             (unsigned long long)presents, (unsigned long long)g_run_draws, (unsigned long long)g_run_calls,
@@ -10211,10 +10224,28 @@ typedef struct {
 } KeptResolve;
 static KeptResolve g_kr[RC_SLOTS];
 static KeptResolve* kr_last(void) { return &g_kr[t_rc]; }
+/* why a draw of the full setup kept no continuation for the draw after it (cont_keep), for the stats line: the first
+   of these that holds */
+enum {
+    NK_KIND,
+    NK_RUN,
+    NK_INDEX,
+    NK_DRAW,
+    NK_VTEX,
+    NK_BANKS,
+    NK_STAGES,
+    NK_KR_VTEX,
+    NK_KR_VARIANT,
+    NK_KR_NONE,
+    NK_WRITABLE,
+    NK_KEEP,
+    NK_WHYS
+};
 /* the counts of the stats line: the draws that took it, those that compared it (draw_state_check=1), why the others didn't, and the resolves not kept because a stage before the
    fragment program reads textures */
 static struct {
     u64 taken, checked, why[KR_WHYS], vtex;
+    int unkept; /* why the last resolve was not kept: NK_KR_* */
 } g_kr_stats;
 static void kr_forget(void) { kr_last()->valid = 0; }
 static DrawPrep g_kr_cmp; /* the kept resolve a draw compares with its own (draw_state_check=1) */
@@ -10291,6 +10322,7 @@ static void kr_keep(const DsState* ds, const DrawCall* dc) {
     if ((s->vs && s->vs->si.ntex) || (s->tcs && s->tcs->si.ntex) || (s->tes && s->tes->si.ntex) ||
         (s->gs && s->gs->si.ntex) || r->p.res_at == 1) {
         g_kr_stats.vtex++;
+        g_kr_stats.unkept = r->p.res_at == 1 ? NK_KR_VARIANT : NK_KR_VTEX;
         r->valid = 0;
         return;
     }
@@ -10360,7 +10392,7 @@ static struct {
     VkDrawGbuf gb[2][16];
     /* the stats line's: the draws that took the short setup and their counter ticks, those compared with the full
        setup (draw_state_check=1) and their differences, and why the others took the full setup */
-    u64 taken, ticks, checked, differs, why[CONT_WHYS];
+    u64 taken, ticks, checked, differs, why[CONT_WHYS], unkept[NK_WHYS];
     int shadow; /* draw_state_check=1: the full setup of a draw the short one would take runs, then compares */
     u32 shadow_pc0, shadow_run_n;
 } g_cont;
@@ -10448,6 +10480,18 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)w[CONT_POOL], (unsigned long long)w[CONT_BLOCK], (unsigned long long)w[CONT_BANK],
                 (unsigned long long)w[CONT_STORAGE], (unsigned long long)w[CONT_VERTEX],
                 (unsigned long long)w[CONT_VARYING], (unsigned long long)w[CONT_FETCH]);
+            const u64* u = g_cont.unkept;
+            LOG("vulkan: draws that kept no continuation for the next: %llu not direct and indexed, %llu in no run, "
+                "%llu indices not in place, %llu other draw state, %llu textures in the vertex program, %llu banks "
+                "not by address, %llu other stage parts, %llu resolve not kept for textures before the fragment "
+                "program, %llu for another fragment variant's slots, %llu no resolve kept, %llu buffers written, "
+                "%llu not kept\n",
+                (unsigned long long)u[NK_KIND], (unsigned long long)u[NK_RUN], (unsigned long long)u[NK_INDEX],
+                (unsigned long long)u[NK_DRAW], (unsigned long long)u[NK_VTEX], (unsigned long long)u[NK_BANKS],
+                (unsigned long long)u[NK_STAGES], (unsigned long long)u[NK_KR_VTEX],
+                (unsigned long long)u[NK_KR_VARIANT], (unsigned long long)u[NK_KR_NONE],
+                (unsigned long long)u[NK_WRITABLE], (unsigned long long)u[NK_KEEP]);
+            memset(g_cont.unkept, 0, sizeof g_cont.unkept);
             g_cont.taken = g_cont.ticks = g_cont.checked = g_cont.differs = 0;
             memset(g_cont.why, 0, sizeof g_cont.why);
         }
@@ -10547,7 +10591,7 @@ static void vk_render_prep_log(void) {
 }
 static void render_draw_main(const DsState* ds, const DrawCall* dc, DrawOwner* o, const DrawTexture* texture);
 static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o);
-static int cont_stages(const VkSh* vs, const VkSh* fs);
+static int cont_stages_why(const VkSh* vs, const VkSh* fs);
 static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* sh, VkSh* vs, VkSh* fs, int vs_bind,
                       u32 isz, VkIndexType itype, u32 run_off, const u32 run_push[4], u32 tags, u32 n,
                       Surf* const* rt, Surf* zt, u32 writes, int zt_ro, u32 found, u32 block_at,
@@ -12141,6 +12185,7 @@ retry:
                        !t_rc && !edges && !saves && !late_depth && !programmable_blend;
     if (!ahead && !kr_rec && g_draw_depth == 1 && !t_rc) {
         g_kr[t_rc].valid = 0;
+        g_kr_stats.unkept = NK_KR_NONE;
     }
     if (ahead || kr_rec) {
         if (ahead && !kept) gpu_spec_fail("a draw that keeps no earlier draw's state");
@@ -13226,6 +13271,7 @@ resolved:
 #else
     const int zoned = 0;
 #endif
+    if (g_draw_depth == 1 && !t_rc && (mesh || dc->indirect || !indexed)) g_cont.unkept[NK_KIND]++;
     pred_begin(cb, o->pred);
     if (mesh && sh.task_compute)
         rec_CmdDrawMeshTasksIndirect(cb, g_mesh_payload, 0); /* the task dispatch's record */
@@ -13238,12 +13284,18 @@ resolved:
         draw_indirect(cb, indexed, abuf, aoff, cntbuf, cntoff, dc->draw_count, astride);
     } else if (indexed) {
         /* a continuation draw: what the next draw can take of this one's, and a compare with the short setup's */
-        const int cont = bw != block && run_hold && run_can && indexed == 1 && plain_index &&
-                         own &&
-                         kr_last()->valid && !edges && !xcount && !late_depth && !programmable_blend && !capture &&
-                         !predraw && !fb && !images.n && !o->pred && !tcs && !tes && !gs &&
-                         !xfb_stores.range.declared &&
-                         cont_stages(vs, fs) && vk_buf_writable_none();
+        const int stages = cont_stages_why(vs, fs);
+        const int unkept = bw == block || !run_hold || !run_can ? NK_RUN
+                           : indexed != 1 || !plain_index       ? NK_INDEX
+                           : !own || edges || xcount || late_depth || programmable_blend || capture || predraw || fb ||
+                                   images.n || o->pred || tcs || tes || gs || xfb_stores.range.declared
+                               ? NK_DRAW
+                           : stages >= 0             ? stages
+                           : !kr_last()->valid       ? g_kr_stats.unkept
+                           : !vk_buf_writable_none() ? NK_WRITABLE
+                                                     : -1;
+        const int cont = unkept < 0;
+        if (!cont && g_draw_depth == 1 && !t_rc) g_cont.unkept[unkept]++;
         if (g_cont.shadow && g_draw_depth == 1)
             cont_compare(cont, vs, fs, isz, itype, run_off, run_push, tags, n, rt, zt, writes, zt_ro);
         const u32 first_index = index_bind(cb, ibuf, ioff, itype, 1);
@@ -13265,6 +13317,7 @@ resolved:
             g_cont.fetch = k->fetch;
             g_cont.vb_fixed = vb_fixed;
             g_cont.varying = fs && fs->si.varying;
+            if (!g_cont.valid) g_cont.unkept[NK_KEEP]++;
         }
     } else if (run_hold)
         run_draw(cb, 0, count, instances, first, 0, base_instance, block_at, run_can, run_off, run_push);
@@ -13320,19 +13373,19 @@ static void draw_commit(const DsState* ds, const DrawOwner* o, const DrawShaders
    places (cont_storage_same): each bank read by device address (cb_address), no global buffers it writes, root tables
    or storage images, and no textures before the fragment
    program (which the kept resolve doesn't read again) */
-static int cont_stages(const VkSh* vs, const VkSh* fs) {
+static int cont_stages_why(const VkSh* vs, const VkSh* fs) {
     const VkSh* const st[2] = {vs, fs};
     for (int i = 0; i < 2; i++) {
         const VkSh* s = st[i];
         if (!s) continue;
         const u32 banks = s->si.cbuf_mask & 0x3FFFFu;
+        if (s->si.gbuf_wmask || s->si.root_max || s->si.nimg || shader_vk_set(s->stage) != i) return NK_STAGES;
         /* a stage that reads no bank has no bank sizes in the block (cb_sizes 0), and nothing to look up again */
-        if (s->si.gbuf_wmask || s->si.root_max || s->si.nimg || (banks && s->si.cb_sizes != 2) ||
-            shader_vk_set(s->stage) != i || (i == 0 && s->si.ntex))
-            return 0;
-        if (banks >> g_spirv_translate.uniform_cbufs) return 0; /* a bank past them binds in the set */
+        if (banks && s->si.cb_sizes != 2) return NK_BANKS;
+        if (banks >> g_spirv_translate.uniform_cbufs) return NK_BANKS; /* a bank past them binds in the set */
+        if (i == 0 && s->si.ntex) return NK_VTEX;
     }
-    return vs != NULL;
+    return vs ? -1 : NK_STAGES;
 }
 static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* sh, VkSh* vs, VkSh* fs, int vs_bind,
                       u32 isz, VkIndexType itype, u32 run_off, const u32 run_push[4], u32 tags, u32 n,
