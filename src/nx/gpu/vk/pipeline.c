@@ -35,6 +35,7 @@
 #include "nx/gpu/vk/shader_objects.h"
 #include "nx/gpu/vk/cb_fold.h"
 #include "nx/gpu/vk/cb_windows.h"
+#include "nx/gpu/vk/draw_gates.h"
 #include "nx/gpu/vk/cb_dynamic.h"
 #include "nx/gpu/vk/internal_spv.h"
 #include "nx/gpu/vk/tess_passthrough.h"
@@ -852,14 +853,29 @@ void vk_pipeline_init(void) {
                                  (g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support);
     if (g_spirv_translate.cb_sizes)
         LOG("vulkan: SM86 constant banks shorter than their reads in windows, with their sizes in the draw's block\n");
+    /* the two parts of a Maxwell draw that move its setup into its programs at a cost in GPU time, each where this
+       device does not pay it (draw_gates.h). An SM86 draw has its block and its fetch either way */
+    int gates = SNX_VK_GATE_FETCH | SNX_VK_GATE_BLOCK;
+    if (!g_shader_sm86) {
+        /* no probe times the two forms yet, so whether draws join runs decides alone. A compute dispatch of loads by
+           an address read at each invocation's own place took 1.00 times bound loads' time on an RX 6700 XT, which
+           the fetch costs 3.1 ms a present: what costs is what a driver makes of the translated vertex and fragment
+           programs, which a probe must draw */
+        SnxVkDrawGatesDevice gd = {.in_place = vk_uma() && !vk_uma_storage_copied()};
+        char lines[1600];
+        gates = snx_vk_draw_gates_say(lines, sizeof lines, &gd);
+        LOG("%s\n", lines);
+    }
     /* and read by device address from bases in the block (docs/dev/gpu-draw-path.md, step 3) */
     /* A Maxwell program finds its block at the push's byte SH_PUSH_BLOCK_AT, which its push block has free, where
        the push is plain: descriptor heaps take push words of their own */
     const int cb_address_push = g_shader_sm86 || (!g_vk.has_descriptor_heap_support &&
                                                   g_vk.props.limits.maxPushConstantsSize >= SH_PUSH_BYTES_TABLE);
-    g_spirv_translate.cb_address = cb_address_push && g_spirv_translate.cb_windows && g_vk.has_gbuf_address;
-    LOG("vulkan: constant banks %s\n", g_spirv_translate.cb_address
-                                           ? "read by device address from the draw's block"
+    g_spirv_translate.cb_address =
+        cb_address_push && g_spirv_translate.cb_windows && g_vk.has_gbuf_address && (gates & SNX_VK_GATE_BLOCK);
+    LOG("vulkan: constant banks %s\n", g_spirv_translate.cb_address ? "read by device address from the draw's block"
+                                       : !(gates & SNX_VK_GATE_BLOCK)
+                                           ? "not read from a block (the draw path's line above)"
                                            : "in windows, as the reads by address need constant buffer windows, "
                                              "bufferDeviceAddress and shaderInt64, and for Maxwell programs a plain "
                                              "push of 240 bytes");
@@ -880,14 +896,13 @@ void vk_pipeline_init(void) {
     {
         const u32 table_set = g_spirv_translate.split_sets ? 10 : g_vk_stage_sets;
         char why[160] = "";
-        const char* no = !g_spirv_translate.cb_windows ? "constant buffers are not bound as windows"
-                         : g_vk.has_descriptor_heap_support &&
-                                 (!vk_descriptor_heaps_table() || !g_vk.has_descriptor_buffers)
-                             ? "descriptor heaps hold the sets, and they have no run for it or no descriptor buffers"
-                         : g_vk.props.limits.maxPushConstantsSize < SH_PUSH_BYTES_TABLE
-                             ? "the device pushes fewer than 240 bytes"
-                         : g_vk.props.limits.maxBoundDescriptorSets <= table_set ? "the device binds fewer sets"
-                                                                                 : NULL;
+        const char* no =
+            !g_spirv_translate.cb_windows ? "constant buffers are not bound as windows"
+            : g_vk.has_descriptor_heap_support && (!vk_descriptor_heaps_table() || !g_vk.has_descriptor_buffers)
+                ? "descriptor heaps hold the sets, and they have no run for it or no descriptor buffers"
+            : g_vk.props.limits.maxPushConstantsSize < SH_PUSH_BYTES_TABLE ? "the device pushes fewer than 240 bytes"
+            : g_vk.props.limits.maxBoundDescriptorSets <= table_set        ? "the device binds fewer sets"
+                                                                           : NULL;
         if (!no && vk_table_init(why, sizeof why)) {
             g_spirv_translate.tex_table = 1;
             g_spirv_translate.table_set = table_set;
@@ -953,12 +968,13 @@ void vk_pipeline_init(void) {
     /* and Maxwell vertex programs': their record has only the scratch words and the attributes'
        words, before their texture words. A program the translator can't give it keeps vertex input */
     if (!g_shader_sm86) {
-        const char* no = !g_spirv_translate.tex_table           ? "no texture table"
-                         : !g_vk.has_gbuf_address               ? "the device has no buffer device address or 64-bit integers"
-                         : g_vk.mem_model == VK_MEM_UMA         ? "the device shares the system's memory"
-                         : !g_spirv_translate.draw_parameters   ? "the device has no draw parameters"
-                         : !vk_table_scratch_init()             ? "no scratch memory"
-                                                                : NULL;
+        const char* no = !(gates & SNX_VK_GATE_FETCH)   ? "the draw path takes vertex input (its line above)"
+                         : !g_spirv_translate.tex_table ? "no texture table"
+                         : !g_vk.has_gbuf_address       ? "the device has no buffer device address or 64-bit integers"
+                         : g_vk.mem_model == VK_MEM_UMA ? "the device shares the system's memory"
+                         : !g_spirv_translate.draw_parameters ? "the device has no draw parameters"
+                         : !vk_table_scratch_init()           ? "no scratch memory"
+                                                              : NULL;
         g_spirv_translate.vertex_fetch = !no;
         LOG("vulkan: Maxwell vertex attributes %s%s\n", no ? "through vertex input, as " : "fetched by the vertex program",
             no ? no : "");
