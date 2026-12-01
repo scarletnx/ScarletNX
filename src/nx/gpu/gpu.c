@@ -1497,6 +1497,7 @@ static void gpu_thread(void* arg) {
     (void)arg;
     t_gpu = 1;
     SNX_THREAD_NAME("GPU");
+    plat_thread_set_qos(PLAT_QOS_USER_INTERACTIVE);
     pm_lock(&g_qlk);
     SNX_LOCK_MARK(gpu_queue_context()); /* held here, the game threads' submissions wait */
     for (;;) {
