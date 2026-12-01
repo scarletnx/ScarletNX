@@ -351,7 +351,7 @@ Built on option A (`draw_slots=3`), on branch `rewrite/option-b`, each step behi
    compares a window before, 0.93 million after (0.88 million answered by the id); the kept draws' vertex format
    failures stay at about 1.25 million, as each is a real difference from the entry's format. About 1.3 ids a
    present are given. The draw's time did not move outside the noise (2,334 ns off, 2,376 on, one run each).
-3. **Textures by their pool index** (`tex_ix`). See the next section.
+3. **Textures by their pool index** (`tex_ix`). See the next section. The setting is 0 by default.
 
 ### Option B's texture step: host objects by pool index
 
@@ -392,6 +392,29 @@ The design:
   by the stamps, taken by their events, made, and failed by each event.
 
 The setting `tex_ix` turns it on.
+
+Built (`render.c` `tex_ix_resolve`), in two commits. The first count showed that most resolves the entries did not keep
+were render targets read whole, so an entry keeps those too, as the memo keeps one: each take checks that the target
+is defined and notes the read, and its events are `ADDR_GENS_TEX` over the headers and `ADDR_GENS_GPU` over the
+target (its own draws are no event for what the slot binds). The key table also keeps the stamps when each slot's
+entry last held for a key, and takes a key whose stamps did not move with no check of each slot.
+
+Game-0f645a44's open world, 600 presents:
+
+- The shadow (`tex_ix=1`, `nvn_binds=2`, `draw_state_check=1`): 0 slots wrong in 44 windows, and only the base's
+  "fragment shader" difference. About 8.2 million textures taken by the stamps, 1.2 million by their events, 0.49
+  million entries made, 0.35 million resolves not kept (textures over a target), and 1.4 million keys from the table
+  by its stamps.
+- The global stamps move at almost every draw (the count of results added and writes in place moves the most), so in
+  a timed run about half of the takes go through the events over the entry. That check costs about 40 ns a slot, and
+  a key table hit costs about 250 ns against about 110 before. The keys made in full fell from about 505,000 to
+  305,000.
+- One quiet pair of the same build, `tex_ix` 0 then 1: 2,320 and 2,269 ns a draw, 88.0 and 89.7 fps.
+- One quiet pair against PR 3161 alone (35321c586) with `nvn_binds=2` and `tex_ix=1`: 2,326 and 2,220 ns a draw, 87.8
+  and 91.0 fps (other load on CCD0 under 0.3 cores).
+
+What is left: the events check of each slot. A cheaper test of "no event over this entry" (an index from guest
+address to entries that the events clear, as option A's design has it) would make most takes one bit.
 
 ## Option C: a cache of translated recordings
 
