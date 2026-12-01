@@ -3700,24 +3700,61 @@ void vk_rt_kinds(VkRtKinds* k) {
    covered whole are (rt_superseded, whose sweep this is, kept going past a gap): s's owner there would put its pixels
    over newer ones in memory. How many; the last of max takes the rest of the span as it is. One game's shadow layer
    of 18 MB, drawn for a frame 128 KiB further on, was published whole for an image of 2 KB in the 128 KiB of the old
-   one the new one left, and the new one after it: 36 MB, and the 54 MB texture over them loaded again */
+   one the new one left, and the new one after it: 36 MB, and the 54 MB texture over them loaded again.
+   The later targets at every GPU address that shows s's memory count, not only those at s's own: one game maps one
+   physical pool through about 30 GPU addresses, and draws its scene's targets through one of them over the bytes of
+   older targets (a 1920x1080 depth target among them) drawn through another. The older one's publish went over the
+   newer one's bytes and stamped them written, and the newer one's next use loaded memory over its pixels: the world
+   showed old frames' pieces in place of its textures */
+#define RT_OWN_HITS 64
+typedef struct {
+    const Surf* s;
+    u64 hit[RT_OWN_HITS][2]; /* GPU ranges of later targets, at one of the addresses gmmu_aliases gave */
+    u32 n;
+} RtOwnHits;
+/* Under the GMMU alias lock: the later targets over [gva, gva + n), clipped to it. No nvdrv call here */
+static void rt_own_alias(void* ctx, u64 gva, u64 n) {
+    RtOwnHits* h = ctx;
+    const u64 hi = gva + n;
+    for (int i = drawn_lower(gva > g_drawn_max ? gva - g_drawn_max : 0); i < g_ndrawn && g_drawn[i]->drawn_from < hi;
+         i++) {
+        const Surf* o = g_drawn[i];
+        const u64 olo = o->drawn_from, ohi = olo + o->rt_size;
+        if (o == h->s || o->draw_wseq <= h->s->wseq || ohi <= gva) continue;
+        if (h->n == RT_OWN_HITS) return; /* the rest stay s's, as all bytes were before */
+        h->hit[h->n][0] = olo > gva ? olo : gva, h->hit[h->n++][1] = ohi < hi ? ohi : hi;
+    }
+}
 static u32 rt_own_runs(const Surf* s, u64 size, u64 run[][2], u32 max) {
-    const u64 lo = s->gva, hi = lo + size;
-    u64 reach = lo;
-    u32 n = 0;
-    if (s->is_rt && !(lo >> 63))
-        for (int i = drawn_lower(lo > g_drawn_max ? lo - g_drawn_max : 0); i < g_ndrawn && g_drawn[i]->drawn_from < hi;
-             i++) {
-            const Surf* o = g_drawn[i];
-            if (o == s || o->draw_wseq <= s->wseq || o->drawn_from + o->rt_size <= reach) continue;
-            if (o->drawn_from > reach) {
-                if (n + 1 == max) break;
-                run[n][0] = reach - lo, run[n++][1] = o->drawn_from - lo;
-            }
-            reach = o->drawn_from + o->rt_size;
-            if (reach >= hi) return n;
+    u64 cover[RT_OWN_HITS][2], reach = 0;
+    u32 ncover = 0, n = 0;
+    if (s->is_rt && !(s->gva >> 63))
+        for (u64 off = 0; off < size;) { /* each run of guest memory s's addresses show, and every address showing it */
+            u64 cpu = 0, len = gmmu_run(s->gva + off, size - off, &cpu);
+            if (len) {
+                RtOwnHits h = {.s = s};
+                gmmu_aliases(cpu, len, rt_own_alias, &h);
+                for (u32 i = 0; i < h.n && ncover < RT_OWN_HITS; i++) { /* to offsets in s's span, out of the lock */
+                    const u64 at = gmmu_translate(h.hit[i][0]);
+                    if (at < cpu || at >= cpu + len) continue;
+                    const u64 from = off + (at - cpu), to = from + (h.hit[i][1] - h.hit[i][0]);
+                    cover[ncover][0] = from, cover[ncover++][1] = to < off + len ? to : off + len;
+                }
+            } else if ((len = 0x1000 - ((s->gva + off) & 0xfff)) > size - off)
+                len = size - off;
+            off += len;
         }
-    run[n][0] = reach - lo, run[n++][1] = size;
+    qsort(cover, ncover, sizeof *cover, snx_compare_u64);
+    for (u32 i = 0; i < ncover; i++) {
+        if (cover[i][1] <= reach) continue;
+        if (cover[i][0] > reach) {
+            if (n + 1 == max) break;
+            run[n][0] = reach, run[n++][1] = cover[i][0];
+        }
+        reach = cover[i][1];
+        if (reach >= size) return n;
+    }
+    run[n][0] = reach, run[n++][1] = size;
     return n;
 }
 void vk_rt_drawn(Surf* s) {
