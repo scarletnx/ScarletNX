@@ -369,20 +369,8 @@ int main(void) {
     puts("vk_surf_layouts: ok");
     return 0;
 }
-/* the split's lists (draw_batches=2): this test records into no list */
-void vk_shared_note(u32 which) { (void)which; }
-int vk_rec_listing(void) { return 0; }
-void vk_rec_list_flush(void) {}
-void vk_rec_defer(VkDeferFn fn, const void* arg, u64 size) {
-    (void)arg;
-    (void)size;
-    (void)fn;
-}
-_Atomic int g_vk_share_on;
-void vk_share_lock(void) {}
-void vk_share_unlock(void) {}
 _Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
 
-/* the split run's calls (draw_batches=2, render.c and device.c): this test runs no split */
+/* render.c's and device.c's calls: this test makes none of them */
 int gpu_spec(void) { return 0; }
 void gpu_spec_fail(const char* why) { (void)why; }

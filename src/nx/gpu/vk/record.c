@@ -184,11 +184,7 @@ u64 vk_rec_behind(void) {
 }
 
 /* a command for cb goes through the ring */
-static int list_names(VkCommandBuffer cb);
 static int rec_on(VkCommandBuffer cb) {
-    /* a list's: the command buffers its packets name (a split run's, which the renderer thread may have submitted
-       since: the splice names the ring's current ones) */
-    if (list_names(cb)) return 1;
     return g_rec > 0 && (cb == g_rec_cb || (cb && cb == vk_cmd_upload_recording()));
 }
 
@@ -240,54 +236,9 @@ static int room_wait(u64 more, u64 until) {
         pm_unlock(&g_m);
     }
 }
-/* A worker's command list (parallel draw batches, docs/dev/parallel-draw-batches.md): while a thread has one
-   (vk_rec_list_begin), its packets go there in the ring's format, not into the ring. The renderer thread later puts a
-   finished list into the ring in its batch's order (vk_rec_list_splice). A packet's arguments hold no pointer into the
-   ring, so a packet moves as bytes */
-struct VkRecList {
-    u8* buf;
-    u64 used, cap;
-    int failed; /* out of memory: the batch is set up again on the renderer thread */
-    /* the frame's and the uploads' command buffers its packets name, and the submission they were recorded in
-       (vk_rec_list_names): a later submission put both in the queue, and the splice names the ring's current ones */
-    VkCommandBuffer named, named_up;
-    u64 named_submit;
-};
-static _Thread_local VkRecList* t_list;
-static int list_names(VkCommandBuffer cb) { return t_list && cb && (cb == t_list->named || cb == t_list->named_up); }
-int vk_rec_list_names_cb(VkCommandBuffer cb) { return list_names(cb); }
-static VkRecList* list_pause_at(const char* why);
-#define list_pause() list_pause_at(__func__)
-static void list_resume(VkRecList* l);
-static void* list_push(RecFn fn, u64 size) {
-    VkRecList* l = t_list;
-    const u64 need = (sizeof(RecHdr) + size + 15) & ~15ull;
-    if (l->used + need > l->cap) {
-        u64 cap = l->cap ? l->cap : 64u << 10;
-        while (cap < l->used + need) cap *= 2;
-        u8* buf = realloc(l->buf, (size_t)cap);
-        if (!buf) {
-            l->failed = 1;
-            l->used = 0; /* the batch is thrown away: its packets may as well go over each other */
-            if (need > l->cap) fatal("vulkan: no memory for a worker's command list\n");
-        } else {
-            l->buf = buf;
-            l->cap = cap;
-        }
-    }
-    RecHdr* h = (RecHdr*)(void*)(l->buf + l->used);
-    h->fn = fn;
-    h->size = need;
-    l->used += need;
-    return h + 1;
-}
 /* room for a packet of size bytes of arguments, filled in and then made known by rec_commit */
 static void* rec_push(RecFn fn, u64 size) {
     rec_run_end(); /* a run of draws pending (render.c) goes before any other command */
-    if (t_list) {
-        if (fn != barrier_run) barrier_flush();
-        return list_push(fn, size);
-    }
     if (fn != barrier_run) barrier_flush(); /* a pending batch of barriers ends before any other command */
     u64 need = (sizeof(RecHdr) + size + 15) & ~15ull, at = g_pending & (REC_CAP - 1);
     /* one that could never fit would wait for room forever, with vk_lock held and every thread that takes it behind */
@@ -310,119 +261,7 @@ static void* rec_push(RecFn fn, u64 size) {
     return h + 1;
 }
 static void rec_commit(void) {
-    if (!t_list && g_pending - g_published >= REC_PUBLISH) publish();
-}
-void vk_rec_list_begin(VkRecList* l) {
-    l->used = 0;
-    l->failed = 0;
-    t_list = l;
-}
-int vk_rec_list_end(void) {
-    barrier_flush(); /* the thread's batch of barriers, into the list */
-    const int ok = t_list && !t_list->failed;
-    t_list = NULL;
-    return ok;
-}
-VkRecList* vk_rec_list_new(void) { return calloc(1, sizeof(VkRecList)); }
-u64 vk_rec_list_bytes(const VkRecList* l) { return l->used; }
-/* A command that works on the ring itself (a command buffer's begin, a submit, a drain): from a thread with a list,
-   its commands so far go into the ring first, in their order, then the command runs on the ring, and the list goes on
-   empty. Only while the renderer thread waits for this one (a batch run in turn), as the ring has one producer */
-static _Thread_local int t_list_parallel; /* the ring's producer runs meanwhile (vk_rec_list_parallel) */
-void vk_rec_list_parallel(int on) { t_list_parallel = on; }
-/* a split run's worker that needs the ring or the frame's state itself: from here as a serial batch's, once the
-   renderer thread's half is in the ring (vk_split_go_serial) */
-void vk_rec_list_serial(void) {
-    if (!t_list_parallel) return;
-    vk_split_go_serial();
-    t_list_parallel = 0;
-    /* its list into the ring now, before the caller reads the frame's command buffers: the splice names the ring's
-       current ones (and may begin the uploads' command buffer) */
-    list_resume(list_pause());
-}
-static VkRecList* list_pause_at(const char* why) {
-    VkRecList* l = t_list;
-    if (!l) return NULL;
-    barrier_flush(); /* the list's batch of barriers, into the list before it goes into the ring */
-    (void)why;
-    vk_rec_list_serial();
-    t_list = NULL;
-    vk_rec_list_splice(l);
-    l->used = 0;
-    return l;
-}
-static void list_resume(VkRecList* l) {
-    if (l) t_list = l;
-}
-void vk_rec_list_flush(void) { list_resume(list_pause()); }
-/* A deferred call (vk_rec_defer) in a list: the packet's function marks it, and its arguments are the call's function
-   and its own arguments. The recording thread never runs one: the splice does, on the renderer thread */
-typedef struct {
-    VkDeferFn fn;
-    u64 size;
-} DeferArgs;
-static void deferred_run(const void* p) {
-    (void)p;
-    fatal("vulkan: a deferred call reached the recording thread\n");
-}
-void vk_rec_defer(VkDeferFn fn, const void* arg, u64 size) {
-    if (!t_list) { /* no list: the call is in its place now */
-        fn(arg);
-        return;
-    }
-    DeferArgs* x = list_push(deferred_run, REC_AL(sizeof(DeferArgs)) + size);
-    *x = (DeferArgs){fn, size};
-    if (size) memcpy((u8*)x + REC_AL(sizeof *x), arg, (size_t)size);
-}
-int vk_rec_listing(void) { return t_list != NULL; }
-/* a list's deferred call is running (vk_rec_list_splice): a pass the list's commands began may be open in the ring,
-   which the splicing thread's own pass state doesn't know */
-static int g_splicing;
-int vk_rec_splicing(void) { return g_splicing; }
-void vk_rec_list_names(VkRecList* l, VkCommandBuffer cb, VkCommandBuffer up) {
-    l->named = cb;
-    l->named_up = up;
-    l->named_submit = vk_submit_number();
-}
-/* A packet's command buffer is the first member of its arguments, in each packet that names one (the argument
-   structs above). A list's packets name the command buffers of when they were recorded (named, named_up). Where
-   the ring submitted since (the renderer thread's half of a split run waited for the GPU), the splice puts in the
-   ring's current ones: the commands keep their order, across the submission. The packets with no command buffer
-   start with a function, a string or small counts, never a command buffer's handle */
-static void list_rename(VkRecList* l, u8* args, u64 n) {
-    if (n < sizeof(VkCommandBuffer)) return;
-    VkCommandBuffer cb;
-    memcpy(&cb, args, sizeof cb);
-    if (cb == l->named)
-        cb = vk_cmd();
-    else if (cb == l->named_up)
-        cb = vk_cmd_upload(1);
-    else
-        return;
-    memcpy(args, &cb, sizeof cb);
-}
-void vk_rec_list_splice(VkRecList* l) {
-    barrier_flush(); /* this thread's batch of barriers comes before the list's commands */
-    const int rename = l->named && vk_submit_number() != l->named_submit;
-    for (u64 at = 0; at < l->used;) {
-        const RecHdr* h = (const RecHdr*)(const void*)(l->buf + at);
-        const u64 args = h->size - sizeof(RecHdr);
-        if (h->fn == deferred_run) { /* the call, here, in the list's order: its commands go into the ring now */
-            DeferArgs x;
-            memcpy(&x, h + 1, sizeof x);
-            barrier_flush();
-            g_splicing++;
-            x.fn((const u8*)(h + 1) + REC_AL(sizeof x));
-            g_splicing--;
-        } else {
-            u8* p = rec_push(h->fn, args);
-            memcpy(p, h + 1, (size_t)args);
-            if (rename) list_rename(l, p, args);
-        }
-        at += h->size;
-    }
-    rec_commit();
-    l->named = l->named_up = VK_NULL_HANDLE; /* the rest is recorded after it, against the ring's own */
+    if (g_pending - g_published >= REC_PUBLISH) publish();
 }
 
 /* Runs of draws (vk_draw_runs=1): whether one Vulkan call could take a direct draw and the one before it, from what
@@ -552,9 +391,7 @@ static int vk_rec_sync_until_ring(u64 until) {
     return drained;
 }
 int vk_rec_sync_until(u64 until) {
-    VkRecList* const paused = list_pause();
     const int r = vk_rec_sync_until_ring(until);
-    list_resume(paused);
     return r;
 }
 void vk_rec_sync(void) { (void)vk_rec_sync_until(VK_REC_FOREVER); }
@@ -596,9 +433,7 @@ static void vk_rec_queue_ring(VkQueue q) {
     vk_unlock();
 }
 void vk_rec_queue(VkQueue q) {
-    VkRecList* const paused = list_pause();
     vk_rec_queue_ring(q);
-    list_resume(paused);
 }
 
 /* The graphics and the compute queue's locks (vk_queue_lock): this thread submits, presents and binds sparse memory
@@ -626,9 +461,7 @@ static void vk_rec_begin_ring(VkCommandBuffer cb) {
 }
 void vk_rec_begin(VkCommandBuffer cb) {
     rec_run_end();
-    VkRecList* const paused = list_pause();
     vk_rec_begin_ring(cb);
-    list_resume(paused);
 }
 
 static void vk_rec_begin_upload_ring(VkCommandBuffer cb) {
@@ -639,9 +472,7 @@ static void vk_rec_begin_upload_ring(VkCommandBuffer cb) {
     *(VkCommandBuffer*)rec_push(begin_run, sizeof cb) = cb;
 }
 void vk_rec_begin_upload(VkCommandBuffer cb) {
-    VkRecList* const paused = list_pause();
     vk_rec_begin_upload_ring(cb);
-    list_resume(paused);
 }
 
 typedef struct {
@@ -723,9 +554,7 @@ static void vk_rec_submit_ring(VkCommandBuffer up, VkCommandBuffer cb, const VkS
 void vk_rec_submit(VkCommandBuffer up, VkCommandBuffer cb, const VkSemaphoreSubmitInfo* w, u32 nw,
                    const VkSemaphoreSubmitInfo* s, u32 ns) {
     rec_run_end();
-    VkRecList* const paused = list_pause();
     vk_rec_submit_ring(up, cb, w, nw, s, ns);
-    list_resume(paused);
 }
 
 void vk_rec_call(void (*fn)(const void* arg), const void* arg, u64 size) {
@@ -2140,13 +1969,9 @@ typedef struct {
     VkPipelineStageFlags2 dst;     /* the stages of the batch's second scope, all its barriers' */
 } BarBatch;
 /* The ring's batch is one for all the threads that record into the ring (under vk_lock): the next packet of any of
-   them ends it, before a submit or a new begin of its command buffer. A thread that records into its own list
-   (VkRecList, a split run's worker) batches apart, into that list */
+   them ends it, before a submit or a new begin of its command buffer */
 static BarBatch g_ring_bar;
-/* a list's batch, for each draw slot (vk_render_slot): not thread-local, as each thread's storage holds every
-   thread-local of the program, at most 16 KiB (the runtime_tls test) */
-static BarBatch g_list_bar[VK_RC_SLOTS];
-static BarBatch* bar_batch(void) { return t_list ? &g_list_bar[vk_render_slot()] : &g_ring_bar; }
+static BarBatch* bar_batch(void) { return &g_ring_bar; }
 u64 g_barrier_merged; /* barriers that shared a call with an earlier one (vk_rec_command_report) */
 static void barrier_flush(void) {
     BarBatch* const bb = bar_batch();
@@ -2298,7 +2123,7 @@ void rec_CmdBeginRendering(VkCommandBuffer cb, const VkRenderingInfo* ri) {
 #define REC_SPARE_SETS  32
 #define REC_SPARE_KINDS 16
 static VkDescriptorSet g_rset[REC_SETS];
-static _Atomic u32 g_rset_next; /* a worker's list makes sets too (VkRecList) */
+static _Atomic u32 g_rset_next;
 typedef struct {
     VkDescriptorPool pool[64];
     int npool, ipool;
@@ -2311,8 +2136,7 @@ typedef struct {
     } spare[REC_SPARE_KINDS];
 } RecPools;
 static RecPools g_rpools[VK_FRAMES];
-/* stand-ins handed out in each slot since its reset (the GPU thread's count): atomic, as both of draw_batches=2's
-   threads make sets with no share lock (vk_rec_new_set) */
+/* stand-ins handed out in each slot since its reset (the GPU thread's count) */
 static _Atomic u32 g_frame_sets[VK_FRAMES];
 /* the frame (plus 1) each slot was last reset for (vk_rec_frame_reset): a set that lasts, used in an earlier frame of
    the slot, is free */
@@ -2477,26 +2301,20 @@ static void* rec_set_packet(RecFn fn, u64 args, u32 n, const VkWriteDescriptorSe
     return x;
 }
 VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w) {
-    vk_shared_note(18);
     int chained = 0;
     /* a slot's pools are reset when its frame starts, in the first vk_cmd (frame_recycle): before the frame's first
        set is made from them, not after it, which freed the set its draw then bound */
     vk_cmd();
     u32 slot = vk_frame_slot();
     for (u32 i = 0; i < n; i++) chained |= w[i].pNext != NULL;
-    if (g_rec <= 0 || chained) { /* allocated and written here, from the frame's own pools, which both threads share */
-        vk_share_lock();
+    if (g_rec <= 0 || chained) { /* allocated and written here, from the frame's own pools */
         VkDescriptorSet set = vk_desc_alloc(layout);
         VkWriteDescriptorSet c[SNX_VKB_END];
-        if (!set || n > SNX_VKB_END) {
-            vk_share_unlock();
-            return VK_NULL_HANDLE;
-        }
+        if (!set || n > SNX_VKB_END) return VK_NULL_HANDLE;
         memcpy(c, w, n * sizeof *w);
         for (u32 i = 0; i < n; i++) c[i].dstSet = set;
         vk_rec_sync();
         if (n) vkUpdateDescriptorSets(g_vk.dev, n, c, 0, NULL);
-        vk_share_unlock();
         return set;
     }
     u32 id = atomic_fetch_add_explicit(&g_rset_next, 1, memory_order_relaxed) & (REC_SETS - 1);

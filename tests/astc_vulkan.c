@@ -2641,12 +2641,6 @@ int main(int argc, char** argv) {
        runtime. Process exit releases these rather than testing a new teardown. */
     return 0;
 }
-/* the split's share lock (draw_batches=2): this test runs no split */
-_Atomic int g_vk_share_on;
-void vk_shared_note(u32 which) { (void)which; }
-void vk_share_lock(void) {}
-void vk_share_unlock(void) {}
-/* the draw slot of this thread (render.c): this test sets up no draws on a worker */
+/* the draw slot of this thread (render.c) */
 _Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
 int g_shader_sm86;            /* shader.c isn't here: no SM86 programs, so the texture table needs no table features */
-void vk_split_go_serial(void) {}

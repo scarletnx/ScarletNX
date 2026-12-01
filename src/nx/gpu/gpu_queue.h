@@ -49,9 +49,6 @@ void* gq_call_begin(GqFn fn, u64 bytes);
 void gq_call_end(void);
 /* a call with arg's bytes as they are */
 void gq_call(GqFn fn, const void* arg, u64 bytes);
-/* the calls queued next (up to max) whose function is one of fns[0..nfns): each one's function, arguments and size,
-   up to the first record of another kind */
-u32 gq_peek_records(const GqFn* fns, u32 nfns, GqFn* fn, const void** args, u64* sizes, u32 max);
 /* a call that writes or reads n ranges of guest memory as it runs: the front end's reads there (gq_read_wait) wait
    for it. A range that the call reads counts too, so that a write of the front end there can wait (nvn_replay.c) */
 typedef struct {
@@ -71,10 +68,6 @@ int gq_next_is_call(GqFn fn);
 void gq_on_run_end(void (*fn)(void));
 /* the payloads of up to max calls of fn that follow the record the taker runs, while it runs that one: their count */
 u32 gq_peek_calls(GqFn fn, const void** args, u64* sizes, u32 max);
-/* the records after the one the taker runs stay in the ring until gq_keep_end, for a worker that reads them after the
-   taker ran them (draw_batches=2) */
-void gq_keep(void);
-void gq_keep_end(void);
 void gq_peek_log(GqFn base); /* the stats line of what gq_peek_call found, functions by their offset from base */
 
 /* the work of each record, and the front end's thread, in gpu.c */

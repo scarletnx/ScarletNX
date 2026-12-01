@@ -334,8 +334,7 @@ static_assert(offsetof(Uma, lk) - offsetof(Uma, apart0) >= UMA_LINE &&
               "two groups of Uma share a cache line");
 static Uma g_uma = {.lk = PMUTEX_INIT, .align = 4096, .out_pages = {.also = &g_pend_any}};
 /* The counts and the memo of the reads bound in place, for each slot of the draws that look (vk_render_slot), each slot
-   on lines of its own. Two threads draw at once in a split run (draw_batches=2): a count in g_uma that both added to at
-   each read moved its line between their cores. vk_uma_frame adds them up at a present, when no worker draws */
+   on lines of its own. vk_uma_frame adds them up at a present */
 typedef struct {
     alignas(UMA_LINE) u64 hits, hit_bytes, fast_hits, fast_miss[UMA_FAST_N];
     Seen seen[256]; /* the ranges hz_mark marked, with their submit */
@@ -355,8 +354,7 @@ static void untracked_count(void) {
     for (u32 i = 0; i < g_uma.ngone; i++) n += !g_uma.gone[i].tracked;
     atomic_store_explicit(&g_uma.untracked, n, memory_order_release);
 }
-/* the in-place writes of the draw or dispatch being set up, for each thread: two draws are set up at once in a
-   split run (draw_batches=2) */
+/* the in-place writes of the draw or dispatch being set up */
 /* one for each draw slot (vk_render_slot), not thread-local: each thread's storage holds every thread-local of the
    program, at most 16 KiB (the runtime_tls test), and only the threads that set up draws use these */
 static struct {
@@ -444,8 +442,7 @@ static void rg_stamp(Rgn* r, int k, u64 cpu, u64 len, u64 v) {
     _Atomic u64 *s = rg_st(r, k), *g = rg_grp(r, k), *w = rg_whole(r, k);
     for (u64 p = p0; p <= p1;) {
         u64 gi = p >> 6, ge = (gi << 6) + 63;
-        /* each store only where the stamp differs: draws read the same pages again and again, and two threads that
-           draw at once (draw_batches=2) moved the table's lines between their cores with stores of the same value */
+        /* each store only where the stamp differs: draws read the same pages again and again */
         if (!(p & 63) && ge <= p1) { /* the whole group */
             if (atomic_load_explicit(&w[gi], memory_order_relaxed) != v)
                 atomic_store_explicit(&w[gi], v, memory_order_relaxed);
@@ -706,8 +703,7 @@ static int stamp_piece(void* ctx, u32 rid, u64 at, u64 n) {
     if (rid)
         rg_stamp(&g_uma.rg[rid], q->k, at, n, q->v);
     else {
-        /* raised, never lowered: two draw threads stamp at once (draw_batches=2), and a smaller stamp stored over a
-           larger one would answer a later question with no walk */
+        /* raised, never lowered: a smaller stamp stored over a larger one would answer a later question with no walk */
         u64 m = atomic_load_explicit(&g_uma.old_max[q->k], memory_order_relaxed);
         while (m < q->v && !atomic_compare_exchange_weak_explicit(&g_uma.old_max[q->k], &m, q->v,
                                                                    memory_order_relaxed, memory_order_relaxed)) {
@@ -1746,7 +1742,7 @@ static u32 imp_get(u64 cpu, u64 len) {
                 pick = k;
         }
         if (pick < g_uma.nimp) old = pick;
-        if ((g_uma.no_wait || vk_share_on()) && region_writes_wait(g_uma.imp[old].cpu, g_uma.imp[old].cpu + g_uma.imp[old].size)) {
+        if (g_uma.no_wait && region_writes_wait(g_uma.imp[old].cpu, g_uma.imp[old].cpu + g_uma.imp[old].size)) {
             g_uma.would_wait++;
             return ~0u;
         }
@@ -1758,7 +1754,7 @@ static u32 imp_get(u64 cpu, u64 len) {
        the move copies what their pages hold (mem_migrate), and a write landing after it would land in a buffer no
        page maps any more (a copy engine's results into a region read nought past the lookup that grew it) */
     if (g_uma.migrate && last > first) {
-        if ((g_uma.no_wait || vk_share_on()) && region_writes_wait(lo, hi)) {
+        if (g_uma.no_wait && region_writes_wait(lo, hi)) {
             g_uma.would_wait++;
             return ~0u;
         }

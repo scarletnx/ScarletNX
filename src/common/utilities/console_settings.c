@@ -257,7 +257,6 @@ const SnxConsoleSetting g_console_settings[] = {
     {"vk_descriptors_mode", OTHERS(NA(SWITCH_GPU))},
     {"vk_cb_address", OTHERS(NA(SWITCH_GPU))},
     {"vk_cb_windows", OTHERS(NA(SWITCH_GPU))},
-    {"draw_batches", OTHERS(NA(SWITCH_GPU))},
     {"draw_timing", OTHERS(NA(SWITCH_GPU))},
     {"vk_cb_window_epochs", OTHERS(NA(SWITCH_GPU))},
     {"draw_slots", OTHERS(NA(SWITCH_GPU))},

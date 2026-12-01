@@ -23,7 +23,7 @@ void pend_unlock(void) {
 
 PendPages g_pend_any;
 PendPages g_pend_blk = {.also = &g_pend_any};
-/* the fields that a lookup with no lock reads (the texture memo of draws, draw_batches=2) while a change writes them
+/* the fields that a lookup with no lock reads (the texture memo of draws) while a change writes them
    under pend_lock: a table's total, its leaf pointers, and a leaf's pages and group bits. A leaf is published whole
    (release, zeroed by calloc), and the other fields are single words (relaxed). A change's own reads under the lock
    need neither */
@@ -247,7 +247,7 @@ static int each_run(u64 gva, u64 size, int (*fn)(void* t, u64 first, u64 last, i
    render.c keep what they read while it is), but a write in place (uma.c) */
 /* after the pages' counts change, with a release: a reader with no lock that loads the new adds (acquire) then sees
    those counts, and one that sees the old counts keeps the old adds, so its next lookup checks again (render.c's
-   texture memo, draw_batches=2) */
+   texture memo) */
 static void count_add(PendPages* t, int delta) {
     if (delta <= 0) return;
     for (PendPages* u = t; u; u = u->also) {

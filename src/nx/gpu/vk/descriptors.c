@@ -74,8 +74,7 @@ static struct {
     u32 lasting_n;
     VkDeviceSize lasting_at, lasting_stride;
     u8* lasting_mapped;
-    /* each recording stream's (g_vk_slot) command buffer that bound them, and vk_rec_set_binds then. A worker's list
-       plays after the renderer thread's commands, both recorded at the same time (vk_descriptors_stream_reset) */
+    /* each recording stream's (g_vk_slot) command buffer that bound them, and vk_rec_set_binds then */
     u32 bound_cb[VK_RC_SLOTS];
     u64 bound_sets[VK_RC_SLOTS];
     VkDeviceAddress table; /* the texture table's own descriptor buffer (vk_descriptors_table), 0 for none */
@@ -533,10 +532,6 @@ static VkDescriptorSet descriptors_write(VkDescriptorSetLayout layout, u32 count
     return (VkDescriptorSet)(uintptr_t)(base + 1);
 }
 void vk_descriptors_invalidate(void) { g_descriptors.bound_cb[g_vk_slot] = 0; }
-void vk_descriptors_stream_reset(u32 slot) {
-    if (slot < VK_RC_SLOTS) g_descriptors.bound_cb[slot] = 0;
-    if (g_vk.has_descriptor_heap_support) vk_descriptor_heaps_stream_reset(slot);
-}
 /* the frame's arena (and the texture table's buffer) bound in this command buffer, and no descriptor set bound since:
    a compute pass's (a copy's, a conversion's) between two draws unbinds them, and the second draw's offsets went
    unbound */

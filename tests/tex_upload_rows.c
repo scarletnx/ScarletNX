@@ -698,10 +698,7 @@ Surf* vk_rt_find(u64 gva) {
 }
 void vk_rt_note_read(Surf* s) { (void)s; }
 void vk_surf_changed(u64 gva) { (void)gva; }
-/* draw_batches=2 (texture.c's copies for each draw thread): no run is split here */
-_Atomic int g_vk_share_on;
 _Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
-u32 vk_share_serial(void) { return 0; }
 u64 vk_sample_hash(u64 gva, u64 len) {
     (void)gva;
     return len;
@@ -2888,11 +2885,10 @@ int main(void) {
     printf("tex_upload_rows: %u checks passed\n", checks);
     return 0;
 }
-/* the split's surface views (draw_batches=2): this test records into no list */
-void vk_surf_before_reset(const Surf* s) { (void)s; }
+/* surface.c's views of the surfaces' layouts */
 VkImageLayout vk_surf_layout(const Surf* s) { return s->layout; }
 
-/* the split run's calls (draw_batches=2, render.c and device.c): this test runs no split */
+/* render.c's and device.c's calls: this test makes none of them */
 int gpu_spec(void) { return 0; }
 void gpu_spec_fail(const char* why) { (void)why; }
 int vk_compute_pending_held(u64 a, u64 n) {
@@ -2900,4 +2896,3 @@ int vk_compute_pending_held(u64 a, u64 n) {
     (void)n;
     return 0;
 }
-void vk_shared_note(u32 which) { (void)which; }

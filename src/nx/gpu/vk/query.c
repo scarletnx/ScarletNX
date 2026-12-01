@@ -170,29 +170,8 @@ static void fold_done(void) {
         c->reported = c->sum_end;
     }
 }
-/* A worker's draws (draw_batches=2) leave the segments to the splice: the renderer thread runs these calls there, in
-   the order of the commands, so a segment begins and ends in the pass of its draws (vk_rec_defer) */
-static void query_draw_deferred(const void* arg) {
-    u32 owner;
-    memcpy(&owner, arg, sizeof owner);
-    vk_query_draw(vk_cmd(), owner);
-}
-static void query_pass_end_deferred(const void* arg) {
-    (void)arg;
-    vk_query_pass_end(vk_cmd());
-}
 static void query_draw_locked(VkCommandBuffer cb, u32 owner);
 void vk_query_draw(VkCommandBuffer cb, u32 owner) {
-    vk_shared_note(16);
-    /* a worker's list (draw_batches=2) defers it to the splice: its own list, no share lock */
-    if (vk_rec_listing()) {
-        vk_rec_defer(query_draw_deferred, &owner, sizeof owner);
-        return;
-    }
-    /* no share lock: while a run is split, only the renderer thread gets here (the worker defers it, above), and it
-       holds vk_lock, so no front end resets or enables a counter. The worker reads a counter's used, owner, started
-       and disabled (vk_query_enabled), which nothing here writes. The take was about 3,300 a present in one game's
-       world, a fifth of them waiting */
     query_draw_locked(cb, owner);
 }
 static void query_draw_locked(VkCommandBuffer cb, u32 owner) {
@@ -218,10 +197,6 @@ static void query_draw_locked(VkCommandBuffer cb, u32 owner) {
     g_q.open = 1;
 }
 void vk_query_pass_end(VkCommandBuffer cb) {
-    if (vk_rec_listing()) {
-        vk_rec_defer(query_pass_end_deferred, NULL, 0);
-        return;
-    }
     if (!g_q.open) return;
     rec_CmdEndQuery(cb, g_qpool, (u32)((g_q.next - 1) % QN));
     g_q.open = 0;
@@ -259,9 +234,6 @@ void vk_query_flush(VkCommandBuffer cb) {
    next draw no query reset to begin, and its counter's reports made up */
 static void copy_if_full(void) {
     if (g_q.next - g_q.copied < QN / 2) return;
-    /* a split's report or reset run at its splice (render.c): the worker's commands around it may be in a pass that
-       this thread's state doesn't know, which no copy can go in. The submit's copies take them, as below */
-    if (vk_rec_splicing()) return;
     /* Rare: half the segment ring is full, so the copies go out now and the rendering pass ends here. */
     SNX_ZONE_T(z_qfull, "vk pres query ring half full", "copy %u of %u segments now", QN / 2, QN);
     vk_render_end();

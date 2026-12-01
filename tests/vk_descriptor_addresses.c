@@ -20,7 +20,7 @@ typedef int64_t i64;
 #define VK_OK(result)                                          ((result) == VK_SUCCESS)
 #define DM_HOST                                                1
 #define DM_WINDOW                                              2
-#define VK_RC_SLOTS                                            4
+#define VK_RC_SLOTS                                            1
 typedef u32 DevMem;
 typedef struct {
     u32 at;
@@ -98,10 +98,6 @@ void vk_descriptor_heaps_bind(VkCommandBuffer cb, u32 first, u32 count, const Vk
 }
 void vk_descriptor_heaps_buffer_bound(u32 begun) { (void)begun; abort(); }
 void vk_descriptor_heaps_stats(void) { abort(); }
-void vk_descriptor_heaps_stream_reset(u32 slot) {
-    (void)slot;
-    abort();
-}
 /* the generations of the objects that a lasting table names: the test forgets none */
 u32 vk_descriptor_object_index(u64 object) { return (u32)object; }
 u32 vk_descriptor_object_gen(u32 index) {

@@ -1322,7 +1322,6 @@ int vk_tex_image_own(Surf* s, VkImage* img, DevMem* mem, u64* bytes) {
     return vk_cache_image_create(&ii, img, mem, VK_OWN_TEXTURE | VK_OWN_WRITTEN, bytes);
 }
 static void tex_image_swap(Surf* t, VkImage img, DevMem mem, u64 bytes, VkFormat fmt, int copied) {
-    vk_surf_before_reset(t);
     vk_tex_unhost(t); /* its targets draw into its old image: images of their own first (docs/dev/one-image.md) */
     for (int i = 0; i < t->nsv; i++) vk_defer_image(VK_NULL_HANDLE, 0, t->sv[i].v, VK_NULL_HANDLE);
     t->nsv = 0;
@@ -2262,11 +2261,8 @@ static int tex_upload_(Surf* t) {
     t->bc7.keyed = 0; /* the BC7 cache's keys of the bytes loaded now, below */
     /* a sparse texture: the levels guest memory maps get memory first, and only they are copied */
     int bound = !t->sparse || tex_bind(t) >= 0;
-    /* a new ASTC texture whose bytes are the CPU's: decoded and encoded on the compute queue (vk.h's ASTC stream). Not
-       on a thread that records into a list (draw_batches=2's worker): its uses of the texture and its layout changes
-       go into the list, which runs at the splice, after the stream's batch can be submitted. Its draws sampled the
-       texture with no decode and in the wrong layout (the validation layer's UNDEFINED against GENERAL) */
-    const int stream = !kept_before && vk_astc_stream_fits(t) && astc_stream_guest(t) && !vk_rec_listing();
+    /* a new ASTC texture whose bytes are the CPU's: decoded and encoded on the compute queue (vk.h's ASTC stream) */
+    const int stream = !kept_before && vk_astc_stream_fits(t) && astc_stream_guest(t);
     VkCommandBuffer cb = vk_cmd();
     vk_surf_use(stream ? vk_astc_stream_cmd() : cb, t, VK_LAYOUT(TRANSFER_DST_OPTIMAL),
                 VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -2605,7 +2601,6 @@ static u32 level_layout(const Surf* t, u32 l, u32* lbh, u32* lbd) {
    share of a stack's range, resident_order), and the levels from the mip tail on the rest of the layer. tex_upload binds a brick or a mip tail where memory maps any of its bytes. An ASTC one's tile is the
    device's block where it is held as BC7 and its footprint is 4x4: 64x64 blocks of 16 bytes either way */
 static int resident_image(Surf* t, const VkImageCreateInfo* ii) {
-    vk_surf_before_reset(t);
     const VkFmt* f = &t->f;
     const u32 d3 = t->type == VK_IMAGE_VIEW_TYPE_3D ? t->depth3d : 1;
     VkResidentShape s;
@@ -2933,21 +2928,6 @@ void vk_rt_copy_log(void) {
 }
 /* the bytes of c's texels, every sample and layer */
 static u64 copy_bytes(const Surf* c) { return (u64)c->sw * c->sh * c->layers * c->f.bpp * (u64)vk_surf_samples(c); }
-/* A copy of a target at draw_batches=2. The target's wgen counts the writes of both draw threads as they record them,
-   but the GPU runs the worker's list after all of the renderer thread's half of the split (the splice at the join). So
-   each draw thread has its own copies (rt_copy's crop_thread): one copy that both threads made in turn was not the
-   target as the other thread's draws saw it on the GPU (flicker), and a copy each thread made again over the other's
-   in each split was about 1900 copies a present in one game where its draws sample a corner of their target. The
-   worker's copy holds all the writes that wgen counted when it was made, as the renderer thread's half runs before it
-   on the GPU. The renderer thread's copy made in a split holds none of the worker's writes in that split, also those
-   that wgen counted before it, so it is made again after that split */
-static int copy_reusable(const Surf* c) {
-    return !c->crop_split || (vk_share_on() && c->crop_split == vk_share_serial());
-}
-static void copy_made(Surf* c) {
-    c->crop_made = vk_share_on() ? vk_share_serial() : 0;
-    c->crop_split = vk_render_slot() ? 0 : c->crop_made;
-}
 /* the target's top-left w x h copied out, in the target's format, or in as: another color format of the same texel
    size, the target's bytes read as that format (a bit copy, which vkCmdCopyImage makes between such formats). The
    copy has the target's scale, or for why VK_RT_COPY_GUEST the guest's size (rt_copy_guest): then NULL when it can't
@@ -2963,16 +2943,13 @@ static Surf* rt_copy(Surf* rt, u32 w, u32 h, const VkFmt* as, int why, int pixel
     /* the same region of the scaled target */
     u32 sw = vk_sc(w) < rt->sw ? vk_sc(w) : rt->sw, sh = vk_sc(h) < rt->sh ? vk_sc(h) : rt->sh;
     u32 cw = guest ? w : sw, ch = guest ? h : sh;
-    const u8 thread = (u8)vk_render_slot();
     for (Surf** pp = &rt->crop; *pp;) {
         Surf* x = *pp;
-        if (!x->predraw && x->crop_thread == thread && x->w == w && x->h == h && x->sw == cw && x->sh == ch &&
+        if (!x->predraw && x->w == w && x->h == h && x->sw == cw && x->sh == ch &&
             x->f.vk == f.vk)
             c = x;
-        else if ((i32)(g_vk_present - (u32)x->last_used) > (i32)VK_RT_COPY_PRESENTS &&
-                 (!vk_share_on() || x->crop_thread == thread)) {
-            /* not another draw thread's in a split: its texture memo can hold the copy, and reads it with no lock.
-               The table's epoch at the copy's address moves (vk_rt_copy_free), so that no memo keeps it after this */
+        else if ((i32)(g_vk_present - (u32)x->last_used) > (i32)VK_RT_COPY_PRESENTS) {
+            /* the table's epoch at the copy's address moves (vk_rt_copy_free), so that no memo keeps it after this */
             *pp = x->next;
             vk_rt_copy_free(x);
             continue;
@@ -2994,7 +2971,6 @@ static Surf* rt_copy(Surf* rt, u32 w, u32 h, const VkFmt* as, int why, int pixel
         c->fkey = rt->fkey;
         c->type = rt->type;
         c->is_rt = 1;       /* sampled like one; not in the table, so never found as one */
-        c->crop_thread = thread;
         c->copy_why = (u8)why;
         c->msaa = rt->msaa; /* a multisampled target's copy has its samples, which a copy takes as they are */
         c->layout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -3032,21 +3008,19 @@ static Surf* rt_copy(Surf* rt, u32 w, u32 h, const VkFmt* as, int why, int pixel
     }
     c->last_used = g_vk_present;
     if (!pixels) return c;
-    if (guest && (c->crop_gen != rt->wgen || !copy_reusable(c))) {
+    if (guest && c->crop_gen != rt->wgen) {
         const int open = vk_render_begun();
         vk_stamp_runtime_begin(); /* the runtime's own work, as the copy below */
         const int copied = rt_copy_guest(rt, c, sw, sh);
         vk_stamp_runtime_end();
         if (!copied) return NULL; /* asked for again at its next use */
         c->crop_gen = rt->wgen;
-        copy_made(c);
         g_vk_rt_copy_writes++;
         vk_rt_copy_count(why, open && !vk_render_begun(), copy_bytes(c), rt->f.vk, f.vk);
     }
     u64 epoch = atomic_load_explicit(&g_vk_texture_epoch, memory_order_relaxed);
     /* a copy is reused while the target's writes since it are the ones of draws that sampled it (vk_rt_copy_drawn) */
-    if (!copy_reusable(c) ||
-        (c->crop_gen != rt->wgen && !(reuse && c->fb_gen == rt->wgen && c->crop_gen != ~0u && c->crop_epoch == epoch))) {
+    if ((c->crop_gen != rt->wgen && !(reuse && c->fb_gen == rt->wgen && c->crop_gen != ~0u && c->crop_epoch == epoch))) {
         const int open = vk_render_begun();
         /* the console's GPU reads the target's corner, or its bytes as another format, where they are: the copy is
            the runtime's own work, left out of the reports' spans (stamp.c). 0.34 ms of the 13.7 ms a present a racing
@@ -3077,7 +3051,6 @@ static Surf* rt_copy(Surf* rt, u32 w, u32 h, const VkFmt* as, int why, int pixel
         c->crop_gen = rt->wgen;
         c->crop_epoch = epoch;
         c->fb_gen = rt->wgen;
-        copy_made(c);
         g_vk_rt_copy_writes++;
         vk_rt_copy_count(why, open && !vk_render_begun(), copy_bytes(c), rt->f.vk, f.vk);
     }
@@ -3172,7 +3145,7 @@ static Surf* rt_guest(Surf* rt, u32 w, u32 h, const VkFmt* as) {
    through the grass, which stayed put on the screen as the camera moved. Its lighting read the corners of targets
    drawn since their copies were made, and parts of the frame took the lighting of earlier frames in rectangles. So
    a copy is made again when a draw that sampled none of it wrote the target since */
-_Thread_local u64 g_vk_drawing; /* each thread's draw (draw_batches=2) */
+_Thread_local u64 g_vk_drawing; /* each thread's draw */
 /* the copy c of rt that the draw being recorded samples (copy_read) */
 static Surf* copy_read(Surf* rt, Surf* c) {
     if (c && c != rt && g_vk_drawing) {
@@ -3186,22 +3159,12 @@ Surf* vk_rt_snapshot(Surf* rt, int pixels) {
     return copy_read(rt, rt_copy(rt, rt->w, rt->h, NULL, VK_RT_COPY_FEEDBACK, pixels, 1));
 }
 /* every write of the draw that sampled it (a color attachment, then its programmable blend): a write outside any draw
-   (a clear: g_vk_drawing 0), or another draw's, is not. In a split (draw_batches=2), a draw's write is also not a
-   change for the other draw thread's copies that it made in that split and that were up to date: on the GPU the
-   renderer thread's half runs before all of the worker's list, so the renderer thread's draws never see the worker's
-   writes of the split, and the worker's copy already holds the renderer thread's writes. Without this, each thread's
-   draws over a target made the other thread's copy of it again at its next draw. slot: the draw thread that wrote
-   (vk_render_slot), also where the renderer thread applies the worker's journal at the join (render.c jn_apply) */
-void vk_rt_copy_drawn_by(Surf* rt, u64 draw, u32 slot) {
+   (a clear: g_vk_drawing 0), or another draw's, is not */
+void vk_rt_copy_drawn(Surf* rt) {
+    const u32 slot = vk_render_slot();
     Surf* const snap = rt->fb_snap[slot];
-    if (snap && rt->fb_draw[slot] && rt->fb_draw[slot] == draw) snap->fb_gen = rt->wgen;
-    if (!draw || !vk_share_on()) return;
-    const u32 split = vk_share_serial();
-    for (Surf* x = rt->crop; x; x = x->next)
-        if (!x->predraw && x->crop_thread != slot && x->crop_made == split && x->fb_gen == rt->wgen_prev)
-            x->fb_gen = rt->wgen;
+    if (snap && rt->fb_draw[slot] && rt->fb_draw[slot] == g_vk_drawing) snap->fb_gen = rt->wgen;
 }
-void vk_rt_copy_drawn(Surf* rt) { vk_rt_copy_drawn_by(rt, g_vk_drawing, vk_render_slot()); }
 
 /* The save attachment of a feedback draw that the renderer draws two times (render.c predraw_run): an image of the
    format and size of the 2D color target rt, which the first draw writes with the values of rt from before the
@@ -4541,7 +4504,6 @@ static VkImageView tex_view(Surf* s, VkImageViewType type, int srgb, const VkCom
 }
 
 VkImageView vk_tex_view(Surf* s, VkImageViewType type, int srgb, const VkComponentMapping* map, int stencil) {
-    vk_shared_note(14);
     return tex_view(s, type, srgb, map, stencil, s->levels, 0);
 }
 
@@ -4722,13 +4684,12 @@ static VkSamplerAddressMode wrap(u32 m) {
 /* tsc[0] bit 9 compare, bits 10-12 the compare function; tsc[1] filters (gpu/vk/render.c forces nearest for integer
    textures and the compare mode the shader declares) */
 int g_vk_anisotropy;
-/* samplers by state, open addressed: a slot once filled never changes, its sampler stored last with release order,
-   so vk_sampler_kept finds one with no lock (draw_batches=2's worker and renderer thread at once) */
+/* samplers by state, open addressed: a slot once filled never changes, its sampler stored last with release order */
 #define SAMPLER_TAB 4096
 typedef struct {
     u32 tsc[8];
     int raise, integer;
-    _Atomic VkSampler s; /* stored last, with release: vk_sampler_kept reads it with no lock */
+    _Atomic VkSampler s; /* stored last, with release */
 } SamplerSlot;
 static SamplerSlot g_sampler_tab[SAMPLER_TAB];
 static u32 sampler_home(const u32* tsc, int raise, int integer) {
@@ -4737,19 +4698,7 @@ static u32 sampler_home(const u32* tsc, int raise, int integer) {
     hk = (hk ^ (u32)(raise << 1 | integer)) * 16777619u;
     return hk & (SAMPLER_TAB - 1);
 }
-VkSampler vk_sampler_kept(const u32* tsc, int raise, int integer) {
-    u32 j = sampler_home(tsc, raise, integer);
-    for (u32 probe = 0; probe < SAMPLER_TAB; probe++, j = (j + 1) & (SAMPLER_TAB - 1)) {
-        const VkSampler s = atomic_load_explicit(&g_sampler_tab[j].s, memory_order_acquire);
-        if (!s) return VK_NULL_HANDLE;
-        if (!memcmp(g_sampler_tab[j].tsc, tsc, 32) && g_sampler_tab[j].raise == raise &&
-            g_sampler_tab[j].integer == integer)
-            return s;
-    }
-    return VK_NULL_HANDLE;
-}
 VkSampler vk_sampler(const u32* tsc, int raise, int integer) {
-    vk_shared_note(15);
     /* samplers are kept for good, and a device allows at least 4000 (maxSamplerAllocationCount): past 3072, a quarter
        of the table left free for probing, new sampler states get the first sampler made */
     enum { TAB = SAMPLER_TAB, MAX = 3072 };
@@ -4853,7 +4802,7 @@ VkSampler vk_sampler(const u32* tsc, int raise, int integer) {
     memcpy(tab[j].tsc, tsc, 32);
     tab[j].raise = raise;
     tab[j].integer = integer;
-    atomic_store_explicit(&tab[j].s, s, memory_order_release); /* last: vk_sampler_kept reads the key after it */
+    atomic_store_explicit(&tab[j].s, s, memory_order_release); /* last */
     ncustom += custom;
     if (!n++) first = s;
     return s;
@@ -5510,7 +5459,6 @@ static Surf* tex_recheck_ahead(Surf* t) {
     return t;
 }
 Surf* vk_tex_recheck(Surf* t) {
-    vk_shared_note(13);
     g_tex_checks.rechecks++;
     if (gpu_spec()) return tex_recheck_ahead(t);
     if (atomic_load_explicit(&g_cs_any, memory_order_relaxed)) vk_compute_mem_need(t->gva, t->layer_size * t->layers);

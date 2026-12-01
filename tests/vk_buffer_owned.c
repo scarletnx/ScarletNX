@@ -297,9 +297,5 @@ int main(void) {
 /* the draw slot of this thread (render.c): this test sets up no draws on a worker */
 _Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
 
-/* the split run's calls (draw_batches=2, render.c and device.c): this test runs no split */
-_Atomic int g_vk_share_on;
-void vk_shared_note(u32 which) { (void)which; }
-void vk_share_lock(void) {}
-u32 vk_share_serial(void) { return 0; } /* no split runs here */
+/* render.c's and device.c's calls: this test makes none of them */
 u32 vk_uma_prep_mark(void) { return 0; }

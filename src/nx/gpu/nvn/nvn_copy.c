@@ -211,8 +211,8 @@ static GqRange side_range(const GpuDmaSide* d, u32 lines, u32 line) {
     return (GqRange){b[0], b[1] > b[0] ? b[1] - b[0] : 1};
 }
 /* The copy in its place in the renderer thread's queue, as maxwell/dma.c's launches (Eden's MaxwellDMA::Launch does
-   it in the command stream, with no wait). The copy waited for every queued record (gpu_renderer_now): with
-   draw_batches=2 the front end waited 10 ms a present there, and the two threads ran in turn. Its destination counts as
+   it in the command stream, with no wait). The copy waited for every queued record (gpu_renderer_now), and the front end and
+   the renderer thread then ran in turn. Its destination counts as
    a queued write, so a read of it on the front end waits for the record. A copy from a snapshot (a texel write) stays
    here: its bytes are the caller's, freed when the copy returns */
 static void launch(const GpuDmaOp* o) {
