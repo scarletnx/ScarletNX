@@ -623,6 +623,18 @@ static inline int shader_map_plain(const ShTex* t) {
 #define SH_ATTR_CONSTANT        (1u << 22) /* no data: 0, 0, 0, 1 */
 /* an element each divisor (its last record word) instances, not each vertex */
 #define SH_ATTR_INSTANCED       (1u << 23)
+/* A Maxwell vertex module that fetches declares a specialization constant for each attribute it fetches, SpecId
+   SH_SPEC_FETCH + the attribute's number: SH_FETCH_KNOWN with the format fields of the attribute's record word
+   (SH_ATTR_FORMAT_MASK: its size code, type, BGRA, constant and instanced) where the pipeline names its format
+   (vk/pipeline.c, PipeKey.vs_fetch), so that the driver compiles the fetch of that format alone, as a device's
+   vertex input does it; 0, the default, for a pipeline that names none, whose program takes each draw's format from
+   the record. As the record's word alone the format is a value the program computes with for every vertex: every
+   format's decode ran, and the last selects chose one (2,968 instructions in the median vertex program of one
+   game's world, 274 where the device fetched) */
+#define SH_SPEC_FETCH           32u
+#define SH_SPEC_FETCH_DECLARED  (1u << 31) /* ShaderInfo.spec's mark of a module that declares them */
+#define SH_FETCH_KNOWN          (1u << 31)
+#define SH_ATTR_FORMAT_MASK     0x00FFF000u
 /* Device capabilities the renderer sets before translating, and the values offline translation takes. A 1-bit
    field holds 0 or 1: a mask goes in through a test (!= 0), or its bit is lost */
 typedef struct {

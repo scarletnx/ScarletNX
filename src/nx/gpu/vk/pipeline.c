@@ -1780,6 +1780,10 @@ typedef struct {
     u32 spec_values[SH_SPEC_COUNT];
     VkSpecializationMapEntry spec_entries[SH_SPEC_COUNT];
     VkSpecializationInfo spec;
+    /* the vertex module's fetch constants (k->vs_fetch), by attribute */
+    u32 fetch_values[32];
+    VkSpecializationMapEntry fetch_entries[32];
+    VkSpecializationInfo fetch;
     VkPipelineShaderStageRequiredSubgroupSizeCreateInfo warp; /* a mesh pipeline's mesh and task stages' */
     /* with descriptor heaps (k->heaps), each stage's mapping of its set's bindings */
     VkShaderDescriptorSetAndBindingMappingInfoEXT mappings[5];
@@ -1903,6 +1907,12 @@ static void pipe_info(const PipeKey* k, VkShaderModule fs, PipeInfo* o) {
                 o->mappings[o->nst].mappingCount += vk_descriptor_heaps_table_mapping(
                     o->binding_maps[o->nst] + o->mappings[o->nst].mappingCount, g_spirv_translate.table_set);
             o->st[o->nst].pNext = &o->mappings[o->nst];
+        }
+        if (s == 0 && !k->mesh && vk_pipe_vs_fetch_values(k->vs_fetch, o->fetch_values)) {
+            for (u32 a = 0; a < 32; a++)
+                o->fetch_entries[a] = (VkSpecializationMapEntry){SH_SPEC_FETCH + a, a * (u32)sizeof(u32), sizeof(u32)};
+            o->fetch = (VkSpecializationInfo){32, o->fetch_entries, sizeof o->fetch_values, o->fetch_values};
+            o->st[o->nst].pSpecializationInfo = &o->fetch;
         }
         if (s == 4 && k->fs_spec) {
             /* a constant the module does not declare changes nothing in it, so each is given whatever the module */
@@ -3658,7 +3668,7 @@ fail:
    draw that needs its pipeline makes it from its own key */
 static int pf_key_holds(const PipeKey* k) {
     const VkShaderModule mods[5] = {k->vs, k->tcs, k->tes, k->gs, k->fs};
-    u32 arrays = 0, attrs = 0, in = 0, fetch = 0;
+    u32 arrays = 0, attrs = 0, in = 0, fetch = 0, declares = 0;
     for (int i = 0; i < 5; i++) {
         const VkSh* sh = NULL;
         if (!mods[i]) continue;
@@ -3666,9 +3676,12 @@ static int pf_key_holds(const PipeKey* k) {
             if (q->mod == mods[i]) sh = q;
         if (!sh) return 0;
         if (sh->indexed) arrays |= 1u << shader_vk_set(sh->stage);
-        if (i == 0) in = sh->si.in_mask, fetch = sh->si.vertex_fetch;
+        if (i == 0) in = sh->si.in_mask, fetch = sh->si.vertex_fetch, declares = sh->si.spec & SH_SPEC_FETCH_DECLARED;
     }
     for (u32 i = 0; i < k->vi.nattr; i++) attrs |= 1u << k->vi.attr[i].loc;
+    /* a draw names the formats of a program that declares their constants, and of no other (render.c's draw_key) */
+    u32 named[32];
+    if (!vk_pipe_vs_fetch_values(k->vs_fetch, named) != !declares) return 0;
     /* with dynamic vertex input a key holds no layout, which the draws give, and a program that fetches its own
        attributes has none */
     return arrays == k->arrays && fetch == k->fetch &&
@@ -3744,8 +3757,9 @@ static void pf_load_pipe(void* ctx, const u64 m[5], const void* key, u32 keylen)
    are dropped rather than made into pipelines and shaders of the wrong state. 7: a PipeKey holds the fragment
    module's specialization constants (fs_spec), which a record of 6 has nowhere: it would be made as a pipeline of the
    default constants, whatever alpha function and origin its program was drawn with. 8: raised with every other kept
-   cache's version, so that no record an earlier build wrote is read again */
-#define PF_GUEST_VERSION 8
+   cache's version, so that no record an earlier build wrote is read again. 9: a PipeKey holds the formats of the
+   attributes its vertex program fetches (vs_fetch) */
+#define PF_GUEST_VERSION 9
 /* The file's key: whatever changes the SPIR-V translation makes or what a PipeKey means. First its guest part, which
    the PF_SOURCE and PF_PIPE records depend on (pf_open): the device; the features and limits the translator,
    vk_shader_get and pipe_create consult; the sizes of what those records hold whole. Then the rest, which only the
@@ -4129,7 +4143,9 @@ static int ship_make(const u8* code, u64 h, int stage, u32 len, u64 qh, u32 len_
                         &(VkCbFold){.mode = VK_CB_FOLD_VALUES, .bytes = ship_bytes}, 1, &nw);
     int translated = spv != NULL;
     if (spv) at = pf_shader_into(&g_pipeline.pf.ship, &s, 0, spv, nw, NULL, 0, NULL);
-    if (translated && nw >= SHIP_WARM_WORDS) ship_warm(stage, s.indexed, spv, nw);
+    /* a vertex program that fetches is compiled for the formats its draw names, which no part made here has */
+    if (translated && nw >= SHIP_WARM_WORDS && !(s.si.spec & SH_SPEC_FETCH_DECLARED))
+        ship_warm(stage, s.indexed, spv, nw);
     free(spv);
     free(s.cbr.r);
     /* An allocation failing inside the translator comes back as a program it can't translate, with no reason given,

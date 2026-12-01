@@ -230,6 +230,17 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     set_tests_properties(vulkan_vertex_restride vulkan_vertex_restride_off PROPERTIES TIMEOUT 60
         ENVIRONMENT "SNX_TEST_NVN_CASE=vertex_restride;VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    # each vertex attribute format a float input reads (check_vertex_formats) under the validation layer: through the
+    # vertex program's own fetch where the device has it, else the device's vertex input
+    add_test(NAME vulkan_vertex_formats COMMAND snx-test-vulkan -H --vk-validation=1)
+    set_tests_properties(vulkan_vertex_formats PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_NVN_CASE=vertex_formats;VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    # the index draws where a draw that samples its target is drawn two times (no fragment interlock), each draw under
+    # the pre-draw probe: a stage's textures part is kept there too, and a continuation draw keeps a vertex texture
+    add_test(NAME vulkan_index_draws_predraw COMMAND snx-test-vulkan -H --vk-ext-fragment-shader-interlock=off)
+    set_tests_properties(vulkan_index_draws_predraw PROPERTIES TIMEOUT 120
+        ENVIRONMENT "SNX_TEST_NVN_CASE=index_draws")
     # the mesh draws alone under the validation layer when it is installed, with the mesh and task stages as shader
     # objects where the device draws with them (gpu/vk/shader_objects.c): their stages, flags and binds checked
     add_test(NAME vulkan_mesh_shader_objects COMMAND snx-test-vulkan -H --vk-ext-mesh-shader=on --vk-validation=1)

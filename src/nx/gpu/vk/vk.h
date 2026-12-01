@@ -162,6 +162,9 @@ typedef struct {
     int has_dynamic_stride; /* a binding's stride is dynamic state, which MoltenVK refuses: a pipeline holds it then */
     /* a test's: linked pipelines are never optimized, so every draw binds the link (pipeline.c) */
     int gpl_hold;
+    /* a test's: no pipeline names the formats a vertex program fetches (PipeKey.vs_fetch stays zero), so the
+       program takes them from each draw's record */
+    int fetch_unnamed;
     /* per pipeline, exact zero/default components for out-of-range vertex fetches: only where device-wide
        robustBufferAccess2 (robust_buffer2) does not already give them */
     int has_vertex_robustness2;
@@ -3596,6 +3599,10 @@ typedef struct {
        alpha test's function, as its difference from always (SH_SPEC_ALPHA_ALWAYS ^ the function). Then a bit each for
        the lower-left window origin and the point sprite's flipped T */
     u32 fs_spec;
+    /* what the pipeline gives the vertex module's fetch constants (shader.h's SH_SPEC_FETCH): the format of each
+       attribute a vertex program that fetches reads, 16 bits an attribute and two attributes a word
+       (vk_pipe_vs_fetch); all zero for a program that fetches none */
+    u32 vs_fetch[16];
 } PipeKey;
 /* a write mask of PipeKey.blend that marks the key's blending as dynamic state (vk_pipe_blend_key): every target's
    blend and write mask are set by the draw, which no static mask (4 bits) can be taken for */
@@ -4014,6 +4021,8 @@ typedef struct {
     u64 differs; /* the differences draw_state_check=1 found */
     u64 epochs;  /* write tracking epochs with draws */
     u64 sets_last; /* descriptor sets a stage took again from its last one, with no hash or lookup */
+    u64 cont[2];   /* draws that found a continuation kept (render.c's cont_draw): those that took the short setup, and
+                      those that a check of it gave to the full setup */
     u64 cb[VK_CB_N], tex[VK_TEX_N], fs[VK_FS_N];
     u64 slot[VK_SLOT_N], pool[VK_POOL_N], gens[VK_GENS_N];
     u64 top[VK_TOP_N], top_indices; /* the index ranges' lookups, and the indices of those scanned again */

@@ -110,6 +110,7 @@ typedef struct {
     /* PipeKey.cb_addr of the vertex, tessellation and geometry sets, the fragment set's 0: the part maps those
        constant buffers by address, as the draws write them. The sixth is 0, so that heaps ends the key with no padding */
     u32 cb_addr[6];
+    u32 vs_fetch[16]; /* PipeKey.vs_fetch: the vertex module's fetch constants */
     u32 heaps;
 } PipePrKey;
 typedef struct {
@@ -154,6 +155,14 @@ void vk_pipe_split(const PipeKey* k, VkShaderModule fs, const PipeSplitDevice* d
 u32 vk_pipe_fs_spec(u32 declared, int alpha_test, u32 alpha_func, int lower_left, int sprite_origin, int plain);
 /* what a pipeline of fs_spec gives each constant, by SpecId: the defaults for 0 */
 void vk_pipe_fs_spec_values(u32 fs_spec, u32 values[SH_SPEC_COUNT]);
+/* PipeKey.vs_fetch of a draw whose vertex program fetches the attributes of mask (ShaderInfo.fetch_attrs), from
+   each one's record word (SH_ATTR_, render.c's fetch_plan): the word's format fields, marked as named, so that the
+   draws of one program with two vertex formats take a pipeline each, as they do where the device's vertex input is
+   static */
+void vk_pipe_vs_fetch(u32 mask, const u32 word[32], u32 vs_fetch[16]);
+/* what a pipeline of vs_fetch gives each attribute's constant, by its number (SpecId SH_SPEC_FETCH + it): 0, the
+   default, for one it names no format of. Whether it names any */
+int vk_pipe_vs_fetch_values(const u32 vs_fetch[16], u32 values[32]);
 /* the whole key a part (VK_PART_*) of key is made from: what the part's key holds and nothing else, so that one part
    is made the same whatever pipeline needed it first, and a part made without a draw (the programs a game ships)
    is the one a draw makes. Its split gives key back for that part */

@@ -40,6 +40,11 @@ void vf_words(const VfTypes* c, u32 al, u32 lim, u32 scratch, u32 n, u32* w) {
         w[j] = u_select(c, inside, spv_emit_load_aligned(c->e, c->t_u32, pointer, 4, 0), c->zero);
     }
 }
+u32 vf_word(const VfTypes* c, u32 al, u32 lim, u32 scratch, u32 j) {
+    u32 w;
+    vf_words(c, j ? op2(c, SPV_OP_I_ADD, c->t_u64, al, c64(c, 4u * j)) : al, lim, scratch, 1, &w);
+    return w;
+}
 /* the first m words of the attribute's bytes, which start sh bits into w[0] (sh 0, 8, 16 or 24): w[j] >> sh, with
    the low bits of w[j + 1] above. (x << 1) << (31 - sh) is x << (32 - sh), and defined at sh 0, where it is 0 */
 void vf_align(const VfTypes* c, const u32* w, u32 n, u32 sh, u32 m, u32* aw) {
@@ -122,4 +127,24 @@ void vf_component(const VfTypes* c, u32 f, const u32* aw, u32 k, u32* r, u32* wd
         *r = comp == 4 ? aw[k] : ubits(c, aw[k * comp / 4], (k * comp % 4) * 8, comp * 8);
         *wd = comp * 8;
     }
+}
+void vf_component_dyn(const VfTypes* c, u32 cb, u32 pk, u32 nc, const u32* aw, u32 k, u32* r, u32* wd) {
+    /* a format of whole components: component k is cb bytes from byte k * cb */
+    const u32 bo = op2(c, SPV_OP_I_MUL, c->t_u32, cb, cu(c, k));
+    const u32 wi = op2(c, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, bo, cu(c, 2));
+    const u32 word =
+        u_select(c, u_equal(c, wi, c->zero), aw[0],
+                 u_select(c, u_equal(c, wi, cu(c, 1)), aw[1], u_select(c, u_equal(c, wi, cu(c, 2)), aw[2], aw[3])));
+    const u32 off =
+        op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, c->t_u32, op2(c, SPV_OP_BITWISE_AND, c->t_u32, bo, cu(c, 3)), cu(c, 3));
+    const u32 bits = op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, c->t_u32, cb, cu(c, 3));
+    const u32 plain = spv_emit_ternary(c->e, SPV_OP_BIT_FIELD_U_EXTRACT, c->t_u32, word, off, bits);
+    /* the packed formats, as vf_component gives them */
+    const u32 p1 = ubits(c, aw[0], 10 * k, k < 3 ? 10 : 2);
+    /* B10G11R11 has three components: no extract past its 32 bits for the fourth */
+    const u32 p2 = k < 3 ? small_float(c, ubits(c, aw[0], 11 * k, k < 2 ? 11 : 10), k < 2 ? 6 : 5) : c->zero;
+    const u32 is1 = u_equal(c, pk, cu(c, 1)), is2 = u_equal(c, pk, cu(c, 2));
+    *r = u_select(c, is1, p1, u_select(c, is2, p2, plain));
+    const u32 w = u_select(c, is1, cu(c, k < 3 ? 10 : 2), u_select(c, is2, cu(c, 32), bits));
+    *wd = u_select(c, op2(c, SPV_OP_U_LESS_THAN, c->t_bool, cu(c, k), nc), w, c->zero);
 }
