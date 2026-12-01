@@ -327,13 +327,68 @@ void gq_stats_log(u64 presents) {
     }
     if (at) LOG("gpu: split: drains a present by where they were asked:%s\n", line);
 }
+/* the inline-write records after r at tail, published by head, that join its run (gmem_write_cb_run), up to GQ_JOIN:
+   each on pages that touch the run's pages, the run within GQ_JOIN_PAGES. Each page of the run then has a write of its
+   own, so the run's one stamp stamps the pages that a stamp for each write does. Runs them as one, and gives the run's
+   bytes and its last fence; 0 for r alone. In one game the writes came in runs of 2.2 on one page, 3.6 on any */
+#define GQ_JOIN       64u
+#define GQ_JOIN_PAGES 16u
+static u64 gq_join_cb(const GqRecord* r, u64 tail, u64 head, u64* fence) {
+    if (r->kind != GQ_WRITE_CB || !r->size || r->gva + r->size < r->gva) return 0;
+    u64 gva[GQ_JOIN], size[GQ_JOIN];
+    const u8* src[GQ_JOIN];
+    u32 n = 0;
+    u64 at = tail, lo = r->gva, hi = r->gva + r->size, covered = 1;
+    for (const GqRecord* x = r;;) {
+        gva[n] = x->gva;
+        size[n] = x->size;
+        src[n++] = (const u8*)(x + 1);
+        at += x->bytes;
+        if (n == GQ_JOIN || at == head) break;
+        const GqRecord* y = (const GqRecord*)(g_gq.ring + at % GQ_RING);
+        if (y->kind != GQ_WRITE_CB || !y->size || y->gva + y->size < y->gva) break;
+        const u64 ylo = y->gva, yhi = y->gva + y->size;
+        /* its pages touch the run's: none between them without a write */
+        if (ylo >> 12 > ((hi - 1) >> 12) + 1 || ((yhi - 1) >> 12) + 1 < lo >> 12) break;
+        const u64 nlo = ylo < lo ? ylo : lo, nhi = yhi > hi ? yhi : hi;
+        if (((nhi - 1) >> 12) - (nlo >> 12) >= GQ_JOIN_PAGES) break;
+        if (ylo > hi || yhi < lo) covered = 0; /* a gap: [lo, hi) is not written whole */
+        lo = nlo;
+        hi = nhi;
+        x = y;
+        *fence = x->fence;
+    }
+    if (n == 1) return 0;
+    t_gq_run = 1;
+    gmem_write_cb_run(n, gva, src, size, lo, hi, (int)covered);
+    t_gq_run = 0;
+    g_gq_seq_all += n - 1;
+    g_gq_seq_cb += n - 1;
+    return at - tail;
+}
 /* the next record run, and the taker's position and the fence published: its bytes, 0 when there was none */
 static u32 gq_take_one(void) {
     u64 tail = atomic_load_explicit(&g_gq.tail, memory_order_relaxed);
-    if (tail == atomic_load_explicit(&g_gq.head, memory_order_acquire)) return 0;
+    const u64 head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
+    if (tail == head) return 0;
     const GqRecord* r = (const GqRecord*)(g_gq.ring + tail % GQ_RING);
     u64 fence = r->fence;
     u32 bytes = r->bytes;
+    if (r->kind == GQ_WRITE_CB) {
+        const u64 t0 = g_settings.draw_timing ? __builtin_readcyclecounter() : 0;
+        const u64 joined = gq_join_cb(r, tail, head, &fence);
+        if (joined) {
+            if (g_settings.draw_timing) gq_timed_add(r, __builtin_readcyclecounter() - t0);
+            g_gq.next_at = tail + joined;
+            g_gq_seq_all++;
+            g_gq_seq_cb++;
+            atomic_store_explicit(&g_gq.tail, tail + joined, memory_order_release);
+            atomic_store_explicit(&g_gq.done, fence, memory_order_release);
+            atomic_fetch_add_explicit(&g_gq.progress, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&g_gq.putter_sleeps, memory_order_seq_cst)) plat_wake_word(&g_gq.progress);
+            return (u32)joined;
+        }
+    }
     g_gq.next_at = tail + bytes; /* where the record after this one starts (gq_peek_call) */
     g_gq_seq_all++;
     if (r->kind == GQ_WRITE_CB) g_gq_seq_cb++;

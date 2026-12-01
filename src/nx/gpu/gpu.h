@@ -388,6 +388,7 @@ int gmem_write(u64 gva, const void* src, u64 size);
 int gmem_write_by(u64 gva, const void* src, u64 size, int kind, u32 format, u64 surface);
 /* a constant buffer upload (LOAD_CONSTANT_BUFFER): gmem_write, stamped with gpu_mem_written_cb */
 int gmem_write_cb(u64 gva, const void* src, u64 size);
+int gmem_write_cb_run(u32 n, const u64* gva, const u8* const* src, const u64* size, u64 lo, u64 hi, int whole);
 /* gmem_read and gmem_write in halves, for a copy made of many small runs (a block linear row's 16 byte runs): the
    hooks once over the span the runs fall in (gmem_need before reading it, gmem_before_write before writing it and
    gpu_mem_written after), then the runs without them */
