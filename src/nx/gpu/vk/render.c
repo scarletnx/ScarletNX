@@ -10495,7 +10495,12 @@ retry:
     if (ahead || kr_rec) {
         if (ahead && !kept) gpu_spec_fail("a draw that keeps no earlier draw's state");
         DrawPrep* p = ahead ? ahead : &kr_last()->p;
-        p->key = key;
+        /* the entry's own key where draw_find took the last draw's entry and made none: the kept resolve is held by
+           it (kr_holds) */
+        if (have_key)
+            p->key = key;
+        else if (kept)
+            p->key = ke->key;
         p->have_key = have_key;
         p->found = found;
         p->sh = sh;
@@ -11763,6 +11768,7 @@ static int cont_storage_same(const DsState* ds) {
 }
 static int cont_no(int why) {
     g_cont.why[why]++;
+    g_stats.n.cont[1]++;
     g_cont.valid = 0;
     return 0;
 }
@@ -12106,6 +12112,7 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     g_cont.vb_fixed = vb_fixed;
     g_cont.submit = vk_submit_number();
     g_cont.taken++;
+    g_stats.n.cont[0]++;
     const u64 took = __builtin_readcyclecounter() - t0;
     g_cont.ticks += took;
     return 1;
