@@ -62,6 +62,11 @@ typedef struct {
        of draws then shares one push, and each draw's block is the run's first plus its DrawIndex blocks
        (shader_block_at). 0 for a program that reads its push */
     u32 dx_id, dx_out, dx_in;
+    /* a fragment program with dx_in whose code is a function of the block's place (spirv_translate.c's translate):
+       the function's parameter, which shader_block_at gives. 0 for a program whose code reads its own place */
+    u32 block_place;
+    /* shader_block_lane's place and the block (emit.block) it was made in: a block's reads share one */
+    u32 lane_place, lane_place_block;
     /* the push block's members' byte offsets, by member (shader_push_read) */
     u32 push_off[10];
     /* with cb_address (docs/dev/gpu-draw-path.md step 3): the banks read by device address (the uniform ones of a
@@ -162,6 +167,7 @@ static inline u32 shader_spec(DirectCtx* c, u32 id, u32 value) {
     return c->spec[id];
 }
 u32 shader_block_at(DirectCtx* c);
+u32 shader_block_lane(DirectCtx* c);
 u32 shader_draw_word(DirectCtx* c, u32 k);
 u32 shader_draw_address(DirectCtx* c, u32 k);
 u32 shader_push_read(DirectCtx* c, u32 push, u32 member, u32 component, u32 type);
