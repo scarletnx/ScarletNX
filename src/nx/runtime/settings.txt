@@ -1612,6 +1612,15 @@ setting NVN binds
     help the bind's translation and walk no page table. The front end also gives each vertex format an id, and a kept
     help draw answers a format whose id it saw before with no compare (1: it compares too). 0 = the renderer translates
     help alone
+setting TIC ways
+    key tic_ways
+    int 1 2
+    default 2
+    startup
+    help 2 = with tic_state, each TIC index of the pool map keeps two states, each of its own handle (the sampler's
+    help index in it) and way of sampling, so a texture that draws bind with two samplers in turn keeps both
+    help (docs/dev/draw-path-rewrite.md, option B). 1 = one state for each TIC index, made again at each change of
+    help its handle or way of sampling
 setting Pool map shadow
     key pool_map_shadow
     int 0 1
