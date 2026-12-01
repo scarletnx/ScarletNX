@@ -61,7 +61,10 @@ phase from 370 to 351 ns. The earlier rewrite plan (dirty marks for each state g
 - **Reads by address.** The Ounce programs read their global buffers by device address from the draw's record
   (`SH_RECORD_GBUF`, `gbuf_pointer` in `sm86_translate.c`), and their vertex programs fetch their own attributes the
   same way (`vertex_fetch`, `fetch_records`). This needs SM86, `bufferDeviceAddress`, `shaderInt64` and memory that
-  is not UMA.
+  is not UMA. A Maxwell vertex program that fetches takes each attribute's format from its pipeline, a specialization
+  constant for each attribute (`SH_SPEC_FETCH`, `PipeKey.vs_fetch`), so the driver compiles the decode of that format
+  alone, as a device's vertex input does. The stream's address, length, stride and divisor stay the record's. One
+  program drawn with two vertex formats takes a pipeline for each.
 - **The per-draw block.** Each graphics stage of an Ounce draw reads its push words from a block in a window
   (`g_draw_block`), and the push is only the block's offset.
 - **Textures on the GPU side.** With descriptor heaps and the pool map, a texture-table program finds its view and

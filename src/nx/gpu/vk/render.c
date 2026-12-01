@@ -7580,6 +7580,10 @@ static int draw_key(const DsState* ds, const DrawShaders* sh, const VkSh* fs, Su
     VertexLayout* vi = &pl->vi;
     pl->empty = attributes_empty(vb, vf, vs->si.in_mask);
     if (fetch && !fetch_plan(vf, vs->si.in_mask, pl)) return 0;
+    /* the fetch constants of a program that declares them take the plan's formats (an SM86 program declares none,
+       and reads the record's) */
+    if (fetch && (vs->si.spec & SH_SPEC_FETCH_DECLARED) && !g_vk.fetch_unnamed)
+        vk_pipe_vs_fetch(vs->si.fetch_attrs, pl->fetch, k->vs_fetch);
     for (u32 i = 0; i < nloc && !over && !fetch; i++) {
         if (!(vs->si.in_mask & (1u << i))) continue;
         u32 sbuf = vf->stream[i], off = vf->offset[i], size = vf->size[i], ty = vf->type[i];
