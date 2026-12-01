@@ -11011,6 +11011,11 @@ static struct {
     u32 run_off, run_push[4], push_at; /* push_at: the word of run_push that holds the block's place */
     u32 tags, n, writes;
     int zt_ro;
+    /* a draw with no block (a Maxwell draw where the banks' reads from the block are off, cb_address): block holds its
+       push constants, which the short setup pushes whole with its own words, and seq is g_rec_seq after its draw
+       command, in place of the open run */
+    int push;
+    u64 seq;
     /* a vertex program that reads textures: its slots, and the key of its set's textures part as the draw before
        took or kept it (TexPart.drawn). The set stays bound while that part holds for the draw (cont_vtex) */
     int vnt;
@@ -11256,7 +11261,8 @@ static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* 
                       Surf* const* rt, Surf* zt, u32 writes, int zt_ro, u32 found, u32 block_at,
                       const VkDrawStorage* storage);
 static void cont_compare(int unkept, const VkSh* vs, const VkSh* fs, u32 isz, VkIndexType itype, u32 run_off,
-                         const u32 run_push[4], u32 tags, u32 n, Surf* const* rt, Surf* zt, u32 writes, int zt_ro);
+                         const u32 run_push[4], u32 tags, u32 n, Surf* const* rt, Surf* zt, u32 writes, int zt_ro,
+                         const void* pushed);
 static void draw_commit(const DsState* ds, const DrawOwner* o, const DrawShaders* sh, Surf* const* rt, Surf* zt,
                         u32 n, u32 writes, u32 fb, int zt_ro, int zt_undefined, int capture, u64 programmable_blend,
                         int mesh, DrawImages* images, u32 predraw);
@@ -13949,8 +13955,12 @@ resolved:
     } else if (indexed) {
         /* a continuation draw: what the next draw can take of this one's, and a compare with the short setup's */
         const int stages = cont_stages_why(vs, fs);
-        const int unkept = bw == block || !run_hold || !run_can ? NK_RUN
-                           : indexed != 1 || !plain_index       ? NK_INDEX
+        /* with no block: a Maxwell draw whose push constants the next draw pushes again with its own words */
+        const int push_cont = !block && !g_shader_sm86 && !run_hold && !vk_heaps() && g_draw_depth == 1 && !t_rc &&
+                              (!vs || vs->si.cb_bda || !(vs->si.cbuf_mask & 0x3FFFFu)) &&
+                              (!fs || fs->si.cb_bda || !(fs->si.cbuf_mask & 0x3FFFFu));
+        const int unkept = !push_cont && (bw == block || !run_hold || !run_can) ? NK_RUN
+                           : indexed != 1 || !plain_index                       ? NK_INDEX
                            : !own || edges || xcount || late_depth || programmable_blend || capture || predraw || fb ||
                                    images.n || o->pred || tcs || tes || gs || xfb_stores.range.declared
                                ? NK_DRAW
@@ -13961,7 +13971,8 @@ resolved:
         const int cont = unkept < 0;
         if (!cont && g_draw_depth == 1 && !t_rc) g_cont.unkept[unkept]++;
         if (g_cont.shadow && g_draw_depth == 1)
-            cont_compare(unkept, vs, fs, isz, itype, run_off, run_push, tags, n, rt, zt, writes, zt_ro);
+            cont_compare(unkept, vs, fs, isz, itype, run_off, run_push, tags, n, rt, zt, writes, zt_ro,
+                         block ? NULL : pc);
         const u32 first_index = index_bind(cb, ibuf, ioff, itype, 1);
         if (run_hold)
             run_draw(cb, 1, icount, instances, first_index, voffset, base_instance, block_at, run_can, run_off,
@@ -13969,8 +13980,14 @@ resolved:
         else
             rec_CmdDrawIndexed(cb, icount, instances, first_index, voffset, base_instance);
         if (cont) {
+            g_cont.push = push_cont; /* before cont_keep: it asks for no open run then */
             cont_keep(ds, dc, &sh, vs, fs, vs_bind, isz, itype, run_off, run_push, tags, n, rt, zt, writes, zt_ro,
                       found, block_at, &storage);
+            if (push_cont && g_cont.valid) { /* its push constants, little-endian as a block holds them */
+                memcpy(g_cont.block, pc, SH_PUSH_BYTES_TABLE);
+                snx_le32_array(g_cont.block, SNX_DRAW_WORDS);
+                g_cont.seq = g_rec_seq;
+            }
             g_cont.pipe = pipe;
             g_cont.cur = found;
             g_cont.topo = topo;
@@ -14043,9 +14060,10 @@ static int cont_stages_why(const VkSh* vs, const VkSh* fs) {
         if (!s) continue;
         const u32 banks = s->si.cbuf_mask & 0x3FFFFu;
         if (s->si.gbuf_wmask || s->si.root_max || s->si.nimg || shader_vk_set(s->stage) != i) return NK_STAGES;
-        /* a stage that reads no bank has no bank sizes in the block (cb_sizes 0), and nothing to look up again */
-        if (banks && s->si.cb_sizes != 2) return NK_BANKS;
-        if (banks >> g_spirv_translate.uniform_cbufs) return NK_BANKS; /* a bank past them binds in the set */
+        /* a stage that reads no bank has no bank sizes in the block (cb_sizes 0), and nothing to look up again. One
+           that reads them through its table of addresses (cb_bda) binds none in its set either */
+        if (banks && s->si.cb_sizes != 2 && !s->si.cb_bda) return NK_BANKS;
+        if (!s->si.cb_bda && banks >> g_spirv_translate.uniform_cbufs) return NK_BANKS; /* past them: in the set */
         /* a vertex program's textures stay in its set while the set's textures part holds (cont_vtex): not an
            indexed table, which a set takes whole from the bank at each draw, nor a handle the program loads from
            memory, nor more slots than a part holds */
@@ -14109,7 +14127,7 @@ static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* 
                       g_cb_offsets[t_rc][0][CB_WINDOW_WORDS] == (u16)((wo - ww->base) >> 4);
     g_cont.vnt = vs->si.ntex;
     g_cont.vkey = g_cont.vnt && g_tex_part[t_rc][vs_bind].nt == (u32)g_cont.vnt ? g_tex_part[t_rc][vs_bind].drawn : 0;
-    g_cont.valid = g_cont.bytes <= sizeof g_cont.block && g_draw_run && (!g_cont.vnt || g_cont.vkey);
+    g_cont.valid = g_cont.bytes <= sizeof g_cont.block && (g_cont.push || g_draw_run) && (!g_cont.vnt || g_cont.vkey);
 }
 /* whether the textures of the draw before's vertex program are this draw's: the handles read again from the bank, as
    stage_set_ reads them, make the key of the textures part that the draw before's set took or kept, and that part
@@ -14160,9 +14178,11 @@ static u32 cont_pc0(const DsState* ds, const DrawCall* dc) {
 }
 /* whether the open pass and run are the draw before's, as it left them: nothing was recorded after its draw */
 static int cont_pass_same(VkCommandBuffer cb) {
-    return vk_submit_number() == g_cont.submit && vk_frame_id() == g_cont.frame && cb == g_cont.cb &&
-           vk_cb_begun() == g_cont.begun && g_vk_passes == g_cont.passes && g_rp[t_rc].open && g_rp[t_rc].begun &&
-           g_draw_run && g_run.cb == cb && g_run.begun == g_cont.begun && g_run.n &&
+    if (vk_submit_number() != g_cont.submit || vk_frame_id() != g_cont.frame || cb != g_cont.cb ||
+        vk_cb_begun() != g_cont.begun || g_vk_passes != g_cont.passes || !g_rp[t_rc].open || !g_rp[t_rc].begun)
+        return 0;
+    if (g_cont.push) return !g_draw_run && g_rec_seq == g_cont.seq; /* no run: no command since its draw's */
+    return g_draw_run && g_run.cb == cb && g_run.begun == g_cont.begun && g_run.n &&
            g_run.first_at + (g_run.n - 1) * SH_DRAW_STRIDE == g_cont.block_at;
 }
 /* draw_state_check=1: the full setup of a draw that the short setup would take, at its draw command, against what
@@ -14171,7 +14191,8 @@ static int cont_pass_same(VkCommandBuffer cb) {
    which the kept resolve does not: at a scene's load that resolve's uploads end the pass in about 1 compare in 500,
    which shows as another pass */
 static void cont_compare(int unkept, const VkSh* vs, const VkSh* fs, u32 isz, VkIndexType itype, u32 run_off,
-                         const u32 run_push[4], u32 tags, u32 n, Surf* const* rt, Surf* zt, u32 writes, int zt_ro) {
+                         const u32 run_push[4], u32 tags, u32 n, Surf* const* rt, Surf* zt, u32 writes, int zt_ro,
+                         const void* pushed) {
     (void)tags; /* the tag names where the ranges came from: another lookup may name another */
     g_cont.shadow = 0;
     g_cont.checked++;
@@ -14213,22 +14234,32 @@ static void cont_compare(int unkept, const VkSh* vs, const VkSh* fs, u32 isz, Vk
     else if (g_vk_passes != g_cont.passes) {
         what = "pass";
         pass_only = 1;
-    } else if (!g_draw_run) {
+    } else if (!g_cont.push && !g_draw_run) {
         what = "command before it (the run ended)";
         pass_only = 1;
-    } else if (g_run.n != g_cont.shadow_run_n)
+    } else if (!g_cont.push && g_run.n != g_cont.shadow_run_n)
         what = "run";
     else if (words && (g_table_words[t_rc][0].n != g_cont.shadow_n ||
                        memcmp(g_table_words[t_rc][0].words, g_cont.shadow_rec, g_cont.shadow_n * 4)))
         what = "fetch record";
     else {
-        /* the block: the words but the banks' sizes and bases */
-        const u8* made = g_cont.block; /* the full setup wrote this draw's here (bw) */
-        const u32 sizes = 4 * SH_DRAW_CB_SIZES;
+        /* the block: the words but the banks' sizes and bases. With no block, the push constants. Not the stages'
+           tables of bank addresses (cb_bda), which each draw stages again */
+        u8 own[SH_PUSH_BYTES_TABLE];
+        if (pushed) {
+            memcpy(own, pushed, sizeof own);
+            snx_le32_array(own, SNX_DRAW_WORDS);
+        }
+        const u8* made = pushed ? own : g_cont.block; /* the full setup wrote this draw's block here (bw) */
+        const u32 sizes = pushed ? vk_push_bytes() : 4 * SH_DRAW_CB_SIZES;
+        const u32 t0 = g_spirv_translate.cb_bda ? SH_PUSH_CB_TABLE : sizes,
+                  t1 = g_spirv_translate.cb_bda ? SH_PUSH_CB_TABLE + (u32)sizeof g_cb_table[0] : sizes;
         u32 pc0;
         memcpy(&pc0, made, sizeof pc0);
         if (snx_le32(pc0) != g_cont.shadow_pc0) what = "first instance word";
-        else if (memcmp(made + 4, g_cont_shadow_block + 4, sizes - 4)) what = "block";
+        else if (memcmp(made + 4, g_cont_shadow_block + 4, (t0 < sizes ? t0 : sizes) - 4) ||
+                 (t1 < sizes && memcmp(made + t1, g_cont_shadow_block + t1, sizes - t1)))
+            what = pushed ? "push constants" : "block";
     }
     if (what) {
         g_cont.differs++;
@@ -14426,16 +14457,18 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     if (g_cont.fs && !vk_host_programs(&ds->prog) && g_predraw[t_rc].phase != 1)
         vk_shader_fold_draw(ds, g_cont.fs, ds->prog.code[5], &ke->k);
     /* the block, in the window the sets bind */
-    if (!draw_block_take(1)) return cont_no(CONT_BLOCK);
-    if (g_draw_block[t_rc].b != g_cont.block_b || g_draw_block[t_rc].base != g_cont.block_base ||
-        g_draw_block[t_rc].range != g_cont.block_range)
-        return cont_no(CONT_BLOCK);
-    g_map_draw.state = g_cont.map_state;
-    g_map_draw.address = g_cont.map_address;
-    g_map_draw.header = g_cont.map_header;
-    g_map_draw.own[0] = g_cont.map_own[0];
-    g_map_draw.own[1] = g_cont.map_own[1];
-    /* the banks by address, as stage_set_ takes them */
+    if (!g_cont.push) {
+        if (!draw_block_take(1)) return cont_no(CONT_BLOCK);
+        if (g_draw_block[t_rc].b != g_cont.block_b || g_draw_block[t_rc].base != g_cont.block_base ||
+            g_draw_block[t_rc].range != g_cont.block_range)
+            return cont_no(CONT_BLOCK);
+        g_map_draw.state = g_cont.map_state;
+        g_map_draw.address = g_cont.map_address;
+        g_map_draw.header = g_cont.map_header;
+        g_map_draw.own[0] = g_cont.map_own[0];
+        g_map_draw.own[1] = g_cont.map_own[1];
+    }
+    /* the banks by address, as stage_set_ takes them: from the stage's table (cb_bda), or in the block */
     const VkSh* const st[2] = {g_cont.vs, g_cont.fs};
     const int stage_of[2] = {g_cont.vs_bind, 4};
     for (int v = 0; v < 2; v++) {
@@ -14444,6 +14477,10 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         const VkSh* sh = st[v];
         if (!sh) continue;
         const int stage = stage_of[v];
+        if (sh->si.cb_bda) {
+            if (!(g_settings.draw_slots ? cb_table_slots : cb_table)(ds, stage, sh, v)) return cont_no(CONT_BANK);
+            continue;
+        }
         for (u32 banks = sh->si.cbuf_mask & 0x3FFFFu; banks; banks &= banks - 1) {
             const int i = (int)snx_ctz32(banks);
             const u32 sz = cb_range(ds, stage, sh, i);
@@ -14460,7 +14497,12 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     /* the block: the draw before's, with this draw's first instance and banks */
     u8* const bw = g_cont.block;
     snx_st_le32(bw, cont_pc0(ds, dc));
-    for (u32 v = 0; v < 2; v++) {
+    if (g_spirv_translate.cb_bda) /* each stage's table, as the full setup's push words have them */
+        for (u32 k = 0; k < sizeof g_cb_table[0] / sizeof g_cb_table[0][0]; k++) {
+            snx_st_le32(bw + SH_PUSH_CB_TABLE + 8 * k, (u32)g_cb_table[t_rc][k]);
+            snx_st_le32(bw + SH_PUSH_CB_TABLE + 8 * k + 4, (u32)(g_cb_table[t_rc][k] >> 32));
+        }
+    for (u32 v = 0; v < 2 && !g_cont.push; v++) {
         for (u32 w = 0; w < 9; w++)
             snx_st_le32(bw + 4 * ((v ? SH_DRAW_CB_SIZES_FS : SH_DRAW_CB_SIZES) + w),
                         (u32)g_cb_sizes[t_rc][v][2 * w] | (u32)g_cb_sizes[t_rc][v][2 * w + 1] << 16);
@@ -14476,9 +14518,9 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         snx_st_le32(bw + SH_PUSH_TEX_WORDS, words_at);
         if (!g_shader_sm86) g_cont.run_push[0] = words_at; /* the uvec4 from SH_PUSH_TEX_WORDS: the vertex's first */
     }
-    memcpy(g_draw_block[t_rc].data, bw, g_cont.bytes);
+    if (!g_cont.push) memcpy(g_draw_block[t_rc].data, bw, g_cont.bytes);
     /* the draw, as render_draw_main's indexed draw of a run */
-    const u32 block_at = g_draw_block[t_rc].at;
+    const u32 block_at = g_cont.push ? 0 : g_draw_block[t_rc].at;
     u32 push[4];
     memcpy(push, g_cont.run_push, sizeof push);
     push[g_cont.push_at] = block_at;
@@ -14486,6 +14528,12 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
        draw then goes to the full setup, which opens its pass after its lookups. Drawn here, it had no pass, and its
        query began outside one: one game's device was lost at its first scene */
     if (!cont_pass_same(cb)) return cont_no(CONT_PASS);
+    if (g_cont.push) { /* the draw before's push constants with this draw's words, whole as the full setup pushes */
+        u32 words[SNX_DRAW_WORDS];
+        memcpy(words, bw, sizeof words);
+        snx_le32_array(words, SNX_DRAW_WORDS);
+        rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, vk_push_bytes(), words);
+    }
     vk_query_draw(cb, ds->owner);
     const u32 tags = g_cont.tags | vk_buf_sources() | vk_tex_tags();
     rec_draw_tag(g_cont.vs->hash, g_cont.fs ? g_cont.fs->hash : 0, tags);
@@ -14501,8 +14549,12 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         draw_dynamic(cb, ds, dc, &dd, 0, viewport);
     }
     const u32 first_index = index_bind(cb, ibuf, ioff, itype, 1);
-    run_draw(cb, 1, dc->count, dc->instances, first_index, (i32)dc->base_vertex, dc->base_instance, block_at, 1,
-             g_cont.run_off, push);
+    if (g_cont.push) {
+        rec_CmdDrawIndexed(cb, dc->count, dc->instances, first_index, (i32)dc->base_vertex, dc->base_instance);
+        g_cont.seq = g_rec_seq;
+    } else
+        run_draw(cb, 1, dc->count, dc->instances, first_index, (i32)dc->base_vertex, dc->base_instance, block_at, 1,
+                 g_cont.run_off, push);
 #if defined(SNX_TRACY)
     if (zoned) vk_gpuprof_op_end(cb);
 #endif
