@@ -122,6 +122,7 @@ void vk_pipe_part_src(u32 part, const void* key, PipeKey* out) {
         out->provoking_last = pr->provoking_last;
         out->conservative = pr->conservative;
         for (u32 s = 0; s < 5; s++) out->cb_addr[s] = pr->cb_addr[s];
+        memcpy(out->vs_fetch, pr->vs_fetch, sizeof out->vs_fetch);
         out->heaps = pr->heaps;
     } else if (part == VK_PART_FS) {
         const PipeFsKey* f = key;
@@ -280,6 +281,26 @@ void vk_pipe_fs_spec_values(u32 fs_spec, u32 values[SH_SPEC_COUNT]) {
     values[SH_SPEC_DRAW_VARYING] = (fs_spec & PIPE_SPEC_DRAW_VARYING) != 0;
 }
 
+/* an attribute's 16 bits of PipeKey.vs_fetch: bit 15 that its format is named, and the 12 format fields of its
+   record word below */
+#define PIPE_FETCH_NAMED 0x8000u
+void vk_pipe_vs_fetch(u32 mask, const u32 word[32], u32 vs_fetch[16]) {
+    for (u32 i = 0; i < 16; i++) vs_fetch[i] = 0;
+    for (u32 m = mask; m; m &= m - 1) {
+        const u32 i = (u32)snx_ctz64(m);
+        vs_fetch[i / 2] |= (PIPE_FETCH_NAMED | (word[i] & SH_ATTR_FORMAT_MASK) >> SH_ATTR_SIZE_SHIFT) << (i % 2 * 16);
+    }
+}
+int vk_pipe_vs_fetch_values(const u32 vs_fetch[16], u32 values[32]) {
+    u32 any = 0;
+    for (u32 i = 0; i < 32; i++) {
+        const u32 bits = vs_fetch[i / 2] >> (i % 2 * 16) & 0xFFFFu;
+        values[i] = bits & PIPE_FETCH_NAMED ? SH_FETCH_KNOWN | (bits & 0xFFFu) << SH_ATTR_SIZE_SHIFT : 0;
+        any |= bits;
+    }
+    return any != 0;
+}
+
 void vk_pipe_split(const PipeKey* k, VkShaderModule fs, const PipeSplitDevice* d, PipeViKey* vi, PipePrKey* pr,
                    PipeFsKey* f, PipeFoKey* fo) {
     *vi = (PipeViKey){0};
@@ -297,6 +318,7 @@ void vk_pipe_split(const PipeKey* k, VkShaderModule fs, const PipeSplitDevice* d
     pr->heaps = k->heaps;
     const u32 fs_set = SHADER_VK_SET_FS; /* the set of pipe_info's fifth module, the fragment program */
     for (u32 s = 0; s < 5; s++) pr->cb_addr[s] = s == fs_set ? 0 : k->cb_addr[s];
+    memcpy(pr->vs_fetch, k->vs_fetch, sizeof pr->vs_fetch);
     if (!(d->dyn_pr & VK_DYN_PR_PATCH)) pr->patch = k->patch;
     if (!(d->dyn_pr & VK_DYN_PR_POLYGON)) pr->polygon = k->polygon;
     if (!(d->dyn_pr & VK_DYN_PR_DEPTH_CLAMP)) pr->depth_clamp = k->depth_clamp;
@@ -376,6 +398,9 @@ void vk_pipe_key_text(const PipeKey* k, char* out, size_t n) {
     if (k->tes) at = key_say(out, n, at, ", %u control points", k->patch);
     if (k->polygon) at = key_say(out, n, at, ", polygon mode %u", k->polygon);
     if (k->fs_spec) at = key_say(out, n, at, ", fragment specialization %#x", k->fs_spec);
+    u32 named = 0;
+    for (u32 i = 0; i < 32; i++) named += k->vs_fetch[i / 2] >> (i % 2 * 16) & PIPE_FETCH_NAMED ? 1 : 0;
+    if (named) at = key_say(out, n, at, ", %u fetched attribute formats", named);
     if (k->logic_op) at = key_say(out, n, at, ", logic op %u", k->logic_op - 1);
     if (k->advanced.operation) at = key_say(out, n, at, ", advanced blend %u", k->advanced.operation);
     if (k->alpha_to_coverage) at = key_say(out, n, at, ", alpha to coverage");

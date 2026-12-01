@@ -7409,6 +7409,49 @@ static void alpha_function_specialized(void) {
     }
 }
 
+/* A vertex program that fetches its own attributes (ShCaps.vertex_fetch) takes each attribute's format from the
+   pipeline, a specialization constant for each attribute it reads (shader.h's SH_SPEC_FETCH + the attribute's
+   number), and marks in ShaderInfo.spec that it declares them, so that the renderer names the formats only for
+   such a module. A program whose attributes the device's vertex input reads declares none */
+static void fetch_formats_named(void) {
+    enum { SPEC_CONSTANT = 50, DECORATE = 71, SPEC_ID = 1 };
+    /* ALD R0..3, a[0x80] and a[0xb0]: attributes 0 and 3 */
+    const u64 reads[] = {0xefd9ff800807ff00ull, 0xefd9ff800b07ff00ull};
+    const ShCaps device = g_spirv_translate;
+    for (unsigned fetch = 0; fetch < 2; fetch++) {
+        g_spirv_translate.vertex_fetch = fetch;
+        g_spirv_translate.cb_windows = fetch; /* the record is in the draw's words, which the windows' push places */
+        g_spirv_translate.draw_parameters = 1;
+        ShaderInfo info;
+        size_t words = 0;
+        u32* spv = translate(reads, 2, ST_VS, &info, &words, 1);
+        check_translated(spv, &info,
+                         fetch ? "a vertex program that fetches two attributes translates"
+                               : "a vertex program reading two attributes translates");
+        if (!spv) continue;
+        int constants = count_opcode(spv, words, SPEC_CONSTANT, 0xffffffffu);
+        u32 named = 0;
+        for (size_t i = 5; i < words; i += spv[i] >> 16) /* OpDecorate id SpecId SH_SPEC_FETCH + attribute */
+            if ((spv[i] & 0xffff) == DECORATE && spv[i] >> 16 == 4 && spv[i + 2] == SPEC_ID &&
+                spv[i + 3] >= SH_SPEC_FETCH && spv[i + 3] < SH_SPEC_FETCH + 32)
+                named |= 1u << (spv[i + 3] - SH_SPEC_FETCH);
+        const u32 want = fetch ? 9u : 0u;
+        if (constants != (fetch ? 2 : 0) || named != want || info.fetch_attrs != want ||
+            !(info.spec & SH_SPEC_FETCH_DECLARED) != !fetch)
+            fprintf(stderr,
+                    "fetch %u: %d specialization constants, attributes %#x named, %#x fetched, spec %#x, not %d, %#x, "
+                    "%#x and the mark %s\n",
+                    fetch, constants, named, info.fetch_attrs, info.spec, fetch ? 2 : 0, want, want,
+                    fetch ? "set" : "clear");
+        check(constants == (fetch ? 2 : 0) && named == want && info.fetch_attrs == want &&
+                  !(info.spec & SH_SPEC_FETCH_DECLARED) == !fetch,
+              fetch ? "a program that fetches declares a format constant for each attribute it reads, and marks it"
+                    : "a program read through the device's vertex input declares no format constant");
+        free(spv);
+    }
+    g_spirv_translate = device;
+}
+
 /* The window's origin and the point sprite's flip are the pipeline's too (SH_SPEC_LOWER_LEFT, SH_SPEC_SPRITE_FLIP):
    only a program that reads the fragment's y or the sprite's T declares one, and each reads as the state says. The
    surface clip's height stays a push constant */
@@ -7931,6 +7974,7 @@ int main(int argc, char** argv) {
     perspective_fold();
     settled_when_translated();
     alpha_function_specialized();
+    fetch_formats_named();
     window_origin_specialized();
     inputs_loaded_once_a_block();
     constant_buffer_words_folded();
