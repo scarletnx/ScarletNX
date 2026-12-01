@@ -1200,9 +1200,14 @@ u32 vk_rec_frame_sets(u32 slot);   /* new sets made in the slot since its reset 
    into the ring only at the splice. It recorded the renderer thread's run into its list, under its own pipeline and
    push, and the device was lost at the first split. The join ends the run before the splice */
 extern int g_draw_run;
+/* the commands recorded into the ring so far, by the threads that hold vk_lock: a draw whose count is still the one
+   after the draw before's draw command follows it with nothing between (render.c's continuation draws without runs) */
+extern u64 g_rec_seq;
 void vk_draw_run_end(void);
 static inline void rec_run_end(void) {
-    if (!vk_rec_listing() && g_draw_run) vk_draw_run_end();
+    if (vk_rec_listing()) return;
+    g_rec_seq++;
+    if (g_draw_run) vk_draw_run_end();
 }
 void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe);
 void rec_async_pass(VkCommandBuffer cb, int may_skip); /* async_pipelines may skip the next draws (render.c) */
