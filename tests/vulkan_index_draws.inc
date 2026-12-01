@@ -1698,20 +1698,25 @@ static int vertex_texture_continuation_case(GpuChannel* channel, u64 target, u64
     channel->ds.gen[DS_BIND] = ds_generation_next();
     const u64 refused = counts[1].cont[1] - counts[0].cont[1], other = counts[1].cont[0] - counts[0].cont[0],
               continued = counts[3].cont[0] - counts[2].cont[0];
-    int ok = refused == 1 && !other && !px[0].green && !px[0].blue && !px[0].red && continued == 1 &&
+    /* where a draw that samples its own target is drawn two times (predraw_enabled), every draw is probed for that
+       first, and a probed draw keeps no textures part (stage_set_): there no draw of a vertex texture continues */
+    const u64 kept = g_vk.feedback_mode != VK_FEEDBACK_PREDRAW;
+    int ok = refused == kept && !other && !px[0].green && !px[0].blue && !px[0].red && continued == kept &&
              index_all_green(&px[1]);
     if (!ok)
         fprintf(
             stderr,
-            "continuation draws: a draw of another vertex texture was given to the full setup %llu times (1 "
+            "continuation draws: a draw of another vertex texture was given to the full setup %llu times (%llu "
             "expected), took %llu short setups (0 expected) and left %u green, %u blue, %u red (0 of each expected); a draw of the "
-            "draw before's vertex texture took %llu short setups (1 expected) and left %u green, %u red (16 and 0 "
+            "draw before's vertex texture took %llu short setups (%llu expected) and left %u green, %u red (16 and 0 "
             "expected)\n",
-            (unsigned long long)refused, (unsigned long long)other, px[0].green, px[0].blue, px[0].red,
-            (unsigned long long)continued, px[1].green, px[1].red);
+            (unsigned long long)refused, (unsigned long long)kept, (unsigned long long)other, px[0].green, px[0].blue,
+            px[0].red, (unsigned long long)continued, (unsigned long long)kept, px[1].green, px[1].red);
     CHECK(ok);
-    puts("continuation draws: a draw of the draw before's vertex texture takes the short setup, one of another "
-         "texture the full setup");
+    puts(kept ? "continuation draws: a draw of the draw before's vertex texture takes the short setup, one of another "
+                "texture the full setup"
+              : "continuation draws: draws of a vertex texture take the full setup and draw their texture, as every "
+                "draw is probed for a feedback loop first (feedback draws drawn two times)");
     return 0;
 }
 
