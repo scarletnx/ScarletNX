@@ -371,6 +371,3 @@ int main(void) {
 }
 _Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
 
-/* render.c's and device.c's calls: this test makes none of them */
-int gpu_spec(void) { return 0; }
-void gpu_spec_fail(const char* why) { (void)why; }

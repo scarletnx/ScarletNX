@@ -294,14 +294,6 @@ extern u64 g_draws; /* the draws given to the renderer (gpu_draw), for the count
 /* the front end's draw and dispatch: what the front end counts and holds back is done here, on its side, and the
    renderer's call does only the renderer's work */
 void gpu_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o);
-/* For a thread that resolves the next draw ahead of the renderer's side, while that side runs a draw (vk/prep.c):
-   the next record when it is a draw, applied to that thread's own copy of its state (gpu_ds_peek_draw, 0 for
-   none); the renderer's copy that one stands for (gpu_ds_canonical, ds itself for any other); whether the two hold
-   the same bytes (gpu_ds_ahead_same); the record the renderer's side runs now (gpu_ds_running) */
-int gpu_ds_peek_draw(const DsState** ds, DrawCall* dc, const void** record);
-const DsState* gpu_ds_canonical(const DsState* ds);
-int gpu_ds_ahead_same(const DsState* ds);
-const void* gpu_ds_running(void);
 /* whether the running draw record came right after a draw record of the same slot, with no record between them, and
    is not a fresh one */
 int gpu_ds_adjacent(void);
@@ -315,7 +307,6 @@ extern u64 g_draw_marks[DM_N];
    nx/runtime/options.h */
 #define DRAW_MARK() (g_settings.draw_timing ? __builtin_readcyclecounter() : 0)
 u64 gpu_draw_marks_take(u64 sums[DM_N]);
-void gpu_ds_peek_log(void); /* the stats line of the records found after a draw */
 void gpu_clear(const DsState* ds, const DrawClear* c, const DrawOwner* o);
 void gpu_draw_texture(const DsState* ds, const DrawTexture* t);
 void gpu_discard(const DsState* ds, u32 targets);

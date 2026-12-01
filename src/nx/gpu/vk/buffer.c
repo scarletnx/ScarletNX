@@ -2740,15 +2740,6 @@ void vk_ww_seen(void) {
 u32 vk_ww_epoch(void) {
     return t_buffer.ww_streaming ? t_buffer.ww_stream : atomic_load_explicit(&g_ww_epoch, memory_order_acquire);
 }
-/* the calling thread's view of the epoch (vk_ww_stream), and another thread given the same (prep.c) */
-void vk_ww_view(int* streaming, u32* epoch) {
-    *streaming = t_buffer.ww_streaming;
-    *epoch = t_buffer.ww_stream;
-}
-void vk_ww_view_set(int streaming, u32 epoch) {
-    t_buffer.ww_streaming = streaming;
-    t_buffer.ww_stream = epoch;
-}
 void vk_ww_stream(int on) {
     t_buffer.ww_streaming = on;
     t_buffer.ww_stream = atomic_load_explicit(&g_ww_epoch, memory_order_acquire);

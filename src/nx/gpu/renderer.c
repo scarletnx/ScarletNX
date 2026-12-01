@@ -157,8 +157,6 @@ static const u8* ds_apply(DsState* c, const DsRecord* rp, const u8* p) {
     memcpy(c->gen, r.gen, sizeof c->gen);
     return p;
 }
-/* the record a draw of the renderer's side runs (gpu_ds_running): its payload, for the resolve made ahead of it */
-static const void* g_ds_running;
 u64 g_draw_marks[DM_N];
 static u64 g_draw_mark_sums[DM_N], g_draw_mark_n;
 u64 gpu_draw_marks_take(u64 sums[DM_N]) {
@@ -168,7 +166,6 @@ u64 gpu_draw_marks_take(u64 sums[DM_N]) {
     g_draw_mark_n = 0;
     return n;
 }
-const void* gpu_ds_running(void) { return g_ds_running; }
 /* the last draw record's place in the queue's records other than constant buffer uploads (gq_seq) and its slot, and
    whether the running one is next. An upload between two draws doesn't keep the second from continuing the first:
    the continuation looks up its banks again (cb_address) and checks the kept resolve's handles (kr_holds). A Maxwell
@@ -209,7 +206,6 @@ static void ds_run_record(const void* arg, u64 bytes) {
             if (dc.shading_rate == GPU_RATE_LAST) dc.shading_rate = g_rate_last;
             /* the words after the groups: their offset is a multiple of 4, which a u32 needs */
             if (dc.indexed == 3) dc.inline_indices = r.indices ? (const u32*)(const void*)p : NULL;
-            g_ds_running = arg;
             g_draw_marks[DM_CALL] = DRAW_MARK();
             u64 all_seq, cb_seq;
             gq_seq(&all_seq, &cb_seq);
@@ -221,7 +217,6 @@ static void ds_run_record(const void* arg, u64 bytes) {
             g_ds_adj.slot = r.slot;
             g_ds_adj.drew = 1;
             g_ds_adj.adjacent = 0;
-            g_ds_running = NULL;
             if (g_settings.draw_timing) {
                 const u64 end = __builtin_readcyclecounter();
                 int all = 1;
@@ -367,45 +362,6 @@ static void ds_queue(u32 kind, const DsState* ds, DrawOwner* o, const void* call
             g_ds_sent[at].src = NULL; /* sent whole at its next call */
         }
     }
-}
-/* The resolving thread's copies of the renderer's side's states (gpu_ds_peek_draw), in the same slots: each a state
-   that the next record has not changed yet on the renderer's side. It takes from the renderer's copy each group whose
-   generation is not its own, then the next record's groups, as ds_run does. The renderer's side does not change
-   its copies while it waits in a draw's run, where this thread reads them */
-static DsState g_ds_ahead[DS_COPIES];
-const DsState* gpu_ds_canonical(const DsState* ds) {
-    if (ds >= g_ds_ahead && ds < g_ds_ahead + DS_COPIES) return &g_ds_copy[ds - g_ds_ahead].copy;
-    return ds;
-}
-int gpu_ds_peek_draw(const DsState** ds, DrawCall* dc, const void** record) {
-    u64 bytes = 0;
-    const void* arg = gq_peek_call(ds_run, &bytes);
-    if (!arg || bytes < sizeof(DsRecord)) return 0;
-    DsRecord r;
-    memcpy(&r, arg, sizeof r);
-    if (r.kind != DR_DRAW || r.slot >= DS_COPIES) return 0;
-    DsState* c = &g_ds_ahead[r.slot];
-    const DsState* from = &g_ds_copy[r.slot].copy;
-    if (!r.fresh)
-        for (u32 g = 0; g < DS_GENS; g++)
-            if (c->gen[g] != from->gen[g] || !from->gen[g]) {
-                size_t n = g_ds_group_at[g + 1] - g_ds_group_at[g];
-                memcpy((u8*)c + g_ds_group_at[g], (const u8*)from + g_ds_group_at[g], n);
-                c->gen[g] = from->gen[g];
-            }
-    const u8* p = ds_apply(c, &r, (const u8*)arg + sizeof r);
-    if ((u64)(p - (const u8*)arg) + (u64)r.indices * 4 > bytes) return 0;
-    *dc = r.call.dc;
-    if (dc->shading_rate == GPU_RATE_LAST) dc->shading_rate = g_rate_last;
-    if (dc->indexed == 3) dc->inline_indices = r.indices ? (const u32*)(const void*)p : NULL;
-    *ds = c;
-    *record = arg;
-    return 1;
-}
-void gpu_ds_peek_log(void) { gq_peek_log(ds_run); }
-int gpu_ds_ahead_same(const DsState* ds) {
-    const DsState* c = gpu_ds_canonical(ds);
-    return c == ds || !memcmp(c, ds, sizeof *ds);
 }
 static void calls_named(void);
 void gpu_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {

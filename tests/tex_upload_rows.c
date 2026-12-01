@@ -2888,11 +2888,3 @@ int main(void) {
 /* surface.c's views of the surfaces' layouts */
 VkImageLayout vk_surf_layout(const Surf* s) { return s->layout; }
 
-/* render.c's and device.c's calls: this test makes none of them */
-int gpu_spec(void) { return 0; }
-void gpu_spec_fail(const char* why) { (void)why; }
-int vk_compute_pending_held(u64 a, u64 n) {
-    (void)a;
-    (void)n;
-    return 0;
-}
