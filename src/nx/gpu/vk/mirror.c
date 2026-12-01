@@ -2108,7 +2108,12 @@ static struct {
     u64 gmmu, own, uma;
     u32 gen;
     u64 hits, misses, stale, wrong, kept, wide;
+    u64 cyc[5]; /* step 5e.0 probe, with draw_timing: the cycles of memo_gen, of the calls that hit and their count, of
+                   the calls that missed and their count */
 } g_memo;
+void vk_mirror_memo_cycles(u64 out[5]) {
+    for (int i = 0; i < 5; i++) out[i] = g_memo.cyc[i], g_memo.cyc[i] = 0;
+}
 static u32 memo_gen(void) {
     const u64 a = gmmu_changes(), b = own_adds(), c = vk_uma_writes();
     if (a != g_memo.gmmu || b != g_memo.own || c != g_memo.uma || !g_memo.gen) {
@@ -2127,10 +2132,15 @@ static int memo_valid(const BankMemo* m, u32 epoch) {
              m->mask);
 }
 int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
+static int vk_mirror_served_miss(u64 gva, u64 len, int kind, u64* cpu, BankMemo* m, int hit, u32 gen, u32 epoch);
 int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
     const int memo = g_settings.draw_state_check ? 2 : 1; /* 2: the memo's answer checked against the full one */
     if (!sync_on() || !len || len > (64u << 20) || vk_rec_listing()) return 0;
+    const int timed = g_settings.draw_timing && kind == 0;
+    const u64 k0 = timed ? __builtin_readcyclecounter() : 0;
     const u32 gen = memo_gen(), epoch = vk_ww_epoch();
+    const u64 k1 = timed ? __builtin_readcyclecounter() : 0;
+    g_memo.cyc[0] += k1 - k0;
     BankMemo* m = &g_memo.e[(u32)(((gva ^ (u64)len << 44) * 0x9E3779B97F4A7C15ull) >> (64 - MEMO_BITS))];
     int hit = 0;
     if (m->gva == gva && m->len == len && m->gen == gen) {
@@ -2145,8 +2155,15 @@ int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
         Gran* r = atomic_load_explicit(&g_mir.gran[m->g], memory_order_relaxed);
         if (r) r->used = g_vk_present;
         *cpu = m->cpu;
+        if (timed) g_memo.cyc[1] += __builtin_readcyclecounter() - k0, g_memo.cyc[2]++;
         return 1;
     }
+    if (timed) g_memo.cyc[4]++;
+    int ok = vk_mirror_served_miss(gva, len, kind, cpu, m, hit, gen, epoch);
+    if (timed) g_memo.cyc[3] += __builtin_readcyclecounter() - k0;
+    return ok;
+}
+static int vk_mirror_served_miss(u64 gva, u64 len, int kind, u64* cpu, BankMemo* m, int hit, u32 gen, u32 epoch) {
     int ok = vk_mirror_read(gva, len, 4, kind, 1, cpu);
     if (ok && vk_uma_pending(gva, len)) {
         vk_mirror_read_pending(kind);

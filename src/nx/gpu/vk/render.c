@@ -6211,6 +6211,11 @@ static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu);
    that the mirror served, those it did not, and those in guest memory with a block word that the GPU writes */
 static struct {
     u64 t[5], n[3];
+    /* step 5e.0: the banks not in guest memory, those in it at a draw depth other than 1, those the mirror refused;
+       of those in guest memory with no block word: no block, a draw of many blocks, the resolve off; of the served
+       banks: those in the same 256 KiB word of sync bits as the served bank before them, and in the same 2 MiB
+       granule */
+    u64 r[8], last_w, last_g;
 } g_cba;
 static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_size, int vs_fs) {
     const int timed = !t_rc && g_settings.draw_timing;
@@ -6226,13 +6231,28 @@ static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_siz
     }
     const u32 reads = sz < guest_size ? sz : guest_size;
     if (timed) c1 = ph_now();
+    if (timed) {
+        if (!a)
+            g_cba.r[0]++;
+        else if (!block)
+            g_cba.r[!g_draw_block[t_rc].data ? 3 : g_draw_block[t_rc].n != 1 ? 4 : 5]++;
+        if (a && g_draw_depth != 1) g_cba.r[1]++;
+    }
     if (!g_settings.draw_state_check && a && g_draw_depth == 1 && vk_mirror_bank(a, sz, &cpu)) {
-        if (timed) c2 = ph_now();
+        if (timed) {
+            c2 = ph_now();
+            /* the mirror's sync bits: a granule of 2 MiB, a word of 64 pages (256 KiB) */
+            const u64 w = cpu >> 18, g = cpu >> 21;
+            if ((cpu + sz - 1) >> 18 == w && w == g_cba.last_w) g_cba.r[6]++;
+            if (g == g_cba.last_g) g_cba.r[7]++;
+            g_cba.last_w = (cpu + sz - 1) >> 18 == w ? w : ~0ull;
+            g_cba.last_g = g;
+        }
         at = vk_mirror_address() + cpu;
         if (g_settings.draw_state_check || block) vk_gmmu_rec(a, reads, at, 1, block);
         if (timed) c3 = ph_now(), mir = 1;
     } else {
-        if (timed) c2 = ph_now();
+        if (timed) c2 = ph_now(), g_cba.r[2] += a && g_draw_depth == 1 && !g_settings.draw_state_check;
         VkBuffer b;
         u64 o;
         if (!cb_get(ds, stage, i, sz, 0, &b, &o)) return 0;
@@ -10575,6 +10595,20 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)g_cba.n[2], (double)g_cba.t[0] * e, (double)g_cba.t[1] * e,
                 g_cba.n[0] ? (double)g_cba.t[2] * tick_ns / (double)g_cba.n[0] : 0.0,
                 g_cba.n[1] ? (double)g_cba.t[3] * tick_ns / (double)g_cba.n[1] : 0.0, (double)g_cba.t[4] * e);
+        }
+        if (tick_ns && (g_cba.n[0] || g_cba.n[1])) {
+            u64 mc[5];
+            vk_mirror_memo_cycles(mc);
+            LOG("vulkan: banks (step 5e.0): %llu not in guest memory, %llu at a draw depth over 1, %llu the mirror refused; "
+                "no block word: %llu no block, %llu many blocks, %llu resolve off; served after a served bank: %llu in "
+                "its word of sync bits, %llu in its granule; the memo: memo_gen %.1f ns a call, %llu hits at %.1f ns, "
+                "%llu misses at %.1f ns\n",
+                (unsigned long long)g_cba.r[0], (unsigned long long)g_cba.r[1], (unsigned long long)g_cba.r[2],
+                (unsigned long long)g_cba.r[3], (unsigned long long)g_cba.r[4], (unsigned long long)g_cba.r[5],
+                (unsigned long long)g_cba.r[6], (unsigned long long)g_cba.r[7],
+                mc[2] + mc[4] ? (double)mc[0] * tick_ns / (double)(mc[2] + mc[4]) : 0.0, (unsigned long long)mc[2],
+                mc[2] ? (double)mc[1] * tick_ns / (double)mc[2] : 0.0, (unsigned long long)mc[4],
+                mc[4] ? (double)mc[3] * tick_ns / (double)mc[4] : 0.0);
         }
         g_cba = (typeof(g_cba)){0};
         memset(g_ph.lk, 0, sizeof g_ph.lk);
