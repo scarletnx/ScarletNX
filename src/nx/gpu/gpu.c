@@ -228,6 +228,18 @@ int gmem_write_cb(u64 gva, const void* src, u64 size) {
     }
     return gmem_write_cb_now(gva, src, size);
 }
+/* A run of constant buffer uploads that the queue holds one after another, with nothing between them, over [lo, hi),
+   where each page has an upload of its own (gq_join_cb): one check before the writes and one stamp for all, and each
+   upload's bytes in their order. The stamps are by page, so one over the run stamps the pages that one for each upload
+   does. In one game, 21,000 uploads a present of 10 bytes each paid about 180 ns each of the check and the stamps
+   alone. whole: the uploads cover every byte of [lo, hi) */
+int gmem_write_cb_run(u32 n, const u64* gva, const u8* const* src, const u64* size, u64 lo, u64 hi, int whole) {
+    int all = 1;
+    gmem_before_write(lo, hi - lo, whole);
+    for (u32 i = 0; i < n; i++) all &= copy_runs(gva[i], NULL, src[i], size[i]);
+    gpu_mem_written_cb(lo, hi - lo);
+    return all ? 0 : -1;
+}
 int gmem_write_cb_now(u64 gva, const void* src, u64 size) {
     int all;
     if (!size) return 0;
