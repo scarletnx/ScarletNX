@@ -1548,6 +1548,58 @@ static int vertex_int_texture_case(GpuChannel* channel, u64 target, u64 address)
     return 0;
 }
 
+/* the stack below the caller, filled: a draw that reads a local it never wrote reads these bytes, not what the draw
+   before it left there */
+[[gnu::noinline]] static void stack_fill(void) {
+    volatile u8 below[256 << 10];
+    for (size_t i = 0; i < sizeof below; i++) below[i] = 0xA5;
+}
+/* A continuation draw (render.c's cont_draw): the draw record right after a draw's, of the same state but its
+   numbers, takes the short setup. The quad is two triangles of a list: the first drawn two times (the first draw makes
+   the state's entry, the second takes it as the last draw's and keeps its resolve and a continuation), then the
+   second, which the short setup must take and which leaves the target all green. The draw that keeps the resolve
+   makes no key of its state (draw_find's last entry), and the stack it runs on is filled first: the resolve was
+   held by a key that the draw never wrote. Through gpu_draw, whose records tell the renderer that a draw is the next
+   one after another. Only where draws join runs (constant banks by address): elsewhere no draw continues another */
+static int continuation_case(GpuChannel* channel, u64 target, u64 indices) {
+    if (!g_spirv_translate.draw_index || !g_spirv_translate.cb_address) {
+        puts("continuation draws: SKIP, the device draws no runs of draws (constant banks by address)");
+        return 0;
+    }
+    const u32 list[6] = {4, 5, 7, 5, 6, 7};
+    IndexPixels px;
+    VkDrawCounts counts[2];
+    CHECK(!index_buffer(channel, indices, list, 6, 2, ~0u));
+    DrawCall first = {.topology = 4, .indexed = 1, .count = 3, .instances = 1}, second = first;
+    second.first = 3;
+    vk_lock();
+    rt_clear(channel, target, 4, 4, 0, 1);
+    channel->r3d_dirty = ~0u; /* the registers were set directly */
+    mx_draw_state_sync(channel);
+    vk_unlock();
+    stack_fill();
+    gpu_draw(&channel->ds, &first, &channel->owner);
+    stack_fill();
+    gpu_draw(&channel->ds, &first, &channel->owner);
+    vk_draw_counts(&counts[0]);
+    stack_fill();
+    gpu_draw(&channel->ds, &second, &channel->owner);
+    vk_draw_counts(&counts[1]);
+    vk_lock();
+    CHECK(!index_pixels(target, &px));
+    vk_unlock();
+    const u64 continued = counts[1].cont[0] - counts[0].cont[0], refused = counts[1].cont[1] - counts[0].cont[1];
+    int ok = continued == 1 && !refused && index_all_green(&px);
+    if (!ok)
+        fprintf(stderr,
+                "continuation draws: the draw after two of its state took %llu short setups (1 expected), was given "
+                "to the full setup %llu times (0 expected) and left %u green, %u red (16 and 0 expected)\n",
+                (unsigned long long)continued, (unsigned long long)refused, px.green, px.red);
+    CHECK(ok);
+    puts("continuation draws: the draw after two of its state takes the short setup");
+    return 0;
+}
+
 /* The highest index a draw reads (render.c's draw_last_vertex) bounds its streams' ranges, and is kept for an index
    range until the range's memory changes. In a stream of 512 vertices, 0 to 3 a red quad and 508 to 511 a green one,
    indices of the red quad bound the range to its first 4 KiB. The same indices rewritten to the green quad's must
@@ -2364,6 +2416,7 @@ static int check_index_draws(void) {
     CHECK(!owned_stream_case(channel, target, colors, address + 0x15000, cpu + 0x15000));
     CHECK(!owned_index_case(channel, target, indices, cpu + 0x14000, address + 0x11000));
     if (g_vk.has_shader_draw_parameters) CHECK(!draw_params_case(channel, target, indices, address));
+    CHECK(!continuation_case(channel, target, indices));
     CHECK(!vertex_int_texture_case(channel, target, address));
     CHECK(!vertex_query_volume_case(channel, target, address));
     CHECK(!fragment_query_volume_case(channel, target, address));
