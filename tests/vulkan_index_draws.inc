@@ -1600,6 +1600,121 @@ static int continuation_case(GpuChannel* channel, u64 target, u64 indices) {
     return 0;
 }
 
+/* A continuation draw (render.c's cont_draw) of a vertex program that reads a texture: the draw record right after a
+   draw's, with nothing but its bindings moved, takes the short setup while the handle its vertex stage's bank holds is
+   the draw before's, and the full setup when it is another texture's. The vertex program of vertex_int_texture_case
+   puts texel 0 of its buffer texture in the green quad's green. Header 0 is a texture of 1.0f's bits and header 1 one
+   of zeros; bank A holds handle 0 and bank B handle 1, both written before the draws, so that the bank's address is
+   all that moves. The quad is two triangles of a list. After two draws of the first from bank A, both drawn from bank B
+   must come out black; and the second drawn from bank A, by the short setup, leaves the target all green. Through
+   gpu_draw, whose
+   records tell the renderer that a draw is the next one after another. Only where draws join runs (constant banks by
+   address): elsewhere no draw continues another */
+static int vertex_texture_continuation_case(GpuChannel* channel, u64 target, u64 indices, u64 address) {
+    if (!g_spirv_translate.draw_index || !g_spirv_translate.cb_address) {
+        puts("continuation draws: SKIP, the device draws no runs of draws (constant banks by address)");
+        return 0;
+    }
+    const u64 program = address + 0x3000, pool = address + 0x1F000, samplers = pool + 0x100, bank_a = pool + 0x200,
+              bank_b = pool + 0x300, texels = pool + 0x400;
+    const u64 vertex[] = {0xefd9ff800807ff00ull, /* ALD R0..3, a[0x80] */
+                          0xeff1ff800707ff00ull, /* position */
+                          0xefd9ff800907ff08ull, /* ALD R8..11, a[0x90]: the green quad's 0, 1, 0, 1 */
+                          0x0100000000071005ull, /* MOV32I R5, 0 */
+                          /* TLDS.1D R0..R3 (a register a component), the texel in R5 */
+                          0xd000000000000000ull | 1ull << 59 | 1ull << 57 | 4ull << 50 | 0x10ull << 36 | 2ull << 28 |
+                              0xffull << 20 | 7ull << 16 | 5ull << 8,
+                          0x5c98078000070009ull, /* MOV R9, R0 */
+                          0xeff1ff800807ff08ull, /* color varying from R8..11 */
+                          0xe30000000007000full};
+    const u32 list[6] = {4, 5, 7, 5, 6, 7};
+    const u32 ones[4] = {0x3f800000, 0, 0, 0}, zeros[4] = {0};
+    u8 bytes[256] = {0};
+    IndexPixels px[2];
+    VkDrawCounts counts[4];
+    for (u32 t = 0; t < 2; t++) { /* R32_UINT, a buffer of 4, at texels + t * 16 */
+        const u64 at = texels + t * 16;
+        const u32 tic[8] = {0x0F | 4u << 7 | 4u << 10 | 4u << 13 | 4u << 16 | 2u << 19 | 3u << 22 | 4u << 25 | 5u << 28,
+                            (u32)at,
+                            (u32)(at >> 32),
+                            0,
+                            3 | 6u << 23,
+                            0,
+                            0,
+                            0};
+        for (u32 i = 0; i < 8; i++) snx_st_le32(bytes + i * 4, tic[i]);
+        CHECK(!gmem_write(pool + t * 32, bytes, 32));
+    }
+    memset(bytes, 0, sizeof bytes);
+    CHECK(!gmem_write(samplers, bytes, 32));
+    CHECK(!gmem_write(bank_a, bytes, 256)); /* the handle at 0x40: header 0 */
+    bytes[0x40] = 1;
+    CHECK(!gmem_write(bank_b, bytes, 256)); /* header 1 */
+    CHECK(!put_words(texels, ones, 4));
+    CHECK(!put_words(texels + 16, zeros, 4));
+    CHECK(index_program(program, vertex, 8, 0));
+    CHECK(!index_buffer(channel, indices, list, 6, 2, ~0u));
+    u32* r = channel->r3d;
+    r[0x55D] = (u32)(pool >> 32), r[0x55E] = (u32)pool, r[0x55F] = 1;
+    r[0x557] = (u32)(samplers >> 32), r[0x558] = (u32)samplers, r[0x559] = 0;
+    r[0x48D] = 0;
+    r[0x982] = 2;
+    r[0x811] = (u32)(program - address); /* VertexB's offset */
+    channel->ds.bind.cb_addr[0][2] = bank_a;
+    channel->ds.bind.cb_size[0][2] = 256;
+    DrawCall first = {.topology = 4, .indexed = 1, .count = 3, .instances = 1}, second = first, both = first;
+    second.first = 3;
+    both.count = 6;
+    /* each turn: the first draw makes the state's entry, the second keeps its resolve and a continuation, and the
+       third is the next record. Turn 0's third draws both triangles from bank B; turn 1's the second from bank A */
+    for (u32 turn = 0; turn < 2; turn++) {
+        channel->ds.bind.cb_addr[0][2] = bank_a;
+        vk_lock();
+        rt_clear(channel, target, 4, 4, 0, 1);
+        channel->r3d_dirty = ~0u; /* the registers were set directly */
+        mx_draw_state_sync(channel);
+        vk_unlock();
+        channel->ds.gen[DS_BIND] = ds_generation_next();
+        stack_fill();
+        gpu_draw(&channel->ds, &first, &channel->owner);
+        stack_fill();
+        gpu_draw(&channel->ds, &first, &channel->owner);
+        if (!turn) {
+            channel->ds.bind.cb_addr[0][2] = bank_b;
+            channel->ds.gen[DS_BIND] = ds_generation_next();
+        }
+        vk_draw_counts(&counts[turn * 2]);
+        stack_fill();
+        gpu_draw(&channel->ds, turn ? &second : &both, &channel->owner);
+        vk_draw_counts(&counts[turn * 2 + 1]);
+        vk_lock();
+        CHECK(!index_pixels(target, &px[turn]));
+        vk_unlock();
+    }
+    r[0x811] = 0;
+    r[0x55F] = 0;
+    channel->ds.bind.cb_addr[0][2] = 0;
+    channel->ds.bind.cb_size[0][2] = 0;
+    channel->ds.gen[DS_BIND] = ds_generation_next();
+    const u64 refused = counts[1].cont[1] - counts[0].cont[1], other = counts[1].cont[0] - counts[0].cont[0],
+              continued = counts[3].cont[0] - counts[2].cont[0];
+    int ok = refused == 1 && !other && !px[0].green && !px[0].blue && !px[0].red && continued == 1 &&
+             index_all_green(&px[1]);
+    if (!ok)
+        fprintf(
+            stderr,
+            "continuation draws: a draw of another vertex texture was given to the full setup %llu times (1 "
+            "expected), took %llu short setups (0 expected) and left %u green, %u blue, %u red (0 of each expected); a draw of the "
+            "draw before's vertex texture took %llu short setups (1 expected) and left %u green, %u red (16 and 0 "
+            "expected)\n",
+            (unsigned long long)refused, (unsigned long long)other, px[0].green, px[0].blue, px[0].red,
+            (unsigned long long)continued, px[1].green, px[1].red);
+    CHECK(ok);
+    puts("continuation draws: a draw of the draw before's vertex texture takes the short setup, one of another "
+         "texture the full setup");
+    return 0;
+}
+
 /* The highest index a draw reads (render.c's draw_last_vertex) bounds its streams' ranges, and is kept for an index
    range until the range's memory changes. In a stream of 512 vertices, 0 to 3 a red quad and 508 to 511 a green one,
    indices of the red quad bound the range to its first 4 KiB. The same indices rewritten to the green quad's must
@@ -2418,6 +2533,7 @@ static int check_index_draws(void) {
     if (g_vk.has_shader_draw_parameters) CHECK(!draw_params_case(channel, target, indices, address));
     CHECK(!continuation_case(channel, target, indices));
     CHECK(!vertex_int_texture_case(channel, target, address));
+    CHECK(!vertex_texture_continuation_case(channel, target, indices, address));
     CHECK(!vertex_query_volume_case(channel, target, address));
     CHECK(!fragment_query_volume_case(channel, target, address));
     CHECK(!fragment_query_slots_case(channel, target, address));
