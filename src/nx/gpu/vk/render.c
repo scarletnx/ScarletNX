@@ -2825,11 +2825,13 @@ static int tex_resolve_memo(const DsState* ds, u32 handle, TexRes* x) {
        same answer with no check. The generations are read before the checks below, which keep them if they pass */
     u32 egen = 0;
     int egen_ok = 0;
-    if (m && !m->rt && !m->over && m->t && !m->t->host && g_settings.texture_events) {
+    /* The epoch check comes first: surf_free may have freed m->t since this memo kept it, and it moves the epoch */
+    if (m && !m->rt && !m->over && m->t && m->surf_epoch == vk_surf_epoch_at(m->t_gva) && !m->t->host &&
+        g_settings.texture_events) {
         tex_events_watch();
         egen_ok = tex_events_gen(m->t, tic_at, tsc_at, &egen);
         const int same = egen_ok && m->e_ok && m->egen == egen && m->e_present == g_vk_present &&
-                         m->e_epoch == epoch && m->surf_epoch == vk_surf_epoch_at(m->t_gva) && m->t->quiet &&
+                         m->e_epoch == epoch && m->t->quiet &&
                          m->t->upload_valid && m->t->wgen == m->e_wgen;
         g_stats.n.gens[!same ? VK_GENS_EVENTS_CHECKED : state_check() ? VK_GENS_EVENTS_CROSSED : VK_GENS_EVENTS_KEPT]++;
         if (same && state_check()) { /* checked in full as well: a change is an event the model missed */
