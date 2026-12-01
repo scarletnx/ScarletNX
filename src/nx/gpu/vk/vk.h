@@ -4084,6 +4084,20 @@ enum { VK_TOP_KEPT, VK_TOP_SCANNED, VK_TOP_UNKNOWN, VK_TOP_N };
 /* A windowed constant buffer bank's binding (render.c's cb_window_place): in a window, or bound alone; and the searches
    of the rings' chunks for the buffer a window would be in */
 enum { VK_CBW_PLACED, VK_CBW_ALONE, VK_CBW_SEARCHED, VK_CBW_N };
+/* draw_timing: why a stage set's textures part was made in full (render.c's stage_set_): the first input of its key
+   that is not the stage's last key's (VK_PART_INS of them, tex_part_inputs), or the program, stage or targets, a
+   handle, no part before it, a part before it that was none to keep, or the same key with a texture that takes a check
+   of its own */
+enum {
+    VK_PART_INS = 17,
+    VK_PART_FIXED = VK_PART_INS,
+    VK_PART_HANDLE,
+    VK_PART_FIRST,
+    VK_PART_UNKEPT,
+    VK_PART_CHECK,
+    VK_PART_N
+};
+enum { VK_PART_SLOT_N = 8 }; /* and what of a slot made a part none to keep */
 typedef struct {
     u64 lookups; /* draws that looked for a kept state */
     u64 last;    /* of them, those that took the last draw's */
@@ -4101,6 +4115,7 @@ typedef struct {
     u64 slot[VK_SLOT_N], pool[VK_POOL_N], gens[VK_GENS_N];
     u64 top[VK_TOP_N], top_indices; /* the index ranges' lookups, and the indices of those scanned again */
     u64 cb_window[VK_CBW_N];
+    u64 part_made[VK_PART_N], part_slot[VK_PART_SLOT_N]; /* draw_timing: textures parts made in full, and why */
     u64 inl[4][2]; /* the inline blocks' lookups (render.c's cb_get, root_get), each kept or staged again: bank 0 copies
                       that reach its base vertex and base instance words (SH_CB0_BASE_VERTEX), bank 0 copies that end
                       before them, bank 2, the root tables */
