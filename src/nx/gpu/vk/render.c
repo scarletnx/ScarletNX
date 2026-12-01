@@ -1938,7 +1938,13 @@ static alignas(64) typeof(g_slot_n) w_g_slot_n;
    not kept for an event during the resolve, the checks
    that failed by the first event met */
 enum { TX_IX_STAMPS, TX_IX_EVENTS, TX_IX_MADE, TX_IX_UNKEPT, TX_IX_RACED, TX_IX_F_SURFACE, TX_IX_F_KIND, TX_IX_F_GENS,
-       TX_IX_F_HEADERS, TX_IX_F_TEXTURE, TX_IX_TABLE, TX_IX_N };
+       TX_IX_F_HEADERS, TX_IX_F_TEXTURE, TX_IX_TABLE,
+       /* the event index: entries cleared by a logged event, logs that told nothing (every entry cleared), entries
+          made with no index */
+       TX_IX_EV_CLEARED, TX_IX_EV_ALL, TX_IX_UNINDEXED,
+       TX_IX_EV_MISSED, /* draw_state_check: an indexed entry not cleared whose generations moved */
+       TX_IX_EV_SWEPT,  /* the index swept of its stale nodes, when none was free */
+       TX_IX_N };
 static u64 g_tx_ix_n[TX_IX_N];
 static alignas(64) typeof(g_tx_ix_n) w_g_tx_ix_n;
 static u64 g_slot_total[SLOT_N]; /* since the start: the statistics line zeroes g_slot_n */
@@ -2264,12 +2270,16 @@ void vk_render_stats_log(void) {
         LOG("vulkan: textures by their pool index (tex_ix) in the last %llu presents: %llu taken by the stamps, %llu by "
             "their events; %llu entries made, %llu resolves not kept, %llu not kept for an event during the resolve; "
             "failed by the surface %llu, a target or host texture %llu, the events over its memory %llu, the headers "
-            "written %llu, the texture's check %llu; fragment keys from the table by its stamps %llu\n",
+            "written %llu, the texture's check %llu; fragment keys from the table by its stamps %llu; the event index "
+            "cleared %llu entries, cleared all %llu times, and did not index %llu; %llu events it missed (draw_state_check); swept %llu times\n",
             (unsigned long long)presents, (unsigned long long)n[TX_IX_STAMPS], (unsigned long long)n[TX_IX_EVENTS],
             (unsigned long long)n[TX_IX_MADE], (unsigned long long)n[TX_IX_UNKEPT], (unsigned long long)n[TX_IX_RACED],
             (unsigned long long)n[TX_IX_F_SURFACE], (unsigned long long)n[TX_IX_F_KIND],
             (unsigned long long)n[TX_IX_F_GENS], (unsigned long long)n[TX_IX_F_HEADERS],
-            (unsigned long long)n[TX_IX_F_TEXTURE], (unsigned long long)n[TX_IX_TABLE]);
+            (unsigned long long)n[TX_IX_F_TEXTURE], (unsigned long long)n[TX_IX_TABLE],
+            (unsigned long long)n[TX_IX_EV_CLEARED], (unsigned long long)n[TX_IX_EV_ALL],
+            (unsigned long long)n[TX_IX_UNINDEXED], (unsigned long long)n[TX_IX_EV_MISSED],
+            (unsigned long long)n[TX_IX_EV_SWEPT]);
     }
     if (g_spirv_translate.cb_bda) {
         LOG("vulkan: constant buffer tables by device address in the last %llu presents: %llu taken with no lookup, "
@@ -3423,12 +3433,37 @@ typedef struct {
     u32 hdr_epoch, wseen, cgen; /* the headers' CPU writes (headers_unwritten) */
     u8 cgen_ok, ok;
     u8 rt; /* the texture is a render target read whole, as the memo keeps one (TexMemo.rt) */
+    /* tex_ix_index: the entry's granules are in the event index (indexed), and no event logged over them since it was
+       made (ev_ok). serial: its make, which the index's nodes name */
+    u8 indexed, ev_ok;
+    u32 serial;
     u32 used;
 } TexIx;
 static struct {
     TexIx e[1u << TEX_IX_BITS][TEX_IX_WAYS];
     u32 use;
 } g_tex_ix[RC_SLOTS];
+/* The event index of tex_ix (docs/dev/draw-path-rewrite.md, option B's texture step): the entries by the slots of
+   their granules (addr_gens_slots), which ADDR_GENS_TEX's log of bumps (addr_gens_log_drain) clears. A node names an
+   entry by its number and its serial, and what it covers: the headers or a plain texture (every bump), or a target
+   read whole (only ADDR_GENS_GPU's bumps: its own draws change its pixels, not what a slot binds). A drain clears the
+   entries of each slot logged, and drops the nodes it walks that name an entry cleared or made again since. An entry
+   over more granules than TEX_IX_SPAN, or made when no node was free, is not indexed, and reads its generations at
+   each check as before */
+#define TEX_IX_NODES 131072
+#define TEX_IX_SPAN  64
+enum { TEX_EV_ANY, TEX_EV_GPU };
+static struct {
+    int started;
+    u64 tail;
+    u32 head[ADDR_GENS_SLOTS]; /* a slot's first node, plus one: 0 for none */
+    u32 free, fresh;           /* the free nodes' first, plus one; the nodes never used, from the top */
+    struct {
+        u32 next, serial;
+        u16 entry;
+        u8 kind;
+    } node[TEX_IX_NODES];
+} g_tix_ev[RC_SLOTS];
 static int tex_ix_on(void) {
     return g_settings.tex_ix && g_settings.draw_slots >= 3 && g_settings.draw_batches != 2 && g_settings.texture_events &&
            !gpu_spec();
@@ -3476,6 +3511,94 @@ static int tex_ix_target_take(Surf* t) {
     note_read(t);
     return 1;
 }
+static TexIx* tex_ix_entry(u32 k) { return &g_tex_ix[t_rc].e[0][0] + k; }
+static void tex_ev_node_free(u32 k) {
+    g_tix_ev[t_rc].node[k].next = g_tix_ev[t_rc].free;
+    g_tix_ev[t_rc].free = k + 1;
+}
+static void tex_ev_event(u32 slot, u32 kind, void* ctx) {
+    (void)ctx;
+    __typeof__(g_tix_ev[0])* ev = &g_tix_ev[t_rc];
+    if (kind == ADDR_GENS_LOG_ALL) { /* the log tells nothing: every entry cleared, and the index empty */
+        for (u32 k = 0; k < TEX_IX_WAYS << TEX_IX_BITS; k++) tex_ix_entry(k)->ev_ok = 0;
+        memset(ev->head, 0, sizeof ev->head);
+        ev->free = ev->fresh = 0;
+        CNT(g_tx_ix_n)[TX_IX_EV_ALL]++;
+        return;
+    }
+    u32* at = &ev->head[slot];
+    while (*at) {
+        const u32 k = *at - 1;
+        TexIx* e = tex_ix_entry(ev->node[k].entry);
+        const int live = e->serial == ev->node[k].serial && e->ev_ok;
+        if (live && ev->node[k].kind == TEX_EV_GPU && kind != ADDR_GENS_LOG_GPU) { /* a target's own draws */
+            at = &ev->node[k].next;
+            continue;
+        }
+        if (live) {
+            e->ev_ok = 0;
+            CNT(g_tx_ix_n)[TX_IX_EV_CLEARED]++;
+        }
+        *at = ev->node[k].next;
+        tex_ev_node_free(k);
+    }
+}
+/* the events logged since the last drain, which clear the entries over them */
+static void tex_ev_drain(void) {
+    __typeof__(g_tix_ev[0])* ev = &g_tix_ev[t_rc];
+    if (!ev->started) {
+        addr_gens_log_start();
+        ev->tail = addr_gens_log_head();
+        ev->started = 1;
+        return;
+    }
+    if (addr_gens_log_head() != ev->tail) ev->tail = addr_gens_log_drain(ev->tail, tex_ev_event, NULL);
+}
+/* every slot's list without the nodes that name an entry cleared or made again since: when no node is free */
+static void tex_ev_sweep(void) {
+    __typeof__(g_tix_ev[0])* ev = &g_tix_ev[t_rc];
+    for (u32 slot = 0; slot < ADDR_GENS_SLOTS; slot++)
+        for (u32* at = &ev->head[slot]; *at;) {
+            const u32 k = *at - 1;
+            const TexIx* e = tex_ix_entry(ev->node[k].entry);
+            if (e->serial == ev->node[k].serial && e->ok && e->ev_ok) {
+                at = &ev->node[k].next;
+                continue;
+            }
+            *at = ev->node[k].next;
+            tex_ev_node_free(k);
+        }
+    CNT(g_tx_ix_n)[TX_IX_EV_SWEPT]++;
+}
+/* e's granules into the index: the headers' and the texture's (a target's for ADDR_GENS_GPU alone). 0 where they are
+   too many or no node is free */
+static int tex_ev_index(TexIx* e, u32 k, u64 tic_at, u64 tsc_at, const Surf* t, int rt) {
+    __typeof__(g_tix_ev[0])* ev = &g_tix_ev[t_rc];
+    u32 slots[2 + TEX_IX_SPAN], kinds[2 + TEX_IX_SPAN];
+    u32 n = addr_gens_slots(tic_at, 32, slots, 1);
+    n += addr_gens_slots(tsc_at, 32, slots + n, 1);
+    const u32 nt = n == 2 ? addr_gens_slots(t->gva, rt ? vk_surf_guest_size(t) : t->size, slots + 2, TEX_IX_SPAN) : 0;
+    if (!nt) return 0;
+    for (u32 i = 0; i < 2 + nt; i++) kinds[i] = i >= 2 && rt ? TEX_EV_GPU : TEX_EV_ANY;
+    n = 2 + nt;
+    if (!ev->free && ev->fresh + n > TEX_IX_NODES) tex_ev_sweep();
+    for (u32 i = 0; i < n; i++) {
+        u32 j;
+        if (ev->free) {
+            j = ev->free - 1;
+            ev->free = ev->node[j].next;
+        } else if (ev->fresh < TEX_IX_NODES)
+            j = ev->fresh++;
+        else
+            return 0; /* the nodes put stay: they name this serial, and a drain drops them */
+        ev->node[j].entry = (u16)k;
+        ev->node[j].serial = e->serial;
+        ev->node[j].kind = (u8)kinds[i];
+        ev->node[j].next = ev->head[slots[i]];
+        ev->head[slots[i]] = j + 1;
+    }
+    return 1;
+}
 /* whether e, an entry of handle for ds, still gives its texture: by the stamps, else by the events over it */
 static int tex_ix_holds(TexIx* e, const DsState* ds, u32 handle, const TexStamps* now) {
     Surf* t = e->sl.res.t;
@@ -3496,7 +3619,15 @@ static int tex_ix_holds(TexIx* e, const DsState* ds, u32 handle, const TexStamps
         fail = TX_IX_F_SURFACE;
     else if (t->is_rt != e->rt || t->host || rdep_meets(t) || jn_meets(t))
         fail = TX_IX_F_KIND;
-    else if (tex_events_watch(), !tex_ix_gen(t, e->rt, tic_at, tsc_at, &egen) || egen != e->egen)
+    else if (e->indexed ? !e->ev_ok || atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed)
+                        : (tex_events_watch(), !tex_ix_gen(t, e->rt, tic_at, tsc_at, &egen) || egen != e->egen))
+        fail = TX_IX_F_GENS;
+    else if (e->indexed && state_check() && (!tex_ix_gen(t, e->rt, tic_at, tsc_at, &egen) || egen != e->egen) &&
+             (tex_ev_drain(), e->ev_ok)) { /* drained again: a bump logged after the first drain is no miss */
+        CNT(g_tx_ix_n)[TX_IX_EV_MISSED]++; /* the generations moved where the index cleared nothing */
+        slot_wrong("texture's event index");
+        fail = TX_IX_F_GENS;
+    } else if (e->indexed && state_check() && !e->ev_ok)
         fail = TX_IX_F_GENS;
     else if (!headers_unwritten(e->sl.res.tic, e->sl.res.tsc, (HdrSeen){&e->hdr_epoch, &e->wseen, &e->cgen, &e->cgen_ok},
                                 tic_at, tsc_at, now->ww_epoch, vk_ww_now()))
@@ -3531,6 +3662,7 @@ static TexIx* tex_ix_find(const DsState* ds, u32 handle, const TexStamps* now) {
     if ((handle & 0xFFFFF) > ds->bind.tex_max || ((handle >> 20) & 0xFFF) > ds->bind.smp_max || ds->bind.smp_mode)
         return NULL;
     TexIx* set = tex_ix_set(handle);
+    if (g_settings.tex_ix >= 2) tex_ev_drain();
     for (u32 w = 0; w < TEX_IX_WAYS; w++)
         if (tex_ix_is(&set[w], ds, handle)) {
             if (!tex_ix_holds(&set[w], ds, handle, now)) return NULL;
@@ -3593,6 +3725,7 @@ static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
                      !memcmp(e->sl.res.tsc, x->tsc, sizeof x->tsc);
     const __typeof__(e->sl.view) view = e->sl.view;
     const __typeof__(e->sl.smp) smp = e->sl.smp;
+    const u32 serial = e->serial + 1; /* the index's nodes of its last make no longer name it */
     *e = (TexIx){.sl = {.ds = gpu_ds_canonical(ds), .tex_pool = ds->bind.tex_pool, .smp_pool = ds->bind.smp_pool,
                         .handle = handle, .res = *x},
                  .at = now,
@@ -3606,7 +3739,13 @@ static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
                  .wseen = seen,
                  .ok = 1,
                  .rt = (u8)rt,
+                 .serial = serial,
                  .used = ++g_tex_ix[t_rc].use};
+    if (g_settings.tex_ix >= 2) {
+        e->indexed = (u8)tex_ev_index(e, (u32)(e - &g_tex_ix[t_rc].e[0][0]), tic_at, tsc_at, t, rt);
+        e->ev_ok = e->indexed;
+        if (!e->indexed) CNT(g_tx_ix_n)[TX_IX_UNINDEXED]++;
+    }
     if (same) {
         e->sl.view = view;
         e->sl.smp = smp;
