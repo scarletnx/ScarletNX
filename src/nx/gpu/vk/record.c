@@ -859,6 +859,7 @@ VkResult vk_rec_present_result(void) {
    binds it made, and only into targets the game regenerates every frame (rec_async_pass): elsewhere the bind
    waits. A new shader's compile, 60 to 400 ms on one driver, stalled the frame it first appeared in */
 int g_draw_run; /* render.c's draw run, under vk_lock */
+u64 g_rec_seq;  /* under vk_lock too (vk.h) */
 static int g_rec_unbound;
 static u64 g_rec_dropped, g_rec_skipped;
 static int g_rec_async; /* render.c's rec_async_pass: async_pipelines may skip the next draws */

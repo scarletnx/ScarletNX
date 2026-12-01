@@ -1562,8 +1562,8 @@ static int vertex_int_texture_case(GpuChannel* channel, u64 target, u64 address)
    held by a key that the draw never wrote. Through gpu_draw, whose records tell the renderer that a draw is the next
    one after another. Only where draws join runs (constant banks by address): elsewhere no draw continues another */
 static int continuation_case(GpuChannel* channel, u64 target, u64 indices) {
-    if (!g_spirv_translate.draw_index || !g_spirv_translate.cb_address) {
-        puts("continuation draws: SKIP, the device draws no runs of draws (constant banks by address)");
+    if (!(g_spirv_translate.draw_index && g_spirv_translate.cb_address) && !g_spirv_translate.cb_bda) {
+        puts("continuation draws: SKIP, the device reads no constant banks by address (from a block or a table)");
         return 0;
     }
     const u32 list[6] = {4, 5, 7, 5, 6, 7};
@@ -1611,8 +1611,8 @@ static int continuation_case(GpuChannel* channel, u64 target, u64 indices) {
    records tell the renderer that a draw is the next one after another. Only where draws join runs (constant banks by
    address): elsewhere no draw continues another */
 static int vertex_texture_continuation_case(GpuChannel* channel, u64 target, u64 indices, u64 address) {
-    if (!g_spirv_translate.draw_index || !g_spirv_translate.cb_address) {
-        puts("continuation draws: SKIP, the device draws no runs of draws (constant banks by address)");
+    if (!(g_spirv_translate.draw_index && g_spirv_translate.cb_address) && !g_spirv_translate.cb_bda) {
+        puts("continuation draws: SKIP, the device reads no constant banks by address (from a block or a table)");
         return 0;
     }
     const u64 program = address + 0x3000, pool = address + 0x1F000, samplers = pool + 0x100, bank_a = pool + 0x200,
