@@ -33,6 +33,10 @@ enum { SGX_ARM_EQ, SGX_ARM_NE, SGX_ARM_CS, SGX_ARM_CC, SGX_ARM_MI, SGX_ARM_PL, S
        SGX_ARM_LS, SGX_ARM_GE, SGX_ARM_LT, SGX_ARM_GT, SGX_ARM_LE, SGX_ARM_COUNT };
 
 /* ---- what mach.h asks of the machine ---- */
+/* the assembler takes a region's records as the passes left them, as x86-64's does: storing each region and making it
+   again gave the same words for a fifth of the code units' CPU. A unit made whole stores them all the same (mach.h's
+   SGX_STORES), so this is for the units that are not: a function made and assembled alone */
+#define SGX_STORED_FORM 0
 #define SGX_NREG 32
 #define SGX_NXREG 32
 #define SGX_FIX 32
