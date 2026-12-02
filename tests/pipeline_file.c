@@ -1580,18 +1580,25 @@ static void check_build_words(void) {
 }
 
 /* bytes_stable's records: twelve shaders of the shipped file named (PF_SHIPREF), each with a compute pipeline of a
-   64 KiB program whose bytes repeat as SPIR-V's words do, and a pipeline of each but the first with the one before it.
-   Each is a record another build reads (pf_retake); none holds ShaderInfo */
+   64 KiB program, and a pipeline of each but the first with the one before it. Each is a record another build reads
+   (pf_retake); none holds ShaderInfo. A program is 8-byte instructions of 64 kinds in an order an LCG picks, as code
+   repeats its instructions: zstd packs it apart at each level up to 19, past which a unit of PF_UNIT_BYTES packs the
+   same */
 #define BYTES_CODE (64u << 10)
 static void bytes_records(PFile* pf) {
     static u8 code[BYTES_CODE + 32];
     for (u32 k = 0; k < 12; k++) {
         const PfCsPipe c = {0x1122334455667788ull + k, 64, 2, 1, 4096, 0x1230, k % 3, 24 + k, BYTES_CODE + k % 5 * 8};
-        u32 cbr[8];
+        u32 cbr[8] = {0};
         u8 key[KEYB];
         pf_shipref(pf, 0x100000 + (u64)k, 0x10000 * (u64)(k + 1), 0x9E3779B97F4A7C15ull * (u64)(k + 1));
         for (u32 i = 0; i < c.ncbr * 4; i++) cbr[i] = k * 1000 + i;
-        for (u32 i = 0; i < c.ncode; i++) code[i] = (u8)(i % 9 * 17 + k);
+        u64 x = 0x9E3779B97F4A7C15ull * (k + 1);
+        for (u32 i = 0; i < c.ncode; i += 8) {
+            x = x * 6364136223846793005ull + 1442695040888963407ull;
+            const u64 insn = 0xD6E8FEB86659FD93ull * ((x >> 58) + 1);
+            memcpy(code + i, &insn, sizeof insn);
+        }
         make_key((int)k, key);
         pf_cspipe(pf, &c, cbr, key, code);
         if (k) {
@@ -1615,7 +1622,7 @@ static u64 fnv1a(u64 h, const void* p, size_t n) {
 static void bytes_stable(void) {
     static const char* const what[3] = {"the file written as its records come", "the file saved as units",
                                         "the shaders packed alone"};
-    static const u64 pinned[3] = {0xEBB7B3B86F1F3E86ull, 0x8A972BD466C1803Full, 0x27F122F36BB4F3FDull};
+    static const u64 pinned[3] = {0x2CB455B8DF2DA97Eull, 0xB1EFC62541A24008ull, 0x27F122F36BB4F3FDull};
     u64 hash[3];
     size_t bytes[3] = {0}, hsize = 0;
     int same = 1;
@@ -1630,11 +1637,11 @@ static void bytes_stable(void) {
         bytes_records(&pf);
         close_file(&pf);
         u8* d = file_bytes(&bytes[f]);
-        /* each record whole and of its kinds: the units file's all units */
+        /* each record whole and of bytes_records' kinds, or a unit of them */
         for (size_t at = hsize; at < bytes[f];) {
             u32 type, len;
             CHECK(snx_prep_record(d, at, bytes[f], &type, &len));
-            CHECK(f ? type == PF_UNIT : type == PF_SHIPREF || type == PF_CSPIPE || type == PF_PIPE);
+            CHECK(type == PF_SHIPREF || type == PF_CSPIPE || type == PF_PIPE || (f && type == PF_UNIT));
             at += PF_REC + len;
         }
         hash[f] = fnv1a(0xCBF29CE484222325ull, d, bytes[f]);
