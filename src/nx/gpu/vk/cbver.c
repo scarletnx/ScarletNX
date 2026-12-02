@@ -691,12 +691,14 @@ void vk_cbv_mirror_copy(VkCommandBuffer cb) {
                 const u32 o = (w * 64 + s) * 4;
                 memcpy(sp + at, x->b + o, (size_t)len * 4);
                 reg_add(at, base + o, (u64)len * 4);
+                vk_gmmu_copy_in(base + o, (u64)len * 4);
                 at += (u64)len * 4;
                 m = len + s >= 64 ? 0 : m & ~(((1ull << len) - 1) << s);
             }
         }
         x->copied = x->gen;
     }
+    vk_gmmu_copy_in_end();
     vk_mirror_copy_in(cb, sb, so, (const u64(*)[3])g_cbv.reg, g_cbv.nreg);
     g_cbv.st.mir_copies++;
     g_cbv.st.mir_regions += g_cbv.nreg;

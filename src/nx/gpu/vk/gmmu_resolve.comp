@@ -28,6 +28,7 @@ layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Sl
 const uint REC_OWNED_MANY = 4u; /* more parts that a GPU owner holds than the log takes */
 const uint REC_NO_GUEST = 8u;   /* a GPU page with no guest page: the mirror holds none of its pages */
 const uint REC_NO_COPY = 16u;   /* a page that the mirror has no copy of yet: its first is at the submission's end */
+const uint REC_LATER = 32u;     /* the mirror took a later inline write's words over it in the submission */
 struct Rec {
     uint64_t gva;    /* the bank's guest GPU address */
     uint64_t expect; /* the CPU's answer: the mirror's address, or its copy's */
@@ -165,7 +166,7 @@ void main() {
         /* under a write of the log: composed, and compared with the mirror's bytes that it read */
         if (lid == 0u) atomicAdd(c.covered, 1u);
     }
-    if (r.served == 0u && (r.flags & (REC_OWNED_MANY | REC_NO_GUEST | REC_NO_COPY)) != 0u) {
+    if (r.served == 0u && (r.flags & (REC_OWNED_MANY | REC_NO_GUEST | REC_NO_COPY | REC_LATER)) != 0u) {
         if (lid == 0u) atomicAdd(c.kept, 1u);
         return;
     }
