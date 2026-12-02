@@ -6177,6 +6177,11 @@ typedef struct {
     u32 use_lod[SH_MAXTEX];
     u32 slot[SH_MAXTEX]; /* each used texture's slot */
     u32 surf_epoch; /* g_vk_surf_epoch in the key */
+    /* the GPU-side writes: gpu_mem_generation() when the part was made, or when its headers and textures were last
+       found unwritten since (tex_part_held), and the pools its handles index, to ask the headers' pages */
+    u64 gw, tex_pool, smp_pool;
+    u64 plain; /* the slots with a handle of their own: an indexed slot's textures are no part of the part */
+    u32 smp_mode;
     Surf* bp[2 * SH_MAXTEX]; /* each slot's resolved texture and bound one */
     u32 words[SH_MAXTEX];
     /* with the pool map: the own bits the part set and cleared in the draw's block, the slots its
@@ -6199,8 +6204,10 @@ static u64 tex_part_fixed(const VkSh* s, int stage, Surf* const* rt, Surf* zt, u
 }
 /* a textures part's key: fixed (tex_part_fixed), and what the part reads of the draw: the bindings, each slot's
    handle (hs, 0 for an indexed slot), the draw's map as the stage found it (map_state: g_map_draw.state), the frame
-   and the submission, and the stamps of the GPU-side writes, the surfaces (epoch, as the caller read it) and the
-   CPU's write epochs that the texture lookups check. Never 0 */
+   and the submission, and the stamps of the surfaces (epoch, as the caller read it) and the CPU's write epochs that
+   the texture lookups check. Not the GPU-side writes: the count of them all moves with each constant buffer upload,
+   tens of thousands a present, and on one device that made 3 parts of 4 again. tex_part_held asks them of the
+   part's own pages. Never 0 */
 /* draw_timing: what made a stage's part be made in full (VkDrawCounts.part_made), the inputs of its key in order and
    then what is no input, and the slot that kept a part from being one to keep (part_slot) */
 static const char* const g_tex_part_made[VK_PART_N] = {"the draw state",
@@ -6208,7 +6215,7 @@ static const char* const g_tex_part_made[VK_PART_N] = {"the draw state",
                                                        "the sampler pool",
                                                        "the pools' sizes",
                                                        "the texture bank or sampler mode",
-                                                       "a GPU-side write",
+                                                       "a GPU-side write over its headers or textures",
                                                        "a result added",
                                                        "a write in place",
                                                        "a storage image",
@@ -6240,7 +6247,7 @@ static void tex_part_inputs(const DsState* ds, int mapped, int map_state, u32 ep
                                   ds->bind.smp_pool,
                                   (u64)ds->bind.tex_max << 32 | ds->bind.smp_max,
                                   (u64)ds->bind.tex_bank << 8 | ds->bind.smp_mode,
-                                  gpu_mem_generation(),
+                                  0, /* the GPU-side writes: asked of the part's own pages (tex_part_held) */
                                   atomic_load_explicit(&g_pend_any.adds, memory_order_acquire),
                                   vk_uma_writes(),
                                   vk_gfx_image_adds(),
@@ -6265,8 +6272,37 @@ static u64 tex_part_key(u64 fixed, const u64 in[VK_PART_INS], const u32* hs, int
    shed of device memory, vk_tex_coarser, changes them and moves no stamp of the key). res, hs: the fragment stage's
    slots as fs_key resolved them for this draw, NULL for a stage before it. Where it holds, its textures are noted read
    and used as the part's lookups did */
-static int tex_part_held(const TexPart* tp, u64 key, int nt, const TexRes* res, const u32* hs) {
+/* whether a GPU-side write came over tp's pages since tp->gw: each slot's texture and sampler headers, by its handle
+   in hs, and each texture's memory. Elsewhere the writes leave the part as it is, and its stamp moves to now */
+static int tex_part_written(TexPart* tp, int nt, const u32* hs) {
+    const u64 now = gpu_mem_generation(); /* before the asks: a write during them is newer than the stamp */
+    if (now == tp->gw) return 0;
+    const u64 since = tp->gw;
+    for (int i = 0; i < nt; i++) {
+        const u64 tic = hs[i] & 0xFFFFFu, own = hs[i] >> 20 & 0xFFFu, tsc = tp->smp_mode ? tic : own;
+        if (!(tp->plain >> i & 1)) continue;
+        if (gpu_mem_dirty_since(since, tp->tex_pool + tic * 32, 32) ||
+            gpu_mem_dirty_since(since, tp->smp_pool + tsc * 32, 32) ||
+            (tsc != own && gpu_mem_dirty_since(since, tp->smp_pool + own * 32, 32)))
+            return 1;
+    }
+    for (u32 k = 0; k < tp->nbp; k++) {
+        const Surf* b = tp->bp[k];
+        if (b && !(b->gva >> 63) && gpu_mem_dirty_since(since, b->gva, b->is_rt ? vk_surf_guest_size(b) : b->size))
+            return 1;
+    }
+    tp->gw = now;
+    return 0;
+}
+/* set where tex_part_held found a GPU-side write over the part's pages: its row of what made a part again */
+static _Thread_local int t_tex_part_written;
+static int tex_part_held(TexPart* tp, u64 key, int nt, const TexRes* res, const u32* hs) {
+    t_tex_part_written = 0;
     if (tp->key != key || tp->nt != (u32)nt) return 0;
+    if (tex_part_written(tp, nt, hs)) {
+        t_tex_part_written = 1;
+        return 0;
+    }
     vk_share_lock(); /* one take for the part's textures (draw_batches=2), not one for each */
     /* the surface table as the key read it before the lock: no Surf of the part made or freed since */
     int held = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed) == tp->surf_epoch;
@@ -7635,6 +7671,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     u64 part_key = 0, part_fixed = 0;
     if (tp) tp->drawn = 0;
     const u32 part_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed);
+    const u64 part_gw = gpu_mem_generation(); /* before the part's lookups: a write during them is newer */
     if (part_keep) {
         part_fixed = tex_part_fixed(s, stage, rt, zt, n,
                                     (u32)images->sampled_general << 2 | (u32)(fb != NULL) << 1 | (u32)(scaled != NULL),
@@ -7647,7 +7684,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
             if (!held) {
                 u32 why = VK_PART_FIRST;
                 if (tp->key == part_key) {
-                    why = VK_PART_CHECK;
+                    why = t_tex_part_written ? 5 : VK_PART_CHECK;
                 } else if (tp->in_nt) {
                     why = VK_PART_UNKEPT;
                     if (tp->in_nt != nt || memcmp(tp->in_hs, hs, (size_t)nt * sizeof *hs)) why = VK_PART_HANDLE;
@@ -7700,6 +7737,12 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         }
         tex_part_count(1);
         tp->key = 0; /* made again below: only the counts, as the arrays are written before they are read */
+        tp->gw = part_gw;
+        tp->tex_pool = ds->bind.tex_pool;
+        tp->smp_pool = ds->bind.smp_pool;
+        tp->smp_mode = ds->bind.smp_mode;
+        tp->plain = 0;
+        for (int i = 0; i < nt; i++) tp->plain |= (u64) !(s->si.tex[i].flags & SNX_TEX_INDEXED) << i;
         tp->fixed = part_fixed;
         tp->mapped = mapped;
         tp->map_state = g_map_draw.state;
@@ -13681,7 +13724,7 @@ static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* 
    holds (tex_part_held: its textures quiet, noted read and used as its lookups did). Then the set, and the texture
    words of a program of the texture table, are this draw's too */
 static int cont_vtex(const DsState* ds) {
-    const TexPart* tp = &g_tex_part[t_rc][g_cont.vs_bind];
+    TexPart* tp = &g_tex_part[t_rc][g_cont.vs_bind];
     if (tp->key != g_cont.vkey) return 0; /* made again since */
     u32 hs[SH_MAXTEX];
     tex_handles(ds, g_cont.vs_bind, ds->bind.tex_bank, &g_cont.vs->si, g_cont.vnt, hs);

@@ -1615,8 +1615,9 @@ static int vertex_texture_continuation_case(GpuChannel* channel, u64 target, u64
         puts("continuation draws: SKIP, the device reads no constant banks by address (from a block or a table)");
         return 0;
     }
+    /* the texels on a page of their own: a GPU-side write over them is over no header's page */
     const u64 program = address + 0x3000, pool = address + 0x1F000, samplers = pool + 0x100, bank_a = pool + 0x200,
-              bank_b = pool + 0x300, texels = pool + 0x400;
+              bank_b = pool + 0x300, texels = address + 0x17000;
     const u64 vertex[] = {0xefd9ff800807ff00ull, /* ALD R0..3, a[0x80] */
                           0xeff1ff800707ff00ull, /* position */
                           0xefd9ff800907ff08ull, /* ALD R8..11, a[0x90]: the green quad's 0, 1, 0, 1 */
@@ -1630,8 +1631,8 @@ static int vertex_texture_continuation_case(GpuChannel* channel, u64 target, u64
     const u32 list[6] = {4, 5, 7, 5, 6, 7};
     const u32 ones[4] = {0x3f800000, 0, 0, 0}, zeros[4] = {0};
     u8 bytes[256] = {0};
-    IndexPixels px[2];
-    VkDrawCounts counts[4];
+    IndexPixels px[4];
+    VkDrawCounts counts[8];
     for (u32 t = 0; t < 2; t++) { /* R32_UINT, a buffer of 4, at texels + t * 16 */
         const u64 at = texels + t * 16;
         const u32 tic[8] = {0x0F | 4u << 7 | 4u << 10 | 4u << 13 | 4u << 16 | 2u << 19 | 3u << 22 | 4u << 25 | 5u << 28,
@@ -1667,10 +1668,14 @@ static int vertex_texture_continuation_case(GpuChannel* channel, u64 target, u64
     both.count = 6;
     /* each turn: the first draw makes the state's entry, the second keeps its resolve and a continuation, and the
        third is the next record. Turn 0's third draws both triangles from bank B; turn 1's the second from bank A.
+       Turn 2 is turn 1 after a constant buffer upload of the 3D engine to a page that is neither a header's nor
+       the texture's, a GPU-side write as a game makes about three a draw: it leaves the kept textures part as it is.
+       Turn 3 is turn 1 after a GPU-side write over the texture's texels, now zeros: the part is made again, and the
+       second triangle comes out black.
        With draw_timing, which counts why a stage's textures part is made in full (VkDrawCounts.part_made) */
     const int timed = g_settings.draw_timing;
     g_settings.draw_timing = 1;
-    for (u32 turn = 0; turn < 2; turn++) {
+    for (u32 turn = 0; turn < 4; turn++) {
         channel->ds.bind.cb_addr[0][2] = bank_a;
         vk_lock();
         rt_clear(channel, target, 4, 4, 0, 1);
@@ -1686,6 +1691,12 @@ static int vertex_texture_continuation_case(GpuChannel* channel, u64 target, u64
             channel->ds.bind.cb_addr[0][2] = bank_b;
             channel->ds.gen[DS_BIND] = ds_generation_next();
         }
+        if (turn == 2) {
+            r[0x8E0] = 256;
+            r[0x8E1] = (u32)((address + 0x1E000) >> 32), r[0x8E2] = (u32)(address + 0x1E000), r[0x8E3] = 0;
+            for (u32 i = 0; i < 4; i++) r3d_const_upload(channel, ones[i], i == 3);
+        }
+        if (turn == 3) CHECK(!put_words(texels, zeros, 4));
         vk_draw_counts(&counts[turn * 2]);
         stack_fill();
         gpu_draw(&channel->ds, turn ? &second : &both, &channel->owner);
@@ -1695,6 +1706,8 @@ static int vertex_texture_continuation_case(GpuChannel* channel, u64 target, u64
         vk_unlock();
     }
     g_settings.draw_timing = timed;
+    CHECK(!put_words(texels, ones, 4));
+    r[0x8E0] = r[0x8E1] = r[0x8E2] = r[0x8E3] = 0;
     r[0x811] = 0;
     r[0x55F] = 0;
     channel->ds.bind.cb_addr[0][2] = 0;
@@ -1735,6 +1748,34 @@ static int vertex_texture_continuation_case(GpuChannel* channel, u64 target, u64
                 (unsigned long long)made[1]);
     CHECK(ok);
     puts("textures parts: a draw of another vertex texture makes its stage's part in full, counted for the handle");
+    /* the GPU-side writes. The upload elsewhere leaves the part: its draw takes the short setup and makes no part
+       again. The write over the texture ends the part: its draw is set up in full and makes it again, counted for
+       the write, with the new texel in its triangle (the first triangle's pixels stay green) */
+    u64 kept_made = 0;
+    u32 kept_why = VK_PART_N; /* the first row counted, for the message */
+    for (u32 k = 0; k < VK_PART_N; k++) {
+        if (counts[5].part_made[k] != counts[4].part_made[k] && kept_why == VK_PART_N) kept_why = k;
+        kept_made += counts[5].part_made[k] - counts[4].part_made[k];
+    }
+    const u64 kept_short = counts[5].cont[0] - counts[4].cont[0], again = counts[7].cont[1] - counts[6].cont[1],
+              again_short = counts[7].cont[0] - counts[6].cont[0],
+              written = counts[7].part_made[5] - counts[6].part_made[5];
+    ok = !kept_made && kept_short == 1 && index_all_green(&px[2]) && again == 1 && !again_short && written == 1 &&
+         px[3].green && px[3].green < px[2].green && !px[3].blue && !px[3].red;
+    if (!ok)
+        fprintf(stderr,
+                "textures parts: after a constant buffer upload to another page the draw made %llu parts again (the "
+                "first for row %u of VkDrawCounts.part_made) and took %llu short setups (0 and 1 expected) and left "
+                "%u green, %u red (16 and 0 expected); after a "
+                "GPU-side write over its texture it took %llu short setups and was given to the full setup %llu times "
+                "(0 and 1 expected), with %llu parts counted for the write (1 expected), and left %u green, %u blue, "
+                "%u red (the first triangle's green alone, 0 and 0 expected)\n",
+                (unsigned long long)kept_made, kept_why, (unsigned long long)kept_short, px[2].green, px[2].red,
+                (unsigned long long)again_short, (unsigned long long)again, (unsigned long long)written, px[3].green,
+                px[3].blue, px[3].red);
+    CHECK(ok);
+    puts("textures parts: a constant buffer upload to another page leaves a kept part and its draw's short setup, a "
+         "GPU-side write over the part's texture makes it again");
     return 0;
 }
 
