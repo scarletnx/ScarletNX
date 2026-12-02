@@ -86,6 +86,7 @@ typedef struct {
 } GtCounts;
 typedef struct {
     u64 l1, pool, recs, log, counts, mirror;
+    u64 slots, wlog, wbytes; /* MODE_BLOCKS: the composed banks' slots and the inline write log (vk_cbv_compose_flush) */
     u32 mode, nrec;
 } GtParams;
 enum { MODE_COMPARE = 1, MODE_BLOCKS = 2 }; /* gmmu_resolve.comp */
@@ -244,9 +245,14 @@ static void log_scanned(u64 cpu, u64 n) {
     log_add(cpu, n, 1);
 }
 int vk_gmmu_resolve_on(void) { return vk_mirror_sync_on() && make(); }
-void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
-    if (!vk_gmmu_resolve_on()) return;
-    if (g_gt.nrec == g_gt.caprec) {
+static void rec_grow(void);
+void vk_gmmu_rec_compose(u64 gva, u32 size, u64 slot, u32 seq, u64 block) {
+    if (g_gt.nrec == g_gt.caprec) rec_grow();
+    g_gt.rec[g_gt.nrec++] =
+        (GtRec){.gva = gva, .expect = slot, .block = block, .size = size, .served = 2, .clock = seq};
+}
+static void rec_grow(void) {
+    {
         const u32 c = g_gt.caprec ? g_gt.caprec * 2 : 4096;
         GtRec* grown = realloc(g_gt.rec, (size_t)c * sizeof *grown);
         u64* rcpu = grown ? realloc(g_gt.rcpu, (size_t)c * sizeof *rcpu) : NULL;
@@ -259,6 +265,10 @@ void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
         g_gt.rec = grown;
         g_gt.caprec = c;
     }
+}
+void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
+    if (!vk_gmmu_resolve_on()) return;
+    if (g_gt.nrec == g_gt.caprec) rec_grow();
     if (!g_settings.draw_state_check) { /* the address alone */
         g_gt.rec[g_gt.nrec++] =
             (GtRec){.gva = gva, .expect = expect, .block = block, .size = size, .served = served != 0};
@@ -430,7 +440,12 @@ void vk_gmmu_resolve_blocks(VkCommandBuffer up) {
     if (g_gt.on <= 0 || !g_gt.nstaged) return;
     const u32 nrec = g_gt.nstaged;
     g_gt.nstaged = 0;
-    const GtParams pc = {.l1 = g_gt.addr[0],
+    u64 slots = 0, wlog = 0, wbytes = 0;
+    vk_cbv_compose_params(&slots, &wlog, &wbytes);
+    const GtParams pc = {.slots = slots,
+                         .wlog = wlog,
+                         .wbytes = wbytes,
+                         .l1 = g_gt.addr[0],
                          .pool = g_gt.addr[1],
                          .recs = g_gt.staged,
                          .counts = g_gt.addr[2],

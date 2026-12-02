@@ -846,6 +846,48 @@ void vk_cbv_bank_note(int kind, u64 ns) {
     g_ring.st.n[kind]++;
     g_ring.st.ns[kind] += ns * 16;
 }
+/* D2b of the G2 design: the slots of the banks that the GPU composes in this submission (gmmu_resolve.comp), each at
+   an offset that the record holds, staged whole at the flush with the word log they read */
+#define COMPOSE_CAP (8u << 20)
+static struct {
+    u64 bytes; /* the slots' bytes so far */
+    u32 n;
+    u64 slots, log, wbytes; /* staged at the flush, for vk_gmmu_resolve_blocks (vk_cbv_compose_params) */
+} g_comp;
+int vk_cbv_compose_slot(u32 size, u64* off, u32* seq) {
+    /* the slots are in staging, which the CPU writes beside them (vk_cbv_ring's reason) */
+    if (g_ring.pipe_on < 0 || !vk_devmem_coherent() || g_comp.bytes + size > COMPOSE_CAP) return 0;
+    *off = g_comp.bytes;
+    *seq = g_ring.nlog;
+    g_comp.bytes += (size + 255u) & ~255u;
+    g_comp.n++;
+    return 1;
+}
+void vk_cbv_compose_params(u64* slots, u64* log, u64* bytes) {
+    *slots = g_comp.slots;
+    *log = g_comp.log;
+    *bytes = g_comp.wbytes;
+    g_comp.slots = g_comp.log = g_comp.wbytes = 0;
+}
+static void compose_stage(void) {
+    g_comp.slots = g_comp.log = g_comp.wbytes = 0;
+    if (!g_comp.n) return;
+    VkBuffer sb, lb, bb;
+    u64 so, lo, bo;
+    if (!vk_stage(g_comp.bytes, 256, &sb, &so)) fatal("vulkan: no staging for %u composed banks", g_comp.n);
+    g_comp.slots = vk_buffer_address(sb) + so;
+    if (g_ring.nlog) {
+        u8* lp = vk_stage((u64)g_ring.nlog * sizeof *g_ring.log, 16, &lb, &lo);
+        u8* bp = lp ? vk_stage(g_ring.nbytes, 16, &bb, &bo) : NULL;
+        if (!bp) fatal("vulkan: no staging for the word log of constant banks (%u entries)", g_ring.nlog);
+        memcpy(lp, g_ring.log, (size_t)g_ring.nlog * sizeof *g_ring.log);
+        memcpy(bp, g_ring.bytes, (size_t)g_ring.nbytes);
+        g_comp.log = vk_buffer_address(lb) + lo;
+        g_comp.wbytes = vk_buffer_address(bb) + bo;
+    }
+    g_comp.n = 0;
+    g_comp.bytes = 0;
+}
 int vk_cbv_ring(u64 cpu, u32 sz, VkBuffer buf, u64 off) {
     const u64 dst = vk_buffer_address(buf);
     /* on memory that is not host coherent, the slot is in a chunk that the submit flushes (vk_stage_upload_own's
@@ -927,6 +969,7 @@ void vk_cbv_ring_flush(VkCommandBuffer up) {
     g_cbv.nlanded = 0;
     g_cbv.landed_over = 0;
     atomic_store_explicit(&g_cbv_landed_any, 0, memory_order_relaxed);
+    compose_stage(); /* before the log starts again */
     if (!g_ring.nbank) {
         g_ring.nver = 0;
         g_ring.nlog = 0;

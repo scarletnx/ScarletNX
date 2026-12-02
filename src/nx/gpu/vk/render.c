@@ -6555,9 +6555,16 @@ static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_siz
        bytes at the draw's place are compared with it (vk_mirror_compare, kind 0) */
     /* D2: a bank whose pages a served ask set in the mirror's current span binds with no ask. The resolve writes its
        mirror address, so its expected one is the mirror's base, read only if the GPU's table has no run there */
-    const int blind = block && g_draw_depth == 1 && vk_mirror_blind(a, sz);
-    const int served = blind || (a && g_draw_depth == 1 && vk_mirror_bank(a, sz, &cpu));
-    if (!g_settings.draw_state_check && served) {
+    const int way = block && g_draw_depth == 1 ? vk_mirror_blind(a, sz) : 0, blind = way == 1;
+    /* D2b: a bank over the submission's inline words, composed by the resolve into a slot, with no ask */
+    u64 slot = 0;
+    u32 seq = 0;
+    const int composed = way == 2 && !((a | reads) & 3) && reads && vk_cbv_compose_slot(reads, &slot, &seq);
+    const int served = blind || (!composed && a && g_draw_depth == 1 && vk_mirror_bank(a, sz, &cpu));
+    if (composed) {
+        at = vk_mirror_address(); /* the resolve writes the slot's address */
+        vk_gmmu_rec_compose(a, reads, slot, seq, block);
+    } else if (!g_settings.draw_state_check && served) {
         at = vk_mirror_address() + cpu;
         if (block) vk_gmmu_rec(a, reads, at, 1, block);
     } else {
