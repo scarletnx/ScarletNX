@@ -760,7 +760,12 @@ static int mem_model(void) {
    (dear): a dma-buf's import costs a submission about a microsecond, where amdgpu faults in a host pointer's pages
    again at each. On a Steam Deck a submission took 20 us with 192 MB in three dma-bufs, 346 us with it in 48 host
    pointers, and one game's race held about 180 MB of imports, its recording thread 87% in the kernel */
-int vk_uma_way(int want, int how, int model, int has_import, int has_ahb, int has_dmabuf, int dear, int host_discrete) {
+/* RenderDoc in the process (capture): its replay gives each allocation the device address it had at the capture, which
+   a dma-buf the GPU imported can't take back (RADV: VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS), so auto doesn't move
+   guest memory into them and the capture replays; vk_memory=2 and uma_memory=2 still move, and vk_uma_choose says so */
+int vk_uma_way(int want, int how, int model, int has_import, int has_ahb, int has_dmabuf, int dear, int host_discrete,
+               int capture) {
+    if (capture && want == 0 && how == 0) has_dmabuf = 0;
     /* auto reads in place on a device that shares memory, and on a discrete one through dma-bufs where host imports are
        dear: there an import of a host pointer cost a game's race about 258 ms, and froze its boot for 45 s. And on a
        discrete GPU with host imports where the mirror can be (host_discrete, vk_uma_choose): what the GPU only reads
@@ -813,7 +818,16 @@ int vk_uma_choose(int has_import, int has_ahb, int has_placed, int has_dmabuf) {
     /* a region holds whole windows: a dma-buf that can't hold one is none */
     u64 dmabuf_max = has_dmabuf && (g_vk.mem_model == VK_MEM_UMA || dear) ? plat_dmabuf_limit() : 0;
     int can_dmabuf = dmabuf_max >= UMA_WINDOW && dmabuf_importable();
-    with = vk_uma_way(want, how, g_vk.mem_model, has_import, has_ahb, can_dmabuf, dear, host_discrete());
+    const int capture = vk_renderdoc_capture(0);
+    with = vk_uma_way(want, how, g_vk.mem_model, has_import, has_ahb, can_dmabuf, dear, host_discrete(), capture);
+    if (capture && with == VK_UMA_WITH_DMABUF)
+        WARN("vulkan: RenderDoc is in the process, and guest memory moves into dma-bufs the GPU imports (vk_memory=%d, "
+             "uma_memory=%d), whose device addresses its replay can't give back: a capture of this run won't replay; "
+             "vk_memory=1, or vk_memory=0 with uma_memory=0, copies it while RenderDoc is in\n",
+             want, how);
+    else if (capture && want == 0 && how == 0 && can_dmabuf && dear)
+        LOG("vulkan: RenderDoc is in the process, whose replay can't give a dma-buf the GPU imported its device "
+            "address back: guest memory is copied, not moved into dma-bufs (vk_memory=auto), so a capture replays\n");
     int ahb_held = with == VK_UMA_WITH_NONE && how == 0 && want == 0 && g_vk.mem_model == VK_MEM_UMA && has_ahb;
     g_vk.mem_path = with == VK_UMA_WITH_NONE ? VK_MEM_PATH_COPY : VK_MEM_PATH_UMA;
     if (with == VK_UMA_WITH_NONE && !ahb_held && (want == 2 || (want == 0 && g_vk.mem_model == VK_MEM_UMA))) {
