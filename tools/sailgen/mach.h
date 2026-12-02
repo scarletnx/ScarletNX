@@ -3750,6 +3750,14 @@ static inline void sgx_held_begin(SgX* x, SgXHeld* h) {
     h->ins_n = h->v_n = h->b_n = h->call_n = 0;
     sgx_held_place(x, h);
 }
+/* h's notes and stored regions in the bytes they take, not the room they grew in: what a unit made whole keeps
+   while every other unit's wait too (a program's are the most its recompile holds) */
+static inline void sgx_held_trim(SgXHeld* h) {
+    unsigned char* p = h->n ? (unsigned char*)realloc(h->p, h->n) : NULL;
+    if (!p) return; /* nothing held, or no smaller room: as it is */
+    h->p = p;
+    h->cap = h->n;
+}
 static inline void sgx_held_free(SgXHeld* h) {
     free(h->p), free(h->ins), free(h->v), free(h->b), free(h->next_call);
     *h = (SgXHeld){0};

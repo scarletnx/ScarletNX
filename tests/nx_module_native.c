@@ -269,6 +269,12 @@ static void units(const char* folder) {
           (unsigned long long)split.instructions, (unsigned long long)split_again.instructions,
           (unsigned long long)cut.instructions, (unsigned long long)split.bytes, (unsigned long long)split.packed,
           (unsigned long long)split.held);
+    /* what waits is held in the bytes it takes: the stored regions, a note of 40 bytes at most with each, and under
+       256 bytes of each of the three functions; a room left at the size it grew to is over that */
+    CHECK(
+        !counted || split.held <= split.packed + 40 * split.region_count + 3 * 256,
+        "the units' regions wait in %llu bytes, over the %llu stored in %llu regions, a note each and three functions",
+        (unsigned long long)split.held, (unsigned long long)split.packed, (unsigned long long)split.region_count);
     free(halves);
     /* a ceiling the functions' objects, each one's 1.5 MiB, are over: the first function refused, named */
     asked.unit_bytes = 200;
