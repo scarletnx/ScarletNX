@@ -333,6 +333,15 @@ static void run(Queue* q, unsigned jobs, int open) {
     free(threads);
 }
 
+SnxU64 snx_module_wait_budget(SnxU64 total, int total_known, SnxU64 available, int available_known) {
+    const SnxU64 least = (SnxU64)512 << 20;
+    const SnxU64 margin = total_known && total / 8 > least ? total / 8 : least;
+    if (!total_known && !available_known) return UINT64_MAX;
+    if (!available_known) return total / 5;
+    const SnxU64 free_now = available > margin ? available - margin : 0;
+    return total_known && total / 5 < free_now ? total / 5 : free_now;
+}
+
 /* A unit's object is at most half of what the machine's calls reach: all of its code then reaches the island its
    veneers are in, and a call of an earlier function of the unit that function's entry (the back ends'
    MG_DIRECT_ENTRY) */
@@ -517,15 +526,17 @@ int snx_build_module_a64(SnxProgram* loaded, const SnxCodegenOptions* options, c
     start = snx_seconds();
     q.budget = build->wait_bytes;
     if (!q.budget) {
-        SnxU64 memory = 0;
-        if (snx_memory_total(&memory))
-            q.budget = memory / 5;
-        else {
-            q.budget = UINT64_MAX;
-            snx_error("%s back end: the system does not tell its memory, so every code unit's regions wait at once "
-                      "for their assembly, not a fifth of the memory's worth at a time",
+        SnxU64 total = 0, available = 0;
+        const int total_known = snx_memory_total(&total), available_known = snx_memory_available(&available);
+        q.budget = snx_module_wait_budget(total, total_known, available, available_known);
+        if (!total_known && !available_known)
+            snx_error("%s back end: the system tells neither its memory nor how much is available, so every code "
+                      "unit's regions wait at once for their assembly",
                       native);
-        }
+        else if (!options->quiet)
+            printf("%s back end: code units' regions wait for their assembly up to %.1f MiB at once (memory %.1f MiB, "
+                   "available %.1f MiB)\n",
+                   native, (double)q.budget / 1048576.0, (double)total / 1048576.0, (double)available / 1048576.0);
     }
     for (;;) {
         /* every unit's regions made, then every unit assembled: the whole program before its first byte, where its
