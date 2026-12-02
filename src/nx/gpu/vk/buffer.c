@@ -4464,8 +4464,10 @@ static int buf_get_(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 a
             use(i, buf, off);
             return 1;
         }
+        u32 shash_win = e->stable >= 256 ? 240u : 64u;
+        if (len >= (1u << 20)) shash_win *= 10u;
         if (!strict && w < 0 && e->own && e->stable >= 64 && len >= 4096 && e->shash &&
-            epoch - e->chk_epoch < (e->stable >= 256 ? 240u : 64u)) {
+            epoch - e->chk_epoch < shash_win) {
             if (epoch - e->schk < 4 || buf_sample_hash(gva, len) == e->shash) {
                 if (epoch - e->schk >= 4) e->schk = epoch;
                 e->epoch = epoch;
@@ -4599,7 +4601,7 @@ int vk_buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off) {
     return buf_get(gva, len, buf, off, 0, vk_stage_align(), IN_NO);
 }
 int vk_buf_get_at(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
-    return buf_get(gva, len, buf, off, 0, align, IN_NO);
+    return buf_get(gva, len, buf, off, 0, align, IN_TRY | IN_DEAR);
 }
 /* Vertex and index buffers bind at any offset that keeps their elements aligned, not only at the uniform and storage
    bindings' alignment: a draw reading an earlier draw's storage result at another offset reads its buffer in place
@@ -4708,7 +4710,8 @@ static int win_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
        those pages of its own is bound alone, where the cache keeps its bytes. In one game a 4 MiB vertex range of an
        indirect draw shared a 64 MiB window with a watched target: 125 copies of the window a present, 7.9 GB, and
        1.6 frames a second */
-    if (!range_owned(gva, len) && range_owned(g_win[slot].start, g_win[slot].end - g_win[slot].start))
+    if (range_owned(g_win[slot].start, g_win[slot].end - g_win[slot].start) ||
+        vk_uma_pending(g_win[slot].start, g_win[slot].end - g_win[slot].start))
         return buf_get(gva, len, buf, off, 0, vk_stage_align(), IN_NO);
     if (!buf_get(g_win[slot].start, g_win[slot].end - g_win[slot].start, buf, &at, 0, vk_stage_align(), IN_NO))
         return 0;
@@ -4748,7 +4751,11 @@ int vk_buf_get_window_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off
        72 KB into a watched target, 8 copies of its 64 MiB window a present */
     u64 first = range_first_owned(gva, len);
     if (first > gva && first < gva + len) len = first - gva;
-    const int got = win_get(gva, len, align, buf, off);
+    /* On UMA, ranges that can be bound in place already succeeded above. Wrapping a fallback vertex/index range
+       (whose len is already the buffer's limit) in a 64 MiB window pulls in unrelated changing pages and stages
+       64 MiB per frame. */
+    const int got = vk_uma() ? buf_get(gva, len, buf, off, 0, align ? align : vk_stage_align(), IN_NO)
+                             : win_get(gva, len, align, buf, off);
     g_buffer.lk = LK_OTHER;
     return got;
 }
