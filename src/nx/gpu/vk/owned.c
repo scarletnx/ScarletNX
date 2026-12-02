@@ -1311,6 +1311,22 @@ static void own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off, int in_place) {
     /* Other owned bytes can still trap the edge pages after this range is
        dropped. Land those neighbors before the fallback writes through GP. */
     own_acquire(cpu, size);
+    /* On UMA, when a trap could not be placed (e.g. sub-page or unaligned range on 16 KiB host pages),
+       copy into guest memory on the GPU in stream order instead of draining the GPU in own_land. */
+    if (in_place) {
+        VkBuffer ib;
+        u64 io;
+        if (vk_uma_gpu_write(cpu, size, &ib, &io)) {
+            vk_render_end();
+            VkCommandBuffer cb = vk_cmd();
+            vk_all_barrier_by(VK_BAR_UMA, cb);
+            VkBufferCopy c = {off, io, size};
+            rec_CmdCopyBuffer(cb, r->buf, ib, 1, &c);
+            vk_all_barrier_by(VK_BAR_UMA, cb);
+            vk_uma_gpu_wrote(cpu, size);
+            return;
+        }
+    }
     o.addr = cpu;
     o.size = size;
     o.res = r;
