@@ -3037,6 +3037,7 @@ void vk_gmmu_resolve_submit(void);
 void vk_gmmu_log(double presents);
 void vk_mirror_read_pending(int kind);
 u64 vk_mirror_sync_wrote(void);
+u64 vk_mirror_events(void); /* moves at each sync, each granule that goes and each drop of pages from the copies */
 void vk_mirror_compare(u64 cpu, u64 len, VkBuffer b, u64 o, int kind);
 void vk_mirror_runtime_wrote(u64 cpu, u64 n);
 void vk_mirror_submit_sync(void);

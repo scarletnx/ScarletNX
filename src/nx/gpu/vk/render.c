@@ -4703,6 +4703,51 @@ static int memo_hit(CbEntry* e, u64 gva, u32 len, u32 epoch) {
     }
     return cb_kept(e, gva, len, 1, epoch);
 }
+/* C1: the mirror's answers that a draw keeps. A bank or a vertex range that the mirror served keeps its answer while
+   nothing that the answer read moved. That is the write epoch, the GPU MMU's changes, the ranges that the GPU owns,
+   the writes in place, the results added, the landings of inline writes, the mirror's events (vk_mirror_events) and
+   the runtime's writes over held pages. These are the inputs of the mirror's memo and of its bits (memo_gen,
+   memo_valid), which change only at those events. The inline writes come before nearly every draw, so they are checked
+   by page: an answer holds while no entry of its pages is newer than its time (vk_cbv_since). In one game's world the
+   other inputs held for 97 % of the draws, and the answers cost 30 ns a bank and 57 ns a vertex range */
+static struct {
+    u64 c[8], gen;
+} g_c1;
+static u64 g_c1_n[2]; /* the bank answers and the vertex answers kept */
+static u64 c1_gen(void) {
+    const u64 now[8] = {vk_ww_epoch(),
+                        gmmu_changes(),
+                        own_adds(),
+                        vk_uma_writes(),
+                        atomic_load_explicit(&g_pend_any.adds, memory_order_acquire),
+                        vk_cbv_lands(),
+                        vk_mirror_events(),
+                        vk_mirror_sync_wrote()};
+    int same = g_c1.gen != 0;
+    for (int k = 0; k < 8; k++)
+        if (now[k] != g_c1.c[k]) {
+            g_c1.c[k] = now[k];
+            same = 0;
+        }
+    if (!same) g_c1.gen++;
+    return g_c1.gen;
+}
+/* an answer kept at C1 generation c1 and inline-write generation *wgen, for len bytes at guest CPU address cpu: it
+   holds */
+static int c1_holds(u64 c1, u64* wgen, u64 cpu, u64 len) {
+    if (!c1 || c1 != c1_gen()) return 0;
+    const u64 w = vk_cbv_wgen();
+    if (w != *wgen) {
+        if (vk_cbv_since(cpu, len, *wgen)) return 0;
+        *wgen = w;
+    }
+    return 1;
+}
+/* the kept answers of vertex and index ranges, by address */
+#define C1_IN 64
+static struct {
+    u64 gva, len, align, cpu, c1, wgen;
+} g_c1_in[RC_SLOTS][C1_IN];
 /* docs/dev/gpu-draw-path.md: a draw's read-only range of kind 1 (vertices or indices) or 2 (storage) held in the GPU
    mirror, and whether the mirror serves it at its guest CPU address *cpu, a multiple of align: no GPU
    result over it waits to land, and the mirror has its bytes (vk_mirror_serve) */
@@ -4722,8 +4767,18 @@ static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu) {
 static int vin_lookup(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
 static int vin_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     u64 cpu = 0;
+    const int c1_on = g_draw_depth == 1 && gva && !g_settings.draw_state_check;
+    __typeof__(g_c1_in[0][0])* k = &g_c1_in[t_rc][(gva >> 4 ^ gva >> 12) % C1_IN];
+    if (c1_on && k->gva == gva && k->len == len && k->align == align && c1_holds(k->c1, &k->wgen, k->cpu, len)) {
+        g_c1_n[1]++;
+        *buf = vk_mirror_buffer();
+        *off = k->cpu;
+        return 1;
+    }
+    const u64 c1 = c1_on ? c1_gen() : 0, w = vk_cbv_wgen();
     const int served = mirror_read(gva, len, align, 1, &cpu);
     if (served && !g_settings.draw_state_check) {
+        if (c1_on) *k = (__typeof__(*k)){.gva = gva, .len = len, .align = align, .cpu = cpu, .c1 = c1, .wgen = w};
         *buf = vk_mirror_buffer();
         *off = cpu;
         return 1;
@@ -6975,7 +7030,7 @@ static int cb_table(const DsState* ds, int stage, const VkSh* s, int set) {
    and looks up only the others, each alone. In place, the GPU reads guest memory itself when it runs the draw, as the
    console's GPU does: a CPU write is no event, and no copy is made. A bank that is read neither way (a result pending
    over it, a range in no region, the buffer cache's copy) is looked up at each draw (cb_get), as before */
-enum { CBS_PLACE = 1, CBS_INLINE };
+enum { CBS_PLACE = 1, CBS_INLINE, CBS_MIRROR };
 /* What keeps a slot read in place (slot_in_place_holds): its region (vk_uma_hold_check) and the region clock it saw,
    the count of writes in place it saw, and the submission and the barrier its read's stamps are of */
 typedef struct {
@@ -6988,6 +7043,7 @@ static SlotLife slot_life(const VkUmaHold* h, u64 rclock, u64 writes) {
 }
 typedef struct {
     u64 a, gen, dev, off;
+    u64 cpu, c1, wgen; /* CBS_MIRROR: the bank's guest CPU address, and C1's generations when the mirror served it */
     SlotLife life; /* read in place */
     const u8* in;
     VkBuffer buf;
@@ -7127,8 +7183,11 @@ static int cb_slot(const DsState* ds, int stage, int i, u32 sz, CbSlot* e, u64* 
     const u64 a = in.bytes ? 0 : ds->bind.cb_addr[stage][i], gen = in.bytes ? ds_cb_inline_gen(ds, stage, (u32)i) : 0;
     const u32 bit = 1u << i;
     if ((sl->valid[stage] & bit) && e->a == a && e->in == in.bytes && e->gen == gen && e->sz == sz &&
-        (e->kind != CBS_PLACE || slot_in_place_holds(&e->life, sz))) {
+        (e->kind != CBS_PLACE || slot_in_place_holds(&e->life, sz)) &&
+        (e->kind != CBS_MIRROR ||
+         (g_draw_depth == 1 && !g_settings.draw_state_check && c1_holds(e->c1, &e->wgen, e->cpu, sz)))) {
         g_slot_n[SLOT_KEPT]++;
+        if (e->kind == CBS_MIRROR) g_c1_n[0]++; /* C1: the mirror's answer kept */
         if (e->kind == CBS_INLINE) { /* counted as cb_get counts a block it keeps */
             g_stats.n.cb[VK_CB_INLINE_KEPT]++;
             g_stats.n.inl[inline_kind(in, sz)][0]++;
@@ -7160,11 +7219,14 @@ static int cb_slot(const DsState* ds, int stage, int i, u32 sz, CbSlot* e, u64* 
     /* a bank that the GPU mirror serves: the mirror's address of its bytes, as a bank read from the draw's block takes
        it (cb_address). cb_get would look it up in the buffer cache, as the mirror holds its pages, and with host
        imports read it in place: 56,235 ranges in 600 presents of one open world on an RTX 4090, against 1,563 */
+    const u64 c1 = c1_gen(), w = vk_cbv_wgen(); /* before the mirror's answer */
     u64 mcpu = 0;
     if (a && g_draw_depth == 1 && !g_settings.draw_state_check && vk_mirror_bank(a, sz, &mcpu)) {
-        e->kind = 0;
         g_slot_n[SLOT_MIRROR]++;
         *dev = vk_mirror_address() + mcpu;
+        /* kept while C1's generations hold (c1_holds) */
+        *e = (CbSlot){.a = a, .sz = sz, .kind = CBS_MIRROR, .dev = *dev, .cpu = mcpu, .c1 = c1, .wgen = w};
+        sl->valid[stage] |= bit;
         return 1;
     }
     if (!cb_table_version(ds, stage, i, sz, &b, &o) && !cb_get(ds, stage, i, sz, 0, &b, &o)) return 0;
@@ -10730,6 +10792,9 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)w[CONT_STORAGE], (unsigned long long)w[CONT_VERTEX],
                 (unsigned long long)w[CONT_VARYING], (unsigned long long)w[CONT_FETCH],
                 (unsigned long long)w[CONT_VTEX]);
+            LOG("vulkan: C1, a present: %.0f bank answers and %.0f vertex answers kept\n", (double)g_c1_n[0] / 600.0,
+                (double)g_c1_n[1] / 600.0);
+            memset(g_c1_n, 0, sizeof g_c1_n);
             const u64* u = g_cont.unkept;
             LOG("vulkan: draws that kept no continuation for the next: %llu not direct and indexed, %llu in no run, "
                 "%llu indices not in place, %llu other draw state, %llu textures in the vertex program, %llu banks "
