@@ -3710,8 +3710,7 @@ static inline void sgx_region_close(SgX* x) {
 /* with count set, what a closed region is, counted where it is assembled (so that one never assembled, its function
    not made, is in no count) */
 static inline void sgx_region_count(SgX* x) {
-    int i;
-    for (i = 0; x->count && i < x->n; ++i) {
+    for (int i = 0; x->count && i < x->n; ++i) {
         const SgXIns* s = &x->ins[i];
         unsigned kind = s->kind;
         if (s->dead) continue;
@@ -3794,7 +3793,6 @@ static inline void sgx_held_free(SgXHeld* h) {
 }
 /* the closed region x holds, held after h's others with the machine's extra bytes, and x empty for the next one */
 static inline void sgx_region_hold(SgX* x, SgXHeld* h, const void* extra, size_t extra_size) {
-    size_t bytes;
     SnxU32 size;
     const unsigned char extra_n = (unsigned char)extra_size;
     if (extra_size > 255) sg_fail("a held region's extra bytes past 255", (long long)extra_size, 255);
@@ -3815,8 +3813,8 @@ static inline void sgx_region_hold(SgX* x, SgXHeld* h, const void* extra, size_t
         h->ins_n += (size_t)x->n, h->v_n += (size_t)x->nv, h->b_n += (size_t)x->nb, h->call_n += (size_t)x->n + 1;
     }
     ++h->regions;
-    bytes = h->n + h->ins_n * sizeof *h->ins + h->v_n * sizeof *h->v + h->b_n * sizeof *h->b +
-            h->call_n * sizeof *h->next_call;
+    const size_t bytes = h->n + h->ins_n * sizeof *h->ins + h->v_n * sizeof *h->v + h->b_n * sizeof *h->b +
+                         h->call_n * sizeof *h->next_call;
     if (bytes > h->most) h->most = bytes;
     x->n = 0;
     x->nv = 1;
