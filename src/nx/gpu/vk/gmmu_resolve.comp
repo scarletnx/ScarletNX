@@ -9,7 +9,8 @@
    - A bank the CPU served from the mirror: the resolve's address must be the CPU's. Where an entry before the draw
      covers it, its composed words must be the mirror's.
    - A bank the CPU refused, and took a copy of: the composed words must be the copy's. The copy path keeps the banks
-     that the record marks (Rec.flags), and the resolve does not compare them.
+     that the record marks (Rec.flags), and the resolve does not compare them. One whose words differ goes to the ring
+     (Counts.q), which gmmu_table.c classifies later: the game's CPU may have written its pages after its epoch.
    The counts go to host memory.
    Step B (MODE_BLOCKS): a second dispatch, in the upload command buffer before the draws, writes each
    bank's address into its word of the draw's block (Rec.block): the mirror's address that it resolves for a bank the
@@ -37,6 +38,9 @@ struct Rec {
     uint log;        /* the log's entries before its draw */
     uint served;     /* 1: the mirror served it, 0: a copy */
     uint flags;
+    uint64_t cpu; /* a copied bank's guest CPU address, where its GPU range is one run, else 0 */
+    uint clock;   /* the write tracking's clock at the record */
+    uint epoch;   /* the write tracking's newest epoch at the record */
 };
 layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Recs {
     Rec r[];
@@ -57,13 +61,13 @@ layout(buffer_reference, std430, buffer_reference_align = 4) buffer Counts {
     uint covered;   /* served: an entry before the draw covers it */
     uint cov_diff;  /* served and covered: a composed word is not the mirror's */
     uint comp_same; /* refused: the composed words are the copy's */
-    uint comp_diff; /* refused: some word differs */
     uint unaligned; /* an entry or the bank not on 4 bytes, or the bank over MAX_PAGES pages: not compared */
     uint kept;      /* refused, and the copy path keeps it (Rec.flags) */
     uint walked;    /* compared through the whole log: more entries cover it than s_hits holds */
-    uint diff_words;
     uint last_lo; /* the guest GPU address of the last that differed */
     uint last_hi;
+    uint nq;  /* the copied banks that differ, each to the ring q (gmmu_table.c's GtCounts) */
+    uint q[]; /* Q_N entries of Q_WIDTH words: cpu lo, cpu hi, size, clock, gva lo, gva hi, words, epoch, seq, pad */
 };
 layout(push_constant) uniform Params {
     uint64_t l1;     /* 65,536 words: the second-level block of each first-level entry, or ~0 */
@@ -76,6 +80,7 @@ layout(push_constant) uniform Params {
     uint nrec;       /* the records: the workgroups are 65,535 in x, and rows of them in y */
 } p;
 const uint MODE_COMPARE = 1u, MODE_BLOCKS = 2u;
+const uint Q_N = 8192u, Q_WIDTH = 10u; /* gmmu_table.c's GT_Q and Q_WIDTH */
 
 const uint NONE = 0xFFFFFFFFu;
 const uint MAX_HITS = 256u;
@@ -83,7 +88,7 @@ const uint MAX_PAGES = 32u;
 
 shared uint s_hits[MAX_HITS];
 shared uint s_pg[MAX_PAGES]; /* the guest page of each GPU page of the bank */
-shared uint s_nhits, s_bad, s_odd, s_cov;
+shared uint s_nhits, s_bad, s_odd, s_cov, s_words;
 
 uint guest_page(uint64_t pg) {
     uint blk = Words(p.l1).w[uint(pg >> 12)];
@@ -116,6 +121,7 @@ void main() {
         s_nhits = 0u;
         s_bad = 0u;
         s_cov = 0u;
+        s_words = 0u;
         s_odd = (r.gva & 3ul) != 0ul || (r.size & 3u) != 0u ? 1u : 0u;
     }
     barrier();
@@ -203,19 +209,28 @@ void main() {
             }
         }
         if (v != want.w[k]) {
-            if (r.served == 0u) atomicAdd(c.diff_words, 1u);
+            if (r.served == 0u) atomicAdd(s_words, 1u);
             s_bad = 1u;
         }
     }
     barrier();
     if (lid != 0u) return;
-    if (s_bad != 0u) {
-        if (r.served != 0u)
-            atomicAdd(c.cov_diff, 1u);
-        else
-            atomicAdd(c.comp_diff, 1u);
+    if (s_bad != 0u && r.served != 0u) {
+        atomicAdd(c.cov_diff, 1u);
         c.last_lo = uint(r.gva);
         c.last_hi = uint(r.gva >> 32);
+    } else if (s_bad != 0u) { /* to the ring: its seq last */
+        uint q = atomicAdd(c.nq, 1u), b = (q % Q_N) * Q_WIDTH;
+        c.q[b + 0u] = uint(r.cpu);
+        c.q[b + 1u] = uint(r.cpu >> 32);
+        c.q[b + 2u] = r.size;
+        c.q[b + 3u] = r.clock;
+        c.q[b + 4u] = uint(r.gva);
+        c.q[b + 5u] = uint(r.gva >> 32);
+        c.q[b + 6u] = s_words;
+        c.q[b + 7u] = r.epoch;
+        memoryBarrierBuffer();
+        c.q[b + 8u] = q + 1u;
     } else if (r.served == 0u) {
         atomicAdd(c.comp_same, 1u);
     }

@@ -2022,9 +2022,10 @@ static void vkr_reset(void) {
     g_vk.shader_generation++; /* the shaders found at guest addresses: the code there is the state's */
     vk_unlock();
 }
-/* renderer.h's save: before an exit the shaders and pipelines the session made, which nothing wrote while the game ran
+/* renderer.h's save: before an exit the GPU resolve check's last report (draw_state_check=1), the shaders and pipelines the session made, which nothing wrote while the game ran
    (pipeline_file.h), then the driver's pipeline cache as at its quiet times */
 static void vk_save(int at_exit) {
+    if (at_exit) vk_gmmu_log_exit();
     if (at_exit) vk_pipeline_file_save();
     if (at_exit) vk_cb_dynamic_save(); /* the constant buffers' moves, which the next start chooses from */
     if (at_exit) vk_bc7_choices_save(); /* the BC7 encoder's choices, which the next start skips the search with */

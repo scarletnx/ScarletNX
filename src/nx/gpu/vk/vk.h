@@ -3039,6 +3039,7 @@ void vk_gmmu_copy_in_end(void);
 void vk_mirror_scan_written(void (*fn)(u64 cpu, u64 n));
 void vk_gmmu_resolve_submit(void);
 void vk_gmmu_log(double presents);
+void vk_gmmu_log_exit(void); /* the check's last report, as the game closes */
 void vk_mirror_read_pending(int kind);
 u64 vk_mirror_sync_wrote(void);
 u64 vk_mirror_events(void); /* moves at each sync, each granule that goes and each drop of pages from the copies */
@@ -3404,6 +3405,7 @@ void vk_ww_new_epoch(void); /* the CPU may have written what a GPU stream reads 
    stamps this one, read before the check (or the read of memory) it stands for. A job's checks see the epoch it began
    in, not a later submission's: a check stamped with that one would vouch for writes it never looked for */
 u32 vk_ww_epoch(void);
+u32 vk_ww_epoch_newest(void); /* the newest epoch, which a thread that runs a stream's job may not see yet */
 /* the calling thread runs a job of a stream (1: its checks see the CPU's writes from before the newest epoch now, and
    from before the waits it ends) or stops (0: they see every epoch's) */
 void vk_ww_stream(int on);
