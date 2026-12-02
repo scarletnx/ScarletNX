@@ -3812,6 +3812,8 @@ if(NOT WIN32)
             target_link_libraries(snx-test-sail-${m} PRIVATE snx_driver "${SNX_UNICORN_LIBRARY}" ${CMAKE_DL_LIBS})
             snx_decodetree_a64(snx-test-sail-${m})
             if(m STREQUAL "arm64")
+                # its records checked as it makes them, as the x86-64 test's are
+                target_compile_definitions(snx-test-sail-${m} PRIVATE SGX_CHECK_RECORDS=1)
                 snx_sailgen_a64_arm64(snx-test-sail-${m})
             else()
                 snx_sailgen_a64_risc(snx-test-sail-${m} ${gen})
