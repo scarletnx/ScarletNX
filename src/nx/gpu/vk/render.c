@@ -8768,7 +8768,7 @@ typedef struct {
 /* The kept draws, in a table by their key (DrawKey), in sets of DRAW_WAYS ways, where a draw finds what an earlier
    draw of the same state made in this epoch, with draws of other state between them (A, B, A) or not. A set can hold
    two entries of one key, made from other vertex formats (vertex_format_holds) */
-#define DRAW_SET_BITS  8
+#define DRAW_SET_BITS  10
 #define DRAW_WAYS      4
 #define DRAW_TABLE     1 /* the table's first entry: set s's way w is DRAW_TABLE + s * DRAW_WAYS + w */
 #define DRAW_HASH_BITS 6
@@ -8991,7 +8991,20 @@ static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u3
     const DrawShaders* s = &e->sh;
     /* a draw's path, as draw_shaders' mesh argument: 1 mesh, 2 the compute-task path (sm86.h) */
     if (!s->vs || (int)(s->mesh | (s->task_compute ? 2 : 0)) != mesh) return hold_no(HOLD_PATH);
-    if (e->fold_gen != vk_shader_fold_gen()) return hold_no(HOLD_FOLD); /* a translation came that a lookup may take */
+    /* A translation came since the entry was kept. It ends the entry only for a program of its own: each used shader
+       that another translation now folds more of is not the top one any more (not_top), and the loop below asks the
+       lookup for it (vk_shader_chosen, fold_seal_holds), as draw_keep sets it for a new entry. One count for all the
+       programs failed each kept entry once at each translation: about 770 checks a present in one game's world, and
+       each made its entry again in another way of the set */
+    const u32 fold_gen = vk_shader_fold_gen();
+    if (e->fold_gen != fold_gen) {
+        const VkSh* used[6];
+        used_shaders(e, used);
+        for (int i = 0; i < 6; i++)
+            if (used[i] && !(e->not_top >> i & 1) && !vk_shader_fold_top(used[i])) e->not_top |= 1u << i;
+        g_hold_fail[HOLD_FOLD]++; /* counted as a check that moved, not one that failed */
+        e->fold_gen = fold_gen;
+    }
     if (e->k.heaps != (u32)vk_heaps()) return hold_no(HOLD_HEAPS);
     if (e->key.owner != ds->owner || e->key.topology != topology) return hold_no(HOLD_KEY);
     if (e->gen[DS_VFORMAT] != ds->gen[DS_VFORMAT]) { /* the vertex format changed: what the state read may not have */
