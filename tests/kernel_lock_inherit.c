@@ -172,6 +172,7 @@ static CPU snx_kli_cpu[3];
 static struct {
     const Family* f;
     _Atomic int holding, spinning, done, starved, cv_waiting;
+    _Atomic int notifying; /* the holder was seen waiting for its core: the spinner may wake the waiter */
     _Atomic unsigned spinner_polls;
     int holder_prio_back, holder_prio_after;
     u64 spun_ns;
@@ -214,8 +215,11 @@ static void* spinner_body(void* p) {
     atomic_store_explicit(&g.spinning, 1, memory_order_seq_cst);
     start = plat_ns();
     while (!atomic_load_explicit(&g.done, memory_order_seq_cst)) {
-        /* until it is woken: the waiter may not wait on it yet at the first notify */
-        if (g.f->cv) sync_cond_notify_one(&snx_kli_cpu[SPINNER], CV);
+        /* until it is woken: the waiter may not wait on it yet at the first notify. Not before the holder was seen
+           waiting for its core: a wake before that lends it the waiter's priority at once, it takes the core back
+           and lets go of the lock, and there is no wait left to see */
+        if (g.f->cv && atomic_load_explicit(&g.notifying, memory_order_seq_cst))
+            sync_cond_notify_one(&snx_kli_cpu[SPINNER], CV);
         if (atomic_load_explicit(&t->cpu.poll, memory_order_relaxed)) {
             atomic_fetch_add_explicit(&g.spinner_polls, 1, memory_order_relaxed);
             core_poll(t);
@@ -280,6 +284,7 @@ static void run(const Family* f) {
     until(&g.spinning);
     CHECK(waits_for_core(holder), "%s: the holder (prio 51) holds the lock but is on core %d, not waiting for core 0",
           f->name, atomic_load(&holder->on_core));
+    atomic_store_explicit(&g.notifying, 1, memory_order_seq_cst);
     if (!f->cv) pthread_create(&h[WAITER], NULL, waiter_body, waiter);
     for (int i = 0; i < 3; i++) pthread_join(h[i], NULL);
     CHECK(!g.starved,
