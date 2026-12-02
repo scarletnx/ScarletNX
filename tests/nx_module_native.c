@@ -282,13 +282,16 @@ static void units(const char* folder) {
        assembled one at a time, round after round: the same module, byte for byte, as with them all waiting at once,
        the same SSA counted, and less waiting at once */
     {
-        char* rounds = at(folder, "units-rounds" SUFFIX);
+        /* in a folder of its own under the same file name: a module carries its name where the format has a place for
+           it (COFF's export directory, Mach-O's LC_ID_DYLIB), so two of different names differ there */
+        char* aside = at(folder, "units-rounds");
+        char* rounds = at(aside, "units-halves" SUFFIX);
         SnxSsaCount by_rounds = {0};
         size_t whole_size = 0, rounds_size = 0;
         asked.wait_bytes = 1;
         asked.ssa = &by_rounds;
-        CHECK(!build(rounds, asked, options) && !g_nx_module_native.said[0], "the units made in rounds: %s",
-              g_nx_module_native.said);
+        CHECK(!snx_mkdirs(aside) && !build(rounds, asked, options) && !g_nx_module_native.said[0],
+              "the units made in rounds: %s", g_nx_module_native.said);
         asked.wait_bytes = 0;
         asked.ssa = NULL;
         unsigned char* whole = snx_read_file(halves, &whole_size);
@@ -304,6 +307,7 @@ static void units(const char* folder) {
         free(whole);
         free(made);
         free(rounds);
+        free(aside);
     }
     /* the budget a machine's memory gives: a fifth of the total where that much is available past the margin (an
        eighth of the total, 512 MiB at least); what is available past the margin where that is less, down to none; a
