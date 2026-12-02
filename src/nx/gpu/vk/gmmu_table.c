@@ -45,6 +45,8 @@ enum {
                            at gmmu_run, and the game's CPU writes them in the submission */
     REC_NO_COPY = 16,   /* a page that the mirror has no copy of yet: its first copy is at the submission's end, after
                            the resolve */
+    REC_LATER = 32,     /* the mirror took words of a later inline write over the bank in the submission (cbver.c's
+                           vk_cbv_mirror_copy), newer than the draw's bytes, which the log can't take back */
 };
 typedef struct {
     u64 gva, expect;
@@ -97,6 +99,14 @@ static struct {
     GtCounts seen; /* the counts at the last log */
     u64 staged;    /* the device address of this submission's records in staging, for the blocks' dispatch */
     u32 nstaged;
+    /* the copies of inline write words into the mirror in this submission (vk_gmmu_copy_in): each one's guest range
+       and its number, and each copied record's guest CPU range and the copies before it (rcpu, rsize, rcin) */
+    u64 (*cin)[3];
+    u32 ncin, capcin, cins;
+    u64* rcpu;
+    u32* rsize;
+    u32* rcin;
+    u64 later; /* the records marked REC_LATER, for the log */
 } g_gt = {.lk = PMUTEX_INIT};
 
 /* first-level entry i's block again, from the CPU's table: made where the CPU has one and this none */
@@ -219,7 +229,13 @@ void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
     if (g_gt.nrec == g_gt.caprec) {
         const u32 c = g_gt.caprec ? g_gt.caprec * 2 : 4096;
         GtRec* grown = realloc(g_gt.rec, (size_t)c * sizeof *grown);
-        if (!grown) fatal("Out of memory for the GPU MMU table's records");
+        u64* rcpu = grown ? realloc(g_gt.rcpu, (size_t)c * sizeof *rcpu) : NULL;
+        if (rcpu) g_gt.rcpu = rcpu;
+        u32* rsize = rcpu ? realloc(g_gt.rsize, (size_t)c * sizeof *rsize) : NULL;
+        if (rsize) g_gt.rsize = rsize;
+        u32* rcin = rsize ? realloc(g_gt.rcin, (size_t)c * sizeof *rcin) : NULL;
+        if (!rcin) fatal("Out of memory for the GPU MMU table's records");
+        g_gt.rcin = rcin;
         g_gt.rec = grown;
         g_gt.caprec = c;
     }
@@ -258,11 +274,47 @@ void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
     for (u64 pg = gva >> 12, pe = (gva + (size ? size : 1) - 1) >> 12; !served && !flags && pg <= pe; pg++)
         if (!gmmu_translate(pg << 12)) flags |= REC_NO_GUEST;
     if (!served && !(flags & REC_NO_GUEST) && !vk_mirror_synced(cpu, size)) flags |= REC_NO_COPY;
+    g_gt.rcpu[g_gt.nrec] = served || flags ? 0 : cpu;
+    g_gt.rsize[g_gt.nrec] = size;
+    g_gt.rcin[g_gt.nrec] = g_gt.cins;
     g_gt.rec[g_gt.nrec++] = (GtRec){
         .gva = gva, .expect = expect, .block = block, .size = size, .log = log, .served = served != 0, .flags = flags};
 }
+void vk_gmmu_copy_in(u64 cpu, u64 size) {
+    if (g_gt.on <= 0 || !g_settings.draw_state_check || !size) return;
+    if (g_gt.ncin == g_gt.capcin) {
+        const u32 c = g_gt.capcin ? g_gt.capcin * 2 : 256;
+        u64(*grown)[3] = realloc(g_gt.cin, (size_t)c * sizeof *grown);
+        if (!grown) fatal("Out of memory for the GPU MMU table's copies of inline words");
+        g_gt.cin = grown;
+        g_gt.capcin = c;
+    }
+    g_gt.cin[g_gt.ncin][0] = cpu;
+    g_gt.cin[g_gt.ncin][1] = size;
+    g_gt.cin[g_gt.ncin++][2] = g_gt.cins + 1;
+}
+void vk_gmmu_copy_in_end(void) {
+    if (g_gt.ncin && g_gt.cin[g_gt.ncin - 1][2] == g_gt.cins + 1) g_gt.cins++;
+}
+/* the copied records that a later copy of inline words into the mirror came over (REC_LATER): the mirror the resolve
+   reads holds those words, which no log entry before the record can take back */
+static void mark_later(void) {
+    for (u32 i = 0; i < g_gt.nrec && g_gt.ncin; i++) {
+        const u64 a = g_gt.rcpu[i], e = a + g_gt.rsize[i];
+        if (!a || g_gt.rec[i].served || g_gt.rec[i].flags) continue;
+        for (u32 k = 0; k < g_gt.ncin; k++)
+            if (g_gt.cin[k][2] > g_gt.rcin[i] && g_gt.cin[k][0] < e && a < g_gt.cin[k][0] + g_gt.cin[k][1]) {
+                g_gt.rec[i].flags |= REC_LATER;
+                g_gt.later++;
+                break;
+            }
+    }
+    g_gt.ncin = 0;
+    g_gt.cins = 0;
+}
 void vk_gmmu_resolve_submit(void) {
     if (g_gt.on <= 0) return;
+    if (g_settings.draw_state_check) mark_later();
     pm_lock(&g_gt.lk);
     const u32 nent = g_gt.nent;
     const u64 nbytes = g_gt.nbytes;
@@ -364,10 +416,10 @@ void vk_gmmu_log(double presents) {
         "write of the log %.0f (of them composed with another word %.0f); banks copied: composed the same %.0f, "
         "differing %.0f (%.0f words), kept on the copy path %.0f, not compared %.0f, through the whole log %.0f (the "
         "last that differed at GPU 0x%llx); the log %.0f writes, %.0f pages the CPU wrote; %u table blocks, %llu "
-        "entries found none left\n",
+        "entries found none left; %.0f kept for a later copy of inline words into the mirror\n",
         D(same), D(differ), D(covered), D(cov_diff), D(comp_same), D(comp_diff), D(diff_words), D(kept), D(unaligned),
         D(walked), (unsigned long long)c.last_hi << 32 | c.last_lo, (double)g_gt.logged / presents,
-        (double)g_gt.scanned / presents, g_gt.nblocks, (unsigned long long)g_gt.full);
+        (double)g_gt.scanned / presents, g_gt.nblocks, (unsigned long long)g_gt.full, (double)g_gt.later / presents);
 #undef D
-    g_gt.logged = g_gt.scanned = 0;
+    g_gt.logged = g_gt.scanned = g_gt.later = 0;
 }

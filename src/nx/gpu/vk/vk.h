@@ -3030,6 +3030,10 @@ int vk_mirror_sync_on(void); /* mirror.c: the mirror sync is on, made at the fir
 /* the GPU resolve: the dispatch that writes the banks' addresses into the draws' blocks, in the upload command buffer up */
 void vk_gmmu_resolve_blocks(VkCommandBuffer up);
 void vk_gmmu_log_write(u64 cpu, u64 n); /* a write of guest memory into the write log, with its bytes now */
+/* cbver.c's copy of inline write words into the mirror, in the submission: each run's guest range, then the end of
+   the copy. With draw_state_check=1, a copied bank recorded before it over such a run is not compared (REC_LATER) */
+void vk_gmmu_copy_in(u64 cpu, u64 size);
+void vk_gmmu_copy_in_end(void);
 /* mirror.c: fn for each run of held pages that the game's CPU wrote since the sync, or since the last scan of this
    submission */
 void vk_mirror_scan_written(void (*fn)(u64 cpu, u64 n));
