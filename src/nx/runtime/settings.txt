@@ -1937,6 +1937,25 @@ setting Draw run stats
     help 1 = logs every 600 presents how many direct draws came in runs that one Vulkan call could draw: with nothing
     help recorded between two draws, with the index buffer's offset alone, and with descriptors, push constants and
     help vertex buffer offsets too. Counted on the recording thread's ring (vk_record=1)
+setting Fetch unnamed
+    key vk_fetch_unnamed
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = no pipeline names the formats of the attributes that a vertex program fetches (PipeKey.vs_fetch stays
+    help zero): the program reads them from each draw's record. One pipeline then serves every vertex format of a
+    help program, as with dynamic vertex input, and vk_entry_replan can keep its entry. 0 = each set of formats takes a
+    help pipeline of its own, whose driver compiles the fetch of those formats alone
+setting Entry replan
+    key vk_entry_replan
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = a kept draw entry whose vertex format changed takes a vertex plan for the new format and holds, where the
+    help format leaves its pipeline and shaders as they are: dynamic vertex input, vk_fetch_unnamed=1 for programs that
+    help fetch, and the same integer attributes. One entry then serves every vertex format of a draw
 setting Sparse texture sharing
     key vk_sparse_share
     int 0 1

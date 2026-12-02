@@ -3807,9 +3807,10 @@ static int pf_key_holds(const PipeKey* k) {
         if (i == 0) in = sh->si.in_mask, fetch = sh->si.vertex_fetch, declares = sh->si.spec & SH_SPEC_FETCH_DECLARED;
     }
     for (u32 i = 0; i < k->vi.nattr; i++) attrs |= 1u << k->vi.attr[i].loc;
-    /* a draw names the formats of a program that declares their constants, and of no other (render.c's draw_key) */
+    /* a draw names the formats of a program that declares their constants, and of no other (render.c's draw_key),
+       and none with fetch_unnamed */
     u32 named[32];
-    if (!vk_pipe_vs_fetch_values(k->vs_fetch, named) != !declares) return 0;
+    if (!vk_pipe_vs_fetch_values(k->vs_fetch, named) != !(declares && !g_vk.fetch_unnamed)) return 0;
     /* with dynamic vertex input a key holds no layout, which the draws give, and a program that fetches its own
        attributes has none */
     return arrays == k->arrays && fetch == k->fetch &&
