@@ -1614,6 +1614,10 @@ static void sync_touch(u64 g) {
 }
 u64 vk_mirror_address(void) { return g_sync.mirror_addr; }
 u64 vk_mirror_sync_wrote(void) { return atomic_load_explicit(&g_sync_wrote, memory_order_relaxed); }
+/* the events after which the mirror may answer a range otherwise: each sync (its clocks, its bits), each granule that
+   goes, and each drop of pages from the copies. The draws' kept answers end at each (render.c's C1) */
+static _Atomic u64 g_sync_events;
+u64 vk_mirror_events(void) { return atomic_load_explicit(&g_sync_events, memory_order_acquire); }
 
 /* pending_pages.c's watch: guest pages first to last gained or lost a result in g_pend_blk (vk_lock and pend_lock
    held). Their pages in the leaves made so far are pending until a sync finds no result over them. A page with no
@@ -1705,6 +1709,7 @@ static SyncG* sync_leaf(u64 g) {
 static void sync_granule_gone(u64 g) {
     SyncG* s = g_sync.leaf ? atomic_load_explicit(&g_sync.leaf[g], memory_order_relaxed) : NULL;
     if (!s) return;
+    atomic_fetch_add_explicit(&g_sync_events, 1, memory_order_release);
     for (u32 w = 0; w < MIR_PAGES / 64; w++) {
         atomic_store_explicit(&s->held[w], 0, memory_order_relaxed);
         atomic_store_explicit(&s->dirty[w], 0, memory_order_relaxed);
@@ -1747,6 +1752,7 @@ static void sync_bits(u64 g, SyncG* s, u32 w, u64 bits) {
 /* pages of [cpu, cpu + n) that the sync left out: not copied, so the check leaves them, and held no more where they
    are not mapped */
 static void sync_drop(u64 cpu, u64 n, int unmapped) {
+    atomic_fetch_add_explicit(&g_sync_events, 1, memory_order_release);
     for (u64 pg = cpu >> 12; pg < (cpu + n) >> 12; pg++) {
         SyncG* s = atomic_load_explicit(&g_sync.leaf[pg / MIR_PAGES], memory_order_relaxed);
         const u64 p = pg % MIR_PAGES, bit = 1ull << (p % 64);
@@ -2530,6 +2536,7 @@ void vk_mirror_submit_sync(void) {
     const u64 t0 = plat_ns();
     const u32 now = vk_ww_now(); /* before the copies read a byte */
     g_sync.st.syncs++;
+    atomic_fetch_add_explicit(&g_sync_events, 1, memory_order_release);
     const int blk = !pend_empty(&g_pend_blk);
     const u32 epoch = vk_ww_epoch();
     sync_touched_take(); /* first: a write after it marks its granule for the next sync */
