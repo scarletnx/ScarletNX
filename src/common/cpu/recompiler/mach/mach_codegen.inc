@@ -141,6 +141,13 @@ typedef struct {
     /* the function's regions, each closed where it ends and held (with its HeldUnit) until the function's last one
        is: then they are assembled in order (assemble_held). A JIT unit's holds none: each is assembled where it ends */
     SgXHeld held;
+    /* every function of the unit is made before the first is assembled (mach_object with options->hold): the held
+       regions are all the unit's, each function's a range of them (FnHeld) */
+    int whole;
+    /* where the function being assembled started, to put the unit back as it was when it fails: its bytes, jumps,
+       relocations and symbols, and the counts */
+    size_t at0, fix0, rel0, sym0;
+    struct SgXSeen seen0;
 } Unit;
 /* what a region's assembly reads of the unit, as it was where the region was closed: the pins its own stores and
    loads take (a piece has its own, SgXIns' mpins) and the function's instruction being made, which a failure names */
@@ -149,6 +156,53 @@ typedef struct {
     SnxU32 vdirty, vsel;
     size_t at;
 } HeldUnit;
+/* it in few bytes, a program's regions each having one: a byte that says of each set of pins none (0), all (1) or
+   the bytes that follow (2), then those, then the instruction's index by sevens of bits. At most 35 bytes */
+#define HELD_UNIT_MOST 35
+static size_t held_unit_pack(const HeldUnit* as, unsigned char* out) {
+    const SnxU64 wide[2] = {as->dirty, as->sel};
+    const SnxU32 narrow[2] = {as->vdirty, as->vsel};
+    size_t n = 1, at = as->at;
+    int k;
+    out[0] = 0;
+    for (k = 0; k < 2; ++k) {
+        const int kind = !wide[k] ? 0 : wide[k] == ~(SnxU64)0 ? 1 : 2;
+        out[0] |= (unsigned char)(kind << 2 * k);
+        if (kind == 2) memcpy(out + n, &wide[k], 8), n += 8;
+    }
+    for (k = 0; k < 2; ++k) {
+        const int kind = !narrow[k] ? 0 : narrow[k] == ~(SnxU32)0 ? 1 : 2;
+        out[0] |= (unsigned char)(kind << (4 + 2 * k));
+        if (kind == 2) memcpy(out + n, &narrow[k], 4), n += 4;
+    }
+    do {
+        out[n++] = (unsigned char)((at & 0x7F) | (at > 0x7F ? 0x80 : 0));
+        at >>= 7;
+    } while (at);
+    return n;
+}
+static HeldUnit held_unit_unpack(const unsigned char* in) {
+    SnxU64 wide[2];
+    SnxU32 narrow[2];
+    size_t n = 1, at = 0;
+    unsigned shift = 0;
+    int k;
+    for (k = 0; k < 2; ++k) {
+        const int kind = in[0] >> 2 * k & 3;
+        wide[k] = kind == 1 ? ~(SnxU64)0 : 0;
+        if (kind == 2) memcpy(&wide[k], in + n, 8), n += 8;
+    }
+    for (k = 0; k < 2; ++k) {
+        const int kind = in[0] >> (4 + 2 * k) & 3;
+        narrow[k] = kind == 1 ? ~(SnxU32)0 : 0;
+        if (kind == 2) memcpy(&narrow[k], in + n, 4), n += 4;
+    }
+    for (;; shift += 7) {
+        at |= (size_t)(in[n] & 0x7F) << shift;
+        if (!(in[n++] & 0x80)) break;
+    }
+    return (HeldUnit){wide[0], wide[1], narrow[0], narrow[1], at};
+}
 
 static void* grow(void* p, size_t* cap, size_t need, size_t each) {
     if (need <= *cap) return p;
@@ -526,7 +580,8 @@ static void flush(Unit* u) {
             region_assemble(u);
         else {
             const HeldUnit as = {u->cur_dirty, u->pin_sel, u->vcur_dirty, u->vpin_sel, u->at};
-            sgx_region_hold(&g->x, &u->held, &as, sizeof as);
+            unsigned char note[HELD_UNIT_MOST];
+            sgx_region_hold(&g->x, &u->held, note, held_unit_pack(&as, note));
         }
     }
     u->pieces = 0;
@@ -534,15 +589,16 @@ static void flush(Unit* u) {
 }
 /* the function's held regions assembled, in the order they were closed, each with the unit as it was there: the
    first byte of the function's code is written here, once every region of it is made */
-static void assemble_held(Unit* u) {
+static void assemble_held(Unit* u, size_t off, size_t end) {
     const HeldUnit now = {u->cur_dirty, u->pin_sel, u->vcur_dirty, u->vpin_sel, u->at};
-    SgXTake t = {0};
-    HeldUnit as;
-    while (sgx_region_take(&u->g->x, &u->held, &t, &as, sizeof as)) {
+    SgXTake t = {.at = off};
+    const unsigned char* note;
+    while (sgx_region_take(&u->g->x, &u->held, &t, end, &note)) {
+        const HeldUnit as = held_unit_unpack(note);
         u->cur_dirty = as.dirty, u->pin_sel = as.sel, u->vcur_dirty = as.vdirty, u->vpin_sel = as.vsel, u->at = as.at;
         region_assemble(u);
     }
-    sgx_held_begin(&u->g->x, &u->held);
+    if (!u->whole) sgx_held_begin(&u->g->x, &u->held);
     u->cur_dirty = now.dirty, u->pin_sel = now.sel, u->vcur_dirty = now.vdirty, u->vpin_sel = now.vsel, u->at = now.at;
 }
 /* the block's state forgotten: what the next instruction reads, it reads from the guest's state */
@@ -3101,11 +3157,68 @@ static void choose_pins(Unit* u, const SnxFunction* f) {
     free(succ), free(loop); /* sk's too */
 }
 
-/* the function's code, or 0 (the unit as it was) where an instruction isn't this back end's */
-static int function(Unit* u, const SnxFunction* f, size_t index) {
-    size_t i, at0 = u->b.n, fix0 = u->nfixups, rel0 = u->nrelocs, sym0 = u->nsyms;
+/* ---- a function in two steps: made (function_make: every region of it closed, and held unless the unit is a JIT
+   one), then assembled (function_end: the held regions' bytes, the cold paths, the constants, the frame and the
+   jumps). The steps follow one another (function), or, where the unit is made whole, every function's first step
+   comes before any function's second (mach_object), with what the second reads of the first kept between them
+   (FnHeld) ---- */
+
+/* where the function's bytes start: the assembler's lists emptied, its symbol made, the unit's marks taken */
+static void function_begin(Unit* u, const SnxFunction* f) {
+    char sym[40];
+    u->at0 = u->b.n, u->fix0 = u->nfixups, u->rel0 = u->nrelocs, u->sym0 = u->nsyms;
+    u->seen0 = u->g->x.seen;
+    u->glue_part = GLUE_OTHER, u->glue_depth = 0, u->glue_off = 0, u->glue_at = u->b.n;
+    u->nframe = 0;
+    u->a.cold.n = 0;
+    u->a.ncjumps = u->a.nccalls = 0;
+    u->a.npool = u->a.nrips = 0;
+    u->a.slots_max = 0;
+    fname(sym, sizeof sym, "F_", f->start);
+    u->syms = (Sym*)grow(u->syms, &u->cap_syms, u->nsyms + 1, sizeof *u->syms);
+    u->syms[u->nsyms].name = strdup(sym);
+    u->syms[u->nsyms].at = u->b.n;
+    u->syms[u->nsyms].entry = 0;
+    u->nsyms++;
+}
+/* what the region assembler asks of the unit, once the function's pins are chosen */
+static void function_pins(Unit* u) {
+    u->a.pin_cs = pins_cs;
+    u->a.fixed_fault = fixed_fault;
+    u->a.pin_flush = pins_flush;
+    u->a.pinned = u->a.xpinned = 0;
+    for (int i = 0; i < 32; ++i) {
+        if (u->pin[i] >= 0) u->a.pinned |= 1u << u->pin[i];
+        if (u->vpin[i] >= 0) u->a.xpinned |= 1u << u->vpin[i];
+    }
+    if (u->mempin >= 0) u->a.pinned |= 1u << u->mempin;
+}
+/* the unit as it was before the function, which is not made */
+static void function_undo(Unit* u, size_t held0, int lab0) {
+    size_t i;
+    u->b.n = u->at0;
+    u->nfixups = u->fix0;
+    for (i = u->rel0; i < u->nrelocs; ++i) free(u->relocs[i].sym);
+    u->nrelocs = u->rel0;
+    for (i = u->sym0; i < u->nsyms; ++i) free(u->syms[i].name);
+    u->nsyms = u->sym0;
+    u->g->x.n = 0;
+    u->g->x.nv = 1;
+    u->g->x.nb = 1;
+    u->g->x.unmade = 0;
+    u->g->x.seen = u->seen0;
+    u->g->qc_owed = 0;
+    u->held.n = held0;
+    u->pieces = 0;
+    u->nlabels = lab0;
+}
+
+/* the function's regions made, or 0 (the unit as it was) where an instruction isn't this back end's. *entry: a call
+   of its start comes in past its check (MG_DIRECT_ENTRY) */
+static int function_make(Unit* u, const SnxFunction* f, size_t index, int* entry) {
+    size_t i;
+    const size_t held0 = u->whole ? u->held.n : 0;
     int lab0 = u->nlabels, ok = 1, single_entry = 0;
-    const struct SgXSeen seen0 = u->g->x.seen;
     SnxU64 pin_rest = 0;
     SnxU32 vpin_rest = 0;
 #ifdef MG_DIRECT_ENTRY
@@ -3115,18 +3228,17 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
 #endif
     jmp_buf jb;
     jmp_buf* saved = g_fail;
-    char sym[40];
     u->f = f;
-    u->glue_part = GLUE_OTHER, u->glue_depth = 0, u->glue_off = 0, u->glue_at = u->b.n;
     u->pieces = 0; /* a function left in the middle had some waiting */
-    if (!u->g->x.direct) sgx_held_begin(&u->g->x, &u->held); /* and some held */
+    if (!u->g->x.direct && !u->whole) sgx_held_begin(&u->g->x, &u->held); /* and some held */
     u->index = index;
     u->at = f->count;
-    u->nframe = 0;
-    u->a.cold.n = 0;
-    u->a.ncjumps = u->a.nccalls = 0;
-    u->a.npool = u->a.nrips = 0;
-    u->a.slots_max = 0;
+    *entry = 0;
+    /* a unit made whole writes nothing yet: its marks are where nothing of the function is */
+    if (u->whole)
+        u->at0 = u->b.n, u->fix0 = u->nfixups, u->rel0 = u->nrelocs, u->sym0 = u->nsyms, u->seen0 = u->g->x.seen;
+    else
+        function_begin(u, f);
     u->host_fp = 0;
     u->nstubs = 0;
     u->njtabs = 0;
@@ -3143,12 +3255,6 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     u->d_label = u->dispatch ? new_label(u) : -1;
     u->mismatch_label = new_label(u);
     u->start_label = new_label(u);
-    fname(sym, sizeof sym, "F_", f->start);
-    u->syms = (Sym*)grow(u->syms, &u->cap_syms, u->nsyms + 1, sizeof *u->syms);
-    u->syms[u->nsyms].name = strdup(sym);
-    u->syms[u->nsyms].at = u->b.n;
-    u->syms[u->nsyms].entry = 0;
-    u->nsyms++;
     bind(u, u->start_label);
     flush(u); /* no block state of another function's */
     choose_pins(u, f);
@@ -3157,16 +3263,8 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     memcpy(u->g->pin, u->pin, sizeof u->pin);
     memcpy(u->g->vpin, u->vpin, sizeof u->vpin);
     u->g->mempin = u->mempin;
-    u->a.pin_cs = pins_cs;
-    u->a.fixed_fault = fixed_fault;
-    u->a.pinned = u->a.xpinned = 0;
-    for (i = 0; i < 32; ++i) {
-        if (u->pin[i] >= 0) u->a.pinned |= 1u << u->pin[i];
-        if (u->vpin[i] >= 0) u->a.xpinned |= 1u << u->vpin[i];
-    }
-    if (u->mempin >= 0) u->a.pinned |= 1u << u->mempin;
+    function_pins(u);
     u->g->x.src = -1;
-    u->a.pin_flush = pins_flush;
     /* the prologue loads the pins live where the function starts; the mismatch's path (another entry) the others */
     if (u->pinned && u->live && f->count && snx_function_address(f, 0) == f->start) {
         u->pin_sel = u->live[0];
@@ -3179,7 +3277,8 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
         other = new_label(u);
         mg_check(u, f->start, other);
         flush(u); /* the check's bytes, before the frame's */
-        u->syms[sym0].entry = mg_entry_at(u, f->start);
+        *entry = 1;
+        if (!u->whole) u->syms[u->sym0].entry = mg_entry_at(u, f->start);
     }
     pin_sel = u->pin_sel, vpin_sel = u->vpin_sel;
 #endif
@@ -3284,7 +3383,25 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     region_glue(u, SGX_FN_JTABS, 0, 0, 0);
 #endif
     flush(u); /* the pieces still waiting */
-    assemble_held(u);
+out:
+    g_fail = saved;
+    if (!ok) function_undo(u, held0, lab0);
+    return ok;
+}
+
+/* the function's bytes: its regions held from off up to end assembled in order, then its cold paths, its constants,
+   its frame and its jumps. lab0: its first label, the unit's count before it. 0 (the unit as it was) where it
+   cannot be: a word's (u->at) or the function's finish (the reach of a jump, the frame, mg_finish's again) */
+static int function_end(Unit* u, size_t off, size_t end, int lab0) {
+    int ok = 1;
+    jmp_buf jb;
+    jmp_buf* saved = g_fail;
+    g_fail = &jb;
+    if (setjmp(jb)) {
+        ok = 0;
+        goto out;
+    }
+    assemble_held(u, off, end);
     /* the cold paths (the FP helpers' calls), then the constant pool */
     glue_count(u);
     u->glue_off = 1;
@@ -3297,32 +3414,26 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     u->g->x.seen.cold += cold_end - hot_end;
     u->g->x.seen.pool += u->b.n - cold_end;
     /* the frame's size, in the prologue and every epilogue; the labels' jumps */
-    if (!mg_finish(u, fix0)) {
+    if (!mg_finish(u, u->fix0)) {
         ok = 0;
         goto out;
     }
-    u->syms[sym0].size = u->b.n - u->syms[sym0].at;
-    u->g->x.seen.code += u->b.n - at0;
+    u->syms[u->sym0].size = u->b.n - u->syms[u->sym0].at;
+    u->g->x.seen.code += u->b.n - u->at0;
 out:
     g_fail = saved;
-    if (!ok) {
-        /* as it was: another back end makes this one */
-        u->b.n = at0;
-        u->nfixups = fix0;
-        for (i = rel0; i < u->nrelocs; ++i) free(u->relocs[i].sym);
-        u->nrelocs = rel0;
-        for (i = sym0; i < u->nsyms; ++i) free(u->syms[i].name);
-        u->nsyms = sym0;
-        u->g->x.n = 0;
-        u->g->x.nv = 1;
-        u->g->x.nb = 1;
-        u->g->x.unmade = 0;
-        u->g->x.seen = seen0;
-        u->g->qc_owed = 0;
-    }
-    u->nfixups = ok ? u->nfixups : fix0;
+    if (!ok) function_undo(u, u->whole ? u->held.n : 0, lab0);
+    u->nfixups = ok ? u->nfixups : u->fix0;
     u->nlabels = lab0; /* a function's labels are its own */
     return ok;
+}
+
+/* the function's code, or 0 (the unit as it was) where an instruction isn't this back end's: made and assembled */
+static int function(Unit* u, const SnxFunction* f, size_t index) {
+    const int lab0 = u->nlabels;
+    int entry = 0;
+    if (!function_make(u, f, index, &entry)) return 0;
+    return function_end(u, 0, u->held.n, lab0);
 }
 
 #ifdef MG_COFF
@@ -3582,11 +3693,114 @@ static int write_object(Unit* u, unsigned char** object, size_t* size) {
 }
 #endif
 
+/* ---- a unit made whole (options->hold): its functions' regions all made and held (the first call, which leaves
+   *hold), then assembled into the object (the second, with that *hold, which it ends) ---- */
+
+/* what a function's assembly reads of its making, kept from the one to the other */
+typedef struct {
+    size_t off, end; /* its regions among the unit's held */
+    size_t jt;       /* its jump tables, then their slots, among MachHeld's (jt) */
+    size_t njslots;
+    SnxU64 pin_wr;
+    SnxU32 vpin_wr;
+    unsigned reserved, xreserved;
+    int nlabels, d_label, mismatch_label, start_label, njtabs;
+    signed char pin[32], vpin[32], mempin;
+    unsigned char made, pinned, dispatch, host_fp, entry;
+} FnHeld;
+typedef struct {
+    void (*drop)(void* held); /* first: what snx_native_held_drop calls */
+    SgXHeld held;
+    FnHeld* fn; /* the unit's functions, in order */
+    unsigned char* jt;
+    size_t jt_n, jt_cap;
+    struct SgXSeen seen;
+} MachHeld;
+static void mach_held_drop(void* held) {
+    MachHeld* h = (MachHeld*)held;
+    sgx_held_free(&h->held);
+    free(h->fn), free(h->jt), free(h);
+}
+static void fn_keep(const Unit* u, MachHeld* h, FnHeld* fn, size_t off, int entry) {
+    const size_t tabs = (size_t)u->njtabs * sizeof *u->jtabs, slots = u->njslots * sizeof *u->jslots;
+    fn->off = off, fn->end = u->held.n;
+    h->jt = (unsigned char*)grow(h->jt, &h->jt_cap, h->jt_n + tabs + slots, 1);
+    fn->jt = h->jt_n;
+    if (tabs) memcpy(h->jt + h->jt_n, u->jtabs, tabs);
+    if (slots) memcpy(h->jt + h->jt_n + tabs, u->jslots, slots);
+    h->jt_n += tabs + slots;
+    fn->njtabs = u->njtabs, fn->njslots = u->njslots;
+    fn->pin_wr = u->pin_wr, fn->vpin_wr = u->vpin_wr;
+    fn->reserved = u->a.reserved, fn->xreserved = u->a.xreserved;
+    fn->nlabels = u->nlabels, fn->d_label = u->d_label, fn->mismatch_label = u->mismatch_label;
+    fn->start_label = u->start_label;
+    memcpy(fn->pin, u->pin, sizeof fn->pin);
+    memcpy(fn->vpin, u->vpin, sizeof fn->vpin);
+    fn->mempin = u->mempin;
+    fn->pinned = (unsigned char)u->pinned, fn->dispatch = (unsigned char)u->dispatch;
+    fn->host_fp = (unsigned char)u->host_fp, fn->entry = (unsigned char)entry;
+}
+static void fn_back(Unit* u, const MachHeld* h, const FnHeld* fn, const SnxFunction* f, size_t index, int lab0) {
+    const size_t tabs = (size_t)fn->njtabs * sizeof *u->jtabs, slots = fn->njslots * sizeof *u->jslots;
+    size_t cap = (size_t)u->cap_labels;
+    int l;
+    u->f = f, u->index = index, u->at = f->count;
+    u->jtabs = (struct JTab*)grow(u->jtabs, &u->cap_jtabs, (size_t)fn->njtabs, sizeof *u->jtabs);
+    u->jslots = (int*)grow(u->jslots, &u->cap_jslots, fn->njslots, sizeof *u->jslots);
+    if (tabs) memcpy(u->jtabs, h->jt + fn->jt, tabs);
+    if (slots) memcpy(u->jslots, h->jt + fn->jt + tabs, slots);
+    u->njtabs = fn->njtabs, u->njslots = fn->njslots;
+    u->pin_wr = fn->pin_wr, u->vpin_wr = fn->vpin_wr;
+    u->a.reserved = fn->reserved, u->a.xreserved = fn->xreserved;
+    u->d_label = fn->d_label, u->mismatch_label = fn->mismatch_label, u->start_label = fn->start_label;
+    memcpy(u->pin, fn->pin, sizeof u->pin);
+    memcpy(u->vpin, fn->vpin, sizeof u->vpin);
+    u->mempin = fn->mempin;
+    u->pinned = fn->pinned, u->dispatch = fn->dispatch, u->host_fp = fn->host_fp;
+    /* its labels, none bound yet: a region's instruction binds each where it is assembled */
+    u->label_at = (long long*)grow(u->label_at, &cap, (size_t)fn->nlabels, sizeof *u->label_at);
+    u->cap_labels = (int)cap;
+    for (l = lab0; l < fn->nlabels; ++l) u->label_at[l] = -1;
+    u->nlabels = fn->nlabels;
+}
+/* one function of the unit: made and assembled; or, of a unit made whole, made alone (h's first call: second 0), or
+   assembled from what was kept (the second), made again first where *remake (its assembly could not take a word) */
+static int unit_function(Unit* u, const SnxFunction* f, size_t index, MachHeld* h, FnHeld* fn, int second, int remake) {
+    const int lab0 = u->nlabels;
+    if (!u->whole) return function(u, f, index);
+    if (!second || remake) {
+        const size_t off = u->held.n;
+        /* made again: its leaders were counted the first time */
+        struct SgXSeen* const seen = &u->g->x.seen;
+        const SnxU64 leaders[5] = {seen->leaders, seen->after_call, seen->one_way, seen->more_ways, seen->no_way};
+        int entry = 0;
+        if (!function_make(u, f, index, &entry)) return 0;
+        if (second)
+            seen->leaders = leaders[0], seen->after_call = leaders[1], seen->one_way = leaders[2],
+            seen->more_ways = leaders[3], seen->no_way = leaders[4];
+        fn_keep(u, h, fn, off, entry);
+        u->nlabels = lab0;
+        if (!second) return 1;
+    }
+    fn_back(u, h, fn, f, index, lab0);
+    function_begin(u, f);
+    function_pins(u);
+#ifdef MG_DIRECT_ENTRY
+    if (fn->entry) u->syms[u->sym0].entry = mg_entry_at(u, f->start);
+#endif
+    return function_end(u, fn->off, fn->end, lab0);
+}
+
 static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const SnxNativeOptions* options,
                        unsigned char* made, unsigned char** object, size_t* size, char* error, size_t error_size,
                        unsigned host) {
     Unit u;
     size_t i, count = 0, need = 4096;
+    const int whole = options->hold && !options->jit;
+    MachHeld* h = whole ? (MachHeld*)*options->hold : NULL;
+    const int second = h != NULL;
+    int remake = 0;
+    size_t waited = 0;
     *object = NULL;
     *size = 0;
     memset(made, 0, last - first);
@@ -3623,6 +3837,24 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
     u.g->x.nb = 1;
     u.g->x.count = options->ssa != NULL;
     u.g->x.direct = options->jit;
+    u.whole = whole;
+    u.g->x.store = whole;
+    if (second) {
+        /* what the first call left: the regions (this unit's own from here on), and what was counted of them */
+        u.held = h->held;
+        h->held = (SgXHeld){0};
+        u.g->x.seen = h->seen;
+        waited = u.held.n + (last - first) * sizeof *h->fn + h->jt_n;
+    } else if (whole) {
+        h = (MachHeld*)calloc(1, sizeof *h);
+        if (h) h->fn = (FnHeld*)calloc(last - first ? last - first : 1, sizeof *h->fn);
+        if (!h || !h->fn) {
+            free(h), free(u.g), free(u.b.p);
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        h->drop = mach_held_drop;
+    }
     u.g->x.state_x0 = (int)offsetof(CPU, x);
     u.g->x.state_x1 = (int)(offsetof(CPU, x) + sizeof(((CPU*)0)->x));
     for (i = first; i < last; ++i) {
@@ -3632,10 +3864,12 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
             u.b.cap = u.b.cap * 2 + codegen->functions[i].count * 400 + 4096;
             u.b.p = (unsigned char*)realloc(u.b.p, u.b.cap);
         }
+        FnHeld* const fn = whole ? &h->fn[i - first] : NULL;
+        if (second && !fn->made) continue; /* not made by the first call, which said why */
         u.again = u.fp_entry = 0;
-        made[i - first] = (unsigned char)function(&u, &codegen->functions[i], i);
+        made[i - first] = (unsigned char)unit_function(&u, &codegen->functions[i], i, h, fn, second, remake);
         if (!made[i - first] && (u.again || u.fp_entry))
-            made[i - first] = (unsigned char)function(&u, &codegen->functions[i], i);
+            made[i - first] = (unsigned char)unit_function(&u, &codegen->functions[i], i, h, fn, second, 0);
         if (u.b.n > u.b.cap) {
             /* past the buffer: grown, and made again, its symbol and relocations too */
             for (; u.nrelocs > relocs; --u.nrelocs) free(u.relocs[u.nrelocs - 1].sym);
@@ -3664,6 +3898,7 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
                     /* made again, that instruction undefined */
                     u.none = (SnxU64*)grow(u.none, &u.cap_none, u.nnone + 1, sizeof *u.none);
                     u.none[u.nnone++] = address;
+                    remake = 1; /* a unit made whole: this function's regions too */
                     --i;
                     continue;
                 }
@@ -3673,10 +3908,20 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
             }
         }
         u.nnone = 0;
+        remake = 0;
+        if (fn) fn->made = made[i - first];
         count += made[i - first];
         if (options->jit && !made[i - first]) break;
     }
     if (options->jit && count != last - first) count = 0;
+    if (whole && !second) {
+        /* the regions wait in h; the object is the second call's */
+        h->held = u.held;
+        u.held = (SgXHeld){0};
+        h->seen = u.g->x.seen;
+        *options->hold = h;
+        count = 0;
+    }
     if (count) {
         int coff = 0;
 #ifdef MG_COFF
@@ -3698,15 +3943,19 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
     {
         const size_t most = u.held.most;
         sgx_held_free(&u.held);
-        u.held.most = most;
+        u.held.most = second ? waited : most;
+    }
+    if (second) {
+        mach_held_drop(h);
+        *options->hold = NULL;
     }
     free(u.a.cold.p), free(u.a.pool), free(u.a.rips), free(u.a.cjumps), free(u.a.ccalls);
-    if (options->ssa) {
+    if (options->ssa && !(whole && !second)) {
         const struct SgXSeen* seen = &u.g->x.seen;
         options->ssa->instructions += seen->ins;
         options->ssa->bytes += seen->ins * sizeof(SgXIns);
         options->ssa->packed += seen->packed;
-        if (u.held.most > options->ssa->held) options->ssa->held = u.held.most;
+        options->ssa->held += u.held.most;
         for (i = 0; i < SGX_SEEN_KINDS; ++i) options->ssa->kinds[i] += seen->kind[i];
         options->ssa->code += seen->code;
         options->ssa->regions += seen->bytes;

@@ -46,6 +46,10 @@ typedef struct {
     size_t x64_refused; /* of the others, those with an instruction it has no code for */
     int reused; /* the x86-64 back end's object came from memory (x64_cache.h) */
     SnxSsaCount ssa; /* its SSA, as the back end that made the object counted it (none of a reused one) */
+    /* its regions, made and waiting for the round that assembles every unit's (SnxNativeOptions.hold), and the time
+       making them took */
+    void* waits;
+    double made_seconds;
 } Unit;
 
 typedef struct {
@@ -60,6 +64,7 @@ typedef struct {
     size_t import_count;
     Unit* units;
     size_t count, next, done;
+    int second; /* the round that assembles the units whose regions wait; before it, the one that makes them */
     /* for the control of threads left open (auto_workers.h): the units under way, and the bytes of code the finished
        ones keep in memory */
     unsigned active;
@@ -147,8 +152,9 @@ static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) 
     SnxNativeOptions options = {0};
     options.stale = 1;
     options.refused = &u->x64_refused;
-    u->ssa = (SnxSsaCount){0};
+    if (!u->waits) u->ssa = (SnxSsaCount){0};
     options.ssa = &u->ssa;
+    options.hold = &u->waits;
     options.flag_reads = q->flag_reads;
     if (q->bound_count) {
         options.bound = bound_at;
@@ -163,6 +169,10 @@ static int compile_unit(Queue* q, size_t index, char* error, size_t error_size) 
                                                      &u->x64, &u->x64_size, error, error_size)
                           : snx_native_cached_object(q->codegen, u->first, u->last, &options, made, &u->x64,
                                                      &u->x64_size, &u->reused, error, error_size);
+    if (!rc && u->waits) { /* made, not assembled yet: the next round's */
+        free(made);
+        return 0;
+    }
     for (i = 0; !rc && i < u->last - u->first; ++i) u->x64_made += made[i];
     for (i = 0; !rc && i < u->last - u->first && made[i]; ++i) {}
     if (!rc && i < u->last - u->first) {
@@ -195,7 +205,9 @@ static void worker(Queue* q) {
             snprintf(q->error, sizeof(q->error), "aborted by the player, %zu of %zu code units compiled", q->done,
                      q->count);
         }
-        while (!q->failed && q->next < q->count && q->units[q->next].made) ++q->next;
+        while (!q->failed && q->next < q->count &&
+               (q->units[q->next].made || (q->second ? !q->units[q->next].waits : q->units[q->next].waits != NULL)))
+            ++q->next;
         if (q->failed || q->next == q->count) {
             unlock(q);
             return;
@@ -209,15 +221,23 @@ static void worker(Queue* q) {
         seconds = snx_seconds() - start;
         label = rc || q->build->quiet ? NULL : snx_chunk_label(q->codegen, q->units[i].first, q->units[i].last);
         lock(q);
-        ++q->done;
         --q->active;
-        q->units[i].made = 1;
         q->unit_seconds += seconds;
-        if (q->units[i].x64) q->held += q->units[i].x64_size;
         if (rc && !q->failed) {
             q->failed = 1;
             snprintf(q->error, sizeof(q->error), "%s", error);
         }
+        if (!rc && q->units[i].waits && !q->second) {
+            /* its regions made: it is done, and said, once the next round has assembled them */
+            q->units[i].made_seconds = seconds;
+            unlock(q);
+            free(label);
+            continue;
+        }
+        seconds += q->units[i].made_seconds;
+        ++q->done;
+        q->units[i].made = 1;
+        if (q->units[i].x64) q->held += q->units[i].x64_size;
         if (label) {
             /* every unit: a line every few seconds or minutes, whichever the machine manages */
             sprintf(name, "code_%03lu", (unsigned long)i);
@@ -490,7 +510,12 @@ int snx_build_module_a64(SnxProgram* loaded, const SnxCodegenOptions* options, c
     }
     start = snx_seconds();
     for (;;) {
+        /* every unit's regions made, then every unit assembled: the whole program before its first byte */
+        q.second = 0;
         if (q.count) run(&q, build->jobs, 0);
+        q.second = 1;
+        q.next = 0;
+        if (q.count && !q.failed) run(&q, build->jobs, 0);
         if (q.failed) break;
         const int split = split_units(&q, unit_ceiling(build));
         if (split < 0) q.failed = 1;
@@ -637,7 +662,7 @@ int snx_build_module_a64(SnxProgram* loaded, const SnxCodegenOptions* options, c
         ssa.instructions += s->instructions;
         ssa.bytes += s->bytes;
         ssa.packed += s->packed;
-        if (s->held > ssa.held) ssa.held = s->held;
+        ssa.held += s->held;
         ssa.region_count += s->region_count;
         ssa.leaders += s->leaders;
         ssa.after_call += s->after_call;
@@ -677,7 +702,10 @@ int snx_build_module_a64(SnxProgram* loaded, const SnxCodegenOptions* options, c
     }
     rc = 0;
 done:
-    for (i = 0; i < q.count; ++i) free(q.units[i].x64);
+    for (i = 0; i < q.count; ++i) {
+        free(q.units[i].x64);
+        snx_native_held_drop(q.units[i].waits);
+    }
     free(q.units);
     free(q.imports);
     free(q.flag_reads);

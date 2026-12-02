@@ -1681,7 +1681,7 @@ void snx_ssa_line(char* out, size_t size, const SnxSsaCount* ssa, SnxU64 guest) 
              (double)ssa->bytes / 1048576.0, stored);
 }
 void snx_ssa_held_line(char* out, size_t size, const SnxSsaCount* ssa) {
-    snprintf(out, size, "ssa held: %.1f MiB at most at once, a function's regions until its last is made",
+    snprintf(out, size, "ssa held: %.1f MiB at once, every unit's regions before the first is assembled",
              (double)ssa->held / 1048576.0);
 }
 void snx_ssa_kinds_line(char* out, size_t size, const SnxSsaCount* ssa, SnxU64 guest) {

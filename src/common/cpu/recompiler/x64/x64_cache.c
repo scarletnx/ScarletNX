@@ -248,16 +248,34 @@ static Entry* find_locked(const unsigned char key[32]) {
     return NULL;
 }
 
+/* a unit made whole (SnxNativeOptions.hold) between its two calls: the back end's own, and what its first call
+   refused */
+typedef struct {
+    void (*drop)(void* held); /* first: what snx_native_held_drop calls */
+    void* inner;
+    size_t refused;
+} CacheHeld;
+static void cache_held_drop(void* held) {
+    CacheHeld* c = (CacheHeld*)held;
+    snx_native_held_drop(c->inner);
+    free(c);
+}
+
 int snx_x64_cached_object(SnxCodegen* codegen, size_t first, size_t last, const SnxX64Options* options,
                           unsigned char* made, unsigned char** object, size_t* size, int* reused, char* error,
                           size_t error_size) {
     static const char tag[] = "snx-x64-unit";
     size_t count = last - first, refused = 0;
     SnxX64Options counting = *options; /* the unit's functions with an instruction the back end has no code for */
+    /* a unit made whole: its second call, or its first, which looks the unit up and makes only one not held */
+    CacheHeld* waits = options->hold ? (CacheHeld*)*options->hold : NULL;
+    void* inner = waits ? waits->inner : NULL;
     counting.refused = &refused;
+    if (options->hold) counting.hold = &inner;
     *reused = 0;
     SnxU64 limit = snx_x64_cache_limit();
-    if (!limit) return snx_x64_object(codegen, first, last, options, made, object, size, error, error_size);
+    if (!limit && !options->hold)
+        return snx_x64_object(codegen, first, last, options, made, object, size, error, error_size);
     Sha256 s;
     sha256_init(&s, 0);
     sha256_put(&s, tag, sizeof tag);
@@ -265,7 +283,7 @@ int snx_x64_cached_object(SnxCodegen* codegen, size_t first, size_t last, const 
     unsigned char key[32];
     sha256_end(&s, key);
     lock_cache();
-    Entry* e = find_locked(key);
+    Entry* e = waits || !limit ? NULL : find_locked(key);
     if (e && e->count == count) {
         memcpy(made, e->bytes, count);
         *size = e->size;
@@ -277,11 +295,23 @@ int snx_x64_cached_object(SnxCodegen* codegen, size_t first, size_t last, const 
         *reused = 1;
         return 0;
     }
-    ++g_x64_cache.misses;
+    if (!waits && limit) ++g_x64_cache.misses;
     unlock_cache();
     int rc = snx_x64_object(codegen, first, last, &counting, made, object, size, error, error_size);
     if (options->refused) *options->refused += refused;
-    if (rc || refused) return rc; /* not kept: what it has no code for is said again the next time */
+    if (waits) {
+        /* the second call: what the first refused counts against keeping the unit too */
+        refused += waits->refused;
+        free(waits);
+        *options->hold = NULL;
+    } else if (!rc && inner) {
+        /* the first call of a unit not held: its regions wait for the second */
+        waits = (CacheHeld*)snx_alloc(sizeof *waits);
+        *waits = (CacheHeld){cache_held_drop, inner, refused};
+        *options->hold = waits;
+        return 0;
+    }
+    if (rc || refused || !limit) return rc; /* not kept: what it has no code for is said again the next time */
     SnxU64 need = (SnxU64)*size + count;
     lock_cache();
     limit = limit_locked();
