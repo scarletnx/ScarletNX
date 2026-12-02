@@ -1014,6 +1014,19 @@ int vk_render_predicate(u64 a, int equal, u32* pred) {
     vk_lock();
     if (!vk_query_pred_ok()) { /* outside g_rlock, which the game's threads take: it may make the shader */
         g_rp_cases[RP_NO_PRED]++;
+        /* Without VK_EXT_conditional_rendering, reading a still-queued occlusion count stalls the CPU/GPU
+           pipeline in vkWaitSemaphores. For standard occlusion culling (!equal: draw if samples != 0),
+           conservatively drawing avoids the GPU drain while the depth buffer still culls occluded pixels. */
+        if (!equal) {
+            pm_lock(&g_rlock);
+            ia = count_queued(a);
+            ib = count_queued(a + 16);
+            pm_unlock(&g_rlock);
+            if (ia >= 0 || ib >= 0) {
+                vk_unlock();
+                return 1;
+            }
+        }
         vk_unlock();
         return -1;
     }
