@@ -6553,7 +6553,10 @@ static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_siz
     const u32 reads = sz < guest_size ? sz : guest_size;
     /* draw_state_check: a bank that the mirror serves is bound from its lookup (the path before), and the mirror's
        bytes at the draw's place are compared with it (vk_mirror_compare, kind 0) */
-    const int served = a && g_draw_depth == 1 && vk_mirror_bank(a, sz, &cpu);
+    /* D2: a bank whose pages a served ask set in the mirror's current span binds with no ask. The resolve writes its
+       mirror address, so its expected one is the mirror's base, read only if the GPU's table has no run there */
+    const int blind = block && g_draw_depth == 1 && vk_mirror_blind(a, sz);
+    const int served = blind || (a && g_draw_depth == 1 && vk_mirror_bank(a, sz, &cpu));
     if (!g_settings.draw_state_check && served) {
         at = vk_mirror_address() + cpu;
         if (block) vk_gmmu_rec(a, reads, at, 1, block);
