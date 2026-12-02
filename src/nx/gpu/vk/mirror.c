@@ -2102,6 +2102,15 @@ int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
         hit = memo_valid(m, epoch);
         if (hit && atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) hit = (ent = vk_cbv_mirror_ready(m->cpu, len)) != 0;
         if (!hit) g_memo.stale++;
+        /* Only the inline writes over its pages are newer than the mirror's copy: the full read finds the same run, the
+           same granules (the memo's clock and bits hold, and its draw already bound them this sync) and refuses for
+           the entries too. About 8,000 asks a present in one game's world, each about 40 ns of a full read */
+        if (!hit && !ent && memo == 1) {
+            g_sync.st.tracks++;
+            g_sync.st.serve[kind].asked++;
+            g_sync.st.serve[kind].entries++;
+            return 0;
+        }
     }
     if (hit && memo == 1) {
         if (ent == 2) vk_cbv_mirror_served();
@@ -2119,6 +2128,12 @@ int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
     if (ok && vk_uma_pending(gva, len)) {
         vk_mirror_read_pending(kind);
         ok = 0;
+    }
+    if (!hit && !ent && ok) { /* draw_state_check=1: the refusal for the entries alone, which the check served */
+        if (!g_memo.wrong++)
+            WARN("vulkan: mirror memo: range %llx of kind %d (%u bytes) refused for its inline writes alone, the check "
+                 "serves it at %llx\n",
+                 (unsigned long long)gva, kind, m->len, (unsigned long long)*cpu);
     }
     if (hit) { /* draw_state_check=1: the memo's answer against the check's */
         if (!ok || *cpu != m->cpu) {
