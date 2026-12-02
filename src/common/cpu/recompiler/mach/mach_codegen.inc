@@ -3844,7 +3844,8 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
         u.held = h->held;
         h->held = (SgXHeld){0};
         u.g->x.seen = h->seen;
-        waited = u.held.n + (last - first) * sizeof *h->fn + h->jt_n;
+        /* the room they waited in, not only the bytes: what the unit held of the memory */
+        waited = u.held.cap + (last - first) * sizeof *h->fn + h->jt_cap;
     } else if (whole) {
         h = (MachHeld*)calloc(1, sizeof *h);
         if (h) h->fn = (FnHeld*)calloc(last - first ? last - first : 1, sizeof *h->fn);
@@ -3916,6 +3917,11 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
     if (options->jit && count != last - first) count = 0;
     if (whole && !second) {
         /* the regions wait in h; the object is the second call's */
+        sgx_held_trim(&u.held);
+        if (h->jt_n) {
+            unsigned char* jt = (unsigned char*)realloc(h->jt, h->jt_n);
+            if (jt) h->jt = jt, h->jt_cap = h->jt_n;
+        }
         h->held = u.held;
         u.held = (SgXHeld){0};
         h->seen = u.g->x.seen;
