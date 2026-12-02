@@ -6539,6 +6539,7 @@ static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu);
    base and its size in words for the per-draw block. A bank in guest memory that the mirror serves takes the mirror's
    address of its bytes, with no copy. Any other takes the address of the copy that cb_get makes:
    an inline bank, a bank written in this submission, or one under a GPU result. sz is cb_range's */
+static int cb_table_version(const DsState* ds, int stage, int i, u32 sz, VkBuffer* b, u64* o);
 static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_size, int vs_fs) {
     const u64 a = ds->bind.cb_inline[stage][i] == DS_CB_MEMORY ? ds->bind.cb_addr[stage][i] : 0;
     u64 cpu = 0, at, block = 0;
@@ -6557,7 +6558,9 @@ static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_siz
     } else {
         VkBuffer b;
         u64 o;
-        if (!cb_get(ds, stage, i, sz, 0, &b, &o)) return 0;
+        /* a bank that the mirror refused: where only inline writes are newer, its version straight (cb_table_version) */
+        if (!(a && !served && cb_table_version(ds, stage, i, sz, &b, &o)) && !cb_get(ds, stage, i, sz, 0, &b, &o))
+            return 0;
         at = cb_buffer_address(b) + o;
         if ((g_settings.draw_state_check && a) || block) vk_gmmu_rec(a, reads, at, 0, block);
         if (served) vk_mirror_compare(cpu, reads, b, o, 0);
