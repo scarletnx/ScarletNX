@@ -79,10 +79,10 @@ int main(void) {
         snx_ssa_line(line, sizeof line, &in_place, 1000000);
         assert(!strcmp(line, "ssa: 5850000 instructions for 1000000 guest instructions (5.85 each) in 250000 "
                              "regions, 3072.0 MiB as the back end holds it, none stored"));
-        /* what waited for its assembly, all at once */
+        /* what waited for its assembly, the most at once */
         const SnxSsaCount held = {.held = ((SnxU64)12 << 20) + (1 << 19)};
         snx_ssa_held_line(line, sizeof line, &held);
-        assert(!strcmp(line, "ssa held: 12.5 MiB at once, every unit's regions before the first is assembled"));
+        assert(!strcmp(line, "ssa held: 12.5 MiB at most at once, code units' regions waiting for their assembly"));
         /* its kinds, each a guest instruction's share, in the line's own order; and the code's parts in MiB */
         SnxSsaCount parts = {0};
         const SnxU64 hundredths[15] = {120, 10, 5, 20, 2, 1, 1, 15, 11, 3, 4, 6, 40, 30, 7};

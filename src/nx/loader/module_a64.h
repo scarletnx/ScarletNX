@@ -23,6 +23,10 @@ typedef struct {
     /* the most bytes a unit's object may be, 0 for half of what the back end's calls reach (snx_native_reach): a
        test's smaller one */
     SnxU64 unit_bytes;
+    /* The most bytes of units' regions that wait at once for their assembly: once the units made hold that much, they
+       are assembled before more are made, so a program too large for the machine is made in rounds and never all
+       held. 0: a fifth of the machine's memory */
+    SnxU64 wait_bytes;
     /* when set, the snx_aot_ wrappers the descriptor got: one per entry when the profile cache's units link (they call
        them), else none */
     size_t* wrappers;

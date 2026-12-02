@@ -257,7 +257,10 @@ static void units(const char* folder) {
     for (size_t k = 0; k < sizeof split.kinds / sizeof *split.kinds; ++k) kinds += split.kinds[k];
     SnxU64 between = 0; /* the parts of the code between regions are all of it */
     for (size_t k = 0; k < sizeof split.glue / sizeof *split.glue; ++k) between += split.glue[k];
-    CHECK(!memcmp(&split, &split_again, sizeof split) && !memcmp(&split, &cut, sizeof split) &&
+    /* what waits at most is the split unit's regions in the one, the two halves' in the other: not compared */
+    SnxSsaCount halved = cut;
+    halved.held = split.held;
+    CHECK(!memcmp(&split, &split_again, sizeof split) && !memcmp(&split, &halved, sizeof split) && cut.held &&
               (!counted || (split.instructions >= 8 && split.region_count && split.packed >= 3 * split.instructions &&
                             split.packed < split.bytes && split.held > split.packed && split.held < split.bytes &&
                             split.bytes % split.instructions == 0 && kinds == split.instructions && split.regions &&
@@ -275,6 +278,33 @@ static void units(const char* folder) {
         !counted || split.held <= split.packed + 40 * split.region_count + 3 * 256,
         "the units' regions wait in %llu bytes, over the %llu stored in %llu regions, a note each and three functions",
         (unsigned long long)split.held, (unsigned long long)split.packed, (unsigned long long)split.region_count);
+    /* a budget of one byte for what waits (wait_bytes): each unit's regions pass it alone, so the units are made and
+       assembled one at a time, round after round: the same module, byte for byte, as with them all waiting at once,
+       the same SSA counted, and less waiting at once */
+    {
+        char* rounds = at(folder, "units-rounds" SUFFIX);
+        SnxSsaCount by_rounds = {0};
+        size_t whole_size = 0, rounds_size = 0;
+        asked.wait_bytes = 1;
+        asked.ssa = &by_rounds;
+        CHECK(!build(rounds, asked, options) && !g_nx_module_native.said[0], "the units made in rounds: %s",
+              g_nx_module_native.said);
+        asked.wait_bytes = 0;
+        asked.ssa = NULL;
+        unsigned char* whole = snx_read_file(halves, &whole_size);
+        unsigned char* made = snx_read_file(rounds, &rounds_size);
+        CHECK(whole && made && whole_size == rounds_size && !memcmp(whole, made, whole_size),
+              "a module made in rounds is the same bytes as one whose units all waited (%zu and %zu)", rounds_size,
+              whole_size);
+        CHECK(!counted || (by_rounds.held && by_rounds.held < cut.held && by_rounds.packed == cut.packed &&
+                           by_rounds.instructions == cut.instructions && by_rounds.code == cut.code),
+              "in rounds %llu bytes wait at most, against %llu with every unit waiting; %llu and %llu stored",
+              (unsigned long long)by_rounds.held, (unsigned long long)cut.held, (unsigned long long)by_rounds.packed,
+              (unsigned long long)cut.packed);
+        free(whole);
+        free(made);
+        free(rounds);
+    }
     free(halves);
     /* a ceiling the functions' objects, each one's 1.5 MiB, are over: the first function refused, named */
     asked.unit_bytes = 200;

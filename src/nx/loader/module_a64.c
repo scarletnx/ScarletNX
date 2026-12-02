@@ -65,6 +65,9 @@ typedef struct {
     Unit* units;
     size_t count, next, done;
     int second; /* the round that assembles the units whose regions wait; before it, the one that makes them */
+    /* the bytes of regions waiting now (snx_native_held_bytes of each unit made and not assembled), the most they
+       may be before the making round ends for the assembling one (budget), and the most they were */
+    SnxU64 waiting, budget, waited_most;
     /* for the control of threads left open (auto_workers.h): the units under way, and the bytes of code the finished
        ones keep in memory */
     unsigned active;
@@ -208,7 +211,8 @@ static void worker(Queue* q) {
         while (!q->failed && q->next < q->count &&
                (q->units[q->next].made || (q->second ? !q->units[q->next].waits : q->units[q->next].waits != NULL)))
             ++q->next;
-        if (q->failed || q->next == q->count) {
+        /* the making round ends where what waits reached the budget: those units are assembled before more are made */
+        if (q->failed || q->next == q->count || (!q->second && q->waiting && q->waiting >= q->budget)) {
             unlock(q);
             return;
         }
@@ -230,6 +234,8 @@ static void worker(Queue* q) {
         if (!rc && q->units[i].waits && !q->second) {
             /* its regions made: it is done, and said, once the next round has assembled them */
             q->units[i].made_seconds = seconds;
+            q->waiting += snx_native_held_bytes(q->units[i].waits);
+            if (q->waiting > q->waited_most) q->waited_most = q->waiting;
             unlock(q);
             free(label);
             continue;
@@ -509,13 +515,33 @@ int snx_build_module_a64(SnxProgram* loaded, const SnxCodegenOptions* options, c
         printf("aot_threads=0 (Auto): %u thread%s at once, the x86-64 back end's units\n", n, n == 1 ? "" : "s");
     }
     start = snx_seconds();
+    q.budget = build->wait_bytes;
+    if (!q.budget) {
+        SnxU64 memory = 0;
+        if (snx_memory_total(&memory))
+            q.budget = memory / 5;
+        else {
+            q.budget = UINT64_MAX;
+            snx_error("%s back end: the system does not tell its memory, so every code unit's regions wait at once "
+                      "for their assembly, not a fifth of the memory's worth at a time",
+                      native);
+        }
+    }
     for (;;) {
-        /* every unit's regions made, then every unit assembled: the whole program before its first byte */
-        q.second = 0;
-        if (q.count) run(&q, build->jobs, 0);
-        q.second = 1;
-        q.next = 0;
-        if (q.count && !q.failed) run(&q, build->jobs, 0);
+        /* every unit's regions made, then every unit assembled: the whole program before its first byte, where its
+           regions fit the budget; else as many units as do, round after round */
+        for (;;) {
+            size_t left = 0;
+            q.second = 0;
+            q.next = 0;
+            q.waiting = 0;
+            if (q.count) run(&q, build->jobs, 0);
+            q.second = 1;
+            q.next = 0;
+            if (q.count && !q.failed) run(&q, build->jobs, 0);
+            for (i = 0; !q.failed && i < q.count; ++i) left += !q.units[i].made;
+            if (!left) break;
+        }
         if (q.failed) break;
         const int split = split_units(&q, unit_ceiling(build));
         if (split < 0) q.failed = 1;
@@ -662,7 +688,6 @@ int snx_build_module_a64(SnxProgram* loaded, const SnxCodegenOptions* options, c
         ssa.instructions += s->instructions;
         ssa.bytes += s->bytes;
         ssa.packed += s->packed;
-        ssa.held += s->held;
         ssa.region_count += s->region_count;
         ssa.leaders += s->leaders;
         ssa.after_call += s->after_call;
@@ -676,6 +701,7 @@ int snx_build_module_a64(SnxProgram* loaded, const SnxCodegenOptions* options, c
         ssa.cold += s->cold;
         ssa.pool += s->pool;
     }
+    ssa.held = q.waited_most;
     if (build->ssa) *build->ssa = ssa;
     if (!options->quiet) {
         char line[512];
