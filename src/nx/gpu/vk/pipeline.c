@@ -1742,28 +1742,114 @@ int vk_shader_chosen(const DsState* ds, const VkSh* s) {
 }
 /* whether the constant buffer words s's translation read (BRX jump tables) still hold in ds's bound buffers, as
    vk_shader_get checks them on each hit */
+/* whether a translation of s's program that folds more than s missed in ds only on words that can't be read now: memory
+   that a pending result or a queued release holds (sh_cb_bytes NULL, gmem_cpu_bytes), none of whose readable words
+   differ. When that result lands, the words are readable and the translation holds, with no event of the seals */
+int vk_shader_chosen_unsure(const DsState* ds, const VkSh* s) {
+    const int st = sh_bind_stage(s->stage);
+    for (const VkSh* q = atomic_load_explicit(&g_pipeline.shh[s->hash & 1023], memory_order_acquire); q; q = q->next) {
+        if (q->nfold <= s->nfold || !sh_same_program(q, s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a))
+            continue;
+        int differs = 0, unread = 0;
+        for (u32 k = 0; k < q->cbr.n && !differs; k++) {
+            const VkCbRead* r = &q->cbr.r[k];
+            if (r->ok == VK_CB_LOAD || r->idx >= 18) continue;
+            const DsCbBlock in = ds_cb_inline(ds, st, r->idx);
+            const u64 a = ds->bind.cb_addr[st][r->idx];
+            const u32 sz = ds->bind.cb_size[st][r->idx], limit = in.bytes ? in.size : sz ? sz : 65536;
+            if ((!a && !in.bytes) || limit < 4 || r->off > limit - 4) {
+                differs = r->ok != VK_CB_UNBOUND;
+                continue;
+            }
+            if (in.bytes) {
+                differs = ds_inline_word(in, r->off) != r->v;
+                continue;
+            }
+            const u8* p = gmem_cpu_bytes(a + r->off, 4);
+            if (!p) unread = 1;
+            else differs = snx_ld_le32(p) != r->v;
+        }
+        if (unread && !differs) return 1;
+    }
+    return 0;
+}
 int vk_shader_cb_hold(const DsState* ds, const VkSh* s) {
     g_pipeline.sh_ds = ds;
     g_pipeline.sh_bind = sh_bind_stage(s->stage);
     return vk_cb_folds_hold(&s->cbr, sh_cb_read, sh_cb_bytes);
 }
 
-/* draw_slots=3 (render.c's fold seals): a sum of what binds each bank whose words s's translation read (its guest
-   address and size, or its inline block and the block's generation). Another binding is another sum */
-u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s) {
-    const int st = sh_bind_stage(s->stage);
-    u64 h = VK_FIB_MULT;
+/* the banks (a bit for each) that q's translation read words of */
+static u32 sh_cb_banks(const VkSh* q) {
     u32 seen = 0;
-    for (u32 k = 0; k < s->cbr.n; k++) {
-        const u32 i = s->cbr.r[k].idx;
-        if (i >= 18 || (seen >> i & 1)) continue;
-        seen |= 1u << i;
+    for (u32 k = 0; k < q->cbr.n; k++)
+        if (q->cbr.r[k].idx < 18) seen |= 1u << q->cbr.r[k].idx;
+    return seen;
+}
+/* draw_slots=3 (render.c's fold seals): a sum of what binds each bank whose words s's translation read (its guest
+   address and size, or its inline block). With chosen, the banks that any translation of its program read, and the
+   inline blocks' generations: the chooser (sh_holder) reads them all. Another binding is another sum */
+u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s, int chosen) {
+    const int st = sh_bind_stage(s->stage);
+    u32 seen = 0;
+    if (!chosen) seen = sh_cb_banks(s);
+    else /* as sh_holder walks them */
+        for (const VkSh* q = atomic_load_explicit(&g_pipeline.shh[s->hash & 1023], memory_order_acquire); q; q = q->next)
+            if (sh_same_program(q, s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a)) seen |= sh_cb_banks(q);
+    u64 h = VK_FIB_MULT;
+    for (u32 m = seen; m; m &= m - 1) {
+        const u32 i = snx_ctz32(m);
         const DsCbBlock in = ds_cb_inline(ds, st, i);
-        const u64 w[3] = {i, in.bytes ? (u64)(uintptr_t)in.bytes : ds->bind.cb_addr[st][i],
-                          in.bytes ? ds_cb_inline_gen(ds, st, i) : ds->bind.cb_size[st][i]};
+        const u64 w[3] = {in.bytes ? (u64)i | 1ull << 32 : i,
+                          in.bytes ? ds->bind.cb_inline[st][i] : ds->bind.cb_addr[st][i],
+                          in.bytes ? (chosen ? ds_cb_inline_gen(ds, st, i) : 0) : ds->bind.cb_size[st][i]};
         for (u32 j = 0; j < 3; j++) h = (h ^ w[j]) * VK_FIB_MULT;
     }
     return h;
+}
+/* whether the words that s's translation read or folded from ds's inline blocks (bank 0 and bank 2) are still those it
+   read: sh_cb_read's answer, from the block's bytes. The fold seals check those banks so, as bank 0's generation moves
+   at each draw (it holds the base vertex) while the words a translation folds there stay */
+int vk_shader_cb_inline_hold(const DsState* ds, const VkSh* s) {
+    const int st = sh_bind_stage(s->stage);
+    for (u32 k = 0; k < s->cbr.n; k++) {
+        const VkCbRead* r = &s->cbr.r[k];
+        if (r->ok == VK_CB_LOAD || r->idx >= 18) continue;
+        const DsCbBlock in = ds_cb_inline(ds, st, r->idx);
+        if (!in.bytes) continue;
+        const int ok = in.size >= 4 && r->off <= in.size - 4;
+        const int same = ok && ds_inline_word(in, r->off) == r->v;
+        if (r->ok == VK_CB_FOLD ? !same : (!ok != (r->ok == VK_CB_UNBOUND) || (ok && !same))) return 0;
+    }
+    return 1;
+}
+/* the words of q's reads in ds's guest memory banks, into each bank's first and last offset (seen: the banks) */
+static void sh_cb_span_add(const DsState* ds, int st, const VkSh* q, u32* lo, u32* hi, u32* seen) {
+    for (u32 k = 0; k < q->cbr.n; k++) {
+        const VkCbRead* r = &q->cbr.r[k];
+        if (r->ok == VK_CB_LOAD || r->idx >= 18 || !ds->bind.cb_addr[st][r->idx] || ds_cb_inline(ds, st, r->idx).bytes)
+            continue;
+        const u32 i = r->idx;
+        if (!(*seen >> i & 1)) *seen |= 1u << i, lo[i] = hi[i] = r->off;
+        if (r->off < lo[i]) lo[i] = r->off;
+        if (r->off > hi[i]) hi[i] = r->off;
+    }
+}
+u32 vk_shader_cb_spans(const DsState* ds, const VkSh* s, int all, u64* gva, u32* len, u32 max) {
+    const int st = sh_bind_stage(s->stage);
+    u32 lo[18], hi[18], seen = 0, n = 0;
+    if (!all) sh_cb_span_add(ds, st, s, lo, hi, &seen);
+    else /* as sh_holder walks them */
+        for (const VkSh* q = atomic_load_explicit(&g_pipeline.shh[s->hash & 1023], memory_order_acquire); q; q = q->next)
+            if (sh_same_program(q, s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a))
+                sh_cb_span_add(ds, st, q, lo, hi, &seen);
+    for (u32 m = seen; m; m &= m - 1) {
+        const u32 i = snx_ctz32(m);
+        if (n == max) return max + 1;
+        gva[n] = ds->bind.cb_addr[st][i] + lo[i];
+        len[n++] = hi[i] - lo[i] + 4;
+    }
+    return n;
 }
 VkShaderModule vk_module_spv(const u32* spv, size_t nw) {
     VkShaderModuleCreateInfo mi = {

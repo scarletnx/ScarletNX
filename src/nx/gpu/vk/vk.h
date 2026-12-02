@@ -3580,8 +3580,17 @@ int vk_shader_code_quiet(const VkSh* s, u64 gva, u64 gva_a, u32 wseen, u64 gw);
 /* counts the translations put in the shader table: after a new one, vk_shader_get can give another translation of
    a program than it gave before */
 u32 vk_shader_fold_gen(void);
-/* draw_slots=3's fold seals (render.c): a sum of what binds the banks whose words a translation read */
-u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s);
+/* draw_slots=3's fold seals (render.c): a sum of what binds the banks whose words a translation read. With chosen, of
+   each translation of its program, and with the inline blocks' generations */
+u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s, int chosen);
+/* whether the words a translation read or folded from ds's inline blocks are still those it read */
+int vk_shader_cb_inline_hold(const DsState* ds, const VkSh* s);
+/* whether a translation of a program that folds more than s missed only on words that can't be read without a
+   landing: the chooser can take it after the landing, with no other event */
+int vk_shader_chosen_unsure(const DsState* ds, const VkSh* s);
+/* the GPU ranges of ds's guest memory banks that a translation read or folded words of (with all, any translation of
+   its program), one for each bank from its first word to its last: their count, max + 1 when there are more than max */
+u32 vk_shader_cb_spans(const DsState* ds, const VkSh* s, int all, u64* gva, u32* len, u32 max);
 /* whether no other translation of s's program folds more constant buffer words than s (cb_fold.h) */
 int vk_shader_fold_top(const VkSh* s);
 /* whether s is the translation of its program that vk_shader_get takes for ds: it holds, and no translation that
