@@ -380,15 +380,20 @@ static int cbv_read(u64 gva, void* dst, u64 size) {
 }
 
 /* the writes of a run into the entries of their pages, the run already checked (cbv_write) */
-static void cbv_apply(u32 n, const u64* gva, const u8* const* src, const u64* size, u64 pieces) {
+/* the runs into the entries of their pages. pc: for each run, the CPU address of each of its pieces (a piece in each
+   guest page, in order), as the caller's checks found them, or NULL to look them up */
+static void cbv_apply(u32 n, const u64* gva, const u8* const* src, const u64* size, u64 pieces, const u64* const* pc) {
     if (!g_cbv.e && !(g_cbv.e = (CbvPage*)calloc(CBV_MAX, sizeof *g_cbv.e)))
         fatal("vulkan: out of memory for constant buffer versions");
     if (g_cbv.n + pieces > CBV_MAX) vk_cbv_land_all(VK_CBV_LAND_FULL);
     for (u32 i = 0; i < n; i++) {
-        for (u64 at = 0; at < size[i];) {
+        for (u64 at = 0, j = 0; at < size[i]; j++) {
             const u64 a = gva[i] + at, k = 0x1000 - (a & 0xFFF) < size[i] - at ? 0x1000 - (a & 0xFFF) : size[i] - at;
             u64 cpu = 0;
-            gmmu_run(a, k, &cpu);
+            if (pc)
+                cpu = pc[i][j];
+            else
+                gmmu_run(a, k, &cpu);
             const u64 page = cpu >> 12;
             CbvPage* x = find(page);
             if (!x) {
@@ -486,12 +491,15 @@ int vk_cbv_read(u64 gva, void* dst, u64 len) { return cbv_read(gva, dst, len); }
    short runs are compared: those are the many, and a long one costs its copy. Under vk_lock, on pages that cbv_write
    found not owned and mapped (refused) */
 #define CBV_SAME_BYTES 256
-static int cbv_run_same(u64 gva, const u8* src, u64 size) {
-    u64 cpu = 0;
+static int cbv_run_same(u64 gva, const u8* src, u64 size, const u64* pc) {
     u8 now[CBV_SAME_BYTES];
-    if (size > CBV_SAME_BYTES || gmmu_run(gva, size, &cpu) != size) return 0;
-    memcpy(now, GP(cpu), size);
-    vk_cbv_patch(cpu, size, now);
+    if (size > CBV_SAME_BYTES) return 0;
+    for (u64 at = 0, j = 0; at < size; j++) { /* each piece at the CPU address that the checks found */
+        const u64 a = gva + at, k = 0x1000 - (a & 0xFFF) < size - at ? 0x1000 - (a & 0xFFF) : size - at;
+        memcpy(now + at, GP(pc[j]), k);
+        vk_cbv_patch(pc[j], k, now + at);
+        at += k;
+    }
     return !memcmp(now, src, size);
 }
 /* g_gpu_cb_write: the writes into the entries of their pages. A run takes the path of before whole where a piece of
@@ -504,7 +512,7 @@ static int cbv_write(u32 n, const u64* gva, const u8* const* src, const u64* siz
         twin_end(n, gva, src, size);
         u64 pieces = 0;
         for (u32 i = 0; i < n; i++) pieces += (size[i] + 4095) / 4096 + 1;
-        cbv_apply(n, gva, src, size, pieces);
+        cbv_apply(n, gva, src, size, pieces, NULL);
         vk_unlock(); /* the twin's hold, from after 0 */
         return 0;
     }
@@ -516,6 +524,9 @@ static int cbv_write(u32 n, const u64* gva, const u8* const* src, const u64* siz
         return 0;
     }
     owed_take();
+    /* each piece's CPU address, for the compare and the apply: one lookup of the GPU MMU for each piece */
+    enum { PIECES = 128 };
+    u64 pcpu[PIECES];
     u64 lo = ~0ull, hi = 0, pieces = 0;
     int why = 0;
     for (u32 i = 0; i < n && !why; i++) {
@@ -533,6 +544,7 @@ static int cbv_write(u32 n, const u64* gva, const u8* const* src, const u64* siz
                 why = CBV_FB_UNMAPPED + 1;
             else
                 why = refused(a, cpu, k);
+            if (pieces < PIECES) pcpu[pieces] = cpu;
             pieces++;
             at += k;
         }
@@ -560,16 +572,22 @@ static int cbv_write(u32 n, const u64* gva, const u8* const* src, const u64* siz
     enum { SAME_RUNS = 64 };
     u64 cgva[SAME_RUNS], csize[SAME_RUNS];
     const u8* csrc[SAME_RUNS];
+    const u64* cpc[SAME_RUNS];
     u32 cn = 0;
-    if (n <= SAME_RUNS) {
+    const int kept = n <= SAME_RUNS && pieces <= PIECES;
+    if (kept) {
+        u64 p = 0;
         for (u32 i = 0; i < n; i++) {
             if (!size[i]) continue;
-            if (cbv_run_same(gva[i], src[i], size[i])) {
+            const u64* const pc = pcpu + p;
+            p += ((gva[i] + size[i] - 1) >> 12) - (gva[i] >> 12) + 1; /* the run's pieces, one a guest page */
+            if (cbv_run_same(gva[i], src[i], size[i], pc)) {
                 g_cbv.st.equal++;
                 continue;
             }
             cgva[cn] = gva[i];
             csrc[cn] = src[i];
+            cpc[cn] = pc;
             csize[cn++] = size[i];
         }
         if (!cn) {
@@ -579,10 +597,10 @@ static int cbv_write(u32 n, const u64* gva, const u8* const* src, const u64* siz
         }
     }
     if (vk_uma()) vk_uma_before_write(lo, hi - lo); /* what reads the pages in place runs first */
-    if (n <= SAME_RUNS)
-        cbv_apply(cn, cgva, csrc, csize, pieces);
+    if (kept)
+        cbv_apply(cn, cgva, csrc, csize, pieces, cpc);
     else
-        cbv_apply(n, gva, src, size, pieces);
+        cbv_apply(n, gva, src, size, pieces, NULL);
     vk_unlock();
     return 1;
 }
