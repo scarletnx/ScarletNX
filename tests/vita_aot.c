@@ -279,6 +279,23 @@ int main(void) {
     CHECK(said && strstr(said, "Compiled 1/")); /* a line of progress, which the launcher reads */
     if (g_test.failures) fprintf(stderr, "the lines on stdout:\n%s", said ? said : "(none)\n");
     free(said);
+    /* the same blocks cut into chunks of four instructions (--chunk): an object each, the calls between them linked,
+       each block counted once and the chunks' progress said, and the module runs as the one of one chunk does */
+    {
+        const SnxCliRecompile cut = {.chunk = 4};
+        char* cut_said = NULL;
+        const Runs by_chunks = compile(native, &cut, &cut_said);
+        unsigned done = 0, chunks = 0, objects = 0;
+        const char* progress = cut_said ? strstr(cut_said, "Compiled 1/") : NULL;
+        const char* end = cut_said ? strstr(cut_said, " blocks in ") : NULL;
+        CHECK(cut_said && strstr(cut_said, line));
+        CHECK(progress && sscanf(progress, "Compiled %u/%u chunks of blocks", &done, &chunks) == 2 && chunks > 1);
+        CHECK(end && sscanf(end, " blocks in %u objects", &objects) == 1 && objects == chunks + 1);
+        CHECK(by_chunks.blocks == by_native.blocks && by_chunks.fast == by_native.fast &&
+              by_chunks.slow == by_native.slow);
+        if (g_test.failures) fprintf(stderr, "the lines of the cut module:\n%s", cut_said ? cut_said : "(none)\n");
+        free(cut_said);
+    }
     /* some blocks the native back end refuses: no module, the first of them and why said */
     {
         char error[512] = "";
