@@ -972,7 +972,7 @@ static void xfb_bind_done(DrawOwner* o, const XfbBind* x) {
    Orders a command of the open pass that samples the color slots in read and writes those in write: against every
    earlier command of the pass where strict, else against those before the guest's last fragment barrier. 0 when the
    pass could not be begun again */
-static int feedback_order(u32 read, u32 write, int strict) {
+static int feedback_due(u32 read, u32 write, int strict) {
     read &= g_rp[t_rc].fb;
     write &= g_rp[t_rc].fb;
     /* a save attachment of a feedback draw drawn two times (predraw_run) is ordered at each use: its first draw
@@ -982,7 +982,10 @@ static int feedback_order(u32 read, u32 write, int strict) {
         if (g_rp[t_rc].rt[i] && g_rp[t_rc].rt[i]->predraw) saves |= 1u << i;
     u32 written = (strict ? g_rp[t_rc].fb_written : g_rp[t_rc].due_written) | (g_rp[t_rc].fb_written & saves),
         sampled = (strict ? g_rp[t_rc].fb_read : g_rp[t_rc].due_read) | (g_rp[t_rc].fb_read & saves);
-    if (!(read & written) && !(write & sampled)) return 1;
+    return (read & written) || (write & sampled);
+}
+static int feedback_order(u32 read, u32 write, int strict) {
+    if (!feedback_due(read, write, strict)) return 1;
     if (!g_vk.has_local_read) {
         Surf* rt[8];
         SNX_ZONE_T(z, "vk pass restart", "no dynamicRenderingLocalRead: end and begin the pass for the barrier");
@@ -10832,6 +10835,8 @@ enum {
     CONT_FETCH,
     CONT_VTEX,
     CONT_FTEX,
+    CONT_PREDRAW,
+    CONT_FEEDBACK,
     CONT_WHYS
 };
 /* the groups a continuation draw can also change */
@@ -10871,6 +10876,8 @@ static struct {
     int map_state;
     u64 map_address, map_own[2];
     int sampled_general; /* the draw before's sampled images in GENERAL (DrawImages.sampled_general) */
+    u32 predraw;         /* the draw before's pre-draw capture number (vk/predraw.c), 0 for none */
+    u32 fb;              /* the color slots the draw before sampled in a feedback loop (stage_set) */
     u32 map_header;
     /* the draw before's pipeline and entry (cur, found's draw or one of another vertex format),
        what its dynamic state took (draw_dynamic), whether its topology restarts in lists, its vertex program fetches
@@ -11019,7 +11026,8 @@ static void vk_render_prep_log(void) {
                 "resolve ended); the full setup for %llu none kept, %llu not next, %llu other groups, %llu other "
                 "draw fields, %llu another pass or submission, %llu indices cut, %llu resolve, %llu pool map, %llu "
                 "block window, %llu bank, %llu storage, %llu vertex buffers, %llu a varying pass, %llu "
-                "attributes fetched, %llu textures in the vertex program, %llu fragment textures not cold\n",
+                "attributes fetched, %llu textures in the vertex program, %llu fragment textures not cold, %llu "
+                "another capture number, %llu a feedback barrier or slots\n",
                 (unsigned long long)g_cont.taken,
                 g_cont.taken ? (double)g_cont.ticks * tick_ns / (double)g_cont.taken : 0.0,
                 (unsigned long long)g_cont.checked, (unsigned long long)g_cont.differs,
@@ -11030,7 +11038,8 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)w[CONT_BLOCK], (unsigned long long)w[CONT_BANK],
                 (unsigned long long)w[CONT_STORAGE], (unsigned long long)w[CONT_VERTEX],
                 (unsigned long long)w[CONT_VARYING], (unsigned long long)w[CONT_FETCH],
-                (unsigned long long)w[CONT_VTEX], (unsigned long long)w[CONT_FTEX]);
+                (unsigned long long)w[CONT_VTEX], (unsigned long long)w[CONT_FTEX],
+                (unsigned long long)w[CONT_PREDRAW], (unsigned long long)w[CONT_FEEDBACK]);
             LOG("vulkan: C1, a present: %.0f bank answers and %.0f vertex answers kept\n", (double)g_c1_n[0] / 600.0,
                 (double)g_c1_n[1] / 600.0);
             memset(g_c1_n, 0, sizeof g_c1_n);
@@ -13272,7 +13281,10 @@ resolved:
                               (!fs || fs->si.cb_bda || !(fs->si.cbuf_mask & 0x3FFFFu));
         const int unkept = !push_cont && (bw == block || !run_hold || !run_can) ? NK_RUN
                            : indexed != 1 || !plain_index                       ? NK_INDEX
-                           : !own || edges || xcount || late_depth || programmable_blend || capture || predraw || fb ||
+                           : !own || edges || xcount || late_depth || programmable_blend || capture ||
+                                   (predraw && !g_settings.continuation_predraw) ||
+                                   (fb && (!g_settings.continuation_predraw ||
+                                           g_vk.feedback_mode == VK_FEEDBACK_PREDRAW)) ||
                                    images.n || o->pred || tcs || tes || gs || xfb_stores.range.declared
                                ? NK_DRAW
                            : stages >= 0             ? stages
@@ -13310,6 +13322,8 @@ resolved:
             g_cont.vb_fixed = vb_fixed;
             g_cont.varying = fs && fs->si.varying;
             g_cont.sampled_general = images.sampled_general;
+            g_cont.predraw = predraw;
+            g_cont.fb = fb;
             if (!g_cont.valid) g_cont.unkept[g_cont.vnt && !g_cont.vkey ? NK_VTEX : NK_KEEP]++;
         }
     } else if (run_hold)
@@ -13786,6 +13800,15 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     if (!cont_storage_same(ds)) return cont_no(CONT_STORAGE);
     if (g_cont.vnt && !cont_vtex(ds)) return cont_no(CONT_VTEX);
     if (g_kr_retexed && !cont_ftex(ds)) return cont_no(CONT_FTEX);
+    /* vk_cont_predraw: a draw that captures its targets before it draws (vk/predraw.c) takes the draw before's
+       capture number, which its block holds, while no texture barrier or capture of other targets came since: the
+       draws between two barriers share one number. Its side images and stamps stay bound. In one game's world 840 draws
+       a present took the full setup only because the draw before them captured */
+    if (g_cont.predraw && !vk_predraw_holds(g_cont.predraw)) return cont_no(CONT_PREDRAW);
+    /* a feedback loop: the pass, its feedback slots and the dynamic state stay the draw before's. New fragment
+       textures can move the slots, and a guest fragment barrier since the draw before asks for feedback_order's
+       barrier, which ends the run: the full setup takes both */
+    if (g_cont.fb && (g_kr_retexed || feedback_due(g_cont.fb, g_cont.writes, 0))) return cont_no(CONT_FEEDBACK);
     const int check = g_settings.draw_state_check != 0;
     if (check) { /* the full setup draws it, and compares (cont_compare) */
         memcpy(g_cont_shadow_block, g_cont.block, sizeof g_cont_shadow_block);
@@ -13933,8 +13956,8 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     const int zt_undefined = zt && vk_surf_layout(zt) == VK_IMAGE_LAYOUT_UNDEFINED;
     DrawImages none;
     none.n = 0;
-    draw_commit(ds, o, &g_cont.sh, g_cont.rt, zt, g_cont.n, g_cont.writes, 0, g_cont.zt_ro, zt_undefined, 0, 0, 0,
-                &none, 0);
+    draw_commit(ds, o, &g_cont.sh, g_cont.rt, zt, g_cont.n, g_cont.writes, g_cont.fb, g_cont.zt_ro, zt_undefined, 0,
+                0, 0, &none, g_cont.predraw);
     g_cont.block_at = block_at;
     g_cont.gen[DS_BIND] = ds->gen[DS_BIND];
     g_cont.gen[DS_INLINE] = ds->gen[DS_INLINE];
