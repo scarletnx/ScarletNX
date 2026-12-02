@@ -1956,6 +1956,24 @@ setting Entry replan
     help 1 = a kept draw entry whose vertex format changed takes a vertex plan for the new format and holds, where the
     help format leaves its pipeline and shaders as they are: dynamic vertex input, vk_fetch_unnamed=1 for programs that
     help fetch, and the same integer attributes. One entry then serves every vertex format of a draw
+setting Kept resolve retexture
+    key vk_kr_retex
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = a draw whose fragment program's texture handles moved since the draw before, with all else the same, takes
+    help the draw before's resolve with the new textures, where they key the same fragment variant. 0 = the full
+    help resolve for each such draw
+setting Continuation retexture
+    key vk_cont_retex
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = a draw whose fragment textures moved since the draw before, with all else the same, takes the short setup
+    help where its fragment variant stays and the pool map serves each slot (no descriptor or texture word changes).
+    help 0 = the full setup for each such draw
 setting Sparse texture sharing
     key vk_sparse_share
     int 0 1
