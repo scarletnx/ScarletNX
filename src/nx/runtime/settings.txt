@@ -1887,6 +1887,8 @@ setting Guest memory
     help mirror can be (sparse residency of buffers): what the GPU only reads is copied there (uma_copies), and what
     help it writes stays in its own memory or in the mirror. Else 1. A 3DS game takes it too, for the
     help board's RAM: 1 = the GPU works on a copy of it in its own memory, 2 = on the RAM in place
+    help While RenderDoc is in the game (renderdoc), 0 never moves guest memory into dma-bufs, whose device addresses a
+    help capture's replay can't give back, so a capture replays
     help (docs/platforms/3ds/README.md)
 setting Guest memory in place
     key uma_memory
