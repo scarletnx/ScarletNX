@@ -16,6 +16,9 @@ u32 vk_predraw_next(const Surf* const* targets, const u32* views, u32 n);
 VkImageView vk_predraw_view(u32 k);
 /* a capturing draw was recorded: its stores reach the next pass's draws through vk_predraw_pass_begin */
 void vk_predraw_drawn(void);
+/* whether a draw that took the capture number draw can take it again: no texture barrier and no capture of other
+   targets since (vk_predraw_next would give it), and no wrap of the numbers ahead */
+int vk_predraw_holds(u32 draw);
 /* before a rendering pass begins on cb: makes the stores of the passes before visible to its draws */
 void vk_predraw_pass_begin(VkCommandBuffer cb);
 #endif

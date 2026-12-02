@@ -1974,6 +1974,15 @@ setting Continuation retexture
     help 1 = a draw whose fragment textures moved since the draw before, with all else the same, takes the short setup
     help where its fragment variant stays and the pool map serves each slot (no descriptor or texture word changes).
     help 0 = the full setup for each such draw
+setting Continuation predraw
+    key vk_cont_predraw
+    int 0 1
+    default 1
+    startup
+    words Off|On
+    help 1 = a draw after a draw that reads its targets (the pre-draw capture, or a feedback loop) takes the short setup,
+    help with the same capture number and feedback slots, while no texture barrier or guest fragment barrier came
+    help between them. 0 = such a draw keeps no short setup for the next
 setting Sparse texture sharing
     key vk_sparse_share
     int 0 1
