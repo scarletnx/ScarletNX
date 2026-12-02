@@ -1512,6 +1512,11 @@ typedef struct {
        lookups' caches also trust for its epoch (vk_ww_epoch) */
     u64 clean[MIR_PAGES / 64];
     u32 clean_epoch, clean_clock;
+    /* held pages that the game's CPU wrote since clock, copied into the mirror before this submission's draws at a
+       binding's ask (sync_early), in epoch early_epoch with that clock. The tracking takes a page in once an epoch, so
+       no later write in the epoch shows: the copy holds for the epoch, as the clean bits do */
+    u64 early[MIR_PAGES / 64];
+    u32 early_epoch, early_clock;
     int listed;
     /* pages held anew since the last sync, or a scan that could not tell (-1): a sync with the tracking quiet scans
        this granule still. One granule over imported pages answered -1 at each sync, and kept 53 of 74 syncs a present
@@ -1549,6 +1554,7 @@ typedef struct {
 typedef struct {
     u64 asked, served, pending, align, fresh, dirty, written, owned;
     u64 entries; /* inline constant buffer writes there not copied into the mirror yet (cbver.c) */
+    u64 early;   /* served: pages the CPU wrote since the sync, copied before the draws (sync_early) */
 } SyncServe;
 typedef struct {
     u64 tracks, no_run, held_new, held_first, syncs, sync_ns, cmds, copies, bytes, cpu_pages, owned, unmapped, let_go;
@@ -1824,6 +1830,32 @@ static u64 sync_first(u64 g, SyncG* s, u32 w, u64 bits) {
     g_sync.st.held_first += snx_popcount64(went);
     return went;
 }
+/* S1a of the G2 design: the pages [lo, hi) of granule g, which the game's CPU wrote since the last sync, copied into
+   staging now and into the mirror before this submission's draws (sync_first's list), once an epoch. The draws of the
+   submission that were set up before read the bytes of the submit, newer than those of their setup: the rule of the
+   reads in place on a shared-memory GPU, which the check counts apart ("newer than their epoch"). A page with another
+   writer since the sync (the runtime's, an owner's landing, landed inline words: dirty or other) does not go, nor one
+   under a GPU result (sync_first). 1 when every page of the range is in the mirror for the draws */
+static int sync_early(u64 g, SyncG* s, u64 lo, u64 hi, u32 epoch) {
+    if (g_settings.draw_state_check) return 0;
+    if (s->early_epoch != epoch || s->early_clock != s->clock) {
+        memset(s->early, 0, sizeof s->early);
+        s->early_epoch = epoch;
+        s->early_clock = s->clock;
+    }
+    for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
+        const u64 want = span_bits(w, lo, hi);
+        if ((atomic_load_explicit(&s->dirty[w], memory_order_relaxed) |
+             atomic_load_explicit(&s->other[w], memory_order_relaxed)) & want)
+            return 0;
+        const u64 rest = want & ~s->early[w];
+        if (!rest) continue;
+        const u64 went = sync_first(g, s, w, rest);
+        s->early[w] |= went;
+        if (went != rest) return 0;
+    }
+    return 1;
+}
 /* page a into staging at p (src on the GPU), unless the GPU owns bytes of it: 1 when it went */
 static int sync_page(u64 a, u8* p, u64 src) {
     OwnRange o[16];
@@ -2048,6 +2080,10 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
         const u64 base = g * MIR_G, a = base + lo * 4096 > cpu ? base + lo * 4096 : cpu;
         const u64 e = base + hi * 4096 < cpu + len ? base + hi * 4096 : cpu + len;
         if (vk_written_since(GP(a), e - a, s->clock) != 0) {
+            if (sync_early(g, s, lo, hi, epoch)) {
+                sv->early++;
+                return 1; /* the clean bits stay: the pages are written since clock */
+            }
             sv->written++;
             return 0;
         }
@@ -2699,10 +2735,11 @@ void vk_mirror_sync_log(void) {
             LOG("vulkan: mirror serve: a present: %.0f of %.0f %s served (not: %.0f under a GPU result, %.0f off "
                 "alignment, %.0f first copied at "
                 "the submission's end, %.0f the runtime wrote since the sync, %.0f the CPU wrote since it, %.0f owned "
-                "by the GPU, %.0f inline writes not copied yet)\n",
+                "by the GPU, %.0f inline writes not copied yet; %.0f of the served the CPU wrote, copied before the "
+                "draws)\n",
                 (double)v->served / P, (double)v->asked / P, kinds[k], (double)v->pending / P, (double)v->align / P,
                 (double)v->fresh / P, (double)v->dirty / P, (double)v->written / P, (double)v->owned / P,
-                (double)v->entries / P);
+                (double)v->entries / P, (double)v->early / P);
         }
         if (g_settings.draw_state_check) {
             vk_devmem_invalidate(g_sync.cmem, 0, VK_WHOLE_SIZE);
