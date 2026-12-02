@@ -123,9 +123,9 @@ static int check_async_kept_drop(GpuChannel *channel, u64 address,
 	    check = g_settings.draw_state_check != 0;
 	u64 early, kept, drawn, held_early, held_kept, held_drawn;
 
-	if (!vk_rec_threaded() || !g_vk.has_feedback_dynamic) {
+	if (!vk_rec_threaded() || (g_vk.has_feedback && !g_vk.has_feedback_dynamic)) {
 		puts("SKIP async_pipelines' early drop: no recording thread or "
-		     "no dynamic feedback loop");
+		     "per-pipeline feedback loop");
 		return 0;
 	}
 	vk_async_every(1); /* the target as one regenerated every frame */

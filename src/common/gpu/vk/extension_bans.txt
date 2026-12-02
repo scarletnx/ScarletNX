@@ -130,6 +130,7 @@ VK_EXT_mesh_shader | off | nvidia | * | any | * | faulted the GPU in most menu r
 
 # Pipelines made on several threads at once (vk_common.c's snx_vk_compile_serial: off makes them one at a time)
 vkCreateGraphicsPipelines | off | nvidia | * | linux, android, macos, ios, freebsd, openbsd, netbsd | * | deadlocks in the compiler of its Unix driver (libnvidia-gpucomp) with pipelines made on several threads at once: one thread waits in a pthread_once whose initializer, on another, waits for a mutex (580.178.04 on FreeBSD, a GT 1030). The Windows driver has its own compiler, where one at a time made each fast link wait 1.2 to 1.7 ms behind a compile | ScarletNX 0aae8f9410 (2026-11-14) | new:headless:pipelines made from eight threads at once | 2026-11-14 broken on 580.178.04 (FreeBSD, a GT 1030) | -
+vkCreatePipelineCache | off | moltenvk | * | any | * | serializes pipeline workers under one cache lock while bloating the cache file with per-shader layout bindings, where Metal already caches compiled pipelines on disk | MoltenVK issue 2863 | new:headless:warm pipelines compiled from twelve threads with and without a shared pipeline cache | 2026-12-01 slower on 1.4.2 (Apple M4 Max) | -
 
 # Pipeline libraries (gpu/vk/pipeline_parts.c: a new pipeline links the parts of its shaders)
 VK_EXT_graphics_pipeline_library | off | nvidia | < 531.0.0 | any | * | draws transient glitches with pipeline libraries | ANGLE vk_renderer.cpp:6928, anglebug 42266655 | new:amberlith:the graphics suites with pipeline libraries on | never | -

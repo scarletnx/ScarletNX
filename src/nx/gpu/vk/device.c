@@ -1603,6 +1603,7 @@ static bool choose_device(SnxVkChoice* c, void* user) {
        off lines on vkCreateGraphicsPipelines. Elsewhere the lock would make each fast link wait behind a part's
        compile or a background optimized link, 1.2 to 1.7 ms a link where 0.02 ms is the link's own */
     snx_vk_compile_serial(vk_ban("vkCreateGraphicsPipelines", 1, ban_say) != 0);
+    g_vk.no_pipeline_cache = vk_ban("vkCreatePipelineCache", 1, ban_say) != 0;
     /* the drivers whose own interpolation of a clipped primitive's inputs is the console's take no varying pass
        (render.c's draw_varying): the extension bans' prefer lines on Location */
     g_vk.host_varying = vk_prefer("Location", 1, ban_say) != 0;

@@ -284,6 +284,8 @@ typedef struct {
     /* Vulkan 1.3's pipelineCreationCacheControl: a pipeline made from the pipeline cache alone, or not at all
        (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT, pipeline.c's gpl_cached) */
     int has_cache_control;
+    /* vkCreatePipelineCache is off on this driver (extension_bans.txt): pipelines are made with VK_NULL_HANDLE */
+    int no_pipeline_cache;
     /* VK_KHR_pipeline_executable_properties, on only for the pipeline_stats setting (pipeline_stats.c) */
     int has_exec_stats;
     /* VK_EXT_shader_object (shader_objects.c): draws bind shaders, and the device's binaries are of this uuid and

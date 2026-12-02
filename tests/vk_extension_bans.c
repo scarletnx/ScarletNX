@@ -1109,6 +1109,10 @@ static int nvidia_unix(uint32_t id, uint32_t system) {
        time too, and no line can say so: NVIDIA's driver runs on none of those */
     return id == VK_DRIVER_ID_NVIDIA_PROPRIETARY && system && system != SNX_VK_BAN_WINDOWS;
 }
+static int moltenvk_only(uint32_t id, uint32_t system) {
+    (void)system;
+    return id == VK_DRIVER_ID_MOLTENVK;
+}
 static void check_choices(void) {
     static const struct {
         const char* key;
@@ -1122,6 +1126,7 @@ static void check_choices(void) {
         {"maxPushConstantsSize", 0, lavapipe_only},
         {"VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT", 0, amdgpu_drivers},
         {"vkCreateGraphicsPipelines", 0, nvidia_unix},
+        {"vkCreatePipelineCache", 0, moltenvk_only},
     };
     static const uint32_t systems[] = {0,
                                        SNX_VK_BAN_LINUX,
