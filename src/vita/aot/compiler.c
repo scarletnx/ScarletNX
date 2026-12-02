@@ -297,8 +297,8 @@ static bool compile_chunk(const Discovery* d, const Block* blocks, Chunk* c, cha
 }
 /* the chunks shared out to a worker per host core, each recompiling its blocks into an object of its own: a title of
    a million blocks or so (psp2_divan's) took some minutes on a few threads. chunks grows (split_chunks) when one's
-   object comes out over ceiling, so this runs more than once: next/made (not made's own count) decide what's left
-   to do on a later run, as nx/loader/module_a64.c's q->next and q->units[i].made do for its Queue */
+   object comes out over ceiling, so this runs more than once: next and each chunk's own made decide what's left to
+   do on a later run, as nx/loader/module_a64.c's q->next and q->units[i].made do for its Queue */
 typedef struct {
     const Discovery* d;
     const Block* blocks;
@@ -318,18 +318,15 @@ static void chunk_worker(void* arg) {
         size_t i = w->failed || w->next == w->count ? w->count : w->next++;
         snx_work_unlock(&w->lock);
         if (i >= w->count) return;
-        double start = snx_seconds();
         bool ok = compile_chunk(w->d, w->blocks, &w->chunks[i], error, sizeof error);
-        double seconds = snx_seconds() - start;
         snx_work_lock(&w->lock);
         if (ok) {
-            size_t blocks = w->chunks[i].last - w->chunks[i].first;
-            char label[64];
-            snprintf(label, sizeof label, "%zu block%s", blocks, blocks == 1 ? "" : "s");
-            char id[24];
-            snprintf(id, sizeof id, "blocks_%03zu", i);
             ++w->done;
-            if (!w->quiet) snx_report_unit(w->done, w->count + 1, id, label, 0, seconds);
+            /* "Compiled %u/%u chunks of blocks": the line the GUI (gui/steps.c) and the launcher read for Vita's
+               progress, unlike the Switch/3DS's per-unit lines (snx_report_unit); w->count can still grow after
+               this (split_chunks, an oversized chunk found once compiled), same as the total in the Switch's own
+               q->count + 1 (nx/loader/module_a64.c) can */
+            if (!w->quiet) printf("Compiled %zu/%zu chunks of blocks\n", w->done, w->count);
         } else if (!w->failed) {
             w->failed = true;
             snprintf(w->error, sizeof w->error, "%s", error);
@@ -338,12 +335,14 @@ static void chunk_worker(void* arg) {
     }
 }
 /* on jobs threads (discover()'s own count, the settings aot_threads and aot_threads_most give: its note already said
-   so once, so this doesn't ask again), whatever of w->chunks isn't made yet */
+   so once, so this doesn't ask again), whatever of w->chunks isn't made yet. No line of its own here: one that
+   started with "Recompiling " would read to the GUI (gui/steps.c's prefix(s, "Recompiling ")) as a new game's
+   recompile beginning, not this one's progress */
 static bool compile_chunks(Chunked* w, unsigned jobs) {
     size_t left = w->count - w->done;
     if (jobs > left) jobs = (unsigned)left;
     if (jobs < 1) jobs = 1;
-    if (!w->quiet) printf("Recompiling %zu chunk%s of blocks on %u thread%s\n", left, left == 1 ? "" : "s", jobs,
+    if (!w->quiet) printf("%zu chunk%s of blocks on %u thread%s\n", left, left == 1 ? "" : "s", jobs,
                           jobs == 1 ? "" : "s");
     snx_work_lock_init(&w->lock);
     snx_run_workers(jobs, chunk_worker, w);
@@ -393,14 +392,6 @@ static int split_chunks(Chunked* w, SnxU64 ceiling) {
     w->count = n;
     w->next = 0;
     return 1;
-}
-/* every settled chunk's blocks, once compile_chunks/split_chunks are done resplitting: summed fresh here rather than
-   kept running as chunks compile, since a chunk split_chunks later discards for splitting would else need taking
-   back out of a running total */
-static SnxArmAotCount chunks_made(const Chunked* w) {
-    SnxArmAotCount made = {0};
-    for (size_t i = 0; i < w->count; ++i) made.native += w->chunks[i].last - w->chunks[i].first;
-    return made;
 }
 /* the blocks the image's entries reach, and the hints' (the blocks runs compiled at run time) at the path hints names,
    in rounds: each round's are made on the threads, then what follows them is queued for the next, in their order. The
@@ -655,16 +646,10 @@ int vita_aot_compile(const char* folder, const VitaImage* image, const SnxCliRec
     objects[0].name = "armlib", objects[1].name = "index";
     for (size_t i = 0; i < chunks; ++i) objects[2 + i].data = work.chunks[i].data, objects[2 + i].size =
                                              work.chunks[i].size;
-    SnxArmAotCount chunked = chunks_made(&work);
-    snx_arm_aot_add(&made, &chunked);
+    /* made is discover()'s own count already (the %s back end: %zu of %zu blocks line): chunking recompiles the
+       same blocks into their objects, not new ones, so nothing is added to made here */
     snx_arm_aot_report(&made, quiet ? NULL : stdout);
-    double start = snx_seconds();
     if (!index_object(image, d.blocks, d.count, &objects[1], error, error_size)) goto done;
-    if (!quiet) {
-        char label[48];
-        snprintf(label, sizeof label, "the module's index, %zu block%s", d.count, d.count == 1 ? "" : "s");
-        snx_report_unit(chunks + 1, chunks + 1, "index", label, 0, snx_seconds() - start);
-    }
     objects[0].data = (unsigned char*)snx_armlib_object, objects[0].size = (size_t)snx_armlib_object_size;
     if (snx_link(objects, files, exports, 1, snx_path_leaf(target), &linked, error, error_size)) goto done;
     if (snx_write_file(staged, linked.data, linked.size) || plat_replace_file(staged, target)) {
