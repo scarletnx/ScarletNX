@@ -1579,36 +1579,86 @@ static void check_build_words(void) {
     }
 }
 
-/* The files as they are written, byte for byte: one appended to as its records come (pack 0), one whose records are
-   held and saved as zstd units (PF_PACK_UNITS) and one whose shaders are packed one by one (PF_PACK_SHADERS), the
-   same records in each, every one the same bytes from one version of the code to the next: the FNV-1a of each file
-   as its format last changed */
+/* bytes_stable's records: twelve shaders of the shipped file named (PF_SHIPREF), each with a compute pipeline of a
+   64 KiB program whose bytes repeat as SPIR-V's words do, and a pipeline of each but the first with the one before it.
+   Each is a record another build reads (pf_retake); none holds ShaderInfo */
+#define BYTES_CODE (64u << 10)
+static void bytes_records(PFile* pf) {
+    static u8 code[BYTES_CODE + 32];
+    for (u32 k = 0; k < 12; k++) {
+        const PfCsPipe c = {0x1122334455667788ull + k, 64, 2, 1, 4096, 0x1230, k % 3, 24 + k, BYTES_CODE + k % 5 * 8};
+        u32 cbr[8];
+        u8 key[KEYB];
+        pf_shipref(pf, 0x100000 + (u64)k, 0x10000 * (u64)(k + 1), 0x9E3779B97F4A7C15ull * (u64)(k + 1));
+        for (u32 i = 0; i < c.ncbr * 4; i++) cbr[i] = k * 1000 + i;
+        for (u32 i = 0; i < c.ncode; i++) code[i] = (u8)(i % 9 * 17 + k);
+        make_key((int)k, key);
+        pf_cspipe(pf, &c, cbr, key, code);
+        if (k) {
+            const u64 m[5] = {0x100000 + (u64)k - 1, 0, 0, 0, 0x100000 + (u64)k};
+            unit_key((int)k, key);
+            pf_pipe(pf, m, key, KEYB);
+        }
+    }
+}
+static u64 fnv1a(u64 h, const void* p, size_t n) {
+    for (size_t i = 0; i < n; i++) h = (h ^ ((const u8*)p)[i]) * 0x100000001B3ull;
+    return h;
+}
+/* The bytes the format makes, byte for byte: bytes_records written as they come (pack 0) and held and saved as zstd
+   units (PF_PACK_UNITS), and the units tests' first twelve shaders' reads and words packed alone as PF_PACK_SHADERS
+   packs them (pf_zip: its PfZip and frame), every one the same bytes from one version of the code to the next: the
+   FNV-1a of each as the format last changed. No PF_SHADER record is among them: its PfShader holds ShaderInfo whole,
+   which is the build's own (the key's build part holds its size, pf_key), and a file of another build is rebuilt from
+   its sources, its shader records never read (pf_retake), so a field the translator adds to ShaderInfo changes no
+   format */
 static void bytes_stable(void) {
-    static const struct {
-        int pack;
-        u64 hash;
-    } files[3] = {
-        {0, 0x251D22EC2853C70Aull}, {PF_PACK_UNITS, 0x8474D35368DDC0E1ull}, {PF_PACK_SHADERS, 0x7D58EDAC2C8940ECull}};
-    for (int f = 0; f < 3; ++f) {
+    static const char* const what[3] = {"the file written as its records come", "the file saved as units",
+                                        "the shaders packed alone"};
+    static const u64 pinned[3] = {0xEBB7B3B86F1F3E86ull, 0x8A972BD466C1803Full, 0x27F122F36BB4F3FDull};
+    u64 hash[3];
+    size_t bytes[3] = {0}, hsize = 0;
+    int same = 1;
+    u8* head = pf_header("units key", &hsize);
+    CHECK(head);
+    free(head);
+    for (int f = 0; f < 2; ++f) {
         PFile pf;
         u32 loaded[2];
         remove(PATH);
-        unit_open_as(&pf, 0x200000, loaded, files[f].pack);
-        unit_add(&pf, 0, 12, 0);
+        unit_open_as(&pf, 0x200000, loaded, f ? PF_PACK_UNITS : 0);
+        bytes_records(&pf);
         close_file(&pf);
-        long n = file_size();
-        u8* d = n > 0 ? malloc((size_t)n) : NULL;
-        FILE* in = d ? fopen(PATH, "rb") : NULL;
-        CHECK(in && fread(d, 1, (size_t)n, in) == (size_t)n);
-        if (in) fclose(in);
-        u64 h = 0xCBF29CE484222325ull;
-        for (long i = 0; d && i < n; ++i) h = (h ^ d[i]) * 0x100000001B3ull;
+        u8* d = file_bytes(&bytes[f]);
+        /* each record whole and of its kinds: the units file's all units */
+        for (size_t at = hsize; at < bytes[f];) {
+            u32 type, len;
+            CHECK(snx_prep_record(d, at, bytes[f], &type, &len));
+            CHECK(f ? type == PF_UNIT : type == PF_SHIPREF || type == PF_CSPIPE || type == PF_PIPE);
+            at += PF_REC + len;
+        }
+        hash[f] = fnv1a(0xCBF29CE484222325ull, d, bytes[f]);
         free(d);
-        if (h != files[f].hash)
-            fprintf(stderr, "pipeline_file: the file of pack %d is %ld bytes of FNV-1a 0x%016llX, not 0x%016llX\n",
-                    files[f].pack, n, (unsigned long long)h, (unsigned long long)files[f].hash);
-        CHECK(h == files[f].hash);
     }
+    hash[2] = 0xCBF29CE484222325ull;
+    for (int n = 0; n < 12; n++) {
+        PfShader s;
+        PfZip z;
+        big_shader(n, &s, ug.cbr, ug.spv);
+        u8* frame = pf_zip(&s, ug.cbr, ug.spv, &z);
+        CHECK(frame);
+        const size_t padded = ((size_t)z.packed + 7) & ~(size_t)7;
+        hash[2] = fnv1a(fnv1a(hash[2], &z, sizeof z), frame, padded);
+        bytes[2] += sizeof z + padded;
+        free(frame);
+    }
+    for (int i = 0; i < 3; ++i)
+        if (hash[i] != pinned[i]) {
+            fprintf(stderr, "pipeline_file: %s: %zu bytes of FNV-1a 0x%016llX, not the pinned 0x%016llX\n", what[i],
+                    bytes[i], (unsigned long long)hash[i], (unsigned long long)pinned[i]);
+            same = 0;
+        }
+    CHECK(same);
     remove(PATH);
 }
 
