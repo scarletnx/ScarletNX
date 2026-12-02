@@ -264,9 +264,18 @@ static int mixed_invariant_op(int op) {
    c->cbb_base[0] names, and from the table each used bank's address, guest size and zero word (SH_CB_TABLE_ENTRY) */
 static void cbb_prologue(DirectCtx* c, u32 push, const u8* used) {
     const u32 u64 = c->cbb_u64, member = c->cbb_base[0];
-    const u32 at = SPV(&c->emit, SPV_OP_ACCESS_CHAIN, spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, u64),
-                       push, shader_u32(c, member));
-    const u32 table = spv_emit_load(&c->emit, u64, at);
+    u32 table;
+    if (c->dx_id || c->dx_in) { /* a run's draws share one push: each draw's table address from its block's copy */
+        const u32 low = SPV(&c->emit, SPV_OP_U_CONVERT, u64, shader_draw_word(c, c->push_off[member] / 4));
+        const u32 high = SPV(&c->emit, SPV_OP_U_CONVERT, u64, shader_draw_word(c, c->push_off[member] / 4 + 1));
+        table = SPV(&c->emit, SPV_OP_BITWISE_OR, u64, low,
+                    SPV(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, u64, high, spv_emit_constant64(&c->emit, u64, 32)));
+    } else {
+        const u32 at =
+            SPV(&c->emit, SPV_OP_ACCESS_CHAIN, spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, u64), push,
+                shader_u32(c, member));
+        table = spv_emit_load(&c->emit, u64, at);
+    }
     for (u32 i = 0; i < 18; i++) {
         c->cbb_base[i] = c->cbb_size[i] = c->cbb_zero[i] = 0;
         if (!used[i]) continue;
@@ -2296,11 +2305,6 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         for (u32 i = 0; i < 18 && i < g_spirv_translate.uniform_cbufs; i++)
             if (cbuf_used[i]) cba_banks |= 1u << i;
     if (cba_banks) needs_i64 = 1;
-    /* constant buffers by device address (ShCaps.cb_bda): u64 addresses */
-    int cb_bda = 0;
-    for (u32 i = 0; i < 18 && g_spirv_translate.cb_bda && stage != ST_CS; i++) /* a graphics stage's */
-        if (cbuf_used[i]) cb_bda = 1;
-    if (cb_bda) needs_i64 = 1;
     /* a vertex or fragment program's plain textures through the texture table (ShCaps.tex_table), each a word of the
        draw's words: where each is a float texture of a 2D image's view, and no pre-draw capture reads one outside the
        instructions that sample (predraw_prologue). Else the program keeps its descriptors, as the renderer gives a
@@ -2327,7 +2331,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         if (!cbuf_used[bank] || cbuf_max[bank]) /* 0: a bank read at any offset */
             if (end > cbuf_max[bank]) cbuf_max[bank] = end;
         cbuf_used[bank] = 1;
-        cba_banks |= 1u << bank;
+        if (!g_spirv_translate.cb_bda) cba_banks |= 1u << bank; /* else the stage's table reads it (cb_bda) */
         needs_i64 = 1;
     }
     /* vertex_fetch (docs/dev/gpu-draw-path.md step 8): a vertex program fetches the generic attributes it reads by
@@ -2340,6 +2344,13 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
         for (u32 i = 0; i < 32; i++)
             if (inputs_used[i]) fetch_mask |= 1u << i;
     if (fetch_mask) needs_i64 = needs_glsl = 1;
+    /* constant buffers by device address from the stages' tables (ShCaps.cb_bda): u64 addresses. A graphics stage's
+       banks all come from its table then, and none from the per-draw block, which stays for the pool map and the
+       runs (cb_address). After the banks that the pool map and the fetch use are marked */
+    int cb_bda = 0;
+    for (u32 i = 0; i < 18 && g_spirv_translate.cb_bda && stage != ST_CS; i++)
+        if (cbuf_used[i]) cb_bda = 1;
+    if (cb_bda) needs_i64 = 1;
     if (needs_i64) spv_emit_capability(&c->emit, SPV_CAPABILITY_INT64);
     if ((needs_instance || needs_draw_params || fetch_mask) && g_spirv_translate.draw_parameters && stage == ST_VS)
         spv_emit_draw_parameters_capability(&c->emit);
@@ -3026,7 +3037,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     const int dx = g_spirv_translate.draw_index && g_spirv_translate.cb_address &&
                    ((stage == ST_VS && !outputs_used[dl] && !xfb_any) ||
                     (stage == ST_FS && !inputs_used[dl] && !pv_mask));
-    if (cba_banks || dx) {
+    if (cba_banks || dx || map_prog) {
         c->cba_banks = cba_banks;
         c->cba_u64 = u64_type;
         c->cba_fs = stage == ST_FS;

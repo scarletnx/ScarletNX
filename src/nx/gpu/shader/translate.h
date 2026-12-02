@@ -63,7 +63,7 @@ typedef struct {
        (shader_block_at). 0 for a program that reads its push */
     u32 dx_id, dx_out, dx_in;
     /* the push block's members' byte offsets, by member (shader_push_read) */
-    u32 push_off[9];
+    u32 push_off[10];
     /* with cb_address (docs/dev/gpu-draw-path.md step 3): the banks read by device address (the uniform ones of a
        vertex or fragment program), the per-draw block (SNX_VKB_DRAW) and its pointer type to a u32, the u64 type, and
        1 for a fragment program (its words SH_DRAW_CB_SIZES_FS and SH_DRAW_CB_BASE_FS). 0 for none */
