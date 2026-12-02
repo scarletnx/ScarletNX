@@ -13190,9 +13190,11 @@ resolved:
             g_dyn[t_rc].vi_set = 0;
             g_dyn[t_rc].vb_n = 0; /* nor binding strides: the next draw with buffers binds them again */
         }
-        /* nor has a pipeline whose vertex program fetches its own attributes vertex input or binding strides */
+        /* nor has a pipeline whose vertex program fetches its own attributes vertex input or binding strides. With
+           the vertex input dynamic it takes the empty layout as any draw takes its own (vbufs_bind), which the
+           command buffer keeps from one such pipeline to the next: each vertex format is a pipeline there */
         if (k->fetch) {
-            g_dyn[t_rc].vi_set = 0;
+            if (!g_vk.vertex_input_dynamic) g_dyn[t_rc].vi_set = 0;
             g_dyn[t_rc].vb_n = 0;
         }
     }
