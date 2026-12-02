@@ -80,6 +80,7 @@ static struct {
     u32 nowed, owed_cap;
     struct {
         u64 writes, pages, versions, memo, reads, land[VK_CBV_LAND_N], land_pages[VK_CBV_LAND_N], fallback[CBV_FB_N];
+        u64 equal, equal_calls; /* write runs dropped as they wrote the bytes there already, and calls of only those */
         u64 diff_version, diff_read, diff_land, first_diff;
         u64 mir_served, mir_copies, mir_regions, mir_bytes, mir_unbound;
     } st;
@@ -479,6 +480,20 @@ static void twin_end(u32 n, const u64* gva, const u8* const* src, const u64* siz
 }
 int vk_cbv_twin(void) { return t_cbv_twin; }
 int vk_cbv_read(u64 gva, void* dst, u64 len) { return cbv_read(gva, dst, len); }
+/* A run of a write that is no change: its bytes are those that guest memory with the entries' words over it holds
+   now (the bytes each reader takes, cbv_read and the versions). In one game's world 46 % of the runs (about 9,900 a
+   present) were such, and each moved the entries' generation, so the next draw of each bank made a new version. Only
+   short runs are compared: those are the many, and a long one costs its copy. Under vk_lock, on pages that cbv_write
+   found not owned and mapped (refused) */
+#define CBV_SAME_BYTES 256
+static int cbv_run_same(u64 gva, const u8* src, u64 size) {
+    u64 cpu = 0;
+    u8 now[CBV_SAME_BYTES];
+    if (size > CBV_SAME_BYTES || gmmu_run(gva, size, &cpu) != size) return 0;
+    memcpy(now, GP(cpu), size);
+    vk_cbv_patch(cpu, size, now);
+    return !memcmp(now, src, size);
+}
 /* g_gpu_cb_write: the writes into the entries of their pages. A run takes the path of before whole where a piece of
    it can't (refused). The choice is made before the write (after 0) with and without the check, at the same place in
    the stream; the check then lets the path of before write guest memory too, and fills the entries after it */
@@ -541,8 +556,33 @@ static int cbv_write(u32 n, const u64* gva, const u8* const* src, const u64* siz
         if (!t_cbv_twin) vk_unlock();
         return !check;
     }
+    /* the runs that change bytes go into the entries. A call of no such run is done: the readers have its bytes */
+    enum { SAME_RUNS = 64 };
+    u64 cgva[SAME_RUNS], csize[SAME_RUNS];
+    const u8* csrc[SAME_RUNS];
+    u32 cn = 0;
+    if (n <= SAME_RUNS) {
+        for (u32 i = 0; i < n; i++) {
+            if (!size[i]) continue;
+            if (cbv_run_same(gva[i], src[i], size[i])) {
+                g_cbv.st.equal++;
+                continue;
+            }
+            cgva[cn] = gva[i];
+            csrc[cn] = src[i];
+            csize[cn++] = size[i];
+        }
+        if (!cn) {
+            g_cbv.st.equal_calls++;
+            vk_unlock();
+            return 1;
+        }
+    }
     if (vk_uma()) vk_uma_before_write(lo, hi - lo); /* what reads the pages in place runs first */
-    cbv_apply(n, gva, src, size, pieces);
+    if (n <= SAME_RUNS)
+        cbv_apply(cn, cgva, csrc, csize, pieces);
+    else
+        cbv_apply(n, gva, src, size, pieces);
     vk_unlock();
     return 1;
 }
@@ -835,10 +875,11 @@ void vk_cbv_log(void) {
         LOG("vulkan: cb versions: a present: %.0f writes kept (%.0f pages added), %.0f banks from a version (%.0f "
             "versions made, %.0f from the memo), %.0f CPU reads of constant words served; landings by cause:%s; "
             "writes to guest memory at once by cause:%s; 0 GPU copies and 0 trap landings (not in this form); %u "
-            "entries now\n",
+            "entries now; %.0f runs that wrote the bytes there dropped (%.0f calls of only those)\n",
             (double)g_cbv.st.writes / P, (double)g_cbv.st.pages / P,
             (double)(g_cbv.st.versions + g_cbv.st.memo) / P, (double)g_cbv.st.versions / P,
-            (double)g_cbv.st.memo / P, (double)g_cbv.st.reads / P, lands, fb, g_cbv.n);
+            (double)g_cbv.st.memo / P, (double)g_cbv.st.reads / P, lands, fb, g_cbv.n, (double)g_cbv.st.equal / P,
+            (double)g_cbv.st.equal_calls / P);
         LOG("vulkan: cb versions: mirror: a present: %.0f banks served over copied entries; %.0f copies recorded, "
             "%.0f regions, %.0f bytes; %.0f entries not copied as the mirror had no memory there\n",
             (double)g_cbv.st.mir_served / P, (double)g_cbv.st.mir_copies / P, (double)g_cbv.st.mir_regions / P,
