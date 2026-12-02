@@ -3078,6 +3078,11 @@ int vk_cbv_covers(u64 cpu, u64 len);              /* an entry is on a page of [c
 /* an entry is there and nothing else holds newer bytes of the range: its version is the guest bytes with the entries'
    words over them (vk_cbv_patch) */
 int vk_cbv_alone(u64 gva, u64 cpu, u64 len);
+/* S1b of the G2 design: entries landed on a page of the range since the ring's last flush, and nothing else holds newer
+   bytes of it. The ring's word log has their words, and guest memory has them: a version there is as one of
+   vk_cbv_alone's (vk_lock held) */
+int vk_cbv_landed_alone(u64 gva, u64 cpu, u64 len);
+int vk_cbv_landed_any(void); /* a page is landed on since the ring's last flush (any thread) */
 u64 vk_cbv_wgen(void);  /* moves at each write into an entry */
 u64 vk_cbv_lands(void); /* moves at each landing */
 int vk_cbv_since(u64 cpu, u64 len, u64 wgen); /* an entry on a page of the range was written after wgen */
@@ -3117,6 +3122,9 @@ enum {
 /* whether the mirror holds guest bytes of [gva, gva + len) for a ring copy, the inline constant buffer writes there
    aside: 0 with the guest address in *cpu, else a VK_RING_FB_ cause plus one (mirror.c) */
 int vk_mirror_ring_source(u64 gva, u64 len, u64* cpu);
+/* the guest writes that this thread reports next are landings of inline words (cbver.c), until 0: the ring's word log
+   holds their words (mirror.c) */
+void vk_mirror_cbv_landing(int on);
 /* draw_state_check=1, under vk_lock: the check's twin write of an inline constant buffer run (cbver.c) over guest page
    `page`, before it and after it (changed: the page's bytes are not those before with the run over them), and a
    landing of the entries of a page. The ring source of a check run then takes the pages the twin alone wrote */
