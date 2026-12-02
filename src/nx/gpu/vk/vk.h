@@ -3017,6 +3017,14 @@ int vk_mirror_bank(u64 gva, u64 len, u64* cpu);
    at the mirror with no ask, its address from the GPU resolve. 0 under draw_state_check, which compares the same test
    with each ask */
 int vk_mirror_blind(u64 gva, u64 len);
+/* (vk_mirror_blind's 2: no ask either, but the GPU composes the bank from the mirror and the word log, D2b.) A slot of
+   size bytes for such a bank in this submission: its offset, and the word log's length at its place. 0 where there is
+   no room, and the bank asks */
+int vk_cbv_compose_slot(u32 size, u64* off, u32* seq);
+/* the composed banks' slots and the word log, staged at the ring's flush, for the resolve's block pass: 0 where none */
+void vk_cbv_compose_params(u64* slots, u64* log, u64* bytes);
+/* a record for the resolve's block pass of a bank that it composes into its slot (gmmu_resolve.comp) */
+void vk_gmmu_rec_compose(u64 gva, u32 size, u64 slot, u32 seq, u64 block);
 /* the cur bits of D2 off: at each GPU address of guest page cpu (a new inline word there, cbver.c), and everywhere
    (the inline words copied into the mirror went with a granule) */
 void vk_mirror_srv_inline(u64 cpu);

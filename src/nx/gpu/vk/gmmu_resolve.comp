@@ -14,7 +14,11 @@
    The counts go to host memory.
    Step B (MODE_BLOCKS): a second dispatch, in the upload command buffer before the draws, writes each
    bank's address into its word of the draw's block (Rec.block): the mirror's address that it resolves for a bank the
-   mirror served, the copy's for one the CPU copied. CMake compiles it into SPIR-V at build time (cmake/glsl.cmake). */
+   mirror served, the copy's for one the CPU copied. A bank that the CPU sent to be composed (Rec.served 2, D2b of the
+   G2 design) gets its bytes here first: the mirror's bytes of its guest run into its slot (Params.slots + Rec.expect),
+   then the newest word of the inline write log before its draw (Rec.clock entries of Params.wlog) over each word, as
+   cbv_words.comp does for a ring version. Its word in the block is the slot's address. CMake compiles it into SPIR-V
+   at build time (cmake/glsl.cmake). */
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -24,6 +28,18 @@ layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Wor
 };
 layout(buffer_reference, std430, buffer_reference_align = 4) writeonly buffer Slot {
     uint w[2];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Out {
+    uint w[];
+};
+/* an entry of the inline write log (cbver.c's CbvLogEnt) */
+struct WEnt {
+    uint64_t cpu; /* the guest address written: on a word, and in one guest page */
+    uint off;     /* its bytes' offset in the log's bytes */
+    uint size;    /* a multiple of 4 */
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer WLog {
+    WEnt e[];
 };
 /* Rec.flags: the copy path keeps the bank */
 const uint REC_OWNED_MANY = 4u; /* more parts that a GPU owner holds than the log takes */
@@ -76,6 +92,9 @@ layout(push_constant) uniform Params {
     uint64_t log;
     uint64_t counts;
     uint64_t mirror; /* the mirror's address of guest address 0 */
+    uint64_t slots;  /* MODE_BLOCKS: the slots of the composed banks, or 0 */
+    uint64_t wlog;   /* and the inline write log's entries and bytes */
+    uint64_t wbytes;
     uint mode;       /* MODE_COMPARE or MODE_BLOCKS */
     uint nrec;       /* the records: the workgroups are 65,535 in x, and rows of them in y */
 } p;
@@ -101,6 +120,62 @@ void main() {
     if (at >= p.nrec) return;
     Rec r = Recs(p.recs).r[at];
     uint lid = gl_LocalInvocationID.x;
+    if (p.mode == MODE_BLOCKS && r.served == 2u) { /* composed: the whole workgroup */
+        if (r.block == 0ul || p.slots == 0ul) return;
+        uint64_t first = r.gva >> 12, last = (r.gva + uint64_t(max(r.size, 1u)) - 1ul) >> 12;
+        uint g0 = guest_page(first);
+        bool run = g0 != NONE;
+        for (uint64_t pg = first + 1ul; run && pg <= last; pg++) run = guest_page(pg) == g0 + uint(pg - first);
+        uint64_t dst = p.slots + r.expect;
+        if (!run) { /* the mapping went after the record: the mirror's base, an address that never faults */
+            if (lid == 0u) {
+                Slot(r.block).w[0] = uint(p.mirror);
+                Slot(r.block).w[1] = uint(p.mirror >> 32);
+            }
+            return;
+        }
+        uint64_t lo = (uint64_t(g0) << 12) + (r.gva & 4095ul), hi = lo + uint64_t(r.size);
+        Words src = Words(p.mirror + lo);
+        Out o = Out(dst);
+        for (uint k = lid; k < r.size / 4u; k += 64u) o.w[k] = src.w[k];
+        if (lid == 0u) s_nhits = 0u;
+        barrier();
+        WLog lg = WLog(p.wlog);
+        for (uint i = lid; i < r.clock; i += 64u) {
+            WEnt e = lg.e[i];
+            if (e.cpu < hi && e.cpu + uint64_t(e.size) > lo) {
+                uint k = atomicAdd(s_nhits, 1u);
+                if (k < MAX_HITS) s_hits[k] = i;
+            }
+        }
+        barrier();
+        uint nh = s_nhits;
+        for (uint k = lid; nh != 0u && k < r.size / 4u; k += 64u) {
+            uint64_t a = lo + uint64_t(k) * 4ul;
+            uint best = NONE;
+            if (nh <= MAX_HITS) {
+                for (uint h = 0u; h < nh; h++) {
+                    uint i = s_hits[h];
+                    WEnt e = lg.e[i];
+                    if (a >= e.cpu && a < e.cpu + uint64_t(e.size) && (best == NONE || i > best)) best = i;
+                }
+            } else { /* more entries than the list holds: the newest that covers the word, from the whole log */
+                for (uint i = r.clock; best == NONE && i > 0u; i--) {
+                    WEnt e = lg.e[i - 1u];
+                    if (a >= e.cpu && a < e.cpu + uint64_t(e.size)) best = i - 1u;
+                }
+            }
+            if (best != NONE) {
+                WEnt e = lg.e[best];
+                o.w[k] = Words(p.wbytes + uint64_t(e.off) + (a - e.cpu)).w[0];
+            }
+        }
+        if (lid == 0u) {
+            Slot(r.block).w[0] = uint(dst);
+            Slot(r.block).w[1] = uint(dst >> 32);
+        }
+        return;
+    }
     if (p.mode == MODE_BLOCKS) {
         if (lid != 0u || r.block == 0ul) return;
         uint64_t got = r.expect;

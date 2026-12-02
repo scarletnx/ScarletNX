@@ -1646,9 +1646,13 @@ u64 vk_mirror_events(void) { return atomic_load_explicit(&g_sync_events, memory_
    epoch and g_srv_reset as at the ask): the memo's span. A bank with its cur bits set binds with no ask
    (vk_mirror_blind). A new inline write over a page clears them (vk_mirror_srv_inline), and so does a landing of
    inline words, as the ask refuses both until their words are in the mirror */
+/* D2b: span, the pages that an ask in the same span served, or refused for inline words alone (its entries, or pages
+   dirty only from landed inline words): the mirror's bytes and the submission's word log give the bank, so the GPU
+   composes it (gmmu_resolve.comp). Cleared as the bits are, not by inline words */
 typedef struct {
     _Atomic u64 bits[MIR_PAGES / 64];
     _Atomic u64 cur[MIR_PAGES / 64];
+    _Atomic u64 span[MIR_PAGES / 64];
     u64 events;
     u32 gen, epoch, reset;
 } SrvLeaf;
@@ -1658,6 +1662,8 @@ static struct {
     u64 same, miss, unsafe[8];
     u64 landed; /* the ask refused for landed inline words alone, which D2 takes from the word log */
     u64 blind, asked; /* D2: the banks bound with no ask, and the banks asked as their cur bits were not set */
+    u64 compose;      /* D2b: the banks whose span bits were set, for the GPU to compose */
+    u64 span_bad;     /* draw_state_check: span set where the ask refused for another cause than inline words */
     u64 cur_ok, cur_bad[8]; /* draw_state_check: cur set where the ask served, and where it refused, by cause */
 } g_srv_st;
 static u32 memo_gen(void);
@@ -1683,6 +1689,7 @@ static SrvLeaf* srv_leaf(u64 gva, u32 gen, int make) {
         for (u32 w = 0; w < MIR_PAGES / 64; w++) {
             atomic_store_explicit(&l->bits[w], 0, memory_order_relaxed);
             atomic_store_explicit(&l->cur[w], 0, memory_order_relaxed);
+            atomic_store_explicit(&l->span[w], 0, memory_order_relaxed);
         }
         l->gen = gen;
         l->events = 0;
@@ -1706,16 +1713,35 @@ static int srv_cur_now(const SrvLeaf* l) {
     return l->events == vk_mirror_events() && l->epoch == vk_ww_epoch() &&
            l->reset == atomic_load_explicit(&g_srv_reset, memory_order_relaxed);
 }
+/* leaf l's cur and span bits of now: cleared where their stamp is old */
+static void srv_stamp(SrvLeaf* l) {
+    if (srv_cur_now(l)) return;
+    for (u32 w = 0; w < MIR_PAGES / 64; w++) {
+        atomic_store_explicit(&l->cur[w], 0, memory_order_relaxed);
+        atomic_store_explicit(&l->span[w], 0, memory_order_relaxed);
+    }
+    l->events = vk_mirror_events();
+    l->epoch = vk_ww_epoch();
+    l->reset = atomic_load_explicit(&g_srv_reset, memory_order_relaxed);
+}
+/* D2b: the span bits alone, for a bank that the ask refused for inline words alone */
+static void srv_set_span(u64 gva, u64 len, u32 gen) {
+    if (!len || (gva >> 21) != ((gva + len - 1) >> 21)) return;
+    SrvLeaf* l = srv_leaf(gva, gen, 1);
+    if (!l) return;
+    srv_stamp(l);
+    const u64 lo = (gva >> 12) % MIR_PAGES, hi = ((gva + len - 1) >> 12) % MIR_PAGES + 1;
+    for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
+        const u64 want = span_bits(w, lo, hi);
+        if ((atomic_load_explicit(&l->span[w], memory_order_relaxed) & want) != want)
+            atomic_fetch_or_explicit(&l->span[w], want, memory_order_relaxed);
+    }
+}
 static void srv_set(u64 gva, u64 len, u32 gen) {
     if (!len || (gva >> 21) != ((gva + len - 1) >> 21)) return;
     SrvLeaf* l = srv_leaf(gva, gen, 1);
     if (!l) return;
-    if (!srv_cur_now(l)) {
-        for (u32 w = 0; w < MIR_PAGES / 64; w++) atomic_store_explicit(&l->cur[w], 0, memory_order_relaxed);
-        l->events = vk_mirror_events();
-        l->epoch = vk_ww_epoch();
-        l->reset = atomic_load_explicit(&g_srv_reset, memory_order_relaxed);
-    }
+    srv_stamp(l);
     const u64 lo = (gva >> 12) % MIR_PAGES, hi = ((gva + len - 1) >> 12) % MIR_PAGES + 1;
     for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
         const u64 want = span_bits(w, lo, hi);
@@ -1723,19 +1749,24 @@ static void srv_set(u64 gva, u64 len, u32 gen) {
             atomic_fetch_or_explicit(&l->bits[w], want, memory_order_relaxed);
         if ((atomic_load_explicit(&l->cur[w], memory_order_relaxed) & want) != want)
             atomic_fetch_or_explicit(&l->cur[w], want, memory_order_relaxed);
+        if ((atomic_load_explicit(&l->span[w], memory_order_relaxed) & want) != want)
+            atomic_fetch_or_explicit(&l->span[w], want, memory_order_relaxed);
     }
 }
-/* the cur bits of [gva, gva + len) in one leaf, of now: 1 where all are set */
+/* the bits of [gva, gva + len) in one leaf, of now: 1 where all its cur bits are set, 2 where all its span bits are,
+   else 0 */
 static int srv_cur(u64 gva, u64 len, u32 gen) {
     if (!len || (gva >> 21) != ((gva + len - 1) >> 21)) return 0;
     const SrvLeaf* l = srv_leaf(gva, gen, 0);
     if (!l || !srv_cur_now(l)) return 0;
     const u64 lo = (gva >> 12) % MIR_PAGES, hi = ((gva + len - 1) >> 12) % MIR_PAGES + 1;
+    int cur = 1;
     for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
         const u64 want = span_bits(w, lo, hi);
-        if ((atomic_load_explicit(&l->cur[w], memory_order_relaxed) & want) != want) return 0;
+        if (cur && (atomic_load_explicit(&l->cur[w], memory_order_relaxed) & want) != want) cur = 0;
+        if (!cur && (atomic_load_explicit(&l->span[w], memory_order_relaxed) & want) != want) return 0;
     }
-    return 1;
+    return cur ? 1 : 2;
 }
 /* ctx: NULL clears the bits and cur, non-NULL cur alone */
 static void srv_clear_run(void* ctx, u64 gva, u64 n) {
@@ -1752,6 +1783,8 @@ static void srv_clear_run(void* ctx, u64 gva, u64 n) {
             const u64 want = span_bits(w, lo, hi);
             if (!ctx && atomic_load_explicit(&l->bits[w], memory_order_relaxed) & want)
                 atomic_fetch_and_explicit(&l->bits[w], ~want, memory_order_relaxed);
+            if (!ctx && atomic_load_explicit(&l->span[w], memory_order_relaxed) & want)
+                atomic_fetch_and_explicit(&l->span[w], ~want, memory_order_relaxed);
             if (atomic_load_explicit(&l->cur[w], memory_order_relaxed) & want)
                 atomic_fetch_and_explicit(&l->cur[w], ~want, memory_order_relaxed);
         }
@@ -2352,7 +2385,7 @@ int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
     if (kind || !sync_on()) return served_ask(gva, len, kind, cpu);
     const u32 gen = memo_gen();
     const int bit = srv_test(gva, len, gen);
-    const int cur = g_settings.draw_state_check && srv_cur(gva, len, gen);
+    const int st = g_settings.draw_state_check ? srv_cur(gva, len, gen) : 0, cur = st == 1;
     const SyncServe was = g_sync.st.serve[0];
     const int r = served_ask(gva, len, kind, cpu);
     const SyncServe* v = &g_sync.st.serve[0];
@@ -2368,6 +2401,20 @@ int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
                 if (d[i]) g_srv_st.cur_bad[i]++, any = 1;
             if (!any) g_srv_st.cur_bad[7]++;
         }
+    }
+    if (!r) { /* D2b: a refusal for inline words alone sets the span bits */
+        int other = 0, words = v->entries != was.entries;
+        if (v->pending != was.pending || v->align != was.align || v->fresh != was.fresh ||
+            v->written != was.written || v->owned != was.owned)
+            other = 1;
+        else if (v->dirty != was.dirty) {
+            if (srv_ldirty_only(gva, len))
+                words = 1;
+            else
+                other = 1;
+        }
+        if (!other && words) srv_set_span(gva, len, gen);
+        if (st == 2 && (other || !words)) g_srv_st.span_bad++;
     }
     if (r) {
         g_srv_st.same += bit;
@@ -2476,13 +2523,15 @@ static int served_ask(u64 gva, u64 len, int kind, u64* cpu) {
 int vk_mirror_bank(u64 gva, u64 len, u64* cpu) { return vk_mirror_served(gva, len, 0, cpu); }
 int vk_mirror_blind(u64 gva, u64 len) {
     if (g_settings.draw_state_check || !sync_on()) return 0;
-    if (!srv_cur(gva, len, memo_gen())) {
+    const int st = srv_cur(gva, len, memo_gen());
+    if (st == 1) {
+        g_srv_st.blind++;
+        g_sync.banks++;
+    } else if (st == 2)
+        g_srv_st.compose++;
+    else
         g_srv_st.asked++;
-        return 0;
-    }
-    g_srv_st.blind++;
-    g_sync.banks++;
-    return 1;
+    return st;
 }
 u64 vk_mirror_banks_served(void) { return g_sync.banks; }
 int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu) {
@@ -3052,8 +3101,13 @@ void vk_mirror_sync_log(void) {
             (double)g_srv_st.unsafe[4] / P, (double)g_srv_st.unsafe[5] / P, (double)g_srv_st.unsafe[7] / P,
             (double)g_srv_st.landed / P);
         if (g_srv_st.blind || g_srv_st.asked)
-            LOG("vulkan: mirror binds with no ask (D2): a present: %.0f banks bound with no ask, %.0f asked\n",
-                (double)g_srv_st.blind / P, (double)g_srv_st.asked / P);
+            LOG("vulkan: mirror binds with no ask (D2): a present: %.0f banks bound with no ask, %.0f composed on "
+                "the GPU (D2b), %.0f asked\n",
+                (double)g_srv_st.blind / P, (double)g_srv_st.compose / P, (double)g_srv_st.asked / P);
+        if (g_settings.draw_state_check)
+            LOG("vulkan: mirror banks composed on the GPU (D2b) checked: a present: %.1f with the span bits set where "
+                "the ask refused for another cause than inline words\n",
+                (double)g_srv_st.span_bad / P);
         if (g_srv_st.cur_ok || g_srv_st.cur_bad[7] || g_srv_st.cur_bad[0] || g_srv_st.cur_bad[3] ||
             g_srv_st.cur_bad[6])
             LOG("vulkan: mirror binds with no ask (D2) checked: a present: %.0f the ask served too; the ask refused: "
