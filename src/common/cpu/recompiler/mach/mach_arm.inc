@@ -2103,6 +2103,7 @@ static size_t block(MG_ARM* c, const unsigned char* code, size_t count, SnxU32 p
     g->skipped = c->options.options.skipped;
     g->block_pc = pc;
     g->yields = 0;
+    sgx_own(x);
     x->n = 0;
     x->nv = 1;
     x->nb = 1;
