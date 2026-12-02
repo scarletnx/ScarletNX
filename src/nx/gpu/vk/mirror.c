@@ -1929,10 +1929,11 @@ void vk_mirror_runtime_wrote(u64 cpu, u64 n) {
             const u64 p = pg % MIR_PAGES, bit = 1ull << (p % 64);
             if (atomic_load_explicit(&s->held[p / 64], memory_order_relaxed) & bit) {
                 /* a landing's page is ldirty only where no other write made it dirty first: the bit goes before the
-                   dirty bit, and comes off where that was set already. Another write takes it off after its own */
+                   dirty bit, and comes off where that was set already by another write (dirty and not ldirty: an
+                   earlier landing's page stays ldirty). Another write takes it off after its own */
                 if (t_cbv_landing) {
-                    atomic_fetch_or_explicit(&s->ldirty[p / 64], bit, memory_order_relaxed);
-                    if (atomic_fetch_or_explicit(&s->dirty[p / 64], bit, memory_order_relaxed) & bit)
+                    const u64 ld0 = atomic_fetch_or_explicit(&s->ldirty[p / 64], bit, memory_order_relaxed);
+                    if (atomic_fetch_or_explicit(&s->dirty[p / 64], bit, memory_order_relaxed) & bit & ~ld0)
                         ldirty_drop(s, p / 64, bit);
                 } else {
                     atomic_fetch_or_explicit(&s->dirty[p / 64], bit, memory_order_relaxed);
