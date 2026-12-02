@@ -874,6 +874,12 @@ void vk_pipeline_init(void) {
                                                   g_vk.props.limits.maxPushConstantsSize >= SH_PUSH_BYTES_TABLE);
     g_spirv_translate.cb_address =
         cb_address_push && g_spirv_translate.cb_windows && g_vk.has_gbuf_address && (gates & SNX_VK_GATE_BLOCK);
+    /* with the block, its bases are the banks' addresses, and a stage's table (cb_bda) would stage them again for
+       each draw: the tables are for the draws that take no block */
+    if (g_spirv_translate.cb_address && g_spirv_translate.cb_bda && !g_shader_sm86) {
+        g_spirv_translate.cb_bda = 0;
+        LOG("vulkan: constant buffers by device address: off again, the draw's block holds the banks' addresses\n");
+    }
     LOG("vulkan: constant banks %s\n", g_spirv_translate.cb_address ? "read by device address from the draw's block"
                                        : !(gates & SNX_VK_GATE_BLOCK)
                                            ? "not read from a block (the draw path's line above)"
