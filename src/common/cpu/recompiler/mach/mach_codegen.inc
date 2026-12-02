@@ -536,15 +536,13 @@ static void flush(Unit* u) {
    first byte of the function's code is written here, once every region of it is made */
 static void assemble_held(Unit* u) {
     const HeldUnit now = {u->cur_dirty, u->pin_sel, u->vcur_dirty, u->vpin_sel, u->at};
-    const unsigned char* c = u->held.p;
-    const unsigned char* const end = c + u->held.n;
-    while (c < end) {
-        HeldUnit as;
-        c = sgx_region_take(&u->g->x, c, &as, sizeof as);
+    SgXTake t = {0};
+    HeldUnit as;
+    while (sgx_region_take(&u->g->x, &u->held, &t, &as, sizeof as)) {
         u->cur_dirty = as.dirty, u->pin_sel = as.sel, u->vcur_dirty = as.vdirty, u->vpin_sel = as.vsel, u->at = as.at;
         region_assemble(u);
     }
-    u->held.n = 0;
+    sgx_held_begin(&u->g->x, &u->held);
     u->cur_dirty = now.dirty, u->pin_sel = now.sel, u->vcur_dirty = now.vdirty, u->vpin_sel = now.vsel, u->at = now.at;
 }
 /* the block's state forgotten: what the next instruction reads, it reads from the guest's state */
@@ -3121,7 +3119,7 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     u->f = f;
     u->glue_part = GLUE_OTHER, u->glue_depth = 0, u->glue_off = 0, u->glue_at = u->b.n;
     u->pieces = 0; /* a function left in the middle had some waiting */
-    u->held.n = 0; /* and some held */
+    if (!u->g->x.direct) sgx_held_begin(&u->g->x, &u->held); /* and some held */
     u->index = index;
     u->at = f->count;
     u->nframe = 0;
@@ -3620,6 +3618,7 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
     u.g->x.features = host;
     u.g->x.flags_ins = -1;
     u.g->x.base = SGX_BASE;
+    sgx_own(&u.g->x);
     u.g->x.nv = 1;
     u.g->x.nb = 1;
     u.g->x.count = options->ssa != NULL;
@@ -3696,7 +3695,11 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
     free(u.none);
     free(u.live_buf), free(u.exits_buf), free(u.vlive_buf), free(u.dsync), free(u.vdsync);
     free(u.jtabs), free(u.jslots);
-    free(u.held.p);
+    {
+        const size_t most = u.held.most;
+        sgx_held_free(&u.held);
+        u.held.most = most;
+    }
     free(u.a.cold.p), free(u.a.pool), free(u.a.rips), free(u.a.cjumps), free(u.a.ccalls);
     if (options->ssa) {
         const struct SgXSeen* seen = &u.g->x.seen;

@@ -921,6 +921,7 @@ static size_t sg_x64_block(SgCtx* g, const SnxU32* words, size_t* count, SnxU64 
     g->x.features = host_features;
     g->x.flags_ins = -1;
     g->x.base = SGX_BASE;
+    sgx_own(&g->x);
     g->x.nv = 1;   /* 0 is none */
     g->x.nb = 1;
     g->x.pool = pool;
