@@ -273,8 +273,7 @@ static int life_sequence(GpuChannel* channel, int tex, const u8* events, u32 n, 
     vk_ww_new_epoch();
     VkDrawCounts before;
     vk_draw_counts(&before);
-    u64 slots_before[40], slots_after[40];
-    vk_render_slot_counts(slots_before);
+    const u64 banks_before = vk_mirror_banks_served();
     for (u32 i = 0; i < n; i++) {
         const u64 target = MEMO_GPU + 0x20000 + i * 0x4000;
         CHECK(!life_event(channel, events[i]));
@@ -300,9 +299,8 @@ static int life_sequence(GpuChannel* channel, int tex, const u8* events, u32 n, 
     }
     VkDrawCounts after;
     vk_draw_counts(&after);
-    vk_render_slot_counts(slots_after);
     counts->past = after.cb[VK_CB_PAST_SUBMIT] - before.cb[VK_CB_PAST_SUBMIT];
-    counts->mirrored = slots_after[VK_SLOT_N_TEST_MIRROR] - slots_before[VK_SLOT_N_TEST_MIRROR];
+    counts->mirrored = vk_mirror_banks_served() - banks_before;
     counts->views = after.tex[VK_TEX_VIEW_KEPT] - before.tex[VK_TEX_VIEW_KEPT];
     counts->samplers = after.tex[VK_TEX_SAMPLER_KEPT] - before.tex[VK_TEX_SAMPLER_KEPT];
     counts->sets = after.sets_last - before.sets_last;
