@@ -3111,6 +3111,7 @@ int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
 /* vk_mirror_read of a constant bank (align 4, kind 0, asked), with vk_uma_pending's refusal, through the memo of
    served banks */
 int vk_mirror_bank(u64 gva, u64 len, u64* cpu);
+u64 vk_mirror_banks_served(void); /* tests: the constant banks the mirror served so far, by whichever path asked */
 /* whether the mirror serves len bytes at gva for a read of kind (0 a constant bank, 1 vertices or indices, 2 storage)
    at its CPU address *cpu, a multiple of 4, with no write in place pending over it: the memo's answer where it holds
    */

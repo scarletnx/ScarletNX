@@ -1648,6 +1648,7 @@ static struct {
     int checked; /* a check was recorded in this submission */
     SyncRec rec[SYNC_SLOTS];
     SyncStats st;
+    u64 banks; /* the constant banks served since the start (vk_mirror_banks_served): st's count starts at each report */
 } g_sync = {.on = -1};
 static _Atomic(SyncG* _Atomic*) g_sync_pub; /* g_sync.leaf once made, for the write watch on any thread */
 static _Atomic u64 g_sync_wrote;            /* the runtime's writes over held pages, any thread */
@@ -2123,6 +2124,7 @@ int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
         g_sync.st.tracks++;
         g_sync.st.serve[kind].asked++;
         g_sync.st.serve[kind].served++;
+        g_sync.banks += !kind;
         Gran* r = atomic_load_explicit(&g_mir.gran[m->g], memory_order_relaxed);
         if (r) r->used = g_vk_present;
         *cpu = m->cpu;
@@ -2169,6 +2171,7 @@ int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
     return 1;
 }
 int vk_mirror_bank(u64 gva, u64 len, u64* cpu) { return vk_mirror_served(gva, len, 0, cpu); }
+u64 vk_mirror_banks_served(void) { return g_sync.banks; }
 int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu) {
     if (!sync_on() || !len || len > (64u << 20) || vk_rec_listing()) return 0;
     g_sync.st.tracks++;
@@ -2201,6 +2204,7 @@ int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu) {
         }
     }
     sv->served++;
+    g_sync.banks += !kind;
     return 1;
 }
 void vk_mirror_read_pending(int kind) {
