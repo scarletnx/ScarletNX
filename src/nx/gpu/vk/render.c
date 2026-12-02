@@ -255,6 +255,11 @@ static _Thread_local struct {
        inside fs_key, whose tex_resolve ticks go to fk_tex */
     u64 rm[4], rsum[5], rn, fk_tex;
     int in_fk;
+    /* the find's parts (class 0): marks at render_draw_main's start (after the continuation's try), before and after
+       draw_find; and inside draw_find (in_find), this draw's ticks in the key's make, in draw_holds, and in its code
+       check and its shader checks. Their sums over the draws of rsum */
+    u64 fm[3], fsum[4], f_d[4], f_sum[4];
+    int in_find;
     /* the stage sets' parts, over all stage sets of the guest's draws: constants, storage, textures, the set */
     u64 ss_m[3], ss_n, ss[4];
     /* D2's runs: draws in a row with the same pipeline and sets in one pass (strict), and with the same pipeline in
@@ -8987,6 +8992,7 @@ static int fold_seal_holds(DrawKept* e, int i, const DsState* ds, const VkSh* s,
 }
 /* whether entry e, whose groups' bytes are this draw's, holds for this draw of ds, as far as what is checked before
    drawing tells */
+static int draw_shaders_hold(DrawKept* e, const DsState* ds, u32 epoch);
 static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u32 epoch) {
     const DrawShaders* s = &e->sh;
     /* a draw's path, as draw_shaders' mesh argument: 1 mesh, 2 the compute-task path (sm86.h) */
@@ -9031,12 +9037,22 @@ static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u3
     if (s->window_xy != !ds->vp.transform_on) return hold_no(HOLD_WINDOW);  /* the viewports' group keys no shader */
     if (s->swizzle != vk_viewport_swizzle_key(&ds->vp)) return hold_no(HOLD_SWIZZLE);
     if (e->epoch != epoch || e->shader_generation != g_vk.shader_generation) { /* last: it reads the write tracking */
-        if (!draw_code_quiet(e, ds)) return hold_no(HOLD_CODE);
+        const u64 t = g_ph.in_find ? ph_now() : 0;
+        const int quiet = draw_code_quiet(e, ds);
+        if (t) g_ph.f_d[2] += ph_now() - t;
+        if (!quiet) return hold_no(HOLD_CODE);
         e->epoch = epoch;
         e->shader_generation = g_vk.shader_generation;
         e->code_gw = t_code_marks.gw;
         e->code_wseen = t_code_marks.wseen;
     }
+    const u64 ts = g_ph.in_find ? ph_now() : 0;
+    const int held = draw_shaders_hold(e, ds, epoch);
+    if (ts) g_ph.f_d[3] += ph_now() - ts;
+    return held;
+}
+/* draw_holds' last check: each used shader is still the chosen one, and its constant words still hold */
+static int draw_shaders_hold(DrawKept* e, const DsState* ds, u32 epoch) {
     const VkSh* used[6];
     used_shaders(e, used);
     for (int i = 0; i < 6; i++) {
@@ -9050,6 +9066,14 @@ static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u3
             return hold_no(HOLD_CB);
     }
     return 1;
+}
+/* draw_holds, with its ticks for the find's parts (draw_timing) */
+static int draw_holds_timed(DrawKept* e, const DsState* ds, u32 topology, int mesh, u32 epoch) {
+    if (!g_ph.in_find) return draw_holds(e, ds, topology, mesh, epoch);
+    const u64 t = ph_now();
+    const int r = draw_holds(e, ds, topology, mesh, epoch);
+    g_ph.f_d[1] += ph_now() - t;
+    return r;
 }
 /* The kept entry that holds for this draw of ds, 0 for none: the last draw's when the groups' generations are its, as
    they are for most draws in a row; else the table's latest entry of the draw's key that holds. *key is made when the
@@ -9066,7 +9090,7 @@ static u32 draw_find(const DsState* ds, u32 topology, int mesh, u32 epoch, int c
         int same = e->sh.vs != NULL;
         for (u32 i = 0; same && i < DRAW_KEY_GROUPS; i++)
             same = e->gen[g_draw_groups[i]] == ds->gen[g_draw_groups[i]];
-        if (same && draw_holds(e, ds, topology, mesh, epoch)) {
+        if (same && draw_holds_timed(e, ds, topology, mesh, epoch)) {
             if (check) {
                 draw_memo_key(ds, topology, mesh, 1, key);
                 *have = 1;
@@ -9084,7 +9108,11 @@ static u32 draw_find(const DsState* ds, u32 topology, int mesh, u32 epoch, int c
             g_key_kept++;
         }
     }
-    if (!*have) draw_memo_key(ds, topology, mesh, check, key);
+    if (!*have) {
+        const u64 t = g_ph.in_find ? ph_now() : 0;
+        draw_memo_key(ds, topology, mesh, check, key);
+        if (t) g_ph.f_d[0] += ph_now() - t;
+    }
     *have = 1;
     u64 mix = draw_key_mix(key);
     u32 set = draw_key_set(mix), found = 0, met = 0;
@@ -9094,7 +9122,7 @@ static u32 draw_find(const DsState* ds, u32 topology, int mesh, u32 epoch, int c
         if (g_draw[t_rc].tag[set][w] != mix || memcmp(&e->key, key, sizeof *key)) continue;
         met = 1;
         if (found && (i32)(e->used - g_draw[t_rc].e[found].used) < 0) continue; /* the latest of those that hold */
-        if (draw_holds(e, ds, topology, mesh, epoch)) found = i;
+        if (draw_holds_timed(e, ds, topology, mesh, epoch)) found = i;
     }
     if (!met) g_hold_fail[HOLD_NONE]++;
     if (!found) return 0;
@@ -10770,6 +10798,19 @@ static struct {
     int shadow; /* draw_state_check=1: the full setup of a draw the short one would take runs, then compares */
     u32 shadow_pc0, shadow_run_n;
 } g_cont;
+/* The kept entry that a continuation try found (cont_draw's draw_find) for the draw it then left to the full setup:
+   render_draw_main takes it in place of a second draw_find of the same draw. About 1,090 draws a present in one
+   game's world failed the try after its find (mostly at the kept resolve), and each looked the entry up again, about
+   0.4 us. It holds for the draw of serial (g_vk_drawing) only, at the same write tracking epoch, of the same topology,
+   with no mesh path and no state check: the arguments of the full setup's own draw_find then */
+static struct {
+    u64 serial;
+    const DsState* ds;
+    u32 found, topology, epoch;
+    int have;
+    DrawKey key;
+} g_cont_find;
+static u64 g_vk_finds_reused; /* the full setups that took it, for the stats line */
 static alignas(16) u8 g_cont_shadow_block[SH_DRAW_BYTES_BASES];
 static void vk_render_prep_log(void) {
     {
@@ -10795,6 +10836,18 @@ static void vk_render_prep_log(void) {
                 (double)g_ph.rsum[2] * tick_ns / rn, (double)g_ph.rsum[3] * tick_ns / rn,
                 (double)g_ph.fk_tex * tick_ns / rn, (double)g_ph.rsum[4] * tick_ns / rn);
         }
+        if (tick_ns && g_ph.rn) {
+            const double rn = (double)g_ph.rn;
+            LOG("vulkan: the find, ns a draw resolved there: the continuation's try and render_draw's start %.0f, "
+                "render_draw_main's start %.0f, draw_find %.0f (the key's make %.0f, draw_holds %.0f: its code check "
+                "%.0f, its shader checks %.0f), the kept resolve's check %.0f\n",
+                (double)g_ph.fsum[0] * tick_ns / rn, (double)g_ph.fsum[1] * tick_ns / rn,
+                (double)g_ph.fsum[2] * tick_ns / rn, (double)g_ph.f_sum[0] * tick_ns / rn,
+                (double)g_ph.f_sum[1] * tick_ns / rn, (double)g_ph.f_sum[2] * tick_ns / rn,
+                (double)g_ph.f_sum[3] * tick_ns / rn, (double)g_ph.fsum[3] * tick_ns / rn);
+        }
+        memset(g_ph.fsum, 0, sizeof g_ph.fsum);
+        memset(g_ph.f_sum, 0, sizeof g_ph.f_sum);
         memset(g_ph.rsum, 0, sizeof g_ph.rsum);
         g_ph.rn = g_ph.fk_tex = 0;
         u64 part[2];
@@ -10883,6 +10936,9 @@ static void vk_render_prep_log(void) {
             memset(g_cont.unkept, 0, sizeof g_cont.unkept);
             g_cont.taken = g_cont.ticks = g_cont.checked = g_cont.differs = g_cont.differs_pass = 0;
             memset(g_cont.why, 0, sizeof g_cont.why);
+            LOG("vulkan: full setups that took the continuation try's kept entry in place of a second find: %llu\n",
+                (unsigned long long)g_vk_finds_reused);
+            g_vk_finds_reused = 0;
         }
         if (tick_ns && g_ph.nparts)
             LOG("vulkan: the setup to the binds, ns a draw resolved there: vertex buffers %.0f, storage %.0f, stage "
@@ -10983,6 +11039,8 @@ static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner*
         g_ph.at[1] = g_ph.at[2] = 0;
         g_ph.m_vb = g_ph.m_st = g_ph.m_sets = 0;
         memset(g_ph.rm, 0, sizeof g_ph.rm);
+        memset(g_ph.fm, 0, sizeof g_ph.fm);
+        memset(g_ph.f_d, 0, sizeof g_ph.f_d);
         memset(g_ph.bm, 0, sizeof g_ph.bm);
         g_ph.cls = 0;
     }
@@ -11010,6 +11068,13 @@ static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner*
             g_ph.rsum[0] += g_ph.rm[0] - g_ph.at[0];
             for (int k = 1; k < 4; k++) g_ph.rsum[k] += g_ph.rm[k] - g_ph.rm[k - 1];
             g_ph.rsum[4] += g_ph.at[1] - g_ph.rm[3];
+            if (g_ph.fm[0] && g_ph.fm[1] && g_ph.fm[2]) {
+                g_ph.fsum[0] += g_ph.fm[0] - g_ph.at[0];
+                g_ph.fsum[1] += g_ph.fm[1] - g_ph.fm[0];
+                g_ph.fsum[2] += g_ph.fm[2] - g_ph.fm[1];
+                g_ph.fsum[3] += g_ph.rm[0] - g_ph.fm[2];
+                for (int k = 0; k < 4; k++) g_ph.f_sum[k] += g_ph.f_d[k];
+            }
         }
         if (!c && g_ph.bm[0] && g_ph.bm[1] && g_ph.bm[2] && g_ph.bm[3]) {
             g_ph.bn++;
@@ -11381,6 +11446,7 @@ static void draw_dynamic(VkCommandBuffer cb, const DsState* ds, const DrawCall* 
     }
 }
 static void render_draw_main(const DsState* ds, const DrawCall* dc, DrawOwner* o, const DrawTexture* texture) {
+    if (g_draw_depth == 1) g_ph.fm[0] = ph_now();
     /* use: the kept resolve this draw takes (restored), compare: the one it compares with its own resolve
        (draw_state_check=1) */
     const DrawPrep* use = NULL;
@@ -11465,7 +11531,18 @@ retry:
     DrawKey key;
     int have_key = 0;
     const u32 last0 = g_draw[t_rc].last; /* the last draw's entry, which the kept resolve is of */
-    u32 found = own ? draw_find(ds, draw_topo, mesh_path, epoch, check, &key, &have_key) : 0;
+    if (g_draw_depth == 1) g_ph.fm[1] = ph_now(), g_ph.in_find = g_settings.draw_timing;
+    /* the continuation try's find of this draw, else its own */
+    const int reuse = own && !check && !mesh_path && g_cont_find.serial == g_vk_drawing && g_cont_find.ds == ds &&
+                      g_cont_find.topology == draw_topo && g_cont_find.epoch == epoch;
+    g_cont_find.serial = 0; /* once: a retry finds again */
+    if (reuse) {
+        have_key = g_cont_find.have;
+        if (have_key) key = g_cont_find.key;
+        g_vk_finds_reused++;
+    }
+    u32 found = reuse ? g_cont_find.found : own ? draw_find(ds, draw_topo, mesh_path, epoch, check, &key, &have_key) : 0;
+    if (g_draw_depth == 1) g_ph.fm[2] = ph_now(), g_ph.in_find = 0;
     DrawKept* ke = found ? &g_draw[t_rc].e[found] : NULL;
     int kept = found != 0;
     /* the last draw's resolve, where it holds for this draw: taken, or compared with this resolve
@@ -13511,6 +13588,13 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     DrawKey key;
     int have_key;
     const u32 found = draw_find(ds, dc->topology, 0, epoch, 0, &key, &have_key);
+    g_cont_find.serial = g_vk_drawing;
+    g_cont_find.ds = ds;
+    g_cont_find.found = found;
+    g_cont_find.topology = dc->topology;
+    g_cont_find.epoch = epoch;
+    g_cont_find.have = have_key;
+    if (have_key) g_cont_find.key = key;
     /* another entry (of another vertex format, or of dynamic state that its key reads) that draws with the draw
        before's pipeline and shaders. The kept resolve is the last full setup's: the groups that
        moved since it, in this draw or in the continuation draws before it, are the short setup's to bind */
