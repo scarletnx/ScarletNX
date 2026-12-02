@@ -1499,6 +1499,9 @@ void vk_mirror_stats(u64* granules, u64* harvests, u64* pages, u64* landed, u64*
 typedef struct {
     _Atomic u64 held[MIR_PAGES / 64];  /* pages a binding marked */
     _Atomic u64 dirty[MIR_PAGES / 64]; /* held pages to copy at the next sync: new ones, and those written (any thread) */
+    /* dirty pages whose only writes since the sync are inline constant buffer words that cbver.c landed: the ring's
+       word log holds those words, so a ring version of a bank there is the mirror's bytes with them over it */
+    _Atomic u64 ldirty[MIR_PAGES / 64];
     u64 synced[MIR_PAGES / 64];        /* held pages whose copy a sync recorded: the check compares only those */
     /* held pages that a binding asked for since the last sync. A synced page that the CPU wrote again with none is let
        go at the sync, not copied (vk_mirror_submit_sync) */
@@ -1555,6 +1558,7 @@ typedef struct {
     u64 asked, served, pending, align, fresh, dirty, written, owned;
     u64 entries; /* inline constant buffer writes there not copied into the mirror yet (cbver.c) */
     u64 early;   /* served: pages the CPU wrote since the sync, copied before the draws (sync_early) */
+    u64 landed;  /* the ring's: dirty pages there only from landed inline words, which its word log holds */
 } SyncServe;
 typedef struct {
     u64 tracks, no_run, held_new, held_first, syncs, sync_ns, cmds, copies, bytes, cpu_pages, owned, unmapped, let_go;
@@ -1565,6 +1569,7 @@ typedef struct {
        that differed and the ones that did not; and the banks of the ring over the check's own writes, with the pages
        that the twin record refused by cause (k_twin) */
     u64 ring_checks, ring_diff, ring_same, ring_twin, twin_refused[4];
+    u64 ring_landed; /* ring banks over pages dirty only from landed inline words (sync_gran's serve 2) */
 } SyncStats;
 static const char* const k_twin[4] = {"written before the first twin write", "changed in a twin write's window",
                                       "changed between twin writes", "another write since the sync"};
@@ -1719,6 +1724,7 @@ static void sync_granule_gone(u64 g) {
     for (u32 w = 0; w < MIR_PAGES / 64; w++) {
         atomic_store_explicit(&s->held[w], 0, memory_order_relaxed);
         atomic_store_explicit(&s->dirty[w], 0, memory_order_relaxed);
+        atomic_store_explicit(&s->ldirty[w], 0, memory_order_relaxed);
         atomic_store_explicit(&s->pend[w], 0, memory_order_relaxed);
         atomic_store_explicit(&s->bound[w], 0, memory_order_relaxed);
         atomic_store_explicit(&s->other[w], 0, memory_order_relaxed);
@@ -1894,6 +1900,14 @@ static void sync_stage(void) {
     g_sync.nrun = 0;
     g_sync.run_bytes = 0;
 }
+/* this thread's writes that vk_mirror_runtime_wrote sees are cbver.c's landings of inline words (vk_mirror_cbv_landing) */
+static _Thread_local int t_cbv_landing;
+void vk_mirror_cbv_landing(int on) { t_cbv_landing = on; }
+/* page bit of word w dirty from another write than a landing of inline words: no longer one that the ring takes */
+static void ldirty_drop(SyncG* s, u64 w, u64 bits) {
+    if (atomic_load_explicit(&s->ldirty[w], memory_order_relaxed) & bits)
+        atomic_fetch_and_explicit(&s->ldirty[w], ~bits, memory_order_relaxed);
+}
 void vk_mirror_runtime_wrote(u64 cpu, u64 n) {
     SyncG* _Atomic* leaf = atomic_load_explicit(&g_sync_pub, memory_order_acquire);
     if (!leaf || !n || cpu + n > AS_SIZE) return;
@@ -1909,7 +1923,16 @@ void vk_mirror_runtime_wrote(u64 cpu, u64 n) {
         for (; pg <= pe && pg < gend; pg++) {
             const u64 p = pg % MIR_PAGES, bit = 1ull << (p % 64);
             if (atomic_load_explicit(&s->held[p / 64], memory_order_relaxed) & bit) {
-                atomic_fetch_or_explicit(&s->dirty[p / 64], bit, memory_order_relaxed);
+                /* a landing's page is ldirty only where no other write made it dirty first: the bit goes before the
+                   dirty bit, and comes off where that was set already. Another write takes it off after its own */
+                if (t_cbv_landing) {
+                    atomic_fetch_or_explicit(&s->ldirty[p / 64], bit, memory_order_relaxed);
+                    if (atomic_fetch_or_explicit(&s->dirty[p / 64], bit, memory_order_relaxed) & bit)
+                        ldirty_drop(s, p / 64, bit);
+                } else {
+                    atomic_fetch_or_explicit(&s->dirty[p / 64], bit, memory_order_relaxed);
+                    ldirty_drop(s, p / 64, bit);
+                }
                 /* the twin's own stamp aside: its window's bytes are checked whole (vk_mirror_twin_end) */
                 if (!vk_cbv_twin()) atomic_fetch_or_explicit(&s->other[p / 64], bit, memory_order_relaxed);
                 atomic_fetch_add_explicit(&g_sync_wrote, 1, memory_order_relaxed);
@@ -2009,13 +2032,15 @@ static void sync_run(void* user, u64 at, u64 n) {
         if (atomic_load_explicit(&r->s->held[p / 64], memory_order_relaxed) & bit &&
             !(atomic_fetch_or_explicit(&r->s->dirty[p / 64], bit, memory_order_relaxed) & bit))
             r->pages++;
+        if (atomic_load_explicit(&r->s->held[p / 64], memory_order_relaxed) & bit) ldirty_drop(r->s, p / 64, bit);
     }
 }
 /* the pages [lo, hi) of granule g at cpu..: held from now on, and whether the mirror holds them as the guest bytes of
    the last sync with no write since known (serve). Such a page was copied by the sync of an earlier submission (its
    copies come before this submission's work), not written by the runtime since (dirty), nor by the CPU since the
    sync's clock as the tracking tells. A CPU write that the tracking takes in only at a later epoch is not known here,
-   as it is not to the lookups' caches. 0 when serve and the mirror can't, with the reason counted */
+   as it is not to the lookups' caches. 0 when serve and the mirror can't, with the reason counted. Serve 2 is the ring's
+   question (vk_mirror_ring_source): a page dirty only from landed inline words is no reason, as the word log has them */
 static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncServe* sv, u32 epoch) {
     Gran* r = atomic_load_explicit(&g_mir.gran[g], memory_order_relaxed);
     if (!r) {
@@ -2026,7 +2051,7 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
     r->used = g_vk_present;
     SyncG* s = sync_leaf(g);
     sync_touch(g); /* its bound bits, which the sync clears */
-    int fresh = 0, pend = 0, dirty = 0, unclean = 0;
+    int fresh = 0, pend = 0, dirty = 0, unclean = 0, ldirty = 1;
     for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
         const u64 want = span_bits(w, lo, hi);
         if ((atomic_load_explicit(&s->bound[w], memory_order_relaxed) & want) != want)
@@ -2040,6 +2065,7 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
             const u64 rest = new_ & ~(serve ? sync_first(g, s, w, new_) : 0);
             if (rest) {
                 atomic_fetch_or_explicit(&s->dirty[w], rest, memory_order_relaxed);
+                ldirty_drop(s, w, rest);
                 atomic_fetch_or_explicit(&s->other[w], rest, memory_order_relaxed);
             }
             g_sync.st.held_new += snx_popcount64(new_);
@@ -2047,7 +2073,9 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
         if (!serve) continue;
         fresh |= (want & ~s->synced[w]) != 0;
         pend |= (want & atomic_load_explicit(&s->pend[w], memory_order_relaxed)) != 0;
-        dirty |= (want & atomic_load_explicit(&s->dirty[w], memory_order_relaxed)) != 0;
+        const u64 d = want & atomic_load_explicit(&s->dirty[w], memory_order_relaxed);
+        dirty |= d != 0;
+        if (d && d & ~atomic_load_explicit(&s->ldirty[w], memory_order_relaxed)) ldirty = 0;
         unclean |= (want & ~s->clean[w]) != 0;
     }
     if (!serve) return 1;
@@ -2066,7 +2094,9 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
         sv->pending++; /* under a GPU result, or one that landed since the sync */
         return 0;
     }
-    if (dirty) {
+    if (dirty && serve == 2 && ldirty)
+        sv->landed++;
+    else if (dirty) {
         sv->dirty++;
         return 0;
     }
@@ -2346,13 +2376,16 @@ int vk_mirror_ring_source(u64 gva, u64 len, u64* cpu) {
     if ((*cpu | len) & 3) return VK_RING_FB_ALIGN + 1;
     SyncServe sv = {0};
     const u32 epoch = vk_ww_epoch();
-    int twin = 0;
+    int twin = 0, landed = 0;
     for (u64 g = *cpu / MIR_G, g1 = (*cpu + len - 1) / MIR_G; g <= g1; g++) {
         const u64 base = g * MIR_G;
         const u64 lo = *cpu > base ? (*cpu - base) >> 12 : 0;
         const u64 hi = *cpu + len - base >= MIR_G ? MIR_PAGES : (*cpu + len - base + 4095) >> 12;
         sv = (SyncServe){0};
-        if (sync_gran(g, lo, hi, *cpu, len, 1, &sv, epoch)) continue;
+        if (sync_gran(g, lo, hi, *cpu, len, 2, &sv, epoch)) {
+            landed |= sv.landed != 0;
+            continue;
+        }
         if ((sv.dirty || sv.written) && g_settings.draw_state_check &&
             twin_ok(sync_leaf(g), base, lo, hi, *cpu, *cpu + len)) {
             twin = 1;
@@ -2367,6 +2400,7 @@ int vk_mirror_ring_source(u64 gva, u64 len, u64* cpu) {
     }
     if (vk_uma_pending(gva, len)) return VK_RING_FB_INPLACE + 1;
     g_sync.st.ring_twin += twin;
+    g_sync.st.ring_landed += landed;
     return 0;
 }
 /* whether the mirror has memory bound under guest range [cpu, cpu + len) */
@@ -2532,6 +2566,8 @@ static int sync_words(u64 g, SyncG* s, int blk) {
                               ? atomic_exchange_explicit(&s->bound[w], 0, memory_order_relaxed)
                               : 0;
         const u64 d = atomic_exchange_explicit(&s->dirty[w], 0, memory_order_relaxed);
+        if (atomic_load_explicit(&s->ldirty[w], memory_order_relaxed))
+            atomic_store_explicit(&s->ldirty[w], 0, memory_order_relaxed);
         /* the sync copies the guest bytes as they are now: the twin record starts again (under vk_lock, as the
            twin's writes are) */
         if (atomic_load_explicit(&s->other[w], memory_order_relaxed))
@@ -2741,6 +2777,10 @@ void vk_mirror_sync_log(void) {
                 (double)v->fresh / P, (double)v->dirty / P, (double)v->written / P, (double)v->owned / P,
                 (double)v->entries / P, (double)v->early / P);
         }
+        if (t->ring_landed)
+            LOG("vulkan: mirror serve: a present: %.0f ring banks over pages dirty only from landed inline words, "
+                "which the word log holds\n",
+                (double)t->ring_landed / P);
         if (g_settings.draw_state_check) {
             vk_devmem_invalidate(g_sync.cmem, 0, VK_WHOLE_SIZE);
             const u32 words = g_sync.counts->words, ranges = g_sync.counts->ranges;

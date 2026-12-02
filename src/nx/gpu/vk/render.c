@@ -4863,7 +4863,9 @@ typedef struct {
 } CbvMemo;
 static CbvMemo g_cbv_memo[RC_SLOTS][DS_GFX_STAGES][DS_CBUFS];
 static int cbv_bank(int stage, int i, u64 a, u64 cpu, u32 sz, u64 align, int windowed, VkBuffer* buf, u64* off) {
-    if ((u32)stage >= DS_GFX_STAGES || (u32)i >= DS_CBUFS || !vk_cbv_alone(a, cpu, sz)) return 0;
+    if ((u32)stage >= DS_GFX_STAGES || (u32)i >= DS_CBUFS ||
+        !(vk_cbv_alone(a, cpu, sz) || vk_cbv_landed_alone(a, cpu, sz)))
+        return 0;
     static u32 timed; /* one call in 16 is timed (vk_cbv_bank_note) */
     const u64 t0 = ++timed % 16 ? 0 : plat_ns();
     CbvMemo* m = &g_cbv_memo[t_rc][stage][i];
@@ -6948,13 +6950,14 @@ static u32 cb_table_key_same(const CbTableKey* x, const CbTableKey* y) {
 /* a memory bank of a stage's table that the mirror refused (cb_slot): where only the renderer's inline writes are
    newer than its guest bytes, its version (cbv_bank), as cb_get gives it at the end of its checks. The mirror's read
    already noted the bank's range for the sync (vk_mirror_track), cb_get keeps no entry of a bank with newer bytes, and
-   cbv_bank checks that nothing else holds newer bytes of the bank (vk_cbv_alone). Results of the compute queue there
+   cbv_bank checks that nothing else holds newer bytes of the bank (vk_cbv_alone, or vk_cbv_landed_alone where the
+   entries landed since the ring's flush and the word log holds their words). Results of the compute queue there
    land first, as in cb_get. 0 where it is not such a version: cb_get looks the bank up. In one game's world about
    10,700 banks a present took cb_get's way at about 210 ns, and this way at about 175 */
 static int cb_table_version(const DsState* ds, int stage, int i, u32 sz, VkBuffer* b, u64* o) {
     const u64 a = ds->bind.cb_inline[stage][i] == DS_CB_MEMORY ? ds->bind.cb_addr[stage][i] : 0;
     if (!a || g_settings.draw_state_check || g_draw_depth != 1 ||
-        !atomic_load_explicit(&g_cbv_any, memory_order_relaxed) || !vk_gmmu_resolve_on())
+        !(atomic_load_explicit(&g_cbv_any, memory_order_relaxed) || vk_cbv_landed_any()) || !vk_gmmu_resolve_on())
         return 0;
     u64 cpu = 0;
     if (gmmu_run(a, sz, &cpu) != sz) return 0;

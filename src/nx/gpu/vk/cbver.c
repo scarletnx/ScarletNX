@@ -40,6 +40,7 @@
 #include "nx/gpu/vk/cbv_words_spv.h" /* compiled from cbv_words.comp by the build (cmake/glsl.cmake) */
 
 #define CBV_MAX   512u  /* entries: about 4.7 KiB each */
+#define CBV_LANDED 64u
 #define CBV_HASH  2048u /* slots of the index by page, a power of two above twice CBV_MAX */
 #define CBV_WORDS 1024u /* the 4-byte words of a page */
 
@@ -80,6 +81,11 @@ static struct {
     u32 nreg, capreg;
     CbvOwed* owed;
     u32 nowed, owed_cap;
+    /* the pages that entries landed on since the ring's last flush (vk_cbv_landed_alone), CBV_LANDED at most: over
+       that, none is taken */
+    u64 landed[CBV_LANDED];
+    u32 nlanded;
+    int landed_over;
     struct {
         u64 writes, pages, versions, memo, reads, land[VK_CBV_LAND_N], land_pages[VK_CBV_LAND_N], fallback[CBV_FB_N];
         u64 equal, equal_calls; /* write runs dropped as they wrote the bytes there already, and calls of only those */
@@ -89,6 +95,7 @@ static struct {
 } g_cbv = {.way = -1};
 
 static PendPages g_cbv_pend = {.also = &g_pend_blk};
+static _Atomic int g_cbv_landed_any; /* g_cbv.nlanded != 0, for the bank path's quick test */
 
 /* the landings by cause and by the code that asked (its return address), for the log: the first CBV_SITES */
 #define CBV_SITES 24u
@@ -177,6 +184,17 @@ static void diff_note(const char* what, u64 cpu, u32 at) {
          (unsigned long long)cpu, at);
 }
 
+/* page landed on since the ring's last flush */
+static void landed_note(u64 page) {
+    for (u32 i = 0; i < g_cbv.nlanded; i++)
+        if (g_cbv.landed[i] == page) return;
+    if (g_cbv.nlanded == CBV_LANDED) {
+        g_cbv.landed_over = 1;
+        return;
+    }
+    g_cbv.landed[g_cbv.nlanded++] = page;
+    atomic_store_explicit(&g_cbv_landed_any, 1, memory_order_relaxed);
+}
 /* entry x into guest memory, stamped, and taken away */
 static void land_one(CbvPage* x, int why) {
     const u64 base = x->page << 12;
@@ -201,8 +219,11 @@ static void land_one(CbvPage* x, int why) {
                 m = len + s >= 64 ? 0 : m & ~(((1ull << len) - 1) << s);
             }
         }
+        vk_mirror_cbv_landing(1); /* the mirror's pages dirty from these words alone: the ring takes them */
         stamp(x->gva + x->lo, x->hi - x->lo);
+        vk_mirror_cbv_landing(0);
     }
+    landed_note(x->page);
     g_cbv.st.land_pages[why]++;
     vk_mirror_cbv_landed(x->page); /* its words leave the entries: the ring's twin record takes the page no more */
     slot_clear(slot_of(x->page));
@@ -307,6 +328,20 @@ static int refused(u64 gva, u64 cpu, u64 n) {
 }
 int vk_cbv_alone(u64 gva, u64 cpu, u64 len) {
     if (!vk_cbv_covers(cpu, len)) return 0;
+    owed_take();
+    return !refused(gva, cpu, len) && !g_cbv.nowed;
+}
+int vk_cbv_landed_any(void) { return atomic_load_explicit(&g_cbv_landed_any, memory_order_relaxed); }
+int vk_cbv_landed_alone(u64 gva, u64 cpu, u64 len) {
+    if (!g_cbv.nlanded || g_cbv.landed_over || !len) return 0;
+    int on = 0;
+    for (u64 p = cpu >> 12, e = (cpu + len - 1) >> 12; p <= e && !on; p++)
+        for (u32 i = 0; i < g_cbv.nlanded; i++)
+            if (g_cbv.landed[i] == p) {
+                on = 1;
+                break;
+            }
+    if (!on) return 0;
     owed_take();
     return !refused(gva, cpu, len) && !g_cbv.nowed;
 }
@@ -880,6 +915,10 @@ static void words_put(VkCommandBuffer up) {
     g_ring.st.words_log += g_ring.nlog;
 }
 void vk_cbv_ring_flush(VkCommandBuffer up) {
+    /* the word log starts again: the words of the landings so far are in the mirror from the sync on */
+    g_cbv.nlanded = 0;
+    g_cbv.landed_over = 0;
+    atomic_store_explicit(&g_cbv_landed_any, 0, memory_order_relaxed);
     if (!g_ring.nbank) {
         g_ring.nver = 0;
         g_ring.nlog = 0;
