@@ -2747,6 +2747,7 @@ void vk_ww_seen(void) {
 u32 vk_ww_epoch(void) {
     return t_buffer.ww_streaming ? t_buffer.ww_stream : atomic_load_explicit(&g_ww_epoch, memory_order_acquire);
 }
+u32 vk_ww_epoch_newest(void) { return atomic_load_explicit(&g_ww_epoch, memory_order_acquire); }
 void vk_ww_stream(int on) {
     t_buffer.ww_streaming = on;
     t_buffer.ww_stream = atomic_load_explicit(&g_ww_epoch, memory_order_acquire);
