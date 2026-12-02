@@ -2214,7 +2214,9 @@ void vk_mirror_track(u64 gva, u64 len) {
 /* the check (2): a binding that the mirror serves, compared on the GPU with the bytes that its lookup bound (b at o),
    at the binding's place in the stream, once a submission: an eighth of them, the same ones each time */
 void vk_mirror_compare(u64 cpu, u64 len, VkBuffer b, u64 o, int kind) {
-    if (g_sync.on <= 0 || !g_settings.draw_state_check || !b || len < 4) return;
+    /* its pipeline and counts are made with the mirror, where the setting was on by then: one turned on later (a test
+       does) has none to dispatch with */
+    if (g_sync.on <= 0 || !g_settings.draw_state_check || !g_sync.counts || !b || len < 4) return;
     const u64 sub = vk_submit_number(), key = cpu ^ (len << 40);
     if (g_sync.seen_sub != sub) {
         memset(g_sync.seen, 0, sizeof g_sync.seen);
