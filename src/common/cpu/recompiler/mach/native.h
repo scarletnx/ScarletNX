@@ -57,8 +57,16 @@ int snx_native_flag_reads(const char* triple, const SnxCodegen* codegen, unsigne
 struct snx_recompiler;
 void snx_native_without(struct snx_recompiler* r, const SnxU32* words, size_t count);
 
+/* what a first call leaves in SnxNativeOptions.hold begins with: the function that ends it, and the bytes of memory
+   it keeps until its second call (the unit's regions, and what each function's assembly reads of its making) */
+typedef struct {
+    void (*drop)(void* held);
+    size_t bytes;
+} SnxNativeHeld;
 /* ends what a first call left in SnxNativeOptions.hold and no second call took (NULL: nothing) */
 void snx_native_held_drop(void* held);
+/* the bytes it keeps (NULL: 0) */
+size_t snx_native_held_bytes(const void* held);
 
 /* this host's native back end (mach/native.c): x86-64's on an x86-64 host, arm64's on an arm64 one whose objects are
    ELF or COFF...; 1 where there is one */

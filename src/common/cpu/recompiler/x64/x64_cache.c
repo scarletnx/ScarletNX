@@ -251,7 +251,7 @@ static Entry* find_locked(const unsigned char key[32]) {
 /* a unit made whole (SnxNativeOptions.hold) between its two calls: the back end's own, and what its first call
    refused */
 typedef struct {
-    void (*drop)(void* held); /* first: what snx_native_held_drop calls */
+    SnxNativeHeld head; /* first: what snx_native_held_drop and snx_native_held_bytes read */
     void* inner;
     size_t refused;
 } CacheHeld;
@@ -307,7 +307,7 @@ int snx_x64_cached_object(SnxCodegen* codegen, size_t first, size_t last, const 
     } else if (!rc && inner) {
         /* the first call of a unit not held: its regions wait for the second */
         waits = (CacheHeld*)snx_alloc(sizeof *waits);
-        *waits = (CacheHeld){cache_held_drop, inner, refused};
+        *waits = (CacheHeld){{cache_held_drop, snx_native_held_bytes(inner)}, inner, refused};
         *options->hold = waits;
         return 0;
     }

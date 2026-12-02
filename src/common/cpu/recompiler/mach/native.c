@@ -133,9 +133,9 @@ int snx_native_object(SnxCodegen* codegen, size_t first, size_t last, const SnxN
 }
 
 void snx_native_held_drop(void* held) {
-    /* every back end's starts with the function that ends it */
-    if (held) (*(void (**)(void*))held)(held);
+    if (held) ((SnxNativeHeld*)held)->drop(held);
 }
+size_t snx_native_held_bytes(const void* held) { return held ? ((const SnxNativeHeld*)held)->bytes : 0; }
 
 int snx_native_cached_object(SnxCodegen* codegen, size_t first, size_t last, const SnxNativeOptions* options,
                              unsigned char* made, unsigned char** object, size_t* size, int* reused, char* error,

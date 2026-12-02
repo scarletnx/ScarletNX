@@ -3709,7 +3709,7 @@ typedef struct {
     unsigned char made, pinned, dispatch, host_fp, entry;
 } FnHeld;
 typedef struct {
-    void (*drop)(void* held); /* first: what snx_native_held_drop calls */
+    SnxNativeHeld head; /* first: what snx_native_held_drop and snx_native_held_bytes read */
     SgXHeld held;
     FnHeld* fn; /* the unit's functions, in order */
     unsigned char* jt;
@@ -3854,7 +3854,7 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
             snprintf(error, error_size, "out of memory");
             return -1;
         }
-        h->drop = mach_held_drop;
+        h->head.drop = mach_held_drop;
     }
     u.g->x.state_x0 = (int)offsetof(CPU, x);
     u.g->x.state_x1 = (int)(offsetof(CPU, x) + sizeof(((CPU*)0)->x));
@@ -3923,6 +3923,7 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
             if (jt) h->jt = jt, h->jt_cap = h->jt_n;
         }
         h->held = u.held;
+        h->head.bytes = h->held.cap + (last - first) * sizeof *h->fn + h->jt_cap;
         u.held = (SgXHeld){0};
         h->seen = u.g->x.seen;
         *options->hold = h;
