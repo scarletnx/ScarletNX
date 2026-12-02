@@ -3083,6 +3083,9 @@ int vk_cbv_alone(u64 gva, u64 cpu, u64 len);
    vk_cbv_alone's (vk_lock held) */
 int vk_cbv_landed_alone(u64 gva, u64 cpu, u64 len);
 int vk_cbv_landed_any(void); /* a page is landed on since the ring's last flush (any thread) */
+/* entries landed on guest page `page` since the ring's last flush, or more pages than the list keeps did (vk_lock
+   held) */
+int vk_cbv_landed_page(u64 page);
 u64 vk_cbv_wgen(void);  /* moves at each write into an entry */
 u64 vk_cbv_lands(void); /* moves at each landing */
 int vk_cbv_since(u64 cpu, u64 len, u64 wgen); /* an entry on a page of the range was written after wgen */

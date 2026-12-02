@@ -331,6 +331,11 @@ int vk_cbv_alone(u64 gva, u64 cpu, u64 len) {
     owed_take();
     return !refused(gva, cpu, len) && !g_cbv.nowed;
 }
+int vk_cbv_landed_page(u64 page) {
+    for (u32 i = 0; i < g_cbv.nlanded; i++)
+        if (g_cbv.landed[i] == page) return 1;
+    return g_cbv.landed_over;
+}
 int vk_cbv_landed_any(void) { return atomic_load_explicit(&g_cbv_landed_any, memory_order_relaxed); }
 int vk_cbv_landed_alone(u64 gva, u64 cpu, u64 len) {
     if (!g_cbv.nlanded || g_cbv.landed_over || !len) return 0;
