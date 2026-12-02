@@ -305,6 +305,21 @@ static void units(const char* folder) {
         free(made);
         free(rounds);
     }
+    /* the budget a machine's memory gives: a fifth of the total where that much is available past the margin (an
+       eighth of the total, 512 MiB at least); what is available past the margin where that is less, down to none; a
+       fifth of the total where the available is not known; no bound where nothing is */
+    {
+        const SnxU64 mib = (SnxU64)1 << 20, gib = (SnxU64)1 << 30;
+        CHECK(snx_module_wait_budget(32 * gib, 1, 24 * gib, 1) == 32 * gib / 5, "a PC with memory to spare");
+        CHECK(snx_module_wait_budget(3789 * mib, 1, 1800 * mib, 1) == 3789 * mib / 5, "a phone, most of it free");
+        CHECK(snx_module_wait_budget(3789 * mib, 1, 900 * mib, 1) == 388 * mib, "a phone with other apps resident");
+        CHECK(snx_module_wait_budget(3789 * mib, 1, 400 * mib, 1) == 0, "a phone with less available than the margin");
+        CHECK(snx_module_wait_budget(64 * gib, 1, 9 * gib, 1) == gib,
+              "a large machine with little free: an eighth kept");
+        CHECK(snx_module_wait_budget(8 * gib, 1, 0, 0) == 8 * gib / 5, "the available not known");
+        CHECK(snx_module_wait_budget(0, 0, 2 * gib, 1) == 2 * gib - 512 * mib, "the total not known");
+        CHECK(snx_module_wait_budget(0, 0, 0, 0) == UINT64_MAX, "nothing known: no bound");
+    }
     free(halves);
     /* a ceiling the functions' objects, each one's 1.5 MiB, are over: the first function refused, named */
     asked.unit_bytes = 200;
