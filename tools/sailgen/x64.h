@@ -202,7 +202,8 @@ static const signed char sgx_a32_strex_win64[3] = {9, 2, 10};
 #define SGX_CARRY 0
 #define SGX_DIV_ARM 0
 /* the assembler takes a region's records in place: storing each region and making it again gave the same bytes for a
-   sixth of a recompile's time, and reading the stored form through a window was no faster than that */
+   sixth of a recompile's time, and reading the stored form through a window was no faster than that. A unit made
+   whole stores them all the same (mach.h's SGX_STORES): a program's regions fit in memory in that form alone */
 #define SGX_STORED_FORM 0
 /* a form's r/m operand reads the state's field at [base + disp] as its register forms read a register: the state's
    general registers are operands where they are (mach.h's sgx_fold_state) */

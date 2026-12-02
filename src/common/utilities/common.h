@@ -365,7 +365,8 @@ void snx_phases_line(char* out, size_t size, const SnxRecompilePhases* p);
    in how many regions */
 typedef struct {
     SnxU64 instructions, bytes, packed, region_count;
-    /* the most bytes of regions one unit held at once, closed and waiting for their assembly (mach.h's SgXHeld) */
+    /* the bytes of regions closed and waiting when the last was made: a unit's, made whole, and a module's units'
+       together, which all wait at once (mach.h's SgXHeld, with what each function's assembly reads of its making) */
     SnxU64 held;
     /* the instructions by kind, as snx_ssa_kinds_line names them (the back end's order: mach.h's SGX_K_* and
        SGX_SEEN_*) */
@@ -383,7 +384,7 @@ typedef struct {
    guest instructions (5.85 each) in 250000 regions, 3072.0 MiB as the back end holds it, 700.0 MiB stored"; a back end
    that stores no region (packed 0) ends it "none stored" */
 void snx_ssa_line(char* out, size_t size, const SnxSsaCount* ssa, SnxU64 guest);
-/* What waited for its assembly: "ssa held: 12.5 MiB at most at once, a function's regions until its last is made" */
+/* What waited for its assembly: "ssa held: 12.5 MiB at once, every unit's regions before the first is assembled" */
 void snx_ssa_held_line(char* out, size_t size, const SnxSsaCount* ssa);
 /* The kinds' line, each a guest instruction's share: "ssa kinds a guest instruction: forms 1.20, X loads 0.40, X
    stores 0.30, other loads 0.10, other stores 0.05, flag stores 0.20, flag reads 0.02, vector 0.10, vector state 0.05,
