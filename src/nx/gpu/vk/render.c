@@ -10688,9 +10688,60 @@ static int kr_handles_hold(KeptResolve* r, const DsState* ds, FsLast* f) {
     if (memcmp(h, f->handles, (size_t)f->nt * sizeof *h)) return 0;
     return fs_last_holds(f->res, f->over, f->nt, vk_ww_epoch());
 }
+static u64 g_kr_retex[2]; /* vk_kr_retex: kept resolves that took new fragment textures, and those refused */
+static int g_kr_retexed; /* kr_retex gave the kept resolve new textures in the short setup (cont_ftex) */
+static u64 g_cont_ftex[3]; /* vk_cont_retex: taken, a slot not cold, no map for the program (cont_ftex) */
+/* vk_kr_retex: the fragment program's handles moved since the kept resolve (another material of the same draw), and
+   all the rest held. fs_key resolves the new handles' textures, as the full resolve does. Where they key the same
+   variant, the kept resolve takes them in its slots and holds: the setup binds the new textures, as DXVK binds a
+   texture with no other state. Not where the kept fragment key read the textures past fs_key (a predraw save of a
+   slot, programmable blending) or a new texture is a target of the draw. In one game's world 1,350 kept resolves a
+   present failed on other handles alone, all with the same state and memo. Off by default: about 480 full draws a
+   present took the kept resolve, but the second fs_key made each kept draw 0.4 us slower, and the draws took the
+   same time (14.1 against 14.2 ms a present) */
+/* retex: 1 the full setup (vk_kr_retex), 2 the short setup (vk_cont_retex), where the handles moved and cont_ftex
+   takes the slots' work */
+static int kr_retex(KeptResolve* r, const DsState* ds, int retex) {
+    const VkSh* s0 = r->p.sh.fs0;
+    const FsLast* f = &g_fs_last[t_rc];
+    const int on = retex == 1 ? g_settings.kept_resolve_retexture : g_settings.continuation_retexture;
+    if (!on || !s0 || !r->p.last || r->p.fk.predraw || r->p.fk.advanced_blend) return 0;
+    if (!f->valid || f->s0 != s0 || f->ds != ds || f->nt != r->p.nf) return 0;
+    if (retex == 2) { /* textures that are not quiet, with the same handles: the full setup checks them */
+        u32 h[SH_MAXTEX];
+        tex_handles(ds, 4, ds->bind.tex_bank, &s0->si, f->nt, h);
+        if (!memcmp(h, f->handles, (size_t)f->nt * sizeof *h)) return 0;
+    }
+    const FsKey was = f->fk;
+    TexRes res[SH_MAXTEX];
+    FsKey k;
+    fs_key(ds, s0, res, r->p.last->si.out_mask, r->p.sh.rt_int, r->p.sh.rt_sint, r->p.rt, r->p.zt, r->p.n, &k);
+    int same = k.tm == was.tm && k.ts == was.ts && k.dm == was.dm && k.rect == was.rect && k.rm == was.rm &&
+               k.rs == was.rs && k.df == was.df && k.unfed == was.unfed && k.minmax == was.minmax &&
+               k.queried == was.queried && !memcmp(k.query, was.query, sizeof k.query);
+    for (int i = 0; i < r->p.nf && same; i++) {
+        const Surf* t = res[i].have ? res[i].t : NULL;
+        for (u32 j = 0; t && j < r->p.n && same; j++) same = t != r->p.rt[j];
+        if (t && t == r->p.zt) same = 0;
+    }
+    if (!same) {
+        /* fs_key moved the memo to the new handles, and the kept resolve keeps the textures before: no memo, or the
+           draw's full setup holds the kept resolve by the memo's handles and takes the old textures */
+        g_fs_last[t_rc].valid = 0;
+        g_kr_retex[1] += retex == 1;
+        return 0;
+    }
+    for (int i = 0; i < r->p.nf; i++) r->p.fres[i] = res[i];
+    g_kr_retex[0] += retex == 1;
+    g_kr_retexed = retex == 2;
+    return 1;
+}
 /* whether the kept resolve holds for this draw of ds, whose kept entry (draw_find) is found, ke; last0 the last
    draw's entry before draw_find */
-static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0, const DrawKept* ke, u32 free) {
+/* retex: 1 for the draw's full setup, which binds new fragment textures (kr_retex), 2 for the short setup, whose
+   slots cont_ftex takes */
+static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0, const DrawKept* ke, u32 free,
+                    int retex) {
     KeptResolve* r = kr_last();
     int why = KR_NONE;
     if (r->valid) why = KR_ENTRY;
@@ -10721,7 +10772,7 @@ static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0,
                     now.gw = r->p.st.gw;
                 if (!memcmp(&now, &r->p.st, sizeof now)) {
                     why = KR_HANDLES;
-                    if (kr_handles_hold(r, ds, &g_fs_last[t_rc])) {
+                    if (kr_handles_hold(r, ds, &g_fs_last[t_rc]) || (retex && kr_retex(r, ds, retex))) {
                         why = KR_OTHER;
                         int saves = 0; /* the open pass's save attachments, which the resolve merges (predraw_run) */
                         for (u32 j = 0; g_rp[t_rc].open && j < DS_TARGETS_MAX; j++)
@@ -10780,6 +10831,7 @@ enum {
     CONT_VARYING,
     CONT_FETCH,
     CONT_VTEX,
+    CONT_FTEX,
     CONT_WHYS
 };
 /* the groups a continuation draw can also change */
@@ -10818,6 +10870,7 @@ static struct {
     Surf *rt[8], *zt;
     int map_state;
     u64 map_address, map_own[2];
+    int sampled_general; /* the draw before's sampled images in GENERAL (DrawImages.sampled_general) */
     u32 map_header;
     /* the draw before's pipeline and entry (cur, found's draw or one of another vertex format),
        what its dynamic state took (draw_dynamic), whether its topology restarts in lists, its vertex program fetches
@@ -10948,6 +11001,16 @@ static void vk_render_prep_log(void) {
                 LOG("vulkan: vk_entry_replan: %llu entries took a plan for another vertex format, %llu could not\n",
                     (unsigned long long)g_replans[0], (unsigned long long)g_replans[1]);
             g_replans[0] = g_replans[1] = 0;
+            if (g_settings.kept_resolve_retexture)
+                LOG("vulkan: vk_kr_retex: %llu kept resolves took new fragment textures, %llu could not\n",
+                    (unsigned long long)g_kr_retex[0], (unsigned long long)g_kr_retex[1]);
+            g_kr_retex[0] = g_kr_retex[1] = 0;
+            if (g_settings.continuation_retexture)
+                LOG("vulkan: vk_cont_retex: %llu short setups took new fragment textures; %llu had a slot that was not "
+                    "cold, %llu no map\n",
+                    (unsigned long long)g_cont_ftex[0], (unsigned long long)g_cont_ftex[1],
+                    (unsigned long long)g_cont_ftex[2]);
+            g_cont_ftex[0] = g_cont_ftex[1] = g_cont_ftex[2] = 0;
         }
         {
             const u64* w = g_cont.why;
@@ -10956,7 +11019,7 @@ static void vk_render_prep_log(void) {
                 "resolve ended); the full setup for %llu none kept, %llu not next, %llu other groups, %llu other "
                 "draw fields, %llu another pass or submission, %llu indices cut, %llu resolve, %llu pool map, %llu "
                 "block window, %llu bank, %llu storage, %llu vertex buffers, %llu a varying pass, %llu "
-                "attributes fetched, %llu textures in the vertex program\n",
+                "attributes fetched, %llu textures in the vertex program, %llu fragment textures not cold\n",
                 (unsigned long long)g_cont.taken,
                 g_cont.taken ? (double)g_cont.ticks * tick_ns / (double)g_cont.taken : 0.0,
                 (unsigned long long)g_cont.checked, (unsigned long long)g_cont.differs,
@@ -10967,7 +11030,7 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)w[CONT_BLOCK], (unsigned long long)w[CONT_BANK],
                 (unsigned long long)w[CONT_STORAGE], (unsigned long long)w[CONT_VERTEX],
                 (unsigned long long)w[CONT_VARYING], (unsigned long long)w[CONT_FETCH],
-                (unsigned long long)w[CONT_VTEX]);
+                (unsigned long long)w[CONT_VTEX], (unsigned long long)w[CONT_FTEX]);
             LOG("vulkan: C1, a present: %.0f bank answers and %.0f vertex answers kept\n", (double)g_c1_n[0] / 600.0,
                 (double)g_c1_n[1] / 600.0);
             memset(g_c1_n, 0, sizeof g_c1_n);
@@ -11598,7 +11661,7 @@ retry:
        (draw_state_check=1). Else none is the draw before's past this draw until its own resolve ends */
     if (own && !restored && !compare && !kr_tried && g_draw_depth == 1) {
         kr_tried = 1;
-        const int holds = kr_holds(ds, dc, found, last0, ke, 0);
+        const int holds = kr_holds(ds, dc, found, last0, ke, 0, 1);
         if (holds) {
             if (check) { /* a copy: this draw's own resolve is kept in its place at the end */
                 g_kr_cmp = kr_last()->p;
@@ -13246,6 +13309,7 @@ resolved:
             g_cont.fetch = k->fetch;
             g_cont.vb_fixed = vb_fixed;
             g_cont.varying = fs && fs->si.varying;
+            g_cont.sampled_general = images.sampled_general;
             if (!g_cont.valid) g_cont.unkept[g_cont.vnt && !g_cont.vkey ? NK_VTEX : NK_KEEP]++;
         }
     } else if (run_hold)
@@ -13589,6 +13653,63 @@ static void cont_pc_dynamic(const DsState* ds, u8* block) {
         snx_st_le32(block + 4 * g_pc_dynamic[i], w);
     }
 }
+/* vk_cont_retex: the short setup of a draw whose fragment textures moved (kr_retex gave the kept resolve the new
+   ones, of the same fragment variant). Each slot of the program must be one that the pool map serves with its TIC's
+   state (tic_check, TIC_COLD): no descriptor and no texture word of the slot changes then, and the fragment set, its
+   words and the block's own bits stay the draw before's. The slots' work is what stage_set_ does for a cold slot: the
+   read notes, the layout use, the touch of the map's slot and the count. Else the full setup. In one game's world 930
+   draws a present took the full setup only because their fragment textures moved. Here about 910 a present take the
+   short setup at about 2.15 us, where the full setup took about 5 us: fs_key in kr_retex is most of the rest */
+static int cont_ftex(const DsState* ds) {
+    const VkSh* fs = g_cont.fs;
+    const KeptResolve* r = kr_last();
+    if (!fs || g_cont.map_state != 1 || !g_settings.tic_state || g_predraw[t_rc].phase || g_predraw[t_rc].probe ||
+        g_capture_draw.images || !(g_cont.sampled_general || g_vk.has_unified_layouts) || ds->bind.smp_mode ||
+        !g_spirv_translate.tex_table || !(fs->si.tex_table & SH_TEX_TABLE_MAP)) {
+        g_cont_ftex[2]++;
+        return 0;
+    }
+    const int nt = fs->si.ntex > SH_MAXTEX ? SH_MAXTEX : fs->si.ntex;
+    u32 slot[SH_MAXTEX];
+    TicState* tics[SH_MAXTEX];
+    if (nt != r->p.nf) {
+        g_cont_ftex[1]++;
+        return 0;
+    }
+    for (int i = 0; i < nt; i++) {
+        const ShTex* st = &fs->si.tex[i];
+        const TexRes* fr = &r->p.fres[i];
+        if ((st->flags & SNX_TEX_INDEXED) || !fr->have || !tic_slot_plain(&fs->si, i, &ds->bind, fr->handle)) {
+            g_cont_ftex[1]++;
+            return 0;
+        }
+        const int num = st->flags & 1                                     ? 1
+                        : st->shadow || !((fs->si.tex_int_mask >> i) & 1) ? 0
+                        : ((fs->si.tex_sint_mask >> i) & 1)               ? 2
+                                                                          : 1;
+        const u32 how = tic_how_of(&fs->si, i, vk_tex_view_type(st), num);
+        tics[i] = tic_state_at(fr->handle, how);
+        if (!tics[i] || tic_check(tics[i], ds, fr->handle, how, fr, g_cont.rt, g_cont.zt, g_cont.n,
+                                  shader_map_class(st), st->shadow != 0, &slot[i]) != TIC_COLD) {
+            g_cont_ftex[1]++;
+            return 0;
+        }
+    }
+    for (int i = 0; i < nt; i++) { /* stage_set_'s cold slot */
+        Surf* t = tics[i]->t;
+        if (t->is_rt) note_read(t);
+        bp_sampled(t);
+        if (fs->si.tex[i].shadow && !g_settings.shadows) shadow_map_sampled(t);
+        if (!vk_surf_read_covered(t))
+            vk_surf_use(vk_cmd(), t, VK_IMAGE_LAYOUT_GENERAL, VK_SAMPLED_STAGES, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        vk_table_touch(slot[i]);
+        vk_pool_gpu_count(VK_POOL_GPU_MAP);
+        g_tic.n.cold++;
+    }
+    g_tex_part[t_rc][ST_FS].key = 0; /* the stage's kept part is of the textures before */
+    g_cont_ftex[0]++;
+    return 1;
+}
 static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     const u64 t0 = __builtin_readcyclecounter();
     if (!g_cont.valid) {
@@ -13649,8 +13770,9 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
        moved since it, in this draw or in the continuation draws before it, are the short setup's to bind */
     DrawKept* const ke = found ? &g_draw[t_rc].e[found] : NULL;
     const DrawKept* const k0 = &g_draw[t_rc].e[g_cont.found];
+    g_kr_retexed = 0;
     if (!found || (found != g_cont.found && !cont_entry_same(ds, ke, k0)) ||
-        !kr_holds(ds, dc, g_cont.found, last0 == g_cont.cur ? g_cont.found : last0, k0, inputs & ~KR_FREE))
+        !kr_holds(ds, dc, g_cont.found, last0 == g_cont.cur ? g_cont.found : last0, k0, inputs & ~KR_FREE, 2))
         return cont_no(CONT_RESOLVE);
     /* the pool map's words, as the fragment set takes them (stage_set_): its page marks are taken there */
     if (g_cont.map_state == 1) {
@@ -13663,6 +13785,7 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     }
     if (!cont_storage_same(ds)) return cont_no(CONT_STORAGE);
     if (g_cont.vnt && !cont_vtex(ds)) return cont_no(CONT_VTEX);
+    if (g_kr_retexed && !cont_ftex(ds)) return cont_no(CONT_FTEX);
     const int check = g_settings.draw_state_check != 0;
     if (check) { /* the full setup draws it, and compares (cont_compare) */
         memcpy(g_cont_shadow_block, g_cont.block, sizeof g_cont_shadow_block);
