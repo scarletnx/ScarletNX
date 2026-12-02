@@ -8698,6 +8698,7 @@ typedef struct {
    compared included, for each of the ~3,400 draws a frame in one game, most of them with the state of the draw
    before. draw_state_check=1 makes it again for each draw that keeps it, and warns of any difference: a register
    missing from a group, or an input that isn't compared */
+#define SEAL_SPANS 4 /* a fold seal's ranges of guest memory banks (DrawKept.seal) */
 typedef struct {
     DrawKey key;           /* owner, topology and the groups' hashes */
     u64 gen[DS_GENS];      /* the state's generations at the last draw that made or took it */
@@ -8738,8 +8739,10 @@ typedef struct {
     /* draw_slots=3: each used shader's fold seal (fold_seal_holds): the bindings of the banks its translation read
        words of, and the write tracking's epoch and clock and the GPU-side writes' generation when its words held */
     struct {
-        u64 bind, gw, adds;
-        u32 epoch, ok, fold;
+        u64 bind, gw, adds, bgen, wgen, mmu;
+        u64 cpu[SEAL_SPANS];
+        u32 len[SEAL_SPANS];
+        u32 epoch, ok, fold, spans; /* spans: SEAL_SPANS + 1 when the banks' pages are not known */
     } seal[6];
 } DrawKept;
 /* a group's hash at a generation (g_draw[t_rc].group) */
@@ -8903,16 +8906,51 @@ static int draw_code_quiet(const DrawKept* e, const DsState* ds) {
    an epoch's intake), no GPU-side write and no result added (one pending over the words is newer than guest memory,
    and the read lands it). Any of those reads the words again (vk_shader_cb_hold) and seals them anew. The write
    tracking's pages cannot tell more inside an epoch: a page written before the seal still counts as written since it
-   until its scan takes it in. With draw_state_check, a seal that holds is checked against the words themselves */
+   until its scan takes it in. With draw_state_check, a seal that holds is checked against the words themselves.
+
+   An inline constant buffer write over a range that a result already holds pending moves none of those: its range is
+   added to the pending ones, and nothing lands until the read. In one game's world about 11 seals a present held over
+   words that such a write had changed. So a seal keeps the pages of its memory banks' words (vk_shader_cb_spans), and
+   holds while no inline write is newer on them (vk_cbv_since), as C1's answers do. A chosen translation's seal keeps
+   the pages and the bindings of each translation of its program: the chooser reads their words too. No chosen seal is
+   kept while a translation that folds more missed only on words a pending result holds (vk_shader_chosen_unsure):
+   at the load of one game's world, 18 seals in 600 presents held over such a translation, which held once the result
+   landed.
+
+   A seal of folded words (not chosen) checks the bindings by their group's generation (DS_BIND), and the words of the
+   inline blocks directly (vk_shader_cb_inline_hold): bank 0's generation moves at each draw, as it holds the base
+   vertex. A chosen translation keeps the blocks' generations in its sum: with other words, another translation of
+   the program can be the one chosen */
 /* chosen 1: the same seal for a shader that is not its program's top translation (HOLD_CHOSEN): the translation the
    chooser gives (vk_shader_chosen) depends on the same words, and on the translations there are (vk_shader_fold_gen,
    which a new one moves) */
+typedef __typeof__(((DrawKept*)0)->seal[0]) FoldSeal;
+/* whether no inline write is newer on seal f's pages than its last check */
+static int seal_pages_hold(FoldSeal* f) {
+    const u64 w = vk_cbv_wgen();
+    if (w == f->wgen) return 1;
+    if (f->spans > SEAL_SPANS) return 0;
+    for (u32 j = 0; j < f->spans; j++)
+        if (vk_cbv_since(f->cpu[j], f->len[j], f->wgen)) return 0;
+    f->wgen = w;
+    return 1;
+}
+/* whether the bindings of seal f's banks are those it was made with, for a seal of folded words */
+static int seal_bind_holds(FoldSeal* f, const DsState* ds, const VkSh* s) {
+    if (f->bgen == ds->gen[DS_BIND]) return 1;
+    if (vk_shader_cb_bind_sum(ds, s, 0) != f->bind) return 0;
+    f->bgen = ds->gen[DS_BIND];
+    return 1;
+}
 static int fold_seal_holds(DrawKept* e, int i, const DsState* ds, const VkSh* s, u32 epoch, int chosen) {
-    __typeof__(e->seal[0])* f = &e->seal[i];
-    const u64 bind = vk_shader_cb_bind_sum(ds, s), gw = gpu_mem_generation(), adds = cb_adds();
+    FoldSeal* f = &e->seal[i];
+    const u64 gw = gpu_mem_generation(), adds = cb_adds(), mmu = gmmu_changes();
     const u32 fold = vk_shader_fold_gen();
     const int k = chosen ? SLOT_CHOSEN_KEPT : SLOT_SEAL_KEPT;
-    if (f->ok && f->bind == bind && f->epoch == epoch && f->gw == gw && f->adds == adds && f->fold == fold) {
+    if (f->ok && f->epoch == epoch && f->gw == gw && f->adds == adds && f->fold == fold && f->mmu == mmu &&
+        (chosen ? f->bind == vk_shader_cb_bind_sum(ds, s, 1)
+                : seal_bind_holds(f, ds, s) && vk_shader_cb_inline_hold(ds, s)) &&
+        seal_pages_hold(f)) {
         g_slot_n[k]++;
         if (g_settings.draw_state_check && !(chosen ? vk_shader_chosen(ds, s) : vk_shader_cb_hold(ds, s)))
             slot_wrong(chosen ? "chosen translation" : "folded constant buffer words");
@@ -8920,8 +8958,15 @@ static int fold_seal_holds(DrawKept* e, int i, const DsState* ds, const VkSh* s,
     }
     g_slot_n[k + 1]++;
     f->ok = 0;
+    const u64 wgen = vk_cbv_wgen(); /* before the words are read */
     if (!(chosen ? vk_shader_chosen(ds, s) : vk_shader_cb_hold(ds, s))) return 0;
-    *f = (__typeof__(*f)){.ok = 1, .bind = bind, .gw = gw, .adds = adds, .epoch = epoch, .fold = fold};
+    *f = (FoldSeal){.ok = 1, .bind = vk_shader_cb_bind_sum(ds, s, chosen), .bgen = ds->gen[DS_BIND], .gw = gw,
+                    .adds = adds, .mmu = mmu, .wgen = wgen, .epoch = epoch, .fold = fold};
+    u64 gva[SEAL_SPANS];
+    f->spans = vk_shader_cb_spans(ds, s, chosen, gva, f->len, SEAL_SPANS);
+    for (u32 j = 0; j < f->spans && f->spans <= SEAL_SPANS; j++)
+        if (gmmu_run(gva[j], f->len[j], &f->cpu[j]) != f->len[j]) f->spans = SEAL_SPANS + 1;
+    if (chosen && vk_shader_chosen_unsure(ds, s)) f->ok = 0; /* this draw's, but the next one asks again */
     return 1;
 }
 /* whether entry e, whose groups' bytes are this draw's, holds for this draw of ds, as far as what is checked before
