@@ -1502,6 +1502,9 @@ typedef struct {
     /* dirty pages whose only writes since the sync are inline constant buffer words that cbver.c landed: the ring's
        word log holds those words, so a ring version of a bank there is the mirror's bytes with them over it */
     _Atomic u64 ldirty[MIR_PAGES / 64];
+    /* held pages that the sync's scan found the CPU wrote since the last sync (sync_run), for sync_words: the sync
+       thread alone */
+    u64 cpuw[MIR_PAGES / 64];
     u64 synced[MIR_PAGES / 64];        /* held pages whose copy a sync recorded: the check compares only those */
     /* held pages that a binding asked for since the last sync. A synced page that the CPU wrote again with none is let
        go at the sync, not copied (vk_mirror_submit_sync) */
@@ -1561,6 +1564,7 @@ typedef struct {
     u64 landed;  /* the ring's: dirty pages there only from landed inline words, which its word log holds */
 } SyncServe;
 typedef struct {
+    u64 sync_first; /* pages the sync copied before the draws, of held_first (S1c-1) */
     u64 tracks, no_run, held_new, held_first, syncs, sync_ns, cmds, copies, bytes, cpu_pages, owned, unmapped, let_go;
     u64 quiet, visits; /* the syncs with the tracking quiet, and the granules that they visited */
     u64 checks, check_same, check_skip, check_unaligned;
@@ -1725,6 +1729,7 @@ static void sync_granule_gone(u64 g) {
         atomic_store_explicit(&s->held[w], 0, memory_order_relaxed);
         atomic_store_explicit(&s->dirty[w], 0, memory_order_relaxed);
         atomic_store_explicit(&s->ldirty[w], 0, memory_order_relaxed);
+        s->cpuw[w] = 0;
         atomic_store_explicit(&s->pend[w], 0, memory_order_relaxed);
         atomic_store_explicit(&s->bound[w], 0, memory_order_relaxed);
         atomic_store_explicit(&s->other[w], 0, memory_order_relaxed);
@@ -2032,7 +2037,10 @@ static void sync_run(void* user, u64 at, u64 n) {
         if (atomic_load_explicit(&r->s->held[p / 64], memory_order_relaxed) & bit &&
             !(atomic_fetch_or_explicit(&r->s->dirty[p / 64], bit, memory_order_relaxed) & bit))
             r->pages++;
-        if (atomic_load_explicit(&r->s->held[p / 64], memory_order_relaxed) & bit) ldirty_drop(r->s, p / 64, bit);
+        if (atomic_load_explicit(&r->s->held[p / 64], memory_order_relaxed) & bit) {
+            ldirty_drop(r->s, p / 64, bit);
+            r->s->cpuw[p / 64] |= bit;
+        }
     }
 }
 /* the pages [lo, hi) of granule g at cpu..: held from now on, and whether the mirror holds them as the guest bytes of
@@ -2568,6 +2576,9 @@ static int sync_words(u64 g, SyncG* s, int blk) {
         const u64 d = atomic_exchange_explicit(&s->dirty[w], 0, memory_order_relaxed);
         if (atomic_load_explicit(&s->ldirty[w], memory_order_relaxed))
             atomic_store_explicit(&s->ldirty[w], 0, memory_order_relaxed);
+        /* the pages that no writer but the game's CPU wrote since the last sync (S1c-1 below) */
+        const u64 cpuw = s->cpuw[w] & d & ~atomic_load_explicit(&s->other[w], memory_order_relaxed);
+        s->cpuw[w] = 0;
         /* the sync copies the guest bytes as they are now: the twin record starts again (under vk_lock, as the
            twin's writes are) */
         if (atomic_load_explicit(&s->other[w], memory_order_relaxed))
@@ -2587,7 +2598,21 @@ static int sync_words(u64 g, SyncG* s, int blk) {
             s->clean[w] &= ~idle;
             g_sync.st.let_go += (u64)snx_popcount64(idle);
         }
-        if (d & ~idle) sync_bits(g, s, w, d & ~idle);
+        /* S1c-1 of the G2 design: the pages that only the game's CPU wrote go before this submission's draws, in the
+           first copies (sync_first), as S1a's do at a binding's ask. The draws set up before then read the bytes of
+           the submit, newer than those of their setup: the rule of the reads in place on a shared-memory GPU. A page
+           that inline words landed on in this submission stays at its end: those words are newer than the earlier
+           draws, which read them from the word log where the stream has them (cbver.c). So does a page another
+           writer wrote (other), or one under a GPU result (sync_first) */
+        const u64 copy = d & ~idle;
+        u64 early = cpuw & copy & ~atomic_load_explicit(&s->ldirty[w], memory_order_relaxed);
+        for (u64 m = early; m; m &= m - 1) {
+            const u64 b = (u64)snx_ctz64(m);
+            if (vk_cbv_landed_page(g * MIR_PAGES + (u64)w * 64 + b)) early &= ~(1ull << b);
+        }
+        const u64 went = early ? sync_first(g, s, w, early) : 0;
+        g_sync.st.sync_first += (u64)snx_popcount64(went);
+        if (copy & ~went) sync_bits(g, s, w, copy & ~went);
     }
     /* the pages still under a result: the bytes copied there now are not the result's */
     u64 left = 0;
@@ -2747,11 +2772,11 @@ void vk_mirror_sync_log(void) {
         const double P = 600.0;
         const SyncStats* t = &g_sync.st;
         LOG("vulkan: mirror sync: a present: %.0f bindings (%.0f not one run), %.0f pages held anew, %.0f pages "
-            "copied before the draws, %.1f syncs (%.1f with the tracking quiet, %.0f granules visited) in "
+            "copied before the draws (%.0f of them the CPU's writes at the sync), %.1f syncs (%.1f with the tracking quiet, %.0f granules visited) in "
             "%.3f ms, %.1f copies of %.2f MB (%.0f pages the CPU wrote, %.0f owned by the GPU, %.0f unmapped, %.0f "
             "let go with no binding since the last sync); %u granules, %.0f MB held\n",
             (double)t->tracks / P, (double)t->no_run / P, (double)t->held_new / P, (double)t->held_first / P,
-            (double)t->syncs / P, (double)t->quiet / P, (double)t->visits / P,
+            (double)t->sync_first / P, (double)t->syncs / P, (double)t->quiet / P, (double)t->visits / P,
             (double)t->sync_ns / 1e6 / P, (double)t->copies / P, (double)t->bytes / 1048576.0 / P,
             (double)t->cpu_pages / P, (double)t->owned / P, (double)t->unmapped / P, (double)t->let_go / P,
             g_sync.nlist, (double)held * 4096.0 / 1048576.0);
