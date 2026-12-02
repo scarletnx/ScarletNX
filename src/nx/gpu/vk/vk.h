@@ -3012,6 +3012,15 @@ int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
 /* vk_mirror_read of a constant bank (align 4, kind 0, asked), with vk_uma_pending's refusal, through the memo of
    served banks */
 int vk_mirror_bank(u64 gva, u64 len, u64* cpu);
+/* D2 of the G2 design: 1 where a served ask in the mirror's current span (no sync, granule gone or drop since, the
+   same write tracking epoch) set the bank's pages, and no inline word or landing came over them since: the bank binds
+   at the mirror with no ask, its address from the GPU resolve. 0 under draw_state_check, which compares the same test
+   with each ask */
+int vk_mirror_blind(u64 gva, u64 len);
+/* the cur bits of D2 off: at each GPU address of guest page cpu (a new inline word there, cbver.c), and everywhere
+   (the inline words copied into the mirror went with a granule) */
+void vk_mirror_srv_inline(u64 cpu);
+void vk_mirror_srv_new(void);
 u64 vk_mirror_banks_served(void); /* tests: the constant banks the mirror served so far, by whichever path asked */
 /* whether the mirror serves len bytes at gva for a read of kind (0 a constant bank, 1 vertices or indices, 2 storage)
    at its CPU address *cpu, a multiple of 4, with no write in place pending over it: the memo's answer where it holds

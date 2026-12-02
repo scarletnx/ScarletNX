@@ -439,6 +439,8 @@ static void cbv_apply(u32 n, const u64* gva, const u8* const* src, const u64* si
                 gmmu_run(a, k, &cpu);
             const u64 page = cpu >> 12;
             CbvPage* x = find(page);
+            /* D2: the page's words newer than the mirror's from here, so no bank there binds with no ask */
+            if (!x || x->gen <= x->copied) vk_mirror_srv_inline(cpu);
             if (!x) {
                 const u32 idx = g_cbv.nfree ? g_cbv.free_[--g_cbv.nfree] : g_cbv.n + g_cbv.nfree;
                 x = &g_cbv.e[idx];
@@ -667,6 +669,7 @@ static void mirror_stale(void) {
     const u64 rel = vk_mirror_released();
     if (rel == g_cbv.mir_rel) return;
     g_cbv.mir_rel = rel;
+    vk_mirror_srv_new();
     for (u32 i = 0; i < g_cbv.n; i++) g_cbv.e[g_cbv.live[i]].copied = 0;
 }
 int vk_cbv_mirror_ready(u64 cpu, u64 len) {
