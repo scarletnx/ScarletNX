@@ -10133,7 +10133,6 @@ static struct {
     VkOwnHeld held; /* the worker's held results, which the renderer thread takes at the join (vk_own_held_hand) */
     u64 splits, draws, serials, submitted; /* submitted: the splits the renderer thread's half submitted in */
     u64 inplace;    /* vk_mirror_inplace_count at the split's start */
-    VkOwnHeld held; /* the worker's held results, which the renderer thread takes at the join (vk_own_held_hand) */
     /* the pass the worker's commands begin in: the renderer thread's open pass at the split, which goes on across
        the join (render_split_join). inherit 0: none, and the worker's first draw begins its own */
     typeof(g_rp[0]) pass;
@@ -10371,7 +10370,6 @@ static void render_split_join(void) {
     vk_rec_list_splice(g_split.list);
     vk_own_held_take(&g_split.held); /* its reads are in the ring: released when the split's hold of vk_lock ends */
     jn_apply(); /* the worker's target writes, after the renderer thread's half's */
-    vk_own_held_take(&g_split.held); /* its reads are in the ring: released when the split's hold of vk_lock ends */
     vk_vrs_forget(); /* the worker's binds are the command buffer's now */
     /* each stage's last set: the worker's, where it drew the stage, is the one the next draws are like */
     for (u32 st = 0; st < 2 * DS_GFX_STAGES; st++) {
