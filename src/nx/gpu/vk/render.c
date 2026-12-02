@@ -2374,6 +2374,17 @@ void vk_render_stats_log(void) {
             "reads only with VK_EXT_legacy_vertex_attributes\n",
             (unsigned long long)(g_stats.restrided - g_stats.restrides), (unsigned long long)presents);
     g_stats.restrides = g_stats.restrided;
+    if (g_settings.draw_timing) {
+        static u64 was[2];
+        u64 bumped, skipped;
+        addr_gens_write_counts(&bumped, &skipped);
+        LOG("vulkan: the texture events' writes in the last %llu presents: %llu bumps of a granule's count, %llu left "
+            "out for a granule that no read summed since its last bump\n",
+            (unsigned long long)presents, (unsigned long long)(bumped - was[0]),
+            (unsigned long long)(skipped - was[1]));
+        was[0] = bumped;
+        was[1] = skipped;
+    }
     g_stats.was = g_stats.n;
     g_stats.present = g_vk_present;
     g_stats.drawn = vk_drawn();

@@ -3488,6 +3488,12 @@ if(NOT SNX_TOOLS_ONLY)
     snx_test_target(snx-test-vk-pagespace gnu23)
     target_link_libraries(snx-test-vk-pagespace PRIVATE snx_nx_flags)
     add_test(NAME vk_pagespace COMMAND snx-test-vk-pagespace)
+    # the generations by address (gpu/vk/addr_gens.c): a write's bump left out for a slot that no read summed since
+    # its last one, and no reader that misses a write for it
+    add_executable(snx-test-vk-addr-gens vk_addr_gens.c tracy_stubs.c)
+    snx_test_target(snx-test-vk-addr-gens gnu23)
+    target_link_libraries(snx-test-vk-addr-gens PRIVATE snx_nx_flags)
+    add_test(NAME vk_addr_gens COMMAND snx-test-vk-addr-gens)
     # the barriers of an image's uses (gpu/vk/surface.c vk_surf_use) in the layouts that VK_LAYOUT names: with unified
     # image layouts, GENERAL and no barrier between reads of another kind; without them, each use's own layout
     add_executable(snx-test-vk-surf-layouts vk_surf_layouts.c tracy_stubs.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/addr_gens.c")
