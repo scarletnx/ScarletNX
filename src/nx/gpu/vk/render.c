@@ -6887,6 +6887,22 @@ static u32 cb_table_key_same(const CbTableKey* x, const CbTableKey* y) {
     }
     return same;
 }
+/* a memory bank of a stage's table that the mirror refused (cb_slot): where only the renderer's inline writes are
+   newer than its guest bytes, its version (cbv_bank), as cb_get gives it at the end of its checks. The mirror's read
+   already noted the bank's range for the sync (vk_mirror_track), cb_get keeps no entry of a bank with newer bytes, and
+   cbv_bank checks that nothing else holds newer bytes of the bank (vk_cbv_alone). Results of the compute queue there
+   land first, as in cb_get. 0 where it is not such a version: cb_get looks the bank up. In one game's world about
+   10,700 banks a present took cb_get's way at about 210 ns, and this way at about 175 */
+static int cb_table_version(const DsState* ds, int stage, int i, u32 sz, VkBuffer* b, u64* o) {
+    const u64 a = ds->bind.cb_inline[stage][i] == DS_CB_MEMORY ? ds->bind.cb_addr[stage][i] : 0;
+    if (!a || g_settings.draw_state_check || g_draw_depth != 1 ||
+        !atomic_load_explicit(&g_cbv_any, memory_order_relaxed) || !vk_gmmu_resolve_on())
+        return 0;
+    u64 cpu = 0;
+    if (gmmu_run(a, sz, &cpu) != sz) return 0;
+    if (atomic_load_explicit(&g_cs_any, memory_order_relaxed)) vk_compute_mem_need(a, sz);
+    return cbv_bank(stage, i, a, cpu, sz, vk_stage_align(), 0, b, o);
+}
 static int cb_table(const DsState* ds, int stage, const VkSh* s, int set) {
     const u32 banks = s->si.cbuf_mask & 0x3FFFFu;
     if ((u32)set >= 5) return 0;
@@ -7151,7 +7167,7 @@ static int cb_slot(const DsState* ds, int stage, int i, u32 sz, CbSlot* e, u64* 
         *dev = vk_mirror_address() + mcpu;
         return 1;
     }
-    if (!cb_get(ds, stage, i, sz, 0, &b, &o)) return 0;
+    if (!cb_table_version(ds, stage, i, sz, &b, &o) && !cb_get(ds, stage, i, sz, 0, &b, &o)) return 0;
     *dev = vk_buffer_address(b) + o;
     if (in.bytes) { /* in this frame's ring (cb_get's CB_FRAME entry) */
         *e = (CbSlot){.in = in.bytes, .gen = gen, .sz = sz, .kind = CBS_INLINE, .dev = *dev};
