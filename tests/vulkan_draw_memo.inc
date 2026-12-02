@@ -251,7 +251,7 @@ static int life_event(GpuChannel* channel, int ev) {
 }
 /* the counts a run added */
 typedef struct {
-    u64 past, views, samplers, sets, differs;
+    u64 past, mirrored, views, samplers, sets, differs;
 } LifeCounts;
 /* the sequence with draw_state_check as given, each draw into a target of its own cleared red: their pixels (0, 0) into
    px */
@@ -273,6 +273,8 @@ static int life_sequence(GpuChannel* channel, int tex, const u8* events, u32 n, 
     vk_ww_new_epoch();
     VkDrawCounts before;
     vk_draw_counts(&before);
+    u64 slots_before[40], slots_after[40];
+    vk_render_slot_counts(slots_before);
     for (u32 i = 0; i < n; i++) {
         const u64 target = MEMO_GPU + 0x20000 + i * 0x4000;
         CHECK(!life_event(channel, events[i]));
@@ -298,7 +300,9 @@ static int life_sequence(GpuChannel* channel, int tex, const u8* events, u32 n, 
     }
     VkDrawCounts after;
     vk_draw_counts(&after);
+    vk_render_slot_counts(slots_after);
     counts->past = after.cb[VK_CB_PAST_SUBMIT] - before.cb[VK_CB_PAST_SUBMIT];
+    counts->mirrored = slots_after[VK_SLOT_N_TEST_MIRROR] - slots_before[VK_SLOT_N_TEST_MIRROR];
     counts->views = after.tex[VK_TEX_VIEW_KEPT] - before.tex[VK_TEX_VIEW_KEPT];
     counts->samplers = after.tex[VK_TEX_SAMPLER_KEPT] - before.tex[VK_TEX_SAMPLER_KEPT];
     counts->sets = after.sets_last - before.sets_last;
@@ -343,7 +347,9 @@ static int life_case(GpuChannel* channel, const char* what, int tex, const u8* e
     }
     int counted = !counts[0].differs && !counts[1].differs;
     for (int run = 0; run < 2; run++) {
-        if (keeps & 1) counted &= counts[run].past != 0;
+        /* a bank that the GPU mirror serves is taken at the mirror's address, where it stays past a submission with
+           no entry of the draw's own kept for it: only the run with draw_state_check=1 looks it up so */
+        if (keeps & 1) counted &= counts[run].past != 0 || (!run && counts[run].mirrored != 0);
         /* with the texture table, a draw's textures come through the table and the pool map, which keep no views or
            samplers of the draw's own: only the run with draw_state_check=1 looks them up so */
         const int own_views = run || !g_spirv_translate.tex_table;
@@ -352,9 +358,11 @@ static int life_case(GpuChannel* channel, const char* what, int tex, const u8* e
     }
     if (!counted)
         fprintf(stderr,
-                "draw memo, %s: kept past a submission %llu and %llu; views %llu and %llu; samplers %llu and %llu; "
-                "last sets %llu and %llu; differences %llu and %llu (keeps %d)\n",
+                "draw memo, %s: kept past a submission %llu and %llu, taken from the GPU mirror %llu and %llu; views "
+                "%llu and %llu; samplers %llu and %llu; last sets %llu and %llu; differences %llu and %llu (keeps "
+                "%d)\n",
                 what, (unsigned long long)counts[0].past, (unsigned long long)counts[1].past,
+                (unsigned long long)counts[0].mirrored, (unsigned long long)counts[1].mirrored,
                 (unsigned long long)counts[0].views, (unsigned long long)counts[1].views,
                 (unsigned long long)counts[0].samplers, (unsigned long long)counts[1].samplers,
                 (unsigned long long)counts[0].sets, (unsigned long long)counts[1].sets,
