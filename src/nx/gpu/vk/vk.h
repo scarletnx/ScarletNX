@@ -161,8 +161,8 @@ typedef struct {
     int has_dynamic_stride; /* a binding's stride is dynamic state, which MoltenVK refuses: a pipeline holds it then */
     /* a test's: linked pipelines are never optimized, so every draw binds the link (pipeline.c) */
     int gpl_hold;
-    /* a test's: no pipeline names the formats a vertex program fetches (PipeKey.vs_fetch stays zero), so the
-       program takes them from each draw's record */
+    /* vk_fetch_unnamed (or a test's): no pipeline names the formats a vertex program fetches (PipeKey.vs_fetch
+       stays zero), so the program takes them from each draw's record */
     int fetch_unnamed;
     /* per pipeline, exact zero/default components for out-of-range vertex fetches: only where device-wide
        robustBufferAccess2 (robust_buffer2) does not already give them */

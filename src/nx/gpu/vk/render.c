@@ -8993,6 +8993,35 @@ static int fold_seal_holds(DrawKept* e, int i, const DsState* ds, const VkSh* s,
 /* whether entry e, whose groups' bytes are this draw's, holds for this draw of ds, as far as what is checked before
    drawing tells */
 static int draw_shaders_hold(DrawKept* e, const DsState* ds, u32 epoch);
+static int vertex_plan_make(const DsState* ds, const VkSh* vs, int mesh, PipeKey* k, VertexPlan* pl);
+static u64 g_replans[2]; /* vk_entry_replan: the entries' plans made again for another vertex format, and refused */
+/* vk_entry_replan: e failed the vertex format of ds. Where the format leaves e's pipeline and shaders as they are
+   (dynamic vertex input, no named fetch formats, the same integer attributes), e takes a plan for this format and
+   holds: one entry, pipeline and resolve for each draw, whatever vertex format its calls take, as DXVK keeps the
+   vertex layout as dynamic state. The plan's format is e's from then on. In one game's world about 4,000 kept draws
+   a present failed the vertex format, and about 1,100 entries a present took a plan here: 337 full draws a present
+   became continuations, and the draws took 0.76 ms a present less */
+static int vertex_format_replan(DrawKept* e, const DsState* ds) {
+    const DrawShaders* s = &e->sh;
+    if (!g_settings.entry_replan || !g_vk.vertex_input_dynamic || s->mesh || !s->vs || !e->pipe) return 0;
+    if (s->vs->si.vertex_fetch && !g_vk.fetch_unnamed) return 0;
+    if (ds->vfmt.is_int != s->attr_int || ds->vfmt.is_sint != s->attr_sint) {
+        g_replans[1]++;
+        return 0;
+    }
+    PipeKey k = e->k;
+    VertexPlan pl;
+    if (!vertex_plan_make(ds, s->vs, 0, &k, &pl) || memcmp(&k, &e->k, sizeof k)) {
+        g_replans[1]++;
+        return 0;
+    }
+    e->plan = pl;
+    e->vfmt = ds->vfmt;
+    e->vstreams = 0;
+    for (u32 m = s->vs->si.in_mask; m; m &= m - 1) e->vstreams |= 1u << ds->vfmt.stream[snx_ctz32(m)];
+    g_replans[0]++;
+    return 1;
+}
 static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u32 epoch) {
     const DrawShaders* s = &e->sh;
     /* a draw's path, as draw_shaders' mesh argument: 1 mesh, 2 the compute-task path (sm86.h) */
@@ -9016,7 +9045,7 @@ static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u3
     if (e->gen[DS_VFORMAT] != ds->gen[DS_VFORMAT]) { /* the vertex format changed: what the state read may not have */
         /* nvn_binds: a format of the id that held before is the same bytes, and holds again with no compare. With
            nvn_binds=1 or draw_state_check, it is compared all the same */
-        const u32 id = g_settings.nvn_binds ? ds->vfmt.id : 0;
+        u32 id = g_settings.nvn_binds ? ds->vfmt.id : 0;
         const int by_id = id && (id == e->vf_held || id == e->vf_failed);
         int holds = id && id == e->vf_held;
         if (by_id) g_slot_n[SLOT_VF_BY_ID]++;
@@ -9025,6 +9054,10 @@ static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u3
             const int made = vertex_format_holds(&ds->vfmt, e);
             if (by_id && made != holds) slot_wrong("vertex format id");
             holds = made;
+        }
+        if (!holds && vertex_format_replan(e, ds)) { /* the same pipeline and shaders: a plan for this format */
+            holds = 1;
+            id = 0; /* the plan's format has no id to hold for */
         }
         if (!holds) {
             e->vf_failed = id;
@@ -9559,62 +9592,14 @@ static int fetch_plan(const DsVertexFormat* vf, u32 in_mask, VertexPlan* pl) {
 }
 /* the pipeline key of the shaders (fs the fragment variant drawn), the state ds and the targets' surfaces rt and zt, all but the feedback loop, and the vertex bindings it
    describes: 0 when the draw is skipped */
-static int draw_key(const DsState* ds, const DrawShaders* sh, const VkSh* fs, Surf* const* rt, const Surf* zt, u32 n,
-                    PipeKey* k, VertexPlan* pl) {
+/* the vertex plan of vs over ds's vertex format and streams (pl), and what the pipeline key takes of them: fetch,
+   vs_fetch, and vi without dynamic vertex input (k's other fields stay). 0 when the draw is skipped */
+static int vertex_plan_make(const DsState* ds, const VkSh* vs, int mesh, PipeKey* k, VertexPlan* pl) {
     const DsVertexBuffers* vb = &ds->vbuf;
     const DsVertexFormat* vf = &ds->vfmt;
-    const DsBlend* bl = &ds->blend;
-    const DsRasterKey* rk = &ds->rkey;
-    const DsTargets* tg = &ds->tgt;
-    const VkSh* vs = sh->vs;
-    u32 topology = sh->topology;
-    memset(k, 0, sizeof *k);
-    k->heaps = (u32)vk_heaps();
-    memset(pl, 0, sizeof *pl);
-    k->vs = vs->mod;
-    k->fs = fs ? fs->mod : VK_NULL_HANDLE;
-    /* with VK_EXT_depth_clip_enable, the clamp and the clip as the console has them apart; without it one switch,
-       where clamping turns clipping off: a fragment's depth past the viewport's range is undefined then with the clamp
-       off (the specification's Depth Clamping and Range Adjustment), which the console clamps to 0 to 1 */
-    int clamp = g_vk.has_depth_clip_enable ? rk->depth_pixel_clamp : rk->depth_clamp;
-    k->depth_clamp = g_vk.feat.depthClamp && clamp;
-    if (g_vk.has_depth_clip_enable) k->depth_clip = rk->depth_no_clip ? 1 : 2;
-    if (!g_vk.feat.depthClamp && clamp) LOG_LIMIT(1, "vulkan: depth clamp requested but unavailable on this device\n");
-    k->provoking_last = rk->provoking_last && g_vk.has_provoking_last;
-    if (rk->provoking_last && !g_vk.has_provoking_last)
-        LOG_LIMIT(1, "vulkan: flat inputs take the first vertex of a primitive, not the last the game asks for\n");
-    if (bl->logic_op) {
-        if (g_vk.feat.logicOp)
-            k->logic_op = bl->logic_op;
-        else
-            LOG_LIMIT(1, "vulkan: this GPU has no logic operations: targets are blended instead\n");
-    }
-    k->topo_class = topology_class(topology_vk(topology));
-    k->tcs = sh->tcs ? sh->tcs->mod : VK_NULL_HANDLE;
-    k->tes = sh->tes ? sh->tes->mod : VK_NULL_HANDLE;
-    if (sh->mesh) { /* no input assembly: the mesh program's triangles, and no vertex input (it reads none) */
-        k->topo_class = 0;
-        /* the compute-task path: the task program is a dispatch before the draw, so the pipeline has no task stage */
-        if (sh->task_compute) k->tcs = VK_NULL_HANDLE;
-        k->mesh = 1u | (vs->si.mesh.threads % 32 ? 0 : PIPE_MESH_WHOLE(ST_MS)) |
-                  (k->tcs && !(sh->tcs->si.mesh.threads % 32) ? PIPE_MESH_WHOLE(ST_TS) : 0) |
-                  (sh->task_compute ? PIPE_MESH_TASK_COMPUTE : 0);
-    }
-    k->gs = sh->gs ? sh->gs->mod : VK_NULL_HANDLE;
-    {
-        const VkSh* stages[5] = {vs, fs, sh->tcs, sh->tes, sh->gs};
-        for (int i = 0; i < 5; i++) {
-            if (stages[i] && stages[i]->indexed) k->arrays |= 1u << shader_vk_set(stages[i]->stage);
-            if (stages[i] && k->heaps) k->cb_addr[shader_vk_set(stages[i]->stage)] = vk_cb_addr_mask(&stages[i]->si);
-        }
-    }
-    if (sh->tes) { /* the control points of a patch */
-        k->patch = rk->patch_vertices ? rk->patch_vertices : 1;
-        if (k->patch > g_vk.props.limits.maxTessellationPatchSize)
-            k->patch = g_vk.props.limits.maxTessellationPatchSize;
-    }
-    k->polygon = polygon_mode(rk);
-
+    *pl = (VertexPlan){0};
+    k->vi = (VertexLayout){0};
+    for (u32 w = 0; w < 16; w++) k->vs_fetch[w] = 0;
     /* vertex streams: each used guest stream is a binding, and so is an attribute at an offset past the device's
        limit or reaching past its stream's stride (it is read from its own offset there); one more holds the 0,0,0,1
        of attributes without data (an attribute marked constant, a stream disabled, or a format the device
@@ -9624,7 +9609,7 @@ static int draw_key(const DsState* ds, const DrawShaders* sh, const VkSh* fs, Su
     u32 nloc = lim->maxVertexInputAttributes < 32 ? lim->maxVertexInputAttributes : 32;
     u32 maxbind = lim->maxVertexInputBindings < 33 ? lim->maxVertexInputBindings : 33;
     /* a vertex program that fetches its own attributes: the plan's bindings only find the streams (fetch_plan) */
-    const int fetch = vs->si.vertex_fetch && !sh->mesh;
+    const int fetch = vs->si.vertex_fetch && !mesh;
     k->fetch = (u32)fetch;
     if (!fetch && nloc < 32 && (vs->si.in_mask >> nloc)) {
         LOG_LIMIT(1, "vulkan: a vertex shader reads attributes past the %u this GPU has (draw skipped)\n", nloc);
@@ -9729,6 +9714,65 @@ static int draw_key(const DsState* ds, const DrawShaders* sh, const VkSh* fs, Su
         if (!g_vk.has_dynamic_stride) vi->bind[b].stride = (u32)pl->stride[b];
     }
     if (!g_vk.vertex_input_dynamic && !fetch) k->vi = *vi;
+    return 1;
+}
+static int draw_key(const DsState* ds, const DrawShaders* sh, const VkSh* fs, Surf* const* rt, const Surf* zt, u32 n,
+                    PipeKey* k, VertexPlan* pl) {
+    const DsVertexBuffers* vb = &ds->vbuf;
+    const DsVertexFormat* vf = &ds->vfmt;
+    const DsBlend* bl = &ds->blend;
+    const DsRasterKey* rk = &ds->rkey;
+    const DsTargets* tg = &ds->tgt;
+    const VkSh* vs = sh->vs;
+    u32 topology = sh->topology;
+    memset(k, 0, sizeof *k);
+    k->heaps = (u32)vk_heaps();
+    memset(pl, 0, sizeof *pl);
+    k->vs = vs->mod;
+    k->fs = fs ? fs->mod : VK_NULL_HANDLE;
+    /* with VK_EXT_depth_clip_enable, the clamp and the clip as the console has them apart; without it one switch,
+       where clamping turns clipping off: a fragment's depth past the viewport's range is undefined then with the clamp
+       off (the specification's Depth Clamping and Range Adjustment), which the console clamps to 0 to 1 */
+    int clamp = g_vk.has_depth_clip_enable ? rk->depth_pixel_clamp : rk->depth_clamp;
+    k->depth_clamp = g_vk.feat.depthClamp && clamp;
+    if (g_vk.has_depth_clip_enable) k->depth_clip = rk->depth_no_clip ? 1 : 2;
+    if (!g_vk.feat.depthClamp && clamp) LOG_LIMIT(1, "vulkan: depth clamp requested but unavailable on this device\n");
+    k->provoking_last = rk->provoking_last && g_vk.has_provoking_last;
+    if (rk->provoking_last && !g_vk.has_provoking_last)
+        LOG_LIMIT(1, "vulkan: flat inputs take the first vertex of a primitive, not the last the game asks for\n");
+    if (bl->logic_op) {
+        if (g_vk.feat.logicOp)
+            k->logic_op = bl->logic_op;
+        else
+            LOG_LIMIT(1, "vulkan: this GPU has no logic operations: targets are blended instead\n");
+    }
+    k->topo_class = topology_class(topology_vk(topology));
+    k->tcs = sh->tcs ? sh->tcs->mod : VK_NULL_HANDLE;
+    k->tes = sh->tes ? sh->tes->mod : VK_NULL_HANDLE;
+    if (sh->mesh) { /* no input assembly: the mesh program's triangles, and no vertex input (it reads none) */
+        k->topo_class = 0;
+        /* the compute-task path: the task program is a dispatch before the draw, so the pipeline has no task stage */
+        if (sh->task_compute) k->tcs = VK_NULL_HANDLE;
+        k->mesh = 1u | (vs->si.mesh.threads % 32 ? 0 : PIPE_MESH_WHOLE(ST_MS)) |
+                  (k->tcs && !(sh->tcs->si.mesh.threads % 32) ? PIPE_MESH_WHOLE(ST_TS) : 0) |
+                  (sh->task_compute ? PIPE_MESH_TASK_COMPUTE : 0);
+    }
+    k->gs = sh->gs ? sh->gs->mod : VK_NULL_HANDLE;
+    {
+        const VkSh* stages[5] = {vs, fs, sh->tcs, sh->tes, sh->gs};
+        for (int i = 0; i < 5; i++) {
+            if (stages[i] && stages[i]->indexed) k->arrays |= 1u << shader_vk_set(stages[i]->stage);
+            if (stages[i] && k->heaps) k->cb_addr[shader_vk_set(stages[i]->stage)] = vk_cb_addr_mask(&stages[i]->si);
+        }
+    }
+    if (sh->tes) { /* the control points of a patch */
+        k->patch = rk->patch_vertices ? rk->patch_vertices : 1;
+        if (k->patch > g_vk.props.limits.maxTessellationPatchSize)
+            k->patch = g_vk.props.limits.maxTessellationPatchSize;
+    }
+    k->polygon = polygon_mode(rk);
+
+    if (!vertex_plan_make(ds, vs, sh->mesh, k, pl)) return 0;
     /* attachments and blending */
     k->ncolor = n;
     for (u32 i = 0; i < n; i++) {
@@ -10654,7 +10698,8 @@ static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0,
         why = KR_GROUPS;
         u32 m = 0;
         for (int k = 0; k < DS_GENS; k++) m |= (u32)(ds->gen[k] != r->gen[k]) << k;
-        if (!(m & ~(KR_FREE | free)) && ds->owner == r->owner) {
+        /* a vertex format the draw's entry held for (draw_find, vertex_format_replan): the resolve reads none of it */
+        if (!(m & ~(KR_FREE | free | 1u << DS_VFORMAT)) && ds->owner == r->owner) {
             why = KR_CALL;
             DrawCall c;
             kr_call(dc, &c);
@@ -10899,6 +10944,10 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)w[KR_CALL], (unsigned long long)w[KR_STAMPS], (unsigned long long)w[KR_HANDLES],
                 (unsigned long long)w[KR_OTHER], (unsigned long long)g_kr_stats.vtex);
             g_kr_stats = (__typeof__(g_kr_stats)){0};
+            if (g_settings.entry_replan)
+                LOG("vulkan: vk_entry_replan: %llu entries took a plan for another vertex format, %llu could not\n",
+                    (unsigned long long)g_replans[0], (unsigned long long)g_replans[1]);
+            g_replans[0] = g_replans[1] = 0;
         }
         {
             const u64* w = g_cont.why;
