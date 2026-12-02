@@ -1,0 +1,87 @@
+#version 460
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright 2026 the ScarletNX contributors */
+/* The words of the inline constant buffer writes over each ring version of a bank (cbver.c, D1 of the G2 design). The
+   ring copied the mirror's bytes of the bank into its slot first. The mirror holds guest memory as the last submission
+   left it, and the submission's inline writes are the word log, in the order of the stream. A workgroup takes a version:
+   each word of its slot gets the newest log entry before the version's place (Rec.seq) that covers it, and a word that
+   no entry covers keeps the mirror's. CMake compiles it into SPIR-V at build time (cmake/glsl.cmake). */
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Words {
+    uint w[];
+};
+struct Ent {
+    uint64_t cpu; /* the guest address written: on a word, and in one guest page */
+    uint off;     /* its bytes' offset in the log's bytes */
+    uint size;    /* a multiple of 4 */
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Log {
+    Ent e[];
+};
+struct Rec {
+    uint64_t cpu; /* the bank's guest address: on a word */
+    uint64_t dst; /* the device address of its slot */
+    uint size;    /* the slot's bytes */
+    uint seq;     /* the log's entries before the version */
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Recs {
+    Rec r[];
+};
+layout(push_constant) uniform Params {
+    uint64_t recs;
+    uint64_t log;
+    uint64_t bytes;
+    uint nrec; /* the records: the workgroups are 65,535 in x, and rows of them in y */
+} p;
+
+const uint NONE = 0xFFFFFFFFu;
+const uint MAX_HITS = 256u;
+
+shared uint s_hits[MAX_HITS];
+shared uint s_nhits;
+
+void main() {
+    uint at = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
+    if (at >= p.nrec) return;
+    Rec r = Recs(p.recs).r[at];
+    uint lid = gl_LocalInvocationID.x;
+    if (lid == 0u) s_nhits = 0u;
+    barrier();
+    uint64_t lo = r.cpu, hi = r.cpu + uint64_t(r.size);
+    Log lg = Log(p.log);
+    /* the entries before the version that cover some of its bytes */
+    for (uint i = lid; i < r.seq; i += 64u) {
+        Ent e = lg.e[i];
+        if (e.cpu < hi && e.cpu + uint64_t(e.size) > lo) {
+            uint k = atomicAdd(s_nhits, 1u);
+            if (k < MAX_HITS) s_hits[k] = i;
+        }
+    }
+    barrier();
+    uint nh = s_nhits;
+    if (nh == 0u) return;
+    Words dst = Words(r.dst);
+    for (uint k = lid; k < r.size / 4u; k += 64u) {
+        uint64_t a = lo + uint64_t(k) * 4ul;
+        uint best = NONE;
+        if (nh <= MAX_HITS) {
+            for (uint h = 0u; h < nh; h++) {
+                uint i = s_hits[h];
+                Ent e = lg.e[i];
+                if (a >= e.cpu && a < e.cpu + uint64_t(e.size) && (best == NONE || i > best)) best = i;
+            }
+        } else { /* more entries than the list holds: the newest that covers the word, from the whole log */
+            for (uint i = r.seq; best == NONE && i > 0u; i--) {
+                Ent e = lg.e[i - 1u];
+                if (a >= e.cpu && a < e.cpu + uint64_t(e.size)) best = i - 1u;
+            }
+        }
+        if (best != NONE) {
+            Ent e = lg.e[best];
+            dst.w[k] = Words(p.bytes + uint64_t(e.off) + (a - e.cpu)).w[0];
+        }
+    }
+}

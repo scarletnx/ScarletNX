@@ -3126,8 +3126,9 @@ void vk_mirror_cbv_landed(u64 page);
 /* the check (draw_state_check=1): the ring slot at device address at, compared on the GPU with the bytes b holds at o
    (the old path's), at the draw's place (mirror.c) */
 void vk_mirror_compare_ring(u64 cpu, u64 len, u64 at, VkBuffer b, u64 o);
-/* the version of bank [cpu, cpu + sz) into the ring slot at off of buf: a copy from the mirror and the entries' words
-   now over it, recorded at the submission's sync (vk_cbv_ring_flush). 1 when listed */
+/* the version of bank [cpu, cpu + sz) into the ring slot at off of buf: a copy from the mirror, and the word log's
+   words before this place over it on the GPU (cbv_words.comp), recorded at the submission's sync (vk_cbv_ring_flush).
+   1 when listed */
 int vk_cbv_ring(u64 cpu, u32 sz, VkBuffer buf, u64 off);
 void vk_cbv_ring_refused(int why); /* counts a bank that the ring did not take, by VK_RING_FB_ cause */
 /* the ring's copies of the submission, into up (the upload command buffer), after the mirror's first copies */

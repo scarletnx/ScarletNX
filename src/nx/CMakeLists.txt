@@ -346,6 +346,8 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/mirror_harvest.comp NAME mirror_harvest_spv 
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/mirror_fold.comp NAME mirror_fold_spv HEADER nx/gpu/vk/mirror_fold_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/gmmu_resolve.comp NAME gmmu_resolve_spv HEADER nx/gpu/vk/gmmu_resolve_spv.h
                TARGET vulkan1.2)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/cbv_words.comp NAME cbv_words_spv HEADER nx/gpu/vk/cbv_words_spv.h
+               TARGET vulkan1.2)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/mirror_check.comp NAME mirror_check_spv HEADER nx/gpu/vk/mirror_check_spv.h
                TARGET vulkan1.2)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/wlog_merge.comp NAME wlog_merge_spv HEADER nx/gpu/vk/wlog_merge_spv.h)

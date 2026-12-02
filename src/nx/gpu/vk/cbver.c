@@ -36,6 +36,8 @@
 #include "nx/gpu/vk/pending_pages.h"
 #include "common/utilities/bits.h"
 #include "snx_settings.h"
+#include "common/gpu/vk/vk_common.h"
+#include "nx/gpu/vk/cbv_words_spv.h" /* compiled from cbv_words.comp by the build (cmake/glsl.cmake) */
 
 #define CBV_MAX   512u  /* entries: about 4.7 KiB each */
 #define CBV_HASH  2048u /* slots of the index by page, a power of two above twice CBV_MAX */
@@ -382,6 +384,7 @@ static int cbv_read(u64 gva, void* dst, u64 size) {
 /* the writes of a run into the entries of their pages, the run already checked (cbv_write) */
 /* the runs into the entries of their pages. pc: for each run, the CPU address of each of its pieces (a piece in each
    guest page, in order), as the caller's checks found them, or NULL to look them up */
+static void log_note(u64 cpu, const u8* src, u64 n);
 static void cbv_apply(u32 n, const u64* gva, const u8* const* src, const u64* size, u64 pieces, const u64* const* pc) {
     if (!g_cbv.e && !(g_cbv.e = (CbvPage*)calloc(CBV_MAX, sizeof *g_cbv.e)))
         fatal("vulkan: out of memory for constant buffer versions");
@@ -414,6 +417,7 @@ static void cbv_apply(u32 n, const u64* gva, const u8* const* src, const u64* si
             }
             const u32 o = (u32)(cpu & 0xFFF);
             memcpy(x->b + o, src[i] + at, (size_t)k);
+            log_note(cpu, src[i] + at, k); /* for the ring's versions */
             for (u32 w = o / 4, e = (o + (u32)k) / 4; w < e;) { /* a mask for each 64 words, not a bit for each */
                 const u32 s = w % 64, c = e - w < 64 - s ? e - w : 64 - s;
                 x->mask[w / 64] |= (c == 64 ? ~0ull : ((1ull << c) - 1)) << s;
@@ -709,16 +713,38 @@ void vk_cbv_mirror_copy(VkCommandBuffer cb) {
 static const char* const k_ring_fb[VK_RING_FB_N] = {
     "no mirror sync",  "not mapped",        "off a word",      "no mirror copy yet", "under a GPU result",
     "the runtime wrote", "the CPU wrote", "owned by the GPU", "a write in place",   "no slot"};
+/* The word log: each run of words that an inline write put into the entries since the last flush, in the order of the
+   stream, with its bytes. A ring version names the log's length at its place (CbvVer.seq), and cbv_words.comp puts the
+   newest words before it over the mirror's bytes in its slot. The log keeps the runs of entries that landed in the
+   submission too: the mirror has guest memory as the last sync left it, without those landings */
+typedef struct {
+    u64 cpu;       /* on a word, in one guest page */
+    u32 off, size; /* its bytes in the log's bytes, a multiple of 4 */
+} CbvLogEnt;
+typedef struct {
+    u64 cpu, dst; /* the bank's guest address, and its slot's device address */
+    u32 size, seq;
+} CbvVer;
+typedef struct {
+    u64 recs, log, bytes;
+    u32 nrec;
+} CbvWordsParams;
 static struct {
     VkCopyMemoryIndirectCommandKHR* bank; /* from the mirror into the slots */
     u32 nbank, capbank;
-    VkCopyMemoryIndirectCommandKHR* word; /* from words (srcAddress an offset there until the flush) into the slots */
-    u32 nword, capword;
-    u8* words;
-    u64 nwords, capwords;
+    CbvLogEnt* log;
+    u32 nlog, caplog;
+    u8* bytes;
+    u64 nbytes, capbytes;
+    CbvVer* ver;
+    u32 nver, capver;
+    int pipe_on; /* 0 not made yet, 1 made, -1 off */
+    VkPipelineLayout layout;
+    VkPipeline pipe;
     struct {
         u64 banks, bytes, copies, regions, fb[VK_RING_FB_N];
         u64 n[3], ns[3]; /* the bank path: CPU versions made, from the memo, from the ring */
+        u64 words_recs, words_log; /* the versions that cbv_words.comp put words over, and the word log's entries */
     } st;
 } g_ring;
 static void ring_list_add(VkCopyMemoryIndirectCommandKHR** l, u32* n, u32* cap, u64 src, u64 dst, u64 size) {
@@ -731,18 +757,43 @@ static void ring_list_add(VkCopyMemoryIndirectCommandKHR** l, u32* n, u32* cap, 
     }
     (*l)[(*n)++] = (VkCopyMemoryIndirectCommandKHR){src, dst, size};
 }
-static u64 ring_words(const u8* p, u64 n) {
-    if (g_ring.nwords + n > g_ring.capwords) {
-        u64 c = g_ring.capwords ? g_ring.capwords * 2 : 65536;
-        while (c < g_ring.nwords + n) c *= 2;
-        u8* grown = realloc(g_ring.words, (size_t)c);
-        if (!grown) fatal("vulkan: out of memory for the ring of constant banks");
-        g_ring.words = grown;
-        g_ring.capwords = c;
+/* a run of words that went into the entries, into the word log */
+static void log_run(u64 cpu, const u8* src, u64 n) {
+    if (g_ring.nlog == g_ring.caplog) {
+        const u32 c = g_ring.caplog ? g_ring.caplog * 2 : 1024;
+        CbvLogEnt* grown = realloc(g_ring.log, (size_t)c * sizeof *grown);
+        if (!grown) fatal("vulkan: out of memory for the word log of constant banks");
+        g_ring.log = grown;
+        g_ring.caplog = c;
     }
-    memcpy(g_ring.words + g_ring.nwords, p, (size_t)n);
-    g_ring.nwords += n;
-    return g_ring.nwords - n;
+    if (g_ring.nbytes + n > g_ring.capbytes) {
+        u64 c = g_ring.capbytes ? g_ring.capbytes * 2 : 65536;
+        while (c < g_ring.nbytes + n) c *= 2;
+        u8* grown = realloc(g_ring.bytes, (size_t)c);
+        if (!grown) fatal("vulkan: out of memory for the word log of constant banks");
+        g_ring.bytes = grown;
+        g_ring.capbytes = c;
+    }
+    memcpy(g_ring.bytes + g_ring.nbytes, src, (size_t)n);
+    g_ring.log[g_ring.nlog++] = (CbvLogEnt){.cpu = cpu, .off = (u32)g_ring.nbytes, .size = (u32)n};
+    g_ring.nbytes += n;
+}
+static void log_note(u64 cpu, const u8* src, u64 n) {
+    if (g_ring.pipe_on >= 0 && vk_mirror_sync_on()) log_run(cpu, src, n);
+}
+static int words_pipe(void) {
+    if (g_ring.pipe_on) return g_ring.pipe_on > 0;
+    g_ring.pipe_on = -1;
+    const VkPushConstantRange push = {VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(CbvWordsParams)};
+    const VkPipelineLayoutCreateInfo li = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                           .pushConstantRangeCount = 1,
+                                           .pPushConstantRanges = &push};
+    if (!VK_OK(vkCreatePipelineLayout(g_vk.dev, &li, NULL, &g_ring.layout)) ||
+        !VK_OK(snx_vk_compute_pipeline(g_vk.dev, vk_pipeline_cache(), g_ring.layout, cbv_words_spv, cbv_words_spv_size,
+                                       &g_ring.pipe)))
+        fatal("vulkan: cannot make the pipeline of the constant banks' words");
+    g_ring.pipe_on = 1;
+    return 1;
 }
 void vk_cbv_ring_refused(int why) {
     if ((u32)why < VK_RING_FB_N) g_ring.st.fb[why]++;
@@ -760,33 +811,23 @@ int vk_cbv_ring(u64 cpu, u32 sz, VkBuffer buf, u64 off) {
         g_ring.st.fb[VK_RING_FB_SLOT]++;
         return 0;
     }
-    const u64 at = dst + off, end = cpu + sz;
+    if (!words_pipe()) return 0;
+    const u64 at = dst + off;
     ring_list_add(&g_ring.bank, &g_ring.nbank, &g_ring.capbank, vk_mirror_address() + cpu, at, sz);
-    u64 words = 0;
-    for (u64 p = cpu >> 12, e = (end - 1) >> 12; p <= e; p++) {
-        const CbvPage* x = find(p);
-        if (!x) continue;
-        const u64 base = p << 12;
-        const u32 lo = base < cpu ? (u32)(cpu - base) : 0, hi = end - base < 4096 ? (u32)(end - base) : 4096;
-        for (u32 w = lo / 256; w <= (hi - 1) / 256; w++) {
-            const u32 w0 = w * 64, a = lo / 4, b = hi / 4;
-            u64 m = x->mask[w];
-            if (a > w0) m &= ~0ull << (a - w0);
-            if (b < w0 + 64) m &= (1ull << (b - w0)) - 1;
-            while (m) { /* each run of words written, inside the bank */
-                const u32 s = (u32)snx_ctz64(m);
-                const u64 run = m >> s;
-                const u32 len = run == ~0ull >> s ? 64 - s : (u32)snx_ctz64(~run);
-                const u32 o = (w0 + s) * 4;
-                const u64 from = ring_words(x->b + o, (u64)len * 4);
-                ring_list_add(&g_ring.word, &g_ring.nword, &g_ring.capword, from, at + (base + o - cpu), (u64)len * 4);
-                words += (u64)len * 4;
-                m = len + s >= 64 ? 0 : m & ~(((1ull << len) - 1) << s);
-            }
+    /* the words of the submission's inline writes before this place go over the mirror's bytes on the GPU (the word
+       log). With no entry in the log yet, there is nothing to put */
+    if (g_ring.nlog) {
+        if (g_ring.nver == g_ring.capver) {
+            const u32 c = g_ring.capver ? g_ring.capver * 2 : 1024;
+            CbvVer* grown = realloc(g_ring.ver, (size_t)c * sizeof *grown);
+            if (!grown) fatal("vulkan: out of memory for the ring of constant banks");
+            g_ring.ver = grown;
+            g_ring.capver = c;
         }
+        g_ring.ver[g_ring.nver++] = (CbvVer){.cpu = cpu, .dst = at, .size = sz, .seq = g_ring.nlog};
     }
     g_ring.st.banks++;
-    g_ring.st.bytes += sz + words;
+    g_ring.st.bytes += sz;
     return 1;
 }
 static void ring_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 ss, VkAccessFlags2 sa, VkPipelineStageFlags2 ds,
@@ -816,39 +857,57 @@ static void ring_copy(VkCommandBuffer cb, const VkCopyMemoryIndirectCommandKHR* 
     g_ring.st.copies++;
     g_ring.st.regions += n;
 }
+/* the words of the word log over the versions' slots, after their banks' copies */
+static void words_put(VkCommandBuffer up) {
+    VkBuffer rb, lb, bb;
+    u64 ro, lo, bo;
+    const u64 rsize = (u64)g_ring.nver * sizeof *g_ring.ver, lsize = (u64)g_ring.nlog * sizeof *g_ring.log;
+    u8* rp = vk_stage(rsize, 16, &rb, &ro);
+    u8* lp = rp ? vk_stage(lsize, 16, &lb, &lo) : NULL;
+    u8* bp = lp ? vk_stage(g_ring.nbytes, 16, &bb, &bo) : NULL;
+    if (!bp) fatal("vulkan: no staging for the word log of constant banks (%u entries)", g_ring.nlog);
+    memcpy(rp, g_ring.ver, (size_t)rsize);
+    memcpy(lp, g_ring.log, (size_t)lsize);
+    memcpy(bp, g_ring.bytes, (size_t)g_ring.nbytes);
+    const CbvWordsParams pc = {.recs = vk_buffer_address(rb) + ro,
+                               .log = vk_buffer_address(lb) + lo,
+                               .bytes = vk_buffer_address(bb) + bo,
+                               .nrec = g_ring.nver};
+    rec_CmdBindPipeline(up, VK_PIPELINE_BIND_POINT_COMPUTE, g_ring.pipe);
+    rec_CmdPushConstants(up, g_ring.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+    rec_CmdDispatch(up, g_ring.nver < 65535 ? g_ring.nver : 65535, (g_ring.nver + 65534) / 65535, 1);
+    g_ring.st.words_recs += g_ring.nver;
+    g_ring.st.words_log += g_ring.nlog;
+}
 void vk_cbv_ring_flush(VkCommandBuffer up) {
     if (!g_ring.nbank) {
-        g_ring.nword = 0;
-        g_ring.nwords = 0;
+        g_ring.nver = 0;
+        g_ring.nlog = 0;
+        g_ring.nbytes = 0;
         return;
-    }
-    if (g_ring.nword) { /* the words into staging, and their regions' sources at their place there */
-        VkBuffer sb;
-        u64 so;
-        u8* sp = vk_stage(g_ring.nwords, 16, &sb, &so);
-        if (!sp) fatal("vulkan: no staging for the ring of constant banks (%llu bytes)", (unsigned long long)g_ring.nwords);
-        memcpy(sp, g_ring.words, (size_t)g_ring.nwords);
-        const u64 base = vk_buffer_address(sb) + so;
-        for (u32 k = 0; k < g_ring.nword; k++) g_ring.word[k].srcAddress += base;
     }
     /* the work before (the mirror's first copies, earlier submissions' writes of the mirror) before the copies */
     ring_barrier(up, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
                  VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR,
                  VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
     ring_copy(up, g_ring.bank, g_ring.nbank, VK_ADDRESS_COPY_SPARSE_BIT_KHR); /* the mirror is sparse */
-    if (g_ring.nword) {
-        /* the words go over the banks' bytes: after them (the regions of one copy have no order) */
+    if (g_ring.nver) {
+        /* the words go over the banks' bytes: after them */
         ring_barrier(up, VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                     VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR,
-                     VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_INDIRECT_COMMAND_READ_BIT);
-        ring_copy(up, g_ring.word, g_ring.nword, 0);
+                     VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                     VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+        words_put(up);
+        /* before the draws of the frame's command buffer read the slots */
+        ring_barrier(up, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
+    } else {
+        ring_barrier(up, VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                     VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
     }
-    /* before the draws of the frame's command buffer read the slots */
-    ring_barrier(up, VK_PIPELINE_STAGE_2_COPY_INDIRECT_BIT_KHR, VK_ACCESS_2_TRANSFER_WRITE_BIT,
-                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
     g_ring.nbank = 0;
-    g_ring.nword = 0;
-    g_ring.nwords = 0;
+    g_ring.nver = 0;
+    g_ring.nlog = 0;
+    g_ring.nbytes = 0;
 }
 
 void vk_cbv_init(void) {
@@ -913,9 +972,10 @@ void vk_cbv_log(void) {
                                    (double)g_ring.st.fb[i] / P);
             if (!at) snprintf(fb, sizeof fb, " none");
             LOG("vulkan: cb versions: ring: a present: %.0f banks from the ring, %.0f bytes, %.1f copies, %.0f regions; "
-                "not from the ring by cause:%s\n",
+                "%.0f versions with the word log's words put over them, from %.0f log entries; not from the ring by "
+                "cause:%s\n",
                 (double)g_ring.st.banks / P, (double)g_ring.st.bytes / P, (double)g_ring.st.copies / P,
-                (double)g_ring.st.regions / P, fb);
+                (double)g_ring.st.regions / P, (double)g_ring.st.words_recs / P, (double)g_ring.st.words_log / P, fb);
             static const char* const kinds[3] = {"CPU versions made", "versions from the memo", "ring versions"};
             char bp[384];
             int bat = 0;
@@ -924,12 +984,7 @@ void vk_cbv_log(void) {
                                 kinds[k], (double)g_ring.st.n[k] / P, (double)g_ring.st.ns[k] / P / 1e6,
                                 g_ring.st.n[k] ? (double)g_ring.st.ns[k] / (double)g_ring.st.n[k] : 0.0);
             LOG("vulkan: cb versions: bank path: a present:%s\n", bp);
-            const u32 nb = g_ring.nbank, nw = g_ring.nword; /* the lists of the open submission stay */
-            const u64 nwords = g_ring.nwords;
-            g_ring.st = (typeof(g_ring.st)){0};
-            g_ring.nbank = nb;
-            g_ring.nword = nw;
-            g_ring.nwords = nwords;
+            g_ring.st = (typeof(g_ring.st)){0}; /* only the counts: the lists of the open submission stay */
         }
         if (g_settings.draw_state_check)
             LOG("vulkan: cb versions: check: %llu versions, %llu reads and %llu landings differed from guest memory\n",
