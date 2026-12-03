@@ -22,6 +22,7 @@
 #include "nx/gpu/vk/draw_texture_shader.h"
 #include "nx/gpu/vk/pagespace.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/vk/pool_map.h"
 #include "nx/gpu/vk/descriptors.h"
 #include "nx/gpu/vk/cb_dynamic.h"
 #include "common/gpu/vk/extension_bans.h"
