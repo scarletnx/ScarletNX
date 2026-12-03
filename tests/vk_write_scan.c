@@ -83,6 +83,7 @@ u8* gmem_ptr(u64 gva, u64 size) { abort(); }
 u8* gmem_ptr_untracked(u64 gva, u64 size) { abort(); }
 int gmem_read(u64 gva, void* dst, u64 size) { abort(); }
 int gpu_mem_dirty_since(u64 since, u64 a, u64 sz) { abort(); }
+_Atomic int g_cbv_any; /* no renderer.c here: no inline constant buffer write is pending */
 u64 gpu_mem_generation(void) { abort(); }
 void gpu_mem_written_cpu(u64 cpu, u64 size) { abort(); }
 void gpu_mem_written_shader(u64 gva, u64 size) { abort(); }

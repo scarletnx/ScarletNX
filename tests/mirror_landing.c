@@ -71,6 +71,7 @@ void vk_rt_before_write_cpu(u64 cpu, u64 size) {
     g_rec.before_writes++;
 }
 void gpu_mem_written_cpu(u64 cpu, u64 size) { (void)cpu, (void)size, g_rec.written_cpu++; }
+int vk_cbv_landed_page(u64 page) { return (void)page, 0; } /* no inline constant buffer write lands here (cbver.c) */
 
 /* ------------------------------------------------ the rest: nothing these cases reach does more */
 void fatal(const char* fmt, ...) {

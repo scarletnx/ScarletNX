@@ -827,6 +827,7 @@ static void bench_replay(void) {
 void gpu_mem_written_cpu(u64 cpu, u64 size) {
     (void)cpu, (void)size;
 }
+void gpu_mem_will_write_cpu(u64 cpu, u64 size) { (void)cpu, (void)size; } /* no inline constant buffer write pending */
 int main(int argc, char** argv) {
     NvnRecHdr draw = {OP_DRAW, 8}, stride = {OP_COPY_STRIDE, 24}, end = {OP_END, 8};
     memcpy(GP(0x200), &draw, sizeof draw);

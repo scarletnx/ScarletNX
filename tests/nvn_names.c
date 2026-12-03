@@ -301,6 +301,7 @@ void nvn_replay_finish_all(void) { g_finish_all++; }
 /* the writes recorded for the renderer: how many, and the last one's range */
 static u32 g_written;
 static u64 g_written_at, g_written_size;
+void gpu_mem_will_write_cpu(u64 cpu, u64 size) { (void)cpu, (void)size; } /* no inline constant buffer write pending */
 void gpu_mem_written_cpu(u64 cpu, u64 size) {
     g_written++;
     g_written_at = cpu;

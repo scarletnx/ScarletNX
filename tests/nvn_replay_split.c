@@ -129,6 +129,15 @@ int gmem_write_now(u64 gva, const void* src, u64 size) {
     return 0;
 }
 int gmem_write_cb_now(u64 gva, const void* src, u64 size) { return gmem_write_now(gva, src, size); }
+/* a joined run of constant buffer uploads (gpu_queue.c): each upload in its order, as alone */
+int gmem_write_cb_run(u32 n, const u64* gva, const u8* const* src, const u64* size, u64 lo, u64 hi, int whole) {
+    (void)lo, (void)hi, (void)whole;
+    int r = 0;
+    for (u32 i = 0; i < n; i++)
+        if (gmem_write_cb_now(gva[i], src[i], size[i]) < 0) r = -1;
+    return r;
+}
+void gpu_mem_will_write_cpu(u64 cpu, u64 size) { (void)cpu, (void)size; } /* no inline constant buffer write pending */
 void gmem_read_quiet(u64 gva, void* dst, u64 size) { memcpy(dst, GP(gva), (size_t)size); }
 void gpu_release_write_now(u64 gva, const void* data, u32 len) { memcpy(GP(gva), data, len); }
 void gpu_i2m_block_now(const GpuI2m* t) { (void)t; }
