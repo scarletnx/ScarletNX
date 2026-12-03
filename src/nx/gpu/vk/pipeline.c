@@ -870,12 +870,18 @@ void vk_pipeline_init(void) {
     /* and read by device address from bases in the block (docs/dev/gpu-draw-path.md, step 3) */
     /* A Maxwell program finds its block at the push's byte SH_PUSH_BLOCK_AT, which its push block has free, where
        the push is plain: descriptor heaps take push words of their own */
-    const int cb_address_push = g_shader_sm86 || (!g_vk.has_descriptor_heap_support &&
-                                                  g_vk.props.limits.maxPushConstantsSize >= SH_PUSH_BYTES_TABLE);
+    /* With heaps, at SH_PUSH_BLOCK_AT_HEAPS (block_heaps): the heaps' push data holds the bytes of SH_PUSH_BLOCK_AT */
+    const int cb_address_push = g_shader_sm86 || g_vk.has_descriptor_heap_support ||
+                                g_vk.props.limits.maxPushConstantsSize >= SH_PUSH_BYTES_TABLE;
     g_spirv_translate.cb_address =
         cb_address_push && g_spirv_translate.cb_windows && g_vk.has_gbuf_address && (gates & SNX_VK_GATE_BLOCK);
     /* with the block, its bases are the banks' addresses, and a stage's table (cb_bda) would stage them again for
        each draw: the tables are for the draws that take no block */
+    g_spirv_translate.block_heaps =
+        g_spirv_translate.cb_address && !g_shader_sm86 && g_vk.has_descriptor_heap_support;
+    if (g_spirv_translate.block_heaps)
+        LOG("vulkan: a Maxwell program's block place is at push byte %u, as descriptor heaps take byte %u\n",
+            SH_PUSH_BLOCK_AT_HEAPS, SH_PUSH_BLOCK_AT);
     if (g_spirv_translate.cb_address && g_spirv_translate.cb_bda && !g_shader_sm86) {
         g_spirv_translate.cb_bda = 0;
         LOG("vulkan: constant buffers by device address: off again, the draw's block holds the banks' addresses\n");
@@ -3921,7 +3927,7 @@ static void pf_key(char* out, size_t n, size_t* guest) {
                   (u32)g_spirv_translate.split_sets,
                   (u32)g_spirv_translate.cb_windows | (u32)g_spirv_translate.cb_sizes << 1 |
                       (u32)g_spirv_translate.cb_address << 2 | (u32)g_spirv_translate.draw_index << 3 |
-                      (u32)g_spirv_translate.cb_bda << 4,
+                      (u32)g_spirv_translate.cb_bda << 4 | (u32)g_spirv_translate.block_heaps << 5,
                   (u32)g_spirv_translate.tex_table | (u32)g_spirv_translate.pool_map << 1,
                   (u32)g_spirv_translate.gbuf_address,
                   (u32)g_spirv_translate.vertex_fetch,

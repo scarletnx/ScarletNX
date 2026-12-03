@@ -521,6 +521,10 @@ static inline void shader_query_hint_unpack(const u32 words[SH_QUERY_WORDS], u8 
 /* With cb_address, a Maxwell program's push: where its per-draw block starts in its window (SNX_VKB_DRAW, in 16-byte
    units), z of the same uvec4. An SM86 program pushes that place alone, at byte 0 */
 #define SH_PUSH_BLOCK_AT        (SH_PUSH_TEX_WORDS + 8)
+/* With descriptor heaps (ShCaps.block_heaps), a Maxwell program's block place: the free word after the fragment stage's
+   18 bank offsets, y of the uvec4 at 208. The heaps take the bytes from SH_PUSH_BLOCK_AT for the third stage set's
+   table address (descriptor_heaps.h vk_descriptor_heap_push_at), and the device has only 256 bytes of push data */
+#define SH_PUSH_BLOCK_AT_HEAPS  (SH_PUSH_CB_WINDOW_FS + 36)
 /* The per-draw block of SNX_VKB_DRAW: the push constants' words of a draw (pc[SH_PUSH_BYTES_TABLE / 4]). The window
    that the binding gives is at most SNX_DRAW_WINDOW bytes (a ring chunk, vk_stage_chunk), which a program declares
    whole, so that each block the push word 0 names is inside the declared array */
@@ -674,6 +678,9 @@ typedef struct {
        bank's base is in the per-draw block (SH_DRAW_CB_BASE), its size there (SH_DRAW_CB_SIZES) bounds the reads, and no uniform buffer is
        bound for it (docs/dev/gpu-draw-path.md, step 3) */
     unsigned cb_address : 1;
+    /* with cb_address and descriptor heaps, a Maxwell program reads its block's place at SH_PUSH_BLOCK_AT_HEAPS, not
+       at SH_PUSH_BLOCK_AT */
+    unsigned block_heaps : 1;
     /* with cb_address, an SM86 vertex program finds its per-draw block at push.x plus DrawIndex blocks
        (SH_DRAW_STRIDE), so that one indirect draw can draw a run of draws whose blocks follow each other
        (docs/dev/gpu-draw-path.md, step 5). It writes where the block starts to generic SH_DRAW_INDEX_LOCATION, flat, and
