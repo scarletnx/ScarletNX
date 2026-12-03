@@ -161,7 +161,7 @@ typedef struct {
     int has_dynamic_stride; /* a binding's stride is dynamic state, which MoltenVK refuses: a pipeline holds it then */
     /* a test's: linked pipelines are never optimized, so every draw binds the link (pipeline.c) */
     int gpl_hold;
-    /* vk_fetch_unnamed (or a test's): no pipeline names the formats a vertex program fetches (PipeKey.vs_fetch
+    /* 1 (a test sets 0): no pipeline names the formats a vertex program fetches (PipeKey.vs_fetch
        stays zero), so the program takes them from each draw's record */
     int fetch_unnamed;
     /* per pipeline, exact zero/default components for out-of-range vertex fetches: only where device-wide
@@ -1849,7 +1849,7 @@ int vk_rt_drawn_fresh(Surf* s);          /* no guest-memory write has replaced t
 /* the same for its bytes [at, at + size) alone (a texture's level in one of its layers that the target gives): a
    write past them, in the rows that a taller block height puts after the level, leaves the level as it was */
 int vk_rt_drawn_fresh_in(Surf* s, u64 at, u64 size);
-/* whether the writers bump the texture events by address (ADDR_GENS_WRITE): tex_events or tic_state on */
+/* whether the writers bump the texture events by address (ADDR_GENS_WRITE): always, for the TIC states */
 int vk_tex_events_on(void);
 /* the counts of the state of each TIC (render.c, tic_state), with the render statistics */
 void vk_tic_state_log(u64 presents);

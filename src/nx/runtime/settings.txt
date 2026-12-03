@@ -1626,15 +1626,6 @@ setting Tex ix
     help draw_state_check, each texture taken from an entry is resolved again and compared. 2 = also an index from
     help the entries' guest granules, which the log of the events clears, in place of a read of each entry's
     help generations at its check (with draw_state_check, both, and compared). 0 = option A's slots
-setting TIC ways
-    key tic_ways
-    int 1 2
-    default 1
-    startup
-    help 2 = with tic_state, each TIC index of the pool map keeps two states, each of its own handle (the sampler's
-    help index in it) and way of sampling, so a texture that draws bind with two samplers in turn keeps both
-    help (docs/dev/draw-path-rewrite.md, option B). 1 = one state for each TIC index, made again at each change of
-    help its handle or way of sampling
 setting Texture events
     key tex_events
     int 0 1
@@ -1645,17 +1636,6 @@ setting Texture events
     help the same as at its last check, and no event moved over its headers or its memory since (the GPU side's
     help writes, results added or landed, a change of the targets over it, surfaces made or freed, a write into the
     help texture). 0 = each kept texture is checked at each draw (docs/dev/draw-cost.md, item 7b)
-setting TIC state
-    key tic_state
-    int 0 1
-    default 1
-    startup
-    words Off|On
-    help 1 = with pool_map, the renderer keeps the work of each texture header of the pool (its texture, view and
-    help sampler) while the stamps of that texture's own memory and headers stay the same. A slot of such a header
-    help that samples no target of its draw takes the pool map with no lookup of its own. With draw_state_check=1
-    help each such slot is also made in full, and the log counts the ones that differ. For measuring the step
-    help (docs/dev/named-draws.md, step 4)
 setting Pool map
     key pool_map
     int 0 1
@@ -1937,52 +1917,6 @@ setting Draw run stats
     help 1 = logs every 600 presents how many direct draws came in runs that one Vulkan call could draw: with nothing
     help recorded between two draws, with the index buffer's offset alone, and with descriptors, push constants and
     help vertex buffer offsets too. Counted on the recording thread's ring (vk_record=1)
-setting Fetch unnamed
-    key vk_fetch_unnamed
-    int 0 1
-    default 1
-    startup
-    words Off|On
-    help 1 = no pipeline names the formats of the attributes that a vertex program fetches (PipeKey.vs_fetch stays
-    help zero): the program reads them from each draw's record. One pipeline then serves every vertex format of a
-    help program, as with dynamic vertex input, and vk_entry_replan can keep its entry. 0 = each set of formats takes a
-    help pipeline of its own, whose driver compiles the fetch of those formats alone
-setting Entry replan
-    key vk_entry_replan
-    int 0 1
-    default 1
-    startup
-    words Off|On
-    help 1 = a kept draw entry whose vertex format changed takes a vertex plan for the new format and holds, where the
-    help format leaves its pipeline and shaders as they are: dynamic vertex input, vk_fetch_unnamed=1 for programs that
-    help fetch, and the same integer attributes. One entry then serves every vertex format of a draw
-setting Kept resolve retexture
-    key vk_kr_retex
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = a draw whose fragment program's texture handles moved since the draw before, with all else the same, takes
-    help the draw before's resolve with the new textures, where they key the same fragment variant. 0 = the full
-    help resolve for each such draw
-setting Continuation retexture
-    key vk_cont_retex
-    int 0 1
-    default 1
-    startup
-    words Off|On
-    help 1 = a draw whose fragment textures moved since the draw before, with all else the same, takes the short setup
-    help where its fragment variant stays and the pool map serves each slot (no descriptor or texture word changes).
-    help 0 = the full setup for each such draw
-setting Continuation predraw
-    key vk_cont_predraw
-    int 0 1
-    default 1
-    startup
-    words Off|On
-    help 1 = a draw after a draw that reads its targets (the pre-draw capture, or a feedback loop) takes the short setup,
-    help with the same capture number and feedback slots, while no texture barrier or guest fragment barrier came
-    help between them. 0 = such a draw keeps no short setup for the next
 setting Sparse texture sharing
     key vk_sparse_share
     int 0 1
