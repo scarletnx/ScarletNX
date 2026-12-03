@@ -261,8 +261,6 @@ const SnxConsoleSetting g_console_settings[] = {
     {"nvn_binds", OTHERS(NA(SWITCH_GPU))},
     {"tex_ix", OTHERS(NA(SWITCH_GPU))},
     {"tex_events", OTHERS(NA(SWITCH_GPU))},
-    {"tic_state", OTHERS(NA(SWITCH_GPU))},
-    {"tic_ways", OTHERS(NA(SWITCH_GPU))},
     {"vk_cb_bda", OTHERS(NA(SWITCH_GPU))},
     {"vk_dynamic_cbufs", OTHERS(NA(SWITCH_GPU))},
     {"vk_copy_indirect", OTHERS(NA(SWITCH_GPU))},

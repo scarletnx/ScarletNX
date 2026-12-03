@@ -1626,10 +1626,9 @@ static bool choose_device(SnxVkChoice* c, void* user) {
         else
             LOG("%s\n", line);
     }
-    /* vk_fetch_unnamed: the vertex programs that fetch read their formats from each draw's record, and one pipeline
-       serves every vertex format (render.c's draw_key) */
-    g_vk.fetch_unnamed = g_settings.fetch_unnamed;
-    if (g_vk.fetch_unnamed) LOG("vulkan: vk_fetch_unnamed=1: no pipeline names the formats its vertex program fetches\n");
+    /* the vertex programs that fetch read their formats from each draw's record, and one pipeline serves every vertex
+       format (render.c's draw_key). A test can name them (vulkan_vertex_formats.inc) */
+    g_vk.fetch_unnamed = 1;
     /* VK_EXT_legacy_vertex_attributes reads an attribute at any byte, which the console does: a stream whose stride
        isn't a multiple of its attributes' components is bound as the guest has it, where each draw of it otherwise
        reads a copy restrided on the GPU (render.c's restride), a dispatch that ends the rendering pass. The extension
