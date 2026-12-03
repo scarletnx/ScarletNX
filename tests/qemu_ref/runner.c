@@ -9,7 +9,7 @@
    restores over them). The return from the handler starts the word. Every slot of the code region but the word
    holds a brk pad, the window's pages are not executable, and the window is read-only while the case runs, so the
    word's next trap says what it did:
-     SIGTRAP on a pad, or SIGSEGV fetching from anywhere but the word: where it went (fall-through or branch);
+     SIGTRAP on a pad, or SIGSEGV/SIGBUS fetching from anywhere but the word: where it went (fall-through or branch);
      SIGILL at the word: UNDEF; SIGTRAP at the word: BRK, or an SVC, which the runner replaced by a brk;
      SIGSEGV at the word on a window page not yet written: the first store there, which makes the page writable
      and runs the word again; any other fault at the word: a data abort.
@@ -304,6 +304,15 @@ static void handler(int sig, Siginfo* info, void* context) {
             return;
         }
         if (info->code == SEGV_ACCERR && make_dirty(info->addr)) return;
+        g_runner.fault = info->addr;
+        stop(uc, fp, info, SNX_QREF_FAULT);
+        return;
+    case SIG_BUS:
+        if (!is_word(pc) || (pc & 3)) { /* a fetch at a misaligned target: the word went there */
+            g_runner.landing = pc;
+            stop(uc, fp, info, SNX_QREF_NEXT);
+            return;
+        }
         g_runner.fault = info->addr;
         stop(uc, fp, info, SNX_QREF_FAULT);
         return;
