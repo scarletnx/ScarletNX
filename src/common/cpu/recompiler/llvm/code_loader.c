@@ -247,6 +247,28 @@ static void ios_low_runs(size_t* runs, size_t* largest, size_t* largest_at) {
     }
 }
 
+/* Low address space held from the start of the process for the arena. The debugger maps its region in the first free
+   run that is large enough, from the bottom (0x133c00000 when one fit, else right after the guest's reservation at
+   0x7100000000, where code does not run). By the time a game starts, the menu's Metal and heaps have cut the space
+   below IOS_EXEC_TOP into runs of at most 427 MiB, and a 639 MiB arena fits in none (2026-12-02). This run is taken
+   before main, and given back just before the debugger's call, so the debugger finds it first */
+static struct {
+    vm_address_t at;
+    vm_size_t size;
+} g_ios_hold;
+[[gnu::constructor]] static void ios_hold_low(void) {
+    for (vm_size_t size = 1024ull << 20; size >= 512ull << 20; size -= 128ull << 20) {
+        vm_address_t at = 0;
+        if (vm_allocate(mach_task_self(), &at, size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) continue;
+        if ((size_t)at + size <= IOS_EXEC_TOP) {
+            g_ios_hold.at = at, g_ios_hold.size = size;
+            return;
+        }
+        vm_deallocate(mach_task_self(), at, size);
+        return; /* the first free run is already high: a smaller size lands there too */
+    }
+}
+
 /* The arena on iOS. The debugger prepares the whole arena as one region (read-execute), and code and read-only data
    are written through a read-write alias of their part of it (vm_remap, then vm_protect), which every load goes
    through. The data region is the region's tail, given back and mapped again as ordinary memory at the same place:
@@ -270,6 +292,14 @@ static int ios_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
     ios_low_runs(&runs, &largest, &largest_at);
     fprintf(stderr, "jit arena: below %#llx, %lu free runs, the largest %lu MiB at %#lx\n", IOS_EXEC_TOP,
             (unsigned long)runs, (unsigned long)(largest >> 20), (unsigned long)largest_at);
+    if (g_ios_hold.size) {
+        fprintf(stderr, "jit arena: gives back the %lu MiB held at %#lx since the start\n",
+                (unsigned long)(g_ios_hold.size >> 20), (unsigned long)g_ios_hold.at);
+        vm_deallocate(mach_task_self(), g_ios_hold.at, g_ios_hold.size);
+        g_ios_hold.size = 0;
+    } else {
+        fprintf(stderr, "jit arena: no low address space was held at the start\n");
+    }
     unsigned char* base = (unsigned char*)ios_jit_prepare(NULL, loader->reserved);
     fprintf(stderr, "jit arena: the debugger answered %p\n", (void*)base);
     if (!base || base == (unsigned char*)(size_t)-1 || (size_t)base % loader->page) {
