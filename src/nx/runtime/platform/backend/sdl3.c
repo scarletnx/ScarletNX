@@ -633,9 +633,16 @@ void video_init(const char* title, const char* addons) {
     else
         snprintf(header, sizeof header, "%s - %s", title, snx_build_info());
     /* the display's own pixels: on one scaled 2x (Wayland, a Mac) a window without it is a picture of half as many
-       each way, which the display server stretches, the game and what is drawn over it blurred alike */
-    g_sdl3.win =
-        SDL_CreateWindow(header, w, h, SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY);
+       each way, which the display server stretches, the game and what is drawn over it blurred alike. On iOS/Android,
+       open fullscreen from the start (like gui/main.c) so UIKit does not lay out the Vulkan view in portrait first */
+    SDL_WindowFlags win_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY |
+#if defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
+                                SDL_WINDOW_FULLSCREEN;
+    g_sdl3.fullscreen = 1;
+#else
+                                SDL_WINDOW_RESIZABLE;
+#endif
+    g_sdl3.win = SDL_CreateWindow(header, w, h, win_flags);
     if (!g_sdl3.win) fatal_as(SNX_ERROR_GPU_START, "SDL could not open a Vulkan window: %s", SDL_GetError());
     snx_window_icon(g_sdl3.win);
     overlay_set_display_scale(SDL_GetWindowDisplayScale(g_sdl3.win));
@@ -1633,7 +1640,10 @@ static void window_event(const SDL_Event* e) {
         case SDL_EVENT_WINDOW_EXPOSED:
         case SDL_EVENT_WINDOW_SHOWN: atomic_store_explicit(&g_sdl3.minimized, 0, memory_order_release); break;
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
-            if (e->window.windowID == SDL_GetWindowID(g_sdl3.win)) wsize_set(e->window.data1, e->window.data2);
+            if (e->window.windowID == SDL_GetWindowID(g_sdl3.win)) {
+                wsize_set(e->window.data1, e->window.data2);
+                LOG("video: the window is now %dx%d pixels\n", e->window.data1, e->window.data2);
+            }
             wsafe_set();
             break;
         case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED: wsafe_set(); break;
