@@ -234,6 +234,7 @@ const SnxConsoleSetting g_console_settings[] = {
     {"gpu_hook_trace_words", OTHERS(NA(SWITCH_GPU))},
     {"shader_corpus", {[C] = NA(PICA_SHADERS), [V] = NA(OWN_ROW), [G] = NA(NO_SHADERS), [D] = NA(NO_SHADERS)}},
     {"pipeline_stats", OTHERS(NA(SWITCH_GPU))},
+    {"pipeline_records", OTHERS(NA(SWITCH_GPU))},
     {"gl_call_census", OTHERS(NA(SWITCH_GPU))},
     {"astc_dump", OTHERS(NA(SWITCH_GPU))},
     {"sm86_dump", OTHERS(NA(SWITCH_GPU))},
