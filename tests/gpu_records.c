@@ -41,6 +41,14 @@ int gpu_on_thread(void) { return 1; }
 u64 gpu_thread_busy_ns(void) { return 0; }
 int gmem_write_now(u64 gva, const void* src, u64 size) { return (void)gva, (void)src, (int)size; }
 int gmem_write_cb_now(u64 gva, const void* src, u64 size) { return (void)gva, (void)src, (int)size; }
+/* a joined run of constant buffer uploads (gpu_queue.c): each upload in its order, as alone */
+int gmem_write_cb_run(u32 n, const u64* gva, const u8* const* src, const u64* size, u64 lo, u64 hi, int whole) {
+    (void)lo, (void)hi, (void)whole;
+    int r = 0;
+    for (u32 i = 0; i < n; i++)
+        if (gmem_write_cb_now(gva[i], src[i], size[i]) < 0) r = -1;
+    return r;
+}
 void gpu_release_write_now(u64 gva, const void* data, u32 len) { (void)gva, (void)data, (void)len; }
 void gpu_release_ticks_now(u64 gva) { (void)gva; }
 void gpu_release_stamp_ticked(u64 gva, const void* data, int top) { (void)gva, (void)data, (void)top; }

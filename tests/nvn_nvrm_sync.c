@@ -100,6 +100,7 @@ void gpu_mem_written_cpu(u64 cpu, u64 size) {
     (void)cpu;
     (void)size;
 }
+void gpu_mem_will_write_cpu(u64 cpu, u64 size) { (void)cpu, (void)size; } /* no inline constant buffer write pending */
 void logf_(int lvl, const char* fmt, ...) {
     (void)lvl;
     (void)fmt;

@@ -39,6 +39,7 @@ u64 g_draws;
    a pushbuffer across them isn't contiguous, and is copied. FAR_GPU shows 0x6000 from another 2 MiB of GPU addresses
    than 0x6000's own, which the record of constant buffer uploads tells apart (maxwell3d.c's g_wcb) */
 #define FAR_GPU 0x800000ull
+_Atomic int g_cbv_any; /* no renderer.c here: no inline constant buffer write is pending */
 u64 gmmu_translate(u64 gva) {
     if (gva >= 0xA000 && gva < 0xC000) return (gva < 0xB000 ? 0x3000 : 0x5000) + (gva & 0xFFF);
     if (gva >= FAR_GPU && gva < FAR_GPU + 0x1000) return 0x6000 + (gva & 0xFFF);

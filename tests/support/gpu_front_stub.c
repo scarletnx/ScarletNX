@@ -31,6 +31,7 @@ void gpu_dispatch(const DispatchState* d) {
     if (g_renderer->dispatch) g_renderer->dispatch(d);
 }
 void gpu_draw_states_reset(void) {}
+u64 gmmu_changes(void) { return 0; } /* no nvdrv here: the GPU MMU's table never changes */
 void gpu_method_barrier(int kind) {
     if (g_renderer->method_barrier) g_renderer->method_barrier(kind);
 }
