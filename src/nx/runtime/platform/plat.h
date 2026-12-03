@@ -117,9 +117,10 @@ int plat_vm_foreign(u64 lo, u64 hi, int (*own)(u64 a, u64 b), char* out, size_t 
 /* Calls cb for each run of pages in [p, p + size) written since they were last scanned, and watches them again.
    -1 when the host can't tell (the caller then compares contents). A page a trap holds is not reported: its consumers
    look the ownership up, and it reads as written once let go. Linux 6.7 and later use userfaultfd's asynchronous
-   write protection with PAGEMAP_SCAN, Windows the write watch of the reservation. The other POSIX hosts (macOS,
-   FreeBSD, Android, older Linux) protect what a scan reported and take the first write to it in the fault handler;
-   write_tracking=1 takes that path on any Linux, and write_tracking=2 turns all of them off */
+   write protection with PAGEMAP_SCAN, Windows the write watch of the reservation, and Apple compares contents by
+   default. The other POSIX hosts (FreeBSD, Android, older Linux) protect what a scan reported and take the first write
+   to it in the fault handler. write_tracking=1 takes that path on Apple and any Linux, and write_tracking=2 turns all
+   of them off */
 int plat_ww_scan(u8* p, u64 size, void (*cb)(u8* p, u64 size));
 /* [p, p + size) of the reservation is about to be written by the kernel (a system call given guest memory to fill),
    which the protection plat_ww_scan uses on some hosts would fail with EFAULT: the pages open, written, and no scan

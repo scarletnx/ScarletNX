@@ -415,8 +415,8 @@ void plat_vm_track(u8* p, u64 size) {
     /* Auto compares contents on Apple rather than taking page protection: measured on an M5 with one game, the
        protection lost writes (a 3D layer frozen over a live UI for two minutes while the game ran) and ran at 6.6
        frames a second, where comparing contents stayed correct at 14.2, same save, same script. write_tracking=1
-       still arms the traps, for their own diagnosis */
-    if (g_settings.write_tracking == 0) no_ww = 1;
+       still tracks writes by page protection, for its own diagnosis */
+    if (!by_signal) no_ww = 1;
 #endif
 #if SNX_UFFD
     int fd = -1, pm;
@@ -449,7 +449,8 @@ void plat_vm_track(u8* p, u64 size) {
     (void)by_signal;
     if (no_ww && g_settings.write_tracking_hot_pages == 1)
         WARN("memory: write_tracking_hot_pages=1 leaves pages hot only where page protection tracks the writes, and "
-             "write_tracking=2 tracks none: no page is hot this run\n");
+             "%s tracks none: no page is hot this run\n",
+             g_settings.write_tracking == 2 ? "write_tracking=2" : "Apple's default (write_tracking=0)");
     /* the states also serve traps by protection, where userfaultfd's minor faults don't (plat_trap_init) */
     if (!no_ww || !g_uffd_minor_on() || traps_by_signal()) wp_init(p, size, !no_ww);
 }
@@ -461,8 +462,9 @@ static void ww_remapped(u8* p, u64 size) {
     WARN("memory: could not watch remapped guest memory for writes (error %d): caches compare contents now\n", errno);
 }
 
-/* Written-page tracking by protection, where the kernel tracks no writes (macOS, FreeBSD, Android, Linux before 6.7;
-   write_tracking=1 takes it on a later Linux, to test it): a scan makes the written pages it reports read only, and the
+/* Written-page tracking by protection, where the kernel tracks no writes (FreeBSD, Android, Linux before 6.7;
+   write_tracking=1 takes it on Apple, which compares contents by default, and on a later Linux, to test it): a scan
+   makes the written pages it reports read only, and the
    first write to one faults. The fault handler (wp_fault, on the faulting thread) makes the page writable again and
    notes it written, and the write goes on. Each host page of the reservation has a state byte: WP_MAPPED while the
    reservation's own protection lets it be written (committed, or a view of the pool), WP_CLEAN while no write came
