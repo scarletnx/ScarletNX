@@ -1741,10 +1741,24 @@ VkSh* vk_shader_mesh(const DsState* ds, u64 gva, int stage, const DsMeshKey* k, 
 }
 u32 vk_shader_fold_gen(void) { return atomic_load_explicit(&g_pipeline.fold_gen, memory_order_acquire); }
 int vk_shader_fold_top(const VkSh* s) { return sh_fold_top(s); }
+/* whether s is the translation the chooser gives ds. As vk_shader_get does on a hit: the first time a translation that
+   folds more stops holding (its words changed), the chosen one's draws are asked again whether to fold their words.
+   A kept draw's seal (render.c) chooses through here and not through vk_shader_get, so without this the draws of a
+   program never counted their new words, and no translation folded them */
 int vk_shader_chosen(const DsState* ds, const VkSh* s) {
     g_pipeline.sh_ds = ds;
     g_pipeline.sh_bind = sh_bind_stage(s->stage);
-    return sh_holder(s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a) == s;
+    VkSh* holder = sh_holder(s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a);
+    if (holder != s) return 0;
+    int again = 0;
+    for (VkSh* q = atomic_load_explicit(&g_pipeline.shh[s->hash & 1023], memory_order_relaxed); q; q = q->next)
+        if (q->nfold > s->nfold && !q->fold_broke &&
+            sh_same_program(q, s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a)) {
+            q->fold_broke = 1; /* it folds more than the holder, so its words do not hold */
+            again = 1;
+        }
+    if (again) sh_fold_ask(holder);
+    return 1;
 }
 /* whether the constant buffer words s's translation read (BRX jump tables) still hold in ds's bound buffers, as
    vk_shader_get checks them on each hit */
