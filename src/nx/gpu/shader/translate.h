@@ -57,6 +57,9 @@ typedef struct {
     /* the push block's member at SH_PUSH_TEX_WORDS: x and y the vertex and fragment stages' texture words in their
        window (tex_table), z where the per-draw block starts in its window (SH_PUSH_BLOCK_AT, with cb_address) */
     u32 words_member;
+    /* the push member and component of the block's place: z of words_member, or with block_heaps y of the uvec4 at
+       SH_PUSH_BLOCK_AT_HEAPS & ~15 */
+    u32 place_member, place_comp;
     /* with draw_index (docs/dev/gpu-draw-path.md step 5), a program that reads only z and the words of its push:
        the vertex program's DrawIndex and its output of the block's place, the fragment program's input of it. A run
        of draws then shares one push, and each draw's block is the run's first plus its DrawIndex blocks

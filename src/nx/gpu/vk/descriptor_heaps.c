@@ -143,6 +143,8 @@ static_assert(SH_PUSH_CB_WINDOW + 36 <= 168 && 168 + 8 <= SH_PUSH_CB_WINDOW_FS, 
 static_assert(SH_PUSH_CB_WINDOW_FS + 36 <= 216 && 216 + 8 <= SH_PUSH_BYTES_WINDOWS,
               "the fragment window offsets' slot");
 static_assert(SH_PUSH_TEX_WORDS + 8 <= 232 && 232 + 8 <= SH_PUSH_BYTES_TABLE, "the texture words' free half");
+static_assert(SH_PUSH_BLOCK_AT_HEAPS >= SH_PUSH_CB_WINDOW_FS + 36 && SH_PUSH_BLOCK_AT_HEAPS + 4 <= 216,
+              "the block's place with heaps: clear of the fragment bank offsets and the fragment set's slot");
 static_assert(SH_PUSH_BYTES_TABLE <= 240 && 256 <= VK_DESCRIPTOR_HEAP_PUSH_SIZE, "the bytes after the push block");
 static HeapState g_heaps;
 /* Every word of every stage's last table forgotten: at a new frame (the frame's offsets go with its arena), when an

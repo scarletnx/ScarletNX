@@ -1946,7 +1946,7 @@ typedef struct {
     u32 begun; /* vk_cb_begun's count when it started */
     u32 n, indexed, first_at;
     /* the push the run shares: its uvec4 at byte push_off, whose word at_word is the first block's place (run_draw) */
-    u32 push_off, at_word, push[4];
+    u32 push_off, at_word, push_n, push[4]; /* push_n: the words pushed, 1 for the heaps' place alone */
     VkDrawIndexedIndirectCommand rec[RUN_MAX]; /* a draw that is not indexed takes its first four words */
 } DrawRun;
 static DrawRun g_run; /* under vk_lock, as g_draw_run */
@@ -1975,7 +1975,7 @@ void vk_draw_run_end(void) {
         for (u32 i = 0; i < n; i++) {
             u32 at[4] = {r->push[0], r->push[1], r->push[2], r->push[3]};
             at[r->at_word] = r->first_at + i * SH_DRAW_STRIDE;
-            rec_CmdPushConstants(r->cb, g_vk_playout, VK_PUSH_STAGES, r->push_off, sizeof at, at);
+            rec_CmdPushConstants(r->cb, g_vk_playout, VK_PUSH_STAGES, r->push_off, r->push_n * 4, at);
             if (r->indexed)
                 rec_CmdDrawIndexed(r->cb, x[i].indexCount, x[i].instanceCount, x[i].firstIndex, x[i].vertexOffset,
                                    x[i].firstInstance);
@@ -1992,6 +1992,25 @@ void vk_draw_run_end(void) {
             memcpy(p + (u64)i * stride, &d, stride);
         }
     rec_CmdDrawIndirect(r->cb, r->indexed, buf, off, VK_NULL_HANDLE, 0, n, stride);
+}
+/* whether a run's push holds the texture words of SH_PUSH_TEX_WORDS with the block's place: a Maxwell draw's without
+   heaps. An SM86 draw pushes its place at byte 0, a Maxwell draw with heaps at SH_PUSH_BLOCK_AT_HEAPS, alone */
+static inline int run_tex_words(void) { return !g_shader_sm86 && !g_spirv_translate.block_heaps; }
+/* a draw's whole push with descriptor heaps: around the stage sets' address slots (vk_descriptor_heap_push_at). The
+   third set's slot is in the push block (the texture words' z and w), which a program that reads the whole block reads
+   (a vertex program that fetches its attributes): zeros where the draw binds no third set (third: its set is bound) */
+static void heaps_push(VkCommandBuffer cb, const float* pc, int third) {
+    const u32 n = vk_push_bytes();
+    const u32 piece[3][2] = {{0, vk_descriptor_heap_push_at(0)},
+                             {vk_descriptor_heap_push_at(0) + 8, vk_descriptor_heap_push_at(1)},
+                             {vk_descriptor_heap_push_at(1) + 8, vk_descriptor_heap_push_at(2)}};
+    for (u32 i = 0; i < 3 && piece[i][0] < n; i++) {
+        const u32 end = piece[i][1] < n ? piece[i][1] : n;
+        rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, piece[i][0], end - piece[i][0],
+                             (const u8*)pc + piece[i][0]);
+    }
+    if (!third && vk_descriptor_heap_push_at(2) + 8 <= n)
+        rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, vk_descriptor_heap_push_at(2), 8, (const u32[2]){0, 0});
 }
 /* an SM86 draw whose block starts at at, which may join the run before it: count, instances, first (the
    first index, or vertex), voffset (the vertex offset of an indexed draw) and base_instance as its draw command has
@@ -2012,7 +2031,9 @@ static void run_draw(VkCommandBuffer cb, int indexed, u32 count, u32 instances, 
         return;
     }
     rec_run_end();
-    rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, push_off, 4 * sizeof push[0], push);
+    /* with heaps a Maxwell draw's place alone (SH_PUSH_BLOCK_AT_HEAPS): the words after it are the fragment set's slot */
+    const u32 push_n = push_off == SH_PUSH_BLOCK_AT_HEAPS ? 1 : 4;
+    rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, push_off, push_n * (u32)sizeof push[0], push);
     if (!can) {
         if (indexed)
             rec_CmdDrawIndexed(cb, count, instances, first, voffset, base_instance);
@@ -2021,7 +2042,9 @@ static void run_draw(VkCommandBuffer cb, int indexed, u32 count, u32 instances, 
         return;
     }
     *r = (DrawRun){.cb = cb, .begun = vk_cb_begun(), .n = 1, .indexed = (u32)indexed, .first_at = at,
-                   .push_off = push_off, .at_word = push_off ? (SH_PUSH_BLOCK_AT - SH_PUSH_TEX_WORDS) / 4 : 0,
+                   .push_off = push_off,
+                   .at_word = push_off == SH_PUSH_TEX_WORDS ? (SH_PUSH_BLOCK_AT - SH_PUSH_TEX_WORDS) / 4 : 0,
+                   .push_n = push_n,
                    .push = {push[0], push[1], push[2], push[3]}};
     r->rec[0] = x;
     g_draw_run = 1;
@@ -13148,11 +13171,13 @@ resolved:
        waits, and pushes only the uvec4 of its words */
     const int run_hold = g_shader_sm86 ? run_open : run_can;
     u32 run_push[4] = {block_at, 0, 0, 0};
-    if (run_hold && !g_shader_sm86) {
+    if (run_hold && run_tex_words()) {
         memcpy(run_push, &pc[SH_PUSH_TEX_WORDS / 4], sizeof run_push);
         run_push[(SH_PUSH_BLOCK_AT - SH_PUSH_TEX_WORDS) / 4] = block_at;
     }
-    const u32 run_off = g_shader_sm86 ? 0 : SH_PUSH_TEX_WORDS;
+    const u32 run_off = g_shader_sm86                  ? 0
+                        : g_spirv_translate.block_heaps ? SH_PUSH_BLOCK_AT_HEAPS
+                                                        : SH_PUSH_TEX_WORDS;
     /* a continuation draw: the block is made in the continuation's copy, which the next draw can take, then copied whole */
     u8* const bw = block && g_draw_depth == 1 ? g_cont.block : block;
     if (block) {
@@ -13199,27 +13224,16 @@ resolved:
         } else if (g_shader_sm86) {
             const u32 at[4] = {block_at, 0, 0, 0};
             rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, sizeof at, at);
+        } else if (vk_heaps()) { /* a Maxwell draw with heaps: its place at SH_PUSH_BLOCK_AT_HEAPS */
+            memcpy(&pc[SH_PUSH_BLOCK_AT_HEAPS / 4], &block_at, sizeof block_at);
+            heaps_push(cb, pc, bset[0] != VK_NULL_HANDLE);
         } else { /* a Maxwell draw: its own push, with the block's place at byte SH_PUSH_BLOCK_AT */
             memcpy(&pc[SH_PUSH_BLOCK_AT / 4], &block_at, sizeof block_at);
             rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, vk_push_bytes(), pc);
         }
-    } else if (vk_heaps()) {
-        /* around the stage sets' address slots, which the block leaves free (vk_descriptor_heap_push_at) */
-        const u32 n = vk_push_bytes();
-        const u32 piece[3][2] = {{0, vk_descriptor_heap_push_at(0)},
-                                 {vk_descriptor_heap_push_at(0) + 8, vk_descriptor_heap_push_at(1)},
-                                 {vk_descriptor_heap_push_at(1) + 8, vk_descriptor_heap_push_at(2)}};
-        for (u32 i = 0; i < 3 && piece[i][0] < n; i++) {
-            const u32 end = piece[i][1] < n ? piece[i][1] : n;
-            rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, piece[i][0], end - piece[i][0],
-                                 (const u8*)pc + piece[i][0]);
-        }
-        /* the third set's address slot is in the push block (the texture words' z and w), which a program that reads
-           the whole block reads (a vertex program that fetches its attributes): zeros where the draw binds no third set */
-        if (!bset[0] && vk_descriptor_heap_push_at(2) + 8 <= n)
-            rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, vk_descriptor_heap_push_at(2), 8,
-                                 (const u32[2]){0, 0});
-    } else
+    } else if (vk_heaps())
+        heaps_push(cb, pc, bset[0] != VK_NULL_HANDLE);
+    else
         rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, vk_push_bytes(), pc);
 
     if (capture && !vk_heaps())
@@ -13418,7 +13432,7 @@ static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* 
     g_cont.itype = itype;
     g_cont.run_off = run_off;
     memcpy(g_cont.run_push, run_push, sizeof g_cont.run_push);
-    g_cont.push_at = g_shader_sm86 ? 0 : (SH_PUSH_BLOCK_AT - SH_PUSH_TEX_WORDS) / 4;
+    g_cont.push_at = run_tex_words() ? (SH_PUSH_BLOCK_AT - SH_PUSH_TEX_WORDS) / 4 : 0;
     g_cont.tags = tags;
     g_cont.n = n;
     memcpy(g_cont.rt, rt, sizeof g_cont.rt);
@@ -13541,7 +13555,7 @@ static void cont_compare(int unkept, const VkSh* vs, const VkSh* fs, u32 isz, Vk
         u32 at;
         memcpy(&at, g_cont.block + SH_PUSH_TEX_WORDS, sizeof at);
         snx_st_le32(g_cont_shadow_block + SH_PUSH_TEX_WORDS, snx_le32(at));
-        if (!g_shader_sm86) push[0] = run_push[0];
+        if (run_tex_words()) push[0] = run_push[0];
     }
     if (unkept >= 0)
         what = "draw that keeps no continuation";
@@ -13909,7 +13923,7 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     if (moved & dynamic) cont_pc_dynamic(ds, bw);
     if (g_cont.fetch && vb_new) {
         snx_st_le32(bw + SH_PUSH_TEX_WORDS, words_at);
-        if (!g_shader_sm86) g_cont.run_push[0] = words_at; /* the uvec4 from SH_PUSH_TEX_WORDS: the vertex's first */
+        if (run_tex_words()) g_cont.run_push[0] = words_at; /* the uvec4 from SH_PUSH_TEX_WORDS: the vertex's first */
     }
     if (!g_cont.push) memcpy(g_draw_block[t_rc].data, bw, g_cont.bytes);
     /* the draw, as render_draw_main's indexed draw of a run */

@@ -3114,8 +3114,20 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             members[n] = vec4_u32, offsets[n++] = (stage == ST_FS ? SH_PUSH_CB_WINDOW_FS : SH_PUSH_CB_WINDOW) + 16 * k;
         u32 cbb_member = n, cbb_u64 = cb_bda ? spv_emit_type_int64(&c->emit, 0) : 0;
         if (cb_bda) members[n] = cbb_u64, offsets[n++] = SH_PUSH_CB_TABLE + 8 * (u32)shader_vk_set(stage);
+        /* with block_heaps the block's place is in the uvec4 at 208: the fragment stage's third window member, else a
+           member of its own before the words */
+        u32 place_member = 0, place_comp = 2;
+        const int words = cba_banks || table_prog || dx || fetch_mask;
+        if (words && g_spirv_translate.block_heaps) {
+            place_comp = (SH_PUSH_BLOCK_AT_HEAPS & 15u) / 4;
+            if (stage == ST_FS && cb_window)
+                place_member = first_window + 2;
+            else
+                place_member = n, members[n] = vec4_u32, offsets[n++] = SH_PUSH_BLOCK_AT_HEAPS & ~15u;
+        }
         const u32 words_member = n;
-        if (cba_banks || table_prog || dx || fetch_mask) members[n] = vec4_u32, offsets[n++] = SH_PUSH_TEX_WORDS;
+        if (words) members[n] = vec4_u32, offsets[n++] = SH_PUSH_TEX_WORDS;
+        if (words && !g_spirv_translate.block_heaps) place_member = words_member;
         for (u32 k = 0; k < n; k++) c->push_off[k] = offsets[k];
         u32 structure = spv_emit_type_struct(&c->emit, members, offsets, n);
         spv_emit_decorate(&c->emit, structure, SPV_DECORATION_BLOCK, NULL, 0);
@@ -3137,6 +3149,8 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
             c->cbw_push = push;
             c->cbw_pointer = spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, c->u32_type);
             c->words_member = words_member;
+            c->place_member = place_member;
+            c->place_comp = place_comp;
         }
         interfaces[count++] = push;
     }

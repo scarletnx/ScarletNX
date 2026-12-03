@@ -68,8 +68,8 @@ static u32 cbuf_window(DirectCtx* c, u32 bank, u32 element) {
 u32 shader_block_at(DirectCtx* c) { return c->block_place ? c->block_place : shader_block_lane(c); }
 u32 shader_block_lane(DirectCtx* c) {
     if (c->lane_place && c->lane_place_block == c->emit.block) return c->lane_place;
-    const u32 at = spv_emit_push_component_f32(&c->emit, c->cbw_pointer, c->cbw_push, shader_u32(c, c->words_member),
-                                               shader_u32(c, 2), c->u32_type);
+    const u32 at = spv_emit_push_component_f32(&c->emit, c->cbw_pointer, c->cbw_push, shader_u32(c, c->place_member),
+                                               shader_u32(c, c->place_comp), c->u32_type);
     u32 place = at;
     if (c->dx_id)
         place = spv_emit_iadd_u32(&c->emit, c->u32_type, at,
