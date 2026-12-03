@@ -471,9 +471,9 @@ GVK scales an image by its use, not by its size or usage flags (one game gives e
 
 Invalidation: host write tracking + `mem_unmap` -> `gpu_mem_changed`. Vk treats zeroed unmap/heap-return ranges
 as written at the next cache check. Write tracking (`plat_ww_scan`) is userfaultfd's asynchronous write protection
-with `PAGEMAP_SCAN` on Linux 6.7 and later, and the reservation's write watch on Windows. Every other POSIX host
-(macOS, FreeBSD, Android, older Linux; `write_tracking=1` on any Linux) protects the pages a scan reported and takes the
-first write to each in the fault handler, which opens the page again. A system call can't fault into the handler, so
+with `PAGEMAP_SCAN` on Linux 6.7 and later, and the reservation's write watch on Windows. Apple compares contents by
+default. Every other POSIX host (FreeBSD, Android, older Linux; `write_tracking=1` on Apple or any Linux) protects the
+pages a scan reported and takes the first write to each in the fault handler, which opens the page again. A system call can't fault into the handler, so
 the runtime opens what the kernel will write before the call (`plat_ww_open`, next to `own_acquire`). With
 `write_tracking_hot_pages` at `1`, or `2` (Auto, the default) a page the scans find written twice in a row stays
 writable and reads as written at each scan, for 32 scans, without its fault. A cache takes a page reported so as one

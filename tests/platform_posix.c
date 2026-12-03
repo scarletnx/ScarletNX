@@ -551,6 +551,30 @@ static _Atomic int
     g_ran; /* the sum of what the threads read: both must finish before main returns, since they read its arg */
 static void thread_fn(void* arg) { atomic_fetch_add_explicit(&g_ran, *(int*)arg, memory_order_release); }
 
+static void check_hot_pages_log(void) {
+    /* write_tracking_hot_pages=1 and 2 (Auto, the default) reach the tracking by protection; 1 is said to do nothing
+       elsewhere, and Auto says nothing there */
+    if (g_settings.write_tracking_hot_pages && g_wp_track)
+        CHECK(g_wp_hot != NULL, "write_tracking_hot_pages 1 or 2 left the tracking by protection without hot pages");
+    else if (g_settings.write_tracking_hot_pages == 1) {
+        CHECK(strstr(g_log, "memory: write_tracking_hot_pages=1 leaves pages hot only where page protection tracks "
+                            "the writes, and ") &&
+                  strstr(g_log, ": no page is hot this run\n"),
+              "write_tracking_hot_pages=1 where nothing protects pages for the tracking was not said");
+        if (g_settings.write_tracking == 2)
+            CHECK(strstr(g_log, "write_tracking=2 tracks none") != NULL,
+                  "write_tracking_hot_pages=1 with write_tracking=2 did not name write_tracking=2");
+#if defined(__APPLE__)
+        else
+            CHECK(strstr(g_log, "Apple's default (write_tracking=0) tracks none") != NULL &&
+                      !strstr(g_log, "write_tracking=2"),
+                  "write_tracking_hot_pages=1 on Apple default did not name Apple's default");
+#endif
+    } else
+        CHECK(g_wp_hot == NULL && !strstr(g_log, "write_tracking_hot_pages"),
+              "hot pages, or a line about them, with write_tracking_hot_pages 0, or 2 where nothing protects pages");
+}
+
 /* written-page tracking and decommit, in a reservation of guest memory */
 static void test_guest_memory(const char* dir) {
     char path[1200];
@@ -565,18 +589,7 @@ static void test_guest_memory(const char* dir) {
     g_log_on = 1;
     plat_vm_track(g_base, (u64)1 << 30);
     g_log_on = 0;
-    /* write_tracking_hot_pages=1 and 2 (Auto, the default) reach the tracking by protection; 1 is said to do nothing
-       elsewhere, and Auto says nothing there */
-    if (g_settings.write_tracking_hot_pages && g_wp_track)
-        CHECK(g_wp_hot != NULL, "write_tracking_hot_pages 1 or 2 left the tracking by protection without hot pages");
-    else if (g_settings.write_tracking_hot_pages == 1)
-        CHECK(strstr(g_log, "memory: write_tracking_hot_pages=1 leaves pages hot only where page protection tracks "
-                            "the writes, and ") &&
-                  strstr(g_log, ": no page is hot this run\n"),
-              "write_tracking_hot_pages=1 where nothing protects pages for the tracking was not said");
-    else
-        CHECK(g_wp_hot == NULL && !strstr(g_log, "write_tracking_hot_pages"),
-              "hot pages, or a line about them, with write_tracking_hot_pages 0, or 2 where nothing protects pages");
+    check_hot_pages_log();
     CHECK(!plat_vm_commit(g_base, 64 * 4096), "commit failed");
     if (g_settings.write_tracking == 2 || plat_ww_scan(g_base, 4096, on_written) < 0) {
         printf("written-page tracking unavailable here: only checking that it says so\n");
@@ -902,7 +915,8 @@ static void test_memory_watch(void) {
 #define BENCH_PAGES 4096u
 static struct {
     struct sigaction segv, bus; /* the process's own, which bench_signal calls */
-    u64 faults, handler_ns;
+    u64 faults, handler_ns, page;
+    unsigned shift;
     u8* lo;
     u8 seen[BENCH_PAGES], written[BENCH_PAGES];
 } g_bench;
@@ -915,7 +929,8 @@ static void bench_signal(int sig, siginfo_t* si, void* ctx) {
     g_bench.handler_ns += (u64)(b.tv_sec - a.tv_sec) * 1000000000ull + (u64)b.tv_nsec - (u64)a.tv_nsec;
 }
 static void bench_seen(u8* p, u64 size) {
-    for (u64 a = (u64)(p - g_bench.lo) >> 12, e = (u64)(p - g_bench.lo + size) >> 12; a < e && a < BENCH_PAGES; a++)
+    for (u64 a = (u64)(p - g_bench.lo) >> g_bench.shift, e = (u64)(p - g_bench.lo + size) >> g_bench.shift;
+         a < e && a < BENCH_PAGES; a++)
         g_bench.seen[a] = 1;
 }
 typedef struct {
@@ -925,7 +940,7 @@ static void bench_arm(BenchArm* r, u32 hot, u32 cold, u32 epochs) {
     struct rusage ru0, ru1;
     u32 x = 0x2545f491u; /* the same cold pages in each arm */
     memset(r, 0, sizeof *r);
-    plat_ww_scan(g_bench.lo, BENCH_PAGES * 4096ull, bench_seen); /* everything taken in: the arm starts clean */
+    plat_ww_scan(g_bench.lo, BENCH_PAGES * g_bench.page, bench_seen); /* everything taken in: the arm starts clean */
     g_bench.faults = g_bench.handler_ns = 0;
     getrusage(RUSAGE_SELF, &ru0);
     u64 start = plat_ns();
@@ -933,18 +948,18 @@ static void bench_arm(BenchArm* r, u32 hot, u32 cold, u32 epochs) {
         memset(g_bench.written, 0, sizeof g_bench.written);
         u64 t0 = plat_ns();
         for (u32 i = 0; i < hot; i++) {
-            g_bench.lo[2 * i * 4096ull + (e & 4095)]++;
+            g_bench.lo[2 * i * g_bench.page + (e & 4095)]++;
             g_bench.written[2 * i] = 1;
         }
         for (u32 i = 0; i < cold; i++) {
             x = x * 1664525u + 1013904223u;
             u32 pg = 2 * hot + (x >> 8) % (BENCH_PAGES - 2 * hot);
-            g_bench.lo[pg * 4096ull + (e & 4095)]++;
+            g_bench.lo[pg * g_bench.page + (e & 4095)]++;
             g_bench.written[pg] = 1;
         }
         u64 t1 = plat_ns();
         memset(g_bench.seen, 0, sizeof g_bench.seen);
-        plat_ww_scan(g_bench.lo, BENCH_PAGES * 4096ull, bench_seen);
+        plat_ww_scan(g_bench.lo, BENCH_PAGES * g_bench.page, bench_seen);
         u64 t2 = plat_ns();
         r->write_ns += t1 - t0;
         r->scan_ns += t2 - t1;
@@ -975,14 +990,18 @@ static void bench_ww(void) {
     struct sigaction mine;
     _Atomic u8 *hot_table = g_wp_hot, *own = NULL;
     int wrapped = 0;
-    printf("written-page tracking, benchmarked: %u epochs a pattern over %u pages\n", epochs, BENCH_PAGES);
+    g_bench.page = (u64)sysconf(_SC_PAGESIZE);
+    g_bench.shift = 0;
+    while (((u64)1 << g_bench.shift) < g_bench.page) g_bench.shift++;
+    printf("written-page tracking, benchmarked: %u epochs a pattern over %u pages of %llu bytes\n", epochs,
+           BENCH_PAGES, (unsigned long long)g_bench.page);
     u8* base = plat_vm_reserve((u64)1 << 30);
     CHECK(base != NULL, "no reservation");
     if (!base) return;
     plat_vm_track(base, (u64)1 << 30);
-    CHECK(!plat_vm_commit(base, BENCH_PAGES * 4096ull), "commit failed");
+    CHECK(!plat_vm_commit(base, BENCH_PAGES * g_bench.page), "commit failed");
     g_bench.lo = base;
-    if (g_settings.write_tracking == 2 || plat_ww_scan(base, 4096, bench_seen) < 0) {
+    if (g_settings.write_tracking == 2 || plat_ww_scan(base, g_bench.page, bench_seen) < 0) {
         printf("  no written-page tracking here (write_tracking=%d): nothing to measure\n", g_settings.write_tracking);
         return;
     }
@@ -1151,6 +1170,151 @@ static long rss_kb(const char* path) {
 }
 #endif
 
+static unsigned g_host_page_shift;
+static u64 g_host_written;
+static void init_host_page_shift(void) {
+    u64 page = (u64)sysconf(_SC_PAGESIZE);
+    unsigned shift = 0;
+    while (((u64)1 << shift) < page) shift++;
+    g_host_page_shift = shift;
+}
+static void on_host_written(u8* p, u64 size) {
+    u64 a;
+    for (a = (u64)(p - g_base) >> g_host_page_shift; a < (u64)(p - g_base + size) >> g_host_page_shift; a++)
+        if (a < 64) g_host_written |= 1ull << a;
+}
+static u64 host_scan(u64 pages) {
+    g_host_written = 0;
+    return plat_ww_scan(g_base, pages << g_host_page_shift, on_host_written) ? ~0ull : g_host_written;
+}
+static void quiet_say(const char* line) { (void)line; }
+static void run_wt_child(void (*fn)(void), const char* what) {
+    pid_t child;
+    int status = 0;
+    fflush(stdout);
+    child = fork();
+    if (!child) {
+        failures = 0;
+        fn();
+        _exit(failures != 0);
+    }
+    CHECK(child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0, what);
+}
+static void child_wt_ini(void) {
+    const IniOpt* wt = ini_find(g_debug_ini, "write_tracking");
+    CHECK(wt != NULL, "write_tracking missing from g_debug_ini");
+    if (!wt) return;
+    ini_set_say(quiet_say);
+    ini_read(wt, "0");
+    CHECK(g_settings.write_tracking == 0, "write_tracking=0 rejected");
+    ini_read(wt, "1");
+    CHECK(g_settings.write_tracking == 1, "write_tracking=1 rejected");
+    ini_read(wt, "2");
+    CHECK(g_settings.write_tracking == 2, "write_tracking=2 rejected");
+    ini_read(wt, "-1");
+    CHECK(g_settings.write_tracking == 0, "write_tracking=-1 not clamped to 0");
+    ini_read(wt, "3");
+    CHECK(g_settings.write_tracking == 2, "write_tracking=3 not clamped to 2");
+    ini_read(wt, "0");
+    ini_read(wt, "abc");
+    ini_read(wt, "");
+    ini_read(wt, "nan");
+    CHECK(g_settings.write_tracking == 0, "invalid write_tracking strings changed 0");
+    ini_read(wt, "1");
+    ini_read(wt, "abc");
+    ini_read(wt, "");
+    ini_read(wt, "nan");
+    CHECK(g_settings.write_tracking == 1, "invalid write_tracking strings changed 1");
+    ini_set_say(NULL);
+}
+static void check_wt_child_no_track(int wt, int hot, const char* want_log, const char* forbid_log) {
+    u64 page = (u64)sysconf(_SC_PAGESIZE);
+    g_base = plat_vm_reserve((u64)1 << 30);
+    CHECK(g_base != NULL, "no reservation");
+    if (!g_base) return;
+    g_settings.write_tracking = wt;
+    g_settings.write_tracking_hot_pages = hot;
+    g_log[0] = 0;
+    g_log_on = 1;
+    plat_vm_track(g_base, (u64)1 << 30);
+    g_log_on = 0;
+    CHECK(!g_wp_track && !g_wp_hot, "disabled or out-of-range write_tracking armed page protection");
+    CHECK(plat_ww_scan(g_base, page, on_host_written) < 0, "plat_ww_scan did not return -1");
+    if (want_log) CHECK(strstr(g_log, want_log) != NULL, "missing expected hot-pages warning");
+    if (forbid_log) CHECK(!strstr(g_log, forbid_log), "unexpected hot-pages warning text");
+}
+static void child_wt_off_hot(void) {
+    check_wt_child_no_track(2, 1, "write_tracking=2 tracks none: no page is hot this run\n", NULL);
+}
+#if defined(__APPLE__)
+static void child_wt_neg(void) { check_wt_child_no_track(-1, 2, NULL, NULL); }
+static void child_wt_high_hot(void) {
+    check_wt_child_no_track(3, 1, "Apple's default (write_tracking=0) tracks none: no page is hot this run\n",
+                            "write_tracking=2");
+}
+#endif
+static void test_write_tracking_bounds(void) {
+    printf("write_tracking bounds\n");
+    init_host_page_shift();
+    run_wt_child(child_wt_ini, "write_tracking ini_read bounds checks failed");
+    run_wt_child(child_wt_off_hot, "write_tracking=2 with write_tracking_hot_pages=1 check failed");
+#if defined(__APPLE__)
+    run_wt_child(child_wt_neg, "Apple write_tracking=-1 fallback check failed");
+    run_wt_child(child_wt_high_hot, "Apple write_tracking=3 with hot_pages=1 fallback check failed");
+#endif
+}
+static void check_host_page_writes(u64 page) {
+    _Atomic u8* hot = g_wp_hot;
+    g_wp_hot = NULL;
+    CHECK(host_scan(8) != ~0ull, "initial scan failed");
+    CHECK(host_scan(8) == 0, "pages reported written twice");
+    g_base[1 * page] = 1;
+    g_base[5 * page + 77] = 2;
+    CHECK(host_scan(8) == (1ull << 1 | 1ull << 5), "pages 1 and 5 not reported alone");
+    CHECK(host_scan(8) == 0, "a scan did not protect its pages again");
+    (void)g_base[3 * page];
+    g_base[2 * page] = 3;
+    CHECK(host_scan(8) == 1ull << 2, "page 2 not reported alone after a read elsewhere");
+    if (hot) {
+        memset(hot, 0, (size_t)g_wp_pages);
+        atomic_store_explicit(&g_wp_hot_n, 0, memory_order_relaxed);
+        g_wp_hot = hot;
+    }
+}
+static void test_write_tracking_host_page(void) {
+    u64 page = (u64)sysconf(_SC_PAGESIZE);
+    init_host_page_shift();
+    printf("written-page tracking (%llu-byte host pages)\n", (unsigned long long)page);
+    g_base = plat_vm_reserve((u64)1 << 30);
+    CHECK(g_base != NULL, "no reservation");
+    if (!g_base) return;
+    g_log[0] = 0;
+    g_log_on = 1;
+    plat_vm_track(g_base, (u64)1 << 30);
+    g_log_on = 0;
+    check_hot_pages_log();
+    CHECK(!plat_vm_commit(g_base, 8 * page), "commit failed");
+#if defined(__APPLE__)
+    if (g_settings.write_tracking == 1) {
+        CHECK(g_wp_track != 0, "write_tracking=1 did not enable page-protection tracking on Apple");
+        check_host_page_writes(page);
+    } else {
+        CHECK(!g_wp_track && !g_wp_hot, "Apple default or write_tracking=2 armed page protection");
+        CHECK(plat_ww_scan(g_base, page, on_host_written) < 0,
+              "plat_ww_scan did not return -1 on Apple without write_tracking=1");
+        CHECK(host_scan(8) == ~0ull, "a scan without tracking did not fail");
+    }
+#else
+    if (g_settings.write_tracking == 2 || plat_ww_scan(g_base, page, on_host_written) < 0)
+        CHECK(host_scan(8) == ~0ull, "a scan without tracking did not fail");
+    else
+        check_host_page_writes(page);
+#endif
+    g_base[2 * page] = 9;
+    plat_vm_decommit(g_base, 8 * page);
+    CHECK(!plat_vm_commit(g_base, 8 * page) && g_base[2 * page] == 0, "memory not zero after decommit");
+}
+
 int main(int argc, char** argv) {
     const char* dir = argc > 1 ? argv[1] : ".";
     char path[1200], tmp[1200], sub[1200];
@@ -1183,20 +1347,18 @@ int main(int argc, char** argv) {
         ini_read(ini_find(g_debug_ini, key), eq + 1);
     }
     if (bench) {
-        if (sysconf(_SC_PAGESIZE) == 4096)
-            bench_ww();
-        else
-            printf("benchmark skipped: this host's pages are %ld bytes, guest memory's 4096\n", sysconf(_SC_PAGESIZE));
+        bench_ww();
         printf("%u checks, %u failed\n", checks, failures);
         return failures != 0;
     }
     test_host_page();
     test_foreign();
     test_memory_watch();
+    if (g_settings.write_tracking == 0 && g_settings.write_tracking_hot_pages == 2) test_write_tracking_bounds();
     if (sysconf(_SC_PAGESIZE) == 4096)
         test_guest_memory(dir);
-    else /* plat_vm_reserve refuses the host: guest memory needs 4 KiB pages, and Apple silicon's are 16 KiB */
-        printf("guest memory skipped: this host's pages are %ld bytes\n", sysconf(_SC_PAGESIZE));
+    else
+        test_write_tracking_host_page();
 
     printf("pread and file maps\n");
     /* pread: a short count at the end, the position untouched */

@@ -91,6 +91,7 @@ enum {
     H_SMC_SUB,
     H_FAULT,
     H_LOOP,
+    H_BR_MISALIGNED,
     H_CB,
     H_CB_IMM,
     H_COUNT
@@ -114,6 +115,7 @@ static void hand(const char* cpu) {
         0xD1000420u, /* sub x0, x1, #1: the same pc as the add, so QEMU must translate it anew */
         0xF9400020u, /* ldr x0, [x1] */
         0xD61F0020u, /* br x1: to itself */
+        0xD61F0020u, /* br x1: to a misaligned target */
         0xF4C10001u, /* cbeq x1, x1, .: to itself (FEAT_CMPBR) */
         0xF5C00001u, /* cbeq x1, #0, .: to itself */
     };
@@ -158,6 +160,7 @@ static void hand(const char* cpu) {
         case H_SMC_SUB: c->state.x[1] = 100; break;
         case H_FAULT: c->state.x[1] = 8; break; /* nothing is mapped at 8 */
         case H_LOOP: c->state.x[1] = pc; break;
+        case H_BR_MISALIGNED: c->state.x[1] = 6; break;
         }
         if (snx_qref_add(&b, c, &words[i], 1, NULL, 0) != i) check(0, cpu, "add a hand-checked case");
     }
@@ -199,6 +202,8 @@ static void hand(const char* cpu) {
     check(R(H_FAULT)->outcome == SNX_QREF_FAULT && R(H_FAULT)->fault == 8 && R(H_FAULT)->pc == pc, cpu,
           "LDR from an unmapped address faults");
     check(R(H_LOOP)->outcome == SNX_QREF_TIMEOUT, cpu, "a loop times out");
+    check(R(H_BR_MISALIGNED)->outcome == SNX_QREF_BRANCH && R(H_BR_MISALIGNED)->pc == 6, cpu,
+          "BR to a misaligned address records its target");
     if (max) {
         check(R(H_CB)->outcome == SNX_QREF_BRANCH && R(H_CB)->pc == pc && !R(H_CB)->changes, cpu,
               "CBEQ to itself stops");
