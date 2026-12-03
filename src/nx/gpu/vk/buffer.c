@@ -2292,7 +2292,7 @@ void vk_ww_dirty_clear(u64 cpu, u64 len) {
     if (g_wdirty) (void)ww_dirty_words(cpu, len, 1);
 }
 static void ww_mark(u8* p, u64 n) {
-    u64 o = (u64)(p - g_mem);
+    u64 o = GA(p);
     if (o >= AS_SIZE || !n) return;
     u64 bumped = 0; /* the granules of the generations by address done (addr_gens.h), past the stamps */
     for (u64 pg = o >> 12, e = (o + n - 1) >> 12; pg <= e && pg < (AS_SIZE >> 12); pg++) {
@@ -2467,7 +2467,7 @@ static _Atomic int g_wcheck_scans;
    (scans go up through memory), marking more than was written: a cache over the rest only checks its contents once */
 static void ww_note(u8* p, u64 n) {
     WwStage* st = t_buffer.wstage;
-    u64 a = (u64)(p - g_mem);
+    u64 a = GA(p);
     if (a >= AS_SIZE || !n) return;
     if (st->n && st->r[st->n - 1].e == a)
         st->r[st->n - 1].e = a + n;
@@ -2897,7 +2897,7 @@ static int ww_take(const u8* host, u64 len) {
         atomic_store_explicit(&g_ww, 0, memory_order_release);
         return -1;
     }
-    u64 o = (u64)(host - g_mem), lo = o >> WW_LEAF_SHIFT, hi = (o + len - 1) >> WW_LEAF_SHIFT, end;
+    u64 o = GA(host), lo = o >> WW_LEAF_SHIFT, hi = (o + len - 1) >> WW_LEAF_SHIFT, end;
     if (vk_uma_import_in(o, o + len, &end) < o + len) return -1; /* pages no scan watches (ww_scan_free) */
     u32 seen = vk_ww_epoch() + 1;
     WwPeers peers;
@@ -2926,7 +2926,7 @@ static int ww_take(const u8* host, u64 len) {
 }
 /* whether a page of [host, host + len) has a stamp after since, from the stamps as they are */
 static int ww_stamped_after(const u8* host, u64 len, u32 since) {
-    u64 o = (u64)(host - g_mem);
+    u64 o = GA(host);
     for (u64 pg = o >> 12, e = (o + len - 1) >> 12; pg <= e;) {
         u64 l = pg >> (WW_LEAF_SHIFT - 12), lend = (l + 1) << (WW_LEAF_SHIFT - 12);
         if (wleaf_max(l) > since) {
@@ -2953,7 +2953,7 @@ int vk_written_quick(const u8* host, u64 len, u32 since) {
     if (ww_state() <= 0 || !host || !len || atomic_load_explicit(&g_wscan_failed, memory_order_acquire) ||
         atomic_load_explicit(&g_wclock, memory_order_relaxed) == UINT32_MAX)
         return -1;
-    u64 o = (u64)(host - g_mem), lo = o >> WW_LEAF_SHIFT, hi = (o + len - 1) >> WW_LEAF_SHIFT, end;
+    u64 o = GA(host), lo = o >> WW_LEAF_SHIFT, hi = (o + len - 1) >> WW_LEAF_SHIFT, end;
     /* a write through another address of these pages reads as none here (vk_written_since takes their peers). Any
        page of the game's with two addresses gave up for every texture: in one game's race no texture stayed quiet over
        an epoch, and each took a full check in each one */
@@ -2987,7 +2987,7 @@ int vk_ww_settled(const u8* host, u64 len) {
         atomic_load_explicit(&g_wclock, memory_order_relaxed) == UINT32_MAX ||
         atomic_load_explicit(&g_wchg_n, memory_order_acquire) || atomic_load_explicit(&g_wchg_busy, memory_order_acquire))
         return 0;
-    u64 o = (u64)(host - g_mem), lo = o >> WW_LEAF_SHIFT, hi = (o + len - 1) >> WW_LEAF_SHIFT, end, l;
+    u64 o = GA(host), lo = o >> WW_LEAF_SHIFT, hi = (o + len - 1) >> WW_LEAF_SHIFT, end, l;
     if (!mem_alias_clear(o, len)) return 0;
     if (vk_uma_import_in(o, o + len, &end) < o + len) return 0;
     const u32 seen = vk_ww_epoch() + 1;
@@ -2998,7 +2998,7 @@ int vk_ww_take(const u8* host, u64 len) { return vk_ww_settled(host, len) ? 0 : 
 u32 vk_ww_now(void) { return atomic_load_explicit(&g_wclock, memory_order_acquire); }
 int vk_ww_gen(const u8* host, u64 len, u32* gen) {
     if (!host || host < g_mem) return 0;
-    return addr_gens_read(ADDR_GENS_CPU, (u64)(host - g_mem), len, gen);
+    return addr_gens_read(ADDR_GENS_CPU, GA(host), len, gen);
 }
 void vk_ww_stats(u32 presents) {
     static u32 epoch0;
@@ -3030,7 +3030,7 @@ static int ww_cool_range(u64 a, u64 e) {
 }
 void vk_ww_cool(const u8* host, u64 len) {
     if (ww_state() <= 0 || !host || !len) return;
-    u64 o = (u64)(host - g_mem);
+    u64 o = GA(host);
     if (o >= AS_SIZE) return;
     if (len > AS_SIZE - o) len = AS_SIZE - o;
     int cooled = ww_cool_range(o, o + len);
@@ -3112,7 +3112,7 @@ static int page_written(u64 pg, u32 since) {
 }
 int vk_ww_page_after(u64 cpu, u32 since) { return page_written(cpu >> 12, since); }
 void vk_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, u64), void* user) {
-    u64 o = (u64)(host - g_mem), first = o >> 12, last = (o + len - 1) >> 12, run = 0, pg;
+    u64 o = GA(host), first = o >> 12, last = (o + len - 1) >> 12, run = 0, pg;
     int in = 0;
     for (pg = first; pg <= last + 1; pg++) {
         int w = pg <= last && page_written(pg, since);
@@ -4410,7 +4410,7 @@ static int patch_apply(const Vb* e, Patch* pt) {
     u8* p;
     if (!pt->n) return 1;
     for (u32 k = 0; k < pt->n; k++) bytes += r[k].size; /* a whole one's span is more than its runs */
-    const u64 cpu = (u64)(pt->src - g_mem);
+    const u64 cpu = GA(pt->src);
     u64 held = 0;
     for (u32 k = 0; k < pt->n && vk_uma(); k++) held += vk_uma_held(cpu + r[k].dstOffset, r[k].size) ? r[k].size : 0;
     g_gcopy.patches++;
@@ -4443,7 +4443,7 @@ static int patch_apply(const Vb* e, Patch* pt) {
 static int patch_dirty(u32 i, u64 gva, const u8* host, u64 gw, u32 ws) {
     const Vb* e = &g_vb[i];
     Patch pt = {.src = host};
-    u64 o = (u64)(host - g_mem), first = o >> 12, last = (o + e->len - 1) >> 12, run = 0;
+    u64 o = GA(host), first = o >> 12, last = (o + e->len - 1) >> 12, run = 0;
     int in = 0;
     if (vk_written_since(host, e->len, ws) < 0) return 0; /* page_written is current from here */
     for (u64 pg = first; pg <= last + 1; pg++) {
@@ -4538,7 +4538,7 @@ u32 vk_buf_map_gen(void) { return gpu_map_gen(); }
 static const u8* entry_host(Vb* e, u64 gva, u64 len) {
     if (e->host_gen != vk_buf_map_gen()) {
         const u8* p = gmem_host(gva, len);
-        e->host_cpu = p ? (u64)(p - g_mem) : ~0ull;
+        e->host_cpu = p ? GA(p) : ~0ull;
         e->host_gen = vk_buf_map_gen();
     }
     return e->host_cpu == ~0ull ? NULL : GP(e->host_cpu);

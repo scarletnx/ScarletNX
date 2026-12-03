@@ -25,7 +25,7 @@
 #endif
 
 #define W(a)  ((wchar_t*)hook_host(c, a))
-#define G(p)  ((u64)((const u8*)(p) - (const u8*)hook_host(c, 0)))
+#define G(p)  hook_guest(c, p)
 #define GN(p) ((p) ? G(p) : 0)
 
 #if defined(_WIN32) || WCHAR_MAX <= 0xFFFF

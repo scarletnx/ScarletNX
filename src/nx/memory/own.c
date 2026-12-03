@@ -811,12 +811,14 @@ static void report_owned_fault(u64 a, int write, u32 tid, int fault_state) {
 }
 
 static void own_fault(u8* p, int write, u32 tid) {
-    u64 a = (u64)(p - g_mem), page = a & ~(g_own.page - 1);
+    u64 a, page;
     int owned;
-    if (p < g_mem || a >= AS_SIZE) { /* not the guest's memory: nothing of ours, let it go */
+    if (p < g_mem || (u64)(p - g_mem) >= AS_SIZE) { /* not the guest's memory: nothing of ours, let it go */
         plat_trap_continue(p, g_own.page);
         return;
     }
+    a = GA(p);
+    page = a & ~(g_own.page - 1);
     /* A page no entry is on goes on: landed meanwhile (the message is late), or cut and not let go yet. Checked and
        let go under g_own.trap_lk, so an owner can't arm it between the two: own_begin arms under it */
     pm_lock(&g_own.trap_lk);

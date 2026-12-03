@@ -194,12 +194,12 @@ static void snapshot(void* ctx, u32 op, u64 payload, u32 size) {
             }
             capacity *= 2;
         }
-        u64 old = (u64)(uintptr_t)s->data - (u64)(uintptr_t)g_mem;
+        u64 old = GA(s->data);
         u8* grown = realloc(s->data, capacity);
         if (!grown) fatal("nvn: no memory for waiting command snapshot");
         s->data = grown;
         s->capacity = capacity;
-        u64 base = (u64)(uintptr_t)grown - (u64)(uintptr_t)g_mem;
+        u64 base = GA(grown);
         if (base != old)
             for (size_t at = 0; at < s->size;) {
                 NvnRecHdr h;
@@ -215,7 +215,7 @@ static void snapshot(void* ctx, u32 op, u64 payload, u32 size) {
         memcpy(s->data + s->size + sizeof h, &s->waits[s->wait++], sizeof(NvnReplayWait));
     } else if (size)
         memcpy(s->data + s->size + sizeof h, GP(payload), size);
-    nvn_record_relocate((u64)(uintptr_t)(s->data + s->size) - (u64)(uintptr_t)g_mem, payload - sizeof h, op, h.size);
+    nvn_record_relocate(GA(s->data + s->size), payload - sizeof h, op, h.size);
     s->size = end;
 }
 
@@ -760,7 +760,7 @@ void nvn_replay_submit(u32 queue, u32 n, u64 handles, u64* ready, u32* shown) {
         snapshot(&s, OP_END, 0, 0);
         if (s.wait != p.nwaits) fatal("nvn: command memory changed its sync waits during submission");
         j->snapshot = s.data;
-        j->handles[0] = (u64)(uintptr_t)s.data - (u64)(uintptr_t)g_mem;
+        j->handles[0] = GA(s.data);
         j->n = 1;
     }
     free(p.waits);

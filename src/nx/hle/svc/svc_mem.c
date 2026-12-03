@@ -247,7 +247,8 @@ static u32 check_physical(u64 addr, u64 size) {
     R_UNLESS(size && !(size & 0xFFF), SNX_RC_SVC_INVALID_SIZE);
     R_UNLESS(addr + size > addr, SNX_RC_SVC_INVALID_MEMORY_REGION);
     R_UNLESS(g_hle.kernel.sysres_size, SNX_RC_SVC_INVALID_STATE);
-    R_UNLESS(in_region(addr, size, ALIAS_BASE, ALIAS_SIZE), SNX_RC_SVC_INVALID_MEMORY_REGION);
+    R_UNLESS(in_region(addr, size, ALIAS_BASE, g_layout.alias_virtual ? g_layout.alias_virtual : ALIAS_SIZE),
+             SNX_RC_SVC_INVALID_MEMORY_REGION);
     R_SUCCEED();
 }
 u32 svc_map_physical(u64 addr, u64 size) {
@@ -310,7 +311,8 @@ static int code_view_ok(u64 a, u64 size, u32 attr_mask) {
    or as a code view (svcMapProcessCodeMemory's) */
 static u32 view_state(u64 dst, u64 size) {
     if (can_contain(dst, size, MS_STACK)) return MS_STACK;
-    if (ALIAS_SIZE && in_region(dst, size, ALIAS_BASE, ALIAS_SIZE)) return MS_NORMAL;
+    if (ALIAS_SIZE && in_region(dst, size, ALIAS_BASE, g_layout.alias_virtual ? g_layout.alias_virtual : ALIAS_SIZE))
+        return MS_NORMAL;
     return 0;
 }
 /* whether a view's dst is still mapped as it was: a view whose dst is gone is stale, and its source's lock has no
@@ -557,7 +559,8 @@ static u32 check_map_memory(u64 dst, u64 src, u64 size, u32* state) {
     R_UNLESS(in_region(src, size, 0, AS_END), SNX_RC_SVC_INVALID_CURRENT_MEMORY);
     if (can_contain(dst, size, MS_STACK))
         *state = MS_STACK;
-    else if (ALIAS_SIZE && in_region(dst, size, ALIAS_BASE, ALIAS_SIZE))
+    else if (ALIAS_SIZE &&
+             in_region(dst, size, ALIAS_BASE, g_layout.alias_virtual ? g_layout.alias_virtual : ALIAS_SIZE))
         *state = MS_NORMAL;
     else
         R_THROW(SNX_RC_SVC_INVALID_MEMORY_REGION);
