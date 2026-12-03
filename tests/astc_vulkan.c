@@ -200,6 +200,7 @@ void vk_stamp_cb_end(VkCommandBuffer cb, u64 value) {
     (void)value;
 }
 void vk_stamp_fold(u64 done) { (void)done; }
+void vk_cbv_land_all(int why) { (void)why; } /* no inline constant buffer write is pending here (cbver.c) */
 /* and record.c's dispatches and transfers, which it would time, and the block linear moves' callers */
 void vk_gpuprof_tag(u64 key) { (void)key; }
 void vk_gpuprof_tag_at(u64 key, const void* site) { (void)key, (void)site; }
