@@ -15,7 +15,8 @@
    bumps it when it stamps pages written, on the scanner thread or on a check's thread.
    ADDR_GENS_WRITE: by GPU address, with tex_events_shadow on (render.c tex_events_on): each GPU-side write once the
    write record has published it (maxwell3d.c's write watch by GPU address), each draw to a render target, and each
-   surface made or freed in the surface table, over their ranges.
+   surface made or freed in the surface table, over their ranges. Its bump of a slot, and its share of ADDR_GENS_TEX's,
+   is left out where no read summed the slot since the slot's last one: the sums taken before have moved already.
    ADDR_GENS_TAKE: by GPU address. surface.c bumps it over a render target's range each time it moves the take count
    (vk_rt_take_gen): the target enters or leaves the list of drawn targets, is parked or taken out of parking, or is
    written again after a search returned it. A texture's search for drawn targets over it (texture.c tex_take_drawn)
@@ -51,6 +52,8 @@ u64 addr_gens_log_head(void);
 u64 addr_gens_log_drain(u64 tail, void (*fn)(u32 slot, u32 kind, void* ctx), void* ctx);
 /* the slots of the granules of [a, a + size) into out: how many, 0 where there are more than cap (or none) */
 u32 addr_gens_slots(u64 a, u64 size, u32* out, u32 cap);
+/* ADDR_GENS_WRITE's bumps of a slot so far, and those left out for a slot that no read summed since its last one */
+void addr_gens_write_counts(u64* bumped, u64* skipped);
 /* item 7b's events are counted in ADDR_GENS_WRITE: the tex_events or tex_events_shadow setting is on */
 int addr_gens_tex_events(void);
 #endif
