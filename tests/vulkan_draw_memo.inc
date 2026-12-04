@@ -85,8 +85,9 @@ static int memo_sequence(GpuChannel* channel, const MemoDraw* draws, u32 n, int 
 
 /* the sequence three times: first to make its pipelines (a pipeline still being made is kept by no draw), then as it
    is and with draw_state_check=1. The same pixels, each draw's pixels its program's color where its triangle covers
-   them (red, the clear, elsewhere), no difference found, and the table taken by `table` draws in the last two runs */
-static int memo_case(GpuChannel* channel, const char* what, const MemoDraw* draws, u32 n, u64 table) {
+   them (red, the clear, elsewhere), no difference found, the table taken by `table` draws in the last two runs, and at
+   least `kept_min` draws kept in the second */
+static int memo_case(GpuChannel* channel, const char* what, const MemoDraw* draws, u32 n, u64 table, u64 kept_min) {
     u8 px[3][MEMO_DRAWS][2][4];
     u64 kept[3], taken[3], differs[3];
     for (int run = 0; run < 3; run++)
@@ -109,14 +110,15 @@ static int memo_case(GpuChannel* channel, const char* what, const MemoDraw* draw
             CHECK(ok && !memcmp(px[run][i], px[0][i], sizeof px[0][i]));
         }
     }
-    if (taken[1] != table || taken[2] != table || differs[1] || differs[2] || kept[1] < table)
+    if (taken[1] != table || taken[2] != table || differs[1] || differs[2] || kept[1] < kept_min)
         fprintf(stderr,
                 "draw memo, %s: %llu and %llu draws took the table (expected %llu), %llu and %llu differences, %llu "
-                "kept\n",
+                "kept (expected at least %llu)\n",
                 what, (unsigned long long)taken[1], (unsigned long long)taken[2], (unsigned long long)table,
-                (unsigned long long)differs[1], (unsigned long long)differs[2], (unsigned long long)kept[1]);
+                (unsigned long long)differs[1], (unsigned long long)differs[2], (unsigned long long)kept[1],
+                (unsigned long long)kept_min);
     CHECK(taken[1] == table && taken[2] == table && !differs[1] && !differs[2]);
-    CHECK(kept[1] >= table);
+    CHECK(kept[1] >= kept_min);
     return 0;
 }
 
@@ -1588,18 +1590,18 @@ static int check_draw_memo(void) {
     }
     /* A, B, A and B, A, B: the third draw takes the first one's state from the table */
     const MemoDraw aba[] = {{MEMO_GREEN, 0, 0, 0}, {MEMO_BLUE, 0, 0, 0}, {MEMO_GREEN, 0, 0, 0}, {MEMO_BLUE, 0, 0, 0}};
-    CHECK(!memo_case(channel, "A, B, A, B", aba, 4, 2));
-    /* one key, two vertex formats (the position from another stream): two entries of one set, each draw taking its
-       own format's */
+    CHECK(!memo_case(channel, "A, B, A, B", aba, 4, 2, 2));
+    /* one key, two vertex formats (the position from another stream): one entry for the two formats, which each draw
+       after the first takes as the last draw's entry, with no look in the table */
     const MemoDraw formats[] = {{MEMO_GREEN, 0, 0, 0}, {MEMO_GREEN, 1, 0, 0}, {MEMO_GREEN, 0, 0, 0},
                                 {MEMO_GREEN, 1, 0, 0}};
-    CHECK(!memo_case(channel, "one state in two vertex formats", formats, 4, 2));
+    CHECK(!memo_case(channel, "one state in two vertex formats", formats, 4, 0, 3));
     /* a new epoch between: made again (the table keeps within an epoch) */
     const MemoDraw epoch[] = {{MEMO_GREEN, 0, 0, 0}, {MEMO_BLUE, 0, 0, 0}, {MEMO_GREEN, 0, 1, 0}};
-    CHECK(!memo_case(channel, "A, B, a new epoch, A", epoch, 3, 0));
+    CHECK(!memo_case(channel, "A, B, a new epoch, A", epoch, 3, 0, 0));
     /* the program's code written and invalidated between: made again, and the new code drawn */
     const MemoDraw recode[] = {{MEMO_GREEN, 0, 0, 0}, {MEMO_BLUE, 0, 0, 0}, {MEMO_GREEN, 0, 0, 1}};
-    CHECK(!memo_case(channel, "A, B, A's code written, A", recode, 3, 0));
+    CHECK(!memo_case(channel, "A, B, A's code written, A", recode, 3, 0, 0));
     CHECK(!life_cases(channel));
     CHECK(!compute_pending_cases(channel));
     CHECK(!memo_gens_cases(channel));
@@ -1610,10 +1612,10 @@ static int check_draw_memo(void) {
     CHECK(!empty_header_cases(channel));
     CHECK(!last_cases(channel));
     free(channel);
-    puts("PASS draw memo: A, B, A and a state in two vertex formats take the table, a new epoch and new code make the "
-         "state again; constant buffers kept past submissions, views, samplers and a stage's last set kept in the "
-         "frame, and CPU, 3D engine and storage result writes, header writes and presents between draws drawn as "
-         "without them; draw_state_check=1 finds no difference; an inline block kept while another changes, staged "
+    puts("PASS draw memo: A, B, A takes the table, a state in two vertex formats keeps one entry, a new epoch and new "
+         "code make the state again; constant buffers kept past submissions, views, samplers and a stage's last set "
+         "kept in the frame, and CPU, 3D engine and storage result writes, header writes and presents between draws "
+         "drawn as without them; draw_state_check=1 finds no difference; an inline block kept while another changes, staged "
          "again when it does; a fragment key kept over a copy of a target and made again with the copy; headers that "
          "name no texture read zeros, their draws drawn and each header said once");
     return 0;
