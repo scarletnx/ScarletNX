@@ -9,7 +9,8 @@
    restores over them). The return from the handler starts the word. Every slot of the code region but the word
    holds a brk pad, the window's pages are not executable, and the window is read-only while the case runs, so the
    word's next trap says what it did:
-     SIGTRAP on a pad, or SIGSEGV fetching from anywhere but the word: where it went (fall-through or branch);
+     SIGTRAP on a pad, or SIGSEGV fetching from anywhere but the word (SIGBUS where that pc is not a multiple
+     of 4): where it went (fall-through or branch);
      SIGILL at the word: UNDEF; SIGTRAP at the word: BRK, or an SVC, which the runner replaced by a brk;
      SIGSEGV at the word on a window page not yet written: the first store there, which makes the page writable
      and runs the word again; any other fault at the word: a data abort.
@@ -304,6 +305,17 @@ static void handler(int sig, Siginfo* info, void* context) {
             return;
         }
         if (info->code == SEGV_ACCERR && make_dirty(info->addr)) return;
+        g_runner.fault = info->addr;
+        stop(uc, fp, info, SNX_QREF_FAULT);
+        return;
+    case SIG_BUS:
+        /* a fetch at a pc that is not a multiple of 4: the word branched there, and the PC alignment fault came at
+           the fetch (QEMU 11.1.4 raises it, where 11.1.3 gave the SIGSEGV of a fetch) */
+        if (!is_word(pc) && (pc & 3) && info->addr == pc) {
+            g_runner.landing = pc;
+            stop(uc, fp, info, SNX_QREF_NEXT);
+            return;
+        }
         g_runner.fault = info->addr;
         stop(uc, fp, info, SNX_QREF_FAULT);
         return;
