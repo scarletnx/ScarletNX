@@ -194,6 +194,67 @@ static void dump_pointees(int lvl, const char* reg, const u64* r, int nr, int wo
         logf_(lvl, "  mem %s%d %llx:%s\n", reg, i, (unsigned long long)a, line);
     }
 }
+/* 8 bytes of the guest's memory, little-endian; the caller checks that they are readable */
+static u64 rd64(u64 a) { return ((u64)gr32(a + 4) << 32) | gr32(a); }
+/* The objects a fault went through: A saves a struct on the stack that names its client at some offset, and the client's
+   first word is its vtable, so the code can be named from the saved words. A window is 0x100 bytes, so a struct that
+   holds its client at 0xd8 is covered, and each pointer in the window is followed once. Budgeted: a crash writes a
+   handful of these, not the whole stack */
+static void dump_objects(int lvl, u64 w, int* budget) {
+    static u64 seen[32];
+    static int nseen;
+    int k;
+    if (*budget <= 0 || w < 0x10000 || (w & 7) || !readable(w, 0x100)) return;
+    for (k = 0; k < nseen; k++)
+        if (seen[k] == w) return; /* one window for each address, however many words name it */
+    if (nseen < (int)(sizeof seen / sizeof *seen)) seen[nseen++] = w;
+    (*budget)--;
+    for (k = 0; k < 4; k++) {
+        char line[8 * 17 + 1];
+        size_t l = 0;
+        int j;
+        for (j = 0; j < 8; j++)
+            l += (size_t)sprintf(line + l, " %016llx", (unsigned long long)rd64(w + (u64)(0x40 * k + 8 * j)));
+        logf_(lvl, "  obj %llx+%x:%s\n", (unsigned long long)w, 0x40 * k, line);
+    }
+    for (k = 0; k < 32; k++) {
+        u64 v = rd64(w + 8 * (u64)k);
+        if (v < 0x10000 || v >= 0x100000000ull || (v & 7) || !readable(v, 16)) continue;
+        logf_(lvl, "  obj %llx[%d] -> %llx: vtable %016llx\n", (unsigned long long)w, k, (unsigned long long)v,
+              (unsigned long long)rd64(v));
+    }
+}
+/* The saved registers of each frame of a fault's callers: the ABI keeps x19 to x28 around the frame record, so the
+   objects a fault passed through (a service's client, a buffer) can be named from the dump. fp walks the chain, upward
+   through the stack, and each frame shows the 0xc0 bytes from fp-0x40 (its record, and its callee's words below it) */
+static void dump_frames(int lvl, u64 fp) {
+    int i, k, budget = 32;
+    for (i = 0; i < 8 && fp >= 0x10000; i++) {
+        u64 next, ret;
+        if (!readable(fp, 16) || !readable(fp - 0x40, 0x40) || !readable(fp + 0x40, 0x40)) break;
+        next = ((u64)gr32(fp + 4) << 32) | gr32(fp);
+        ret = ((u64)gr32(fp + 12) << 32) | gr32(fp + 8);
+        for (k = -1; k < 2; k++) {
+            char line[8 * 17 + 1];
+            size_t l = 0;
+            int j;
+            for (j = 0; j < 8; j++) {
+                u64 a = fp + (u64)(k * 0x40) + (u64)(8 * j);
+                if (!readable(a, 8)) return;
+                l += (size_t)sprintf(line + l, " %016llx",
+                                     (unsigned long long)(((u64)gr32(a + 4) << 32) | gr32(a)));
+            }
+            logf_(lvl, "  frame %d fp %llx ret %llx %+d:%s\n", i, (unsigned long long)fp, (unsigned long long)ret,
+                  k * 0x40, line);
+        }
+        for (k = -1; k < 2; k++) { /* the objects the frame's saved words name */
+            int j;
+            for (j = 0; j < 8; j++) dump_objects(lvl, rd64(fp + (u64)(k * 0x40) + (u64)(8 * j)), &budget);
+        }
+        if (next <= fp) break; /* the chain goes up the stack */
+        fp = next;
+    }
+}
 /* the last 40 SVCs (the ring svc.c's dispatch fills), each with its thread, and 32 IPC requests, oldest first. Each
    ring's count is read once: other threads go on filling them */
 static void dump_rings(int lvl) {
@@ -258,6 +319,7 @@ void kernel_dump_regs(CPU* c) {
         if (!readable(c->pc, 4)) /* a branch to where nothing is mapped: the caller's code says through what */
             dump_code(0, "code at lr", c->x[30] - 0x20, c->x[30] + 0x20, c->x[30]);
         dump_pointees(0, "x", c->x, 31, 4);
+        dump_frames(0, c->x[29]);
     }
     dump_rings(0);
 }
