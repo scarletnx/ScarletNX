@@ -1125,12 +1125,16 @@ u32 vk_rec_frame_sets(u32 slot);   /* new sets made in the slot since its reset 
    vk_lock: the next command of any thread (a pass's end on another, a submit) records the run first (rec_run_end), so
    the run's draws keep their place. A thread's own run went into a command buffer that another had ended */
 extern int g_draw_run;
-/* the commands recorded into the ring so far, by the threads that hold vk_lock: a draw whose count is still the one
-   after the draw before's draw command follows it with nothing between (render.c's continuation draws without runs) */
+/* the commands recorded into the ring so far, by the threads that hold vk_lock, other than a run's own draws and
+   the ends and begins of occlusion query segments (t_rec_neutral, the thread's depth of calls whose commands
+   change no binding). A continuation draw whose count is still the one after the draw before's draw command
+   follows it with the draw before's pass, pipeline and sets still bound (render.c cont_pass_same): with no run
+   between them, or after the draw before's run ended for a reset or report of the samples passed */
 extern u64 g_rec_seq;
+extern _Thread_local u32 t_rec_neutral;
 void vk_draw_run_end(void);
 static inline void rec_run_end(void) {
-    g_rec_seq++;
+    if (!t_rec_neutral) g_rec_seq++;
     if (g_draw_run) vk_draw_run_end();
 }
 void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline pipe);

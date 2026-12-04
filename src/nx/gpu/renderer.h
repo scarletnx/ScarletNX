@@ -297,6 +297,7 @@ void gpu_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o);
 /* whether the running draw record came right after a draw record of the same slot, with no record between them, and
    is not a fresh one */
 int gpu_ds_adjacent(void);
+void gpu_ds_adjacent_pass(void); /* the record that runs now leaves the draw before adjacent */
 /* A probe of a draw record's steps on the renderer's side: counter ticks at each mark of the draw being run (0 where it
    didn't come there), summed by ds_run for each draw that reached them all. gpu_draw_marks_take: the sums since the
    last take, and the draws */

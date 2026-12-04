@@ -172,13 +172,21 @@ u64 gpu_draw_marks_take(u64 sums[DM_N]) {
 /* the last draw record's place in the queue's records other than constant buffer uploads (gq_seq) and its slot, and
    whether the running one is next. An upload between two draws doesn't keep the second from continuing the first:
    the continuation looks up its banks again (cb_address) and checks the kept resolve's handles (kr_holds). A Maxwell
-   game's inline uploads came about three a draw, and 2.27 M draws in 600 presents took the full setup for them */
+   game's inline uploads came about three a draw, and 2.27 M draws in 600 presents took the full setup for them.
+   passed: the records stepped over (gpu_ds_adjacent_pass), which count as the uploads do */
 static struct {
-    u64 seq;
+    u64 seq, passed;
     u32 slot;
     int drew, adjacent;
 } g_ds_adj;
 int gpu_ds_adjacent(void) { return g_ds_adj.adjacent; }
+/* A call that changes nothing that a continuation draw keeps. A reset of the samples-passed
+   counter ends the open query segment, and the continuation begins its own (vk_query_draw after cont_pass_same). A
+   render enable changes only the owner's predicate or whether its draws are off: a continuation is neither kept nor
+   taken with a predicate (cont_keep, cont_draw), and a draw that is off is skipped before the adjacency. Either can
+   end the rendering pass (a copy of the query results), which cont_pass_same sees. Each recorder command records the
+   open draw run first (rec_run_end), so the draws keep their place around the call's commands */
+void gpu_ds_adjacent_pass(void) { g_ds_adj.passed++; }
 /* the renderer's side: the record into its copy, then the renderer's call */
 static void ds_run_record(const void* arg, u64 bytes) {
     if (g_settings.draw_timing) {
@@ -212,11 +220,11 @@ static void ds_run_record(const void* arg, u64 bytes) {
             g_draw_marks[DM_CALL] = DRAW_MARK();
             u64 all_seq, cb_seq;
             gq_seq(&all_seq, &cb_seq);
-            g_ds_adj.adjacent =
-                g_ds_adj.drew && all_seq - cb_seq == g_ds_adj.seq + 1 && r.slot == g_ds_adj.slot && !r.fresh;
+            g_ds_adj.adjacent = g_ds_adj.drew && all_seq - cb_seq - g_ds_adj.passed == g_ds_adj.seq + 1 &&
+                                r.slot == g_ds_adj.slot && !r.fresh;
             g_renderer->draw(c, &dc, own);
             gq_seq(&all_seq, &cb_seq);
-            g_ds_adj.seq = all_seq - cb_seq;
+            g_ds_adj.seq = all_seq - cb_seq - g_ds_adj.passed;
             g_ds_adj.slot = r.slot;
             g_ds_adj.drew = 1;
             g_ds_adj.adjacent = 0;
@@ -472,7 +480,10 @@ static void call_run(const void* arg, u64 bytes) {
         case RC_STREAM_END: g_renderer->stream_end(); break;
         case RC_READY: g_renderer->ready(); break;
         case RC_STREAM_RUN: g_renderer->stream_run((int)c.a); break;
-        case RC_SAMPLES_RESET: g_renderer->samples_reset(c.a); break;
+        case RC_SAMPLES_RESET:
+            g_renderer->samples_reset(c.a);
+            gpu_ds_adjacent_pass();
+            break;
         case RC_SAMPLES_ENABLE: g_renderer->samples_enable(c.a, (int)c.b); break;
         case RC_MEM_SEEN: g_renderer->mem_seen(); break;
         case RC_MEM_CHANGED: g_renderer->mem_may_have_changed(); break;

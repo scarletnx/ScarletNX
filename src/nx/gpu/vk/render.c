@@ -1951,6 +1951,7 @@ typedef struct {
 } DrawRun;
 static DrawRun g_run; /* under vk_lock, as g_draw_run */
 static u64 g_run_draws, g_run_calls; /* for the statistics: draws that went in runs, and the calls they took */
+static void run_record(const DrawRun* r, u32 n);
 void vk_draw_run_end(void) {
     g_draw_run = 0; /* first: the commands below record nothing of the run again */
     DrawRun* r = &g_run;
@@ -1959,6 +1960,11 @@ void vk_draw_run_end(void) {
     if (!n) return;
     g_run_draws += n;
     g_run_calls++;
+    t_rec_neutral++; /* the run's own draws, which a continuation's run follows (g_rec_seq) */
+    run_record(r, n);
+    t_rec_neutral--;
+}
+static void run_record(const DrawRun* r, u32 n) {
     const VkDrawIndexedIndirectCommand* x = r->rec;
     if (n == 1) {
         if (r->indexed)
@@ -10869,10 +10875,9 @@ static struct {
     u32 tags, n, writes;
     int zt_ro;
     /* a draw with no block (a Maxwell draw where the banks' reads from the block are off, cb_address): block holds its
-       push constants, which the short setup pushes whole with its own words, and seq is g_rec_seq after its draw
-       command, in place of the open run */
+       push constants, which the short setup pushes whole with its own words, in place of the open run */
     int push;
-    u64 seq;
+    u64 seq; /* g_rec_seq after its draw command */
     /* a vertex program that reads textures: its slots, and the key of its set's textures part as the draw before
        took or kept it (TexPart.drawn). The set stays bound while that part holds for the draw (cont_vtex) */
     int vnt;
@@ -13297,7 +13302,6 @@ resolved:
             if (push_cont && g_cont.valid) { /* its push constants, little-endian as a block holds them */
                 memcpy(g_cont.block, pc, SH_PUSH_BYTES_TABLE);
                 snx_le32_array(g_cont.block, SNX_DRAW_WORDS);
-                g_cont.seq = g_rec_seq;
             }
             g_cont.pipe = pipe;
             g_cont.cur = found;
@@ -13434,6 +13438,7 @@ static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* 
     g_cont.vnt = vs->si.ntex;
     g_cont.vkey = g_cont.vnt && g_tex_part[t_rc][vs_bind].nt == (u32)g_cont.vnt ? g_tex_part[t_rc][vs_bind].drawn : 0;
     g_cont.valid = g_cont.bytes <= sizeof g_cont.block && (g_cont.push || g_draw_run) && (!g_cont.vnt || g_cont.vkey);
+    g_cont.seq = g_rec_seq;
 }
 /* whether the textures of the draw before's vertex program are this draw's: the handles read again from the bank, as
    stage_set_ reads them, make the key of the textures part that the draw before's set took or kept, and that part
@@ -13483,14 +13488,18 @@ static int cont_no(int why) {
 static u32 cont_pc0(const DsState* ds, const DrawCall* dc) {
     return !g_vk.has_shader_draw_parameters ? ds->dyn.depth_word : dc->base_instance - ds->dyn.depth_word;
 }
-/* whether the open pass and run are the draw before's, as it left them: nothing was recorded after its draw */
+/* whether the open pass and run are the draw before's, as it left them: nothing was recorded after its draw. Or,
+   the run ended with only the ends and begins of query segments recorded since
+   (g_rec_seq): a reset or report of the samples passed between the two draws. The pass, pipeline, sets and buffers
+   are still bound, and run_draw begins the draw's own run with its push */
 static int cont_pass_same(VkCommandBuffer cb) {
     if (vk_submit_number() != g_cont.submit || vk_frame_id() != g_cont.frame || cb != g_cont.cb ||
         vk_cb_begun() != g_cont.begun || g_vk_passes != g_cont.passes || !g_rp[t_rc].open || !g_rp[t_rc].begun)
         return 0;
-    if (g_cont.push) return !g_draw_run && g_rec_seq == g_cont.seq; /* no run: no command since its draw's */
-    return g_draw_run && g_run.cb == cb && g_run.begun == g_cont.begun && g_run.n &&
-           g_run.first_at + (g_run.n - 1) * SH_DRAW_STRIDE == g_cont.block_at;
+    if (g_draw_run)
+        return !g_cont.push && g_run.cb == cb && g_run.begun == g_cont.begun && g_run.n &&
+               g_run.first_at + (g_run.n - 1) * SH_DRAW_STRIDE == g_cont.block_at;
+    return (g_cont.push || !t_rc) && g_rec_seq == g_cont.seq; /* no command since its draw's */
 }
 /* draw_state_check=1: the full setup of a draw that the short setup would take, at its draw command, against what
    the short setup takes from the draw before. Its block words but the banks' are the draw before's, but the first
@@ -13930,12 +13939,12 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         draw_dynamic(cb, ds, dc, &dd, 0, viewport);
     }
     const u32 first_index = index_bind(cb, ibuf, ioff, itype, 1);
-    if (g_cont.push) {
+    if (g_cont.push)
         rec_CmdDrawIndexed(cb, dc->count, dc->instances, first_index, (i32)dc->base_vertex, dc->base_instance);
-        g_cont.seq = g_rec_seq;
-    } else
+    else
         run_draw(cb, 1, dc->count, dc->instances, first_index, (i32)dc->base_vertex, dc->base_instance, block_at, 1,
                  g_cont.run_off, push);
+    g_cont.seq = g_rec_seq; /* after its draw command, as cont_keep takes it */
 #if defined(SNX_TRACY)
     if (zoned) vk_gpuprof_op_end(cb);
 #endif
