@@ -100,13 +100,16 @@ rules that sessions get wrong, and it points to the skills that hold the procedu
 
 ## Build and run
 
+The data folder is `~/.local/share/scarletnx` on Linux, `~/Library/Application Support/scarletnx` on macOS, and
+`%APPDATA%\scarletnx` on Windows. The commands below name it `<data>`.
+
 | Task | Command |
 | --- | --- |
-| Build the runtime (with hactool in its driver) and the third-party libraries. The build deploys to each game in `recompiled/` of the data folder (`~/.local/share/scarletnx/` on Linux, `SNX_RECOMPILED_DIR`). | `cmake --preset default -B build && cmake --build build`. On Windows, run `scripts\bootstrap.ps1` one time, and `Set-ExecutionPolicy -Scope Process Bypass` and `. scripts\env.ps1` in each window. |
+| Build the runtime (with hactool in its driver) and the third-party libraries. The build deploys to each game in `<data>/recompiled/`. `-DSNX_RECOMPILED_DIR` names another deploy folder. | `cmake --preset default -B build && cmake --build build`. On Windows, run `scripts\bootstrap.ps1` one time, and `Set-ExecutionPolicy -Scope Process Bypass` and `. scripts\env.ps1` in each window. |
 | Cross-build for Windows (llvm-mingw on PATH) | `cmake --preset windows-cross && cmake --build --preset windows-cross` |
 | Extract a dump | `build/scarletnx -x "Game.xci" --name Game [--update u.nsp]` |
-| Recompile a game into `recompiled/<id>/` of the data folder. The folder has the title ID as its name, or the name that you give after the folder. | `build/scarletnx -r work/Game` |
-| Run with a script of inputs and a screenshot | `cd ~/.local/share/scarletnx/recompiled/<id> && ./<id> --seconds=60 --shot=/path/out --script=ms:hexbuttons,...` |
+| Recompile a game into `<data>/recompiled/<id>/`. The folder has the title ID as its name, or the name that you give after the folder. | `build/scarletnx -r work/Game` |
+| Run with a script of inputs and a screenshot | `cd "<data>/recompiled/<id>" && ./<id> --seconds=60 --shot=/path/out --script=ms:hexbuttons,...` |
 | Name addresses or disassemble game code | `tools/symbols.py work/Game ADDR...` / `tools/disasm.py work/Game FUNC` |
 | Summarize a log (also the log of a player), or the game reports on GitHub | `build/scarletnx --scan-log LOG [--format markdown]` / `scripts/game-reports.py index [--title-id ID]`. The `scarletnx` MCP server (`build/scarletnx --mcp`, `.mcp.json`) has both, and the code of the game. Its GDB tools (`mcp_gdb.c`) debug a game that starts with `-S` or `-s`. |
 | Run the tests | `ctest --test-dir build` (`-R swipc` for the IPC generator) |

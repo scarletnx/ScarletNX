@@ -104,7 +104,9 @@ A profile is only as good as its scene. Make the same work happen in every run:
 - **Keep the machine quiet.** No build, no second game, no other GPU load. A desktop compositor shares the GPU.
 
 ```sh
-games="${XDG_DATA_HOME:-$HOME/.local/share}/scarletnx/recompiled"
+data="${XDG_DATA_HOME:-$HOME/.local/share}/scarletnx"
+if [ "$(uname -s)" = Darwin ]; then data="$HOME/Library/Application Support/scarletnx"; fi
+games="$data/recompiled"
 g="$games/<id>/<id>"
 "$g" --state-load=2000:1 --input-replay=1 --frames=1800 --fps-limit=0 --vsync=0
 ```
@@ -502,8 +504,10 @@ recording was slower than the GPU) and "after" (a semaphore wait). It needs time
 it as `0`.
 
 ```sh
+state="${XDG_STATE_HOME:-$HOME/.local/state}/scarletnx"
+if [ "$(uname -s)" = Darwin ]; then state="$HOME/Library/Application Support/scarletnx/state"; fi
 "$g" --state-load=2000:1 --seconds=60 --fps-limit=0 --vsync=0 --vk-gpu-profile=1 --log=1
-grep 'vulkan: GPU' ~/.local/state/scarletnx/recompiled/<id>/<id>.log   # the 10-second summaries
+grep 'vulkan: GPU' "$state/recompiled/<id>/<id>.log"   # the 10-second summaries
 ```
 
 It works in every build, with no external tool, on every platform with timestamps (Android included). Off, it costs
