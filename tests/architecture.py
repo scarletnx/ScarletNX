@@ -1539,6 +1539,55 @@ def check_config_files(repo):
     return errors
 
 
+# The GPU layers stay platform neutral. A platform difference there belongs to a Vulkan capability check, or to the
+# platform layer (src/common/platform, src/nx/runtime/platform), never to a compile-time branch in the renderer. A new
+# conditional in these layers needs an entry in tests/platform_scope.txt with its reason, so growth is deliberate.
+PLATFORM_LAYERS = ('src/common/gpu', 'src/nx/gpu')
+PLATFORM_CONDITIONAL = re.compile(r'__APPLE__|_WIN32|__linux__|__FreeBSD__|__ANDROID__')
+
+
+def platform_scope_budget(repo):
+    manifest = repo / 'tests' / 'platform_scope.txt'
+    budget = {}
+    if not manifest.exists():
+        return budget
+    for line in manifest.read_text().splitlines():
+        line = line.split('#', 1)[0].strip()
+        if not line:
+            continue
+        path, count = line.split(None, 1)
+        budget[path] = int(count)
+    return budget
+
+
+def platform_scope_counts(repo):
+    counts = {}
+    for layer in PLATFORM_LAYERS:
+        root = repo / layer
+        if not root.is_dir():
+            continue
+        for path in root.rglob('*'):
+            if path.suffix not in {'.c', '.h', '.inc', '.m', '.mm', '.cpp'}:
+                continue
+            code = without_comments(path.read_text(errors='ignore'), literals=False)
+            found = len(PLATFORM_CONDITIONAL.findall(code))
+            if found:
+                counts[path.relative_to(repo).as_posix()] = found
+    return counts
+
+
+def check_platform_scope(repo):
+    errors = []
+    budget = platform_scope_budget(repo)
+    for path, found in sorted(platform_scope_counts(repo).items()):
+        if path not in budget:
+            errors.append(f'{path}: {found} platform conditional(s), and the GPU layers stay platform neutral: '
+                          f'put the difference in the platform layer, or add the file to tests/platform_scope.txt')
+        elif found > budget[path]:
+            errors.append(f'{path}: {found} platform conditional(s), {budget[path]} allowed by tests/platform_scope.txt')
+    return errors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[1])
@@ -1567,6 +1616,7 @@ def main():
         + check_record_inputs(args.repo.resolve())
         + check_state_fns(args.repo.resolve())
         + check_dynamic_descriptors(args.repo.resolve())
+        + check_platform_scope(args.repo.resolve())
         + check_packages(args.repo.resolve())
         + check_cmake_versions(args.repo.resolve())
         + check_device_makers(args.repo.resolve())
