@@ -10,6 +10,7 @@
 #include "nx/runtime/platform/log.h"
 
 #define DIAG_VABORT "_ZN2nn4diag6detail10VAbortImplEPKcS3_S3_iPKNS_6ResultEPKNS_2os17UserExceptionInfoES3_RSt9__va_list"
+#define DIAG_ABORT_RESULT "_ZN2nn4diag6detail5AbortEPKNS_6ResultE"
 
 /* the guest C string at a, cut to n - 1 bytes and its bytes outside printable ASCII as '?', or "none" for a null
    pointer. The SDK passes its own string literals; a pointer outside guest memory faults here as the function's own
@@ -41,4 +42,19 @@ void diag_abort(CPU* c, u64 condition, u64 function, u64 file, i32 line, u64 res
     if (!own)
         fatal("nn::diag abort: %s at %llx has no code of its own to run", DIAG_VABORT, (unsigned long long)own_at);
     own(c, own_at); /* the registers as the call left them: the function stops the game as it does unhooked */
+}
+
+/* The overload an assert reaches with a Result and no message. It stops the game with the Result as the break's
+   information and never returns. Its caller is what a crash report needs, and the frame-pointer walk of a crash cannot
+   name it: the address of the call is logged here, with the Result the assert checked and the caller's frame */
+void diag_result_abort(CPU* c, u64 result) {
+    u64 at = kernel_find_symbol_exact(DIAG_ABORT_RESULT);
+    GuestFn own = hook_original(at);
+    u64 fp = c->x[29];
+    LOG("nn::diag abort (Result) from lr %llx fp %llx (%llx %llx) with result %08x\n", (unsigned long long)c->x[30],
+        (unsigned long long)fp, fp ? (unsigned long long)snx_ld_le64(hook_host(c, fp)) : 0ull,
+        fp ? (unsigned long long)snx_ld_le64(hook_host(c, fp + 8)) : 0ull,
+        result ? snx_ld_le32(hook_host(c, result)) : 0);
+    if (!own) fatal("nn::diag::detail::Abort(Result) at %llx has no code of its own to run", (unsigned long long)at);
+    own(c, at);
 }
