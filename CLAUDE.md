@@ -18,6 +18,10 @@ rules that sessions get wrong, and it points to the skills that hold the procedu
   `recompiled/` (code, data, saves, logs) and shader or texture dumps stay local. Commit messages and docs can quote
   addresses, symbol names and short disassembly, but never extracted files. `.claude/hooks/guard.py` blocks the
   obvious ways.
+- **A test that repeats starts from a save state.** A load reaches gameplay in seconds, and a cold run takes minutes.
+  Use a state for each comparison, probe and rate, and start an investigation's later runs from one. If a fault repeats at
+  one moment, save a state shortly before that moment. The `snx-run` skill has the flags, the traps, what a state does not
+  hold, and the slots safety.
 - **A build is not a test.** To verify a runtime change, run the game (`snx-run` skill) through the scene that the
   change affects. The commit tells what you ran. If a change fixes a crash, run the game enough times to show that
   the game does not crash again. One good run does not prove the fix of an intermittent crash.
