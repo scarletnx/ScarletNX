@@ -48,6 +48,7 @@ void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layou
     g_renderer->present_buffer(a + offset, w, h, pitch, layout, bhl, fmt, crop, transform,
                                known ? atomic_load_explicit(&g_pace.released_ns[slot], memory_order_relaxed) : 0,
                                known ? atomic_load_explicit(&g_pace.period_ns[slot], memory_order_relaxed) : 0, 0);
+    snx_frame_sample(); /* the one-second windows, for the share at 20 fps or more */
     frame_shown();
 }
 
