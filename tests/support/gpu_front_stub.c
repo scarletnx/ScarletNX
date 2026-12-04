@@ -32,6 +32,7 @@ void gpu_dispatch(const DispatchState* d) {
 }
 void gpu_draw_states_reset(void) {}
 u64 gmmu_changes(void) { return 0; } /* no nvdrv here: the GPU MMU's table never changes */
+void gpu_ds_adjacent_pass(void) {} /* no draw before to continue: the stub draws each call itself */
 void gpu_method_barrier(int kind) {
     if (g_renderer->method_barrier) g_renderer->method_barrier(kind);
 }
