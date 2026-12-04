@@ -970,6 +970,19 @@ static u32 shm_map_pool(KShmem* s, u64 addr, u64 size, u32 perm) {
    runtime's sizes are its own guesses at the services', so another size is logged and the mapping covers at least the
    whole object. Without the pool, one mapping at a time (InvalidState for a second): the game maps each once. The
    services' side moves from the host copy to the guest's pages under g_klock, where they are published */
+/* svcCreateSharedMemory: an object the game makes for itself and maps with svcMapSharedMemory. The size is a multiple
+   of the page, and the owner's permission is the one a mapping is held to, because nothing here is another process */
+u32 svc_shm_new(u64 size, u32 owner_perm, u32 remote_perm, KShmem** out) {
+    KShmem* s;
+    (void)remote_perm;
+    *out = NULL;
+    if (!size || (size & 0xFFF)) return SNX_RC_SVC_INVALID_SIZE;
+    if (owner_perm != PERM_R && owner_perm != PERM_RW) return SNX_RC_SVC_INVALID_NEW_MEMORY_PERMISSION;
+    s = kshmem_new(size, "svcCreateSharedMemory");
+    s->perm = owner_perm;
+    *out = s;
+    return 0;
+}
 u32 svc_map_shm(u32 h, u64 addr, u64 size, u32 perm) {
     u32 r = check_range(addr, size);
     KShmem* s;

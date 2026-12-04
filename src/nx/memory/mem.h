@@ -308,7 +308,7 @@ int mem_pool_read(u64 off, void* dst, u64 size); /* 0, or -1 */
    heap's and physical memory's sizes, lets go of the locks and tells the JIT and the renderer every block changed.
    Every call but mem_restore_end returns 0, or -1 with nothing more to do but mem_restore_end */
 int mem_restore_begin(void);
-u64 mem_restore_alloc(u64 size);
+u64 mem_restore_alloc(u64 size, u64 guest);
 int mem_restore_write(u64 off, const void* p, u64 size);
 int mem_restore_blocks(const MemBlock* blk, u32 n);
 void mem_restore_end(u64 heap_size, u64 phys_mapped);
