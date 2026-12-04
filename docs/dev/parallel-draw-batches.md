@@ -22,7 +22,7 @@
 * [Barriers at the splice: predict and check](#barriers-at-the-splice-predict-and-check)
   * [The deferral, one funnel](#the-deferral-one-funnel)
   * [Rewrite progress (serial batches, the picture right after each)](#rewrite-progress-serial-batches-the-picture-right-after-each)
-  * [Split runs (`draw_batches=2`): what the validation runs showed](#split-runs-draw_batches2-what-the-validation-runs-showed)
+  * [Split runs (`draw_batches` at 2): what the validation runs showed](#split-runs-draw_batches-at-2-what-the-validation-runs-showed)
   * [Split runs: the measured cost (one build, one scene of about 6,860 draws a present)](#split-runs-the-measured-cost-one-build-one-scene-of-about-6860-draws-a-present)
   * [Split runs: the renderer thread is the limit of this scene](#split-runs-the-renderer-thread-is-the-limit-of-this-scene)
   * [Split runs: the changes that made the split gain](#split-runs-the-changes-that-made-the-split-gain)
@@ -208,7 +208,7 @@ only if the hit paths stay free of locks and the memos stay on their worker's co
   into the ring. Each thread has its own batch of barriers and its own draw tags. Descriptor set ids come from an
   atomic count. A command that works on the ring itself (a command buffer's begin, a submit, a drain) first puts the
   thread's list into the ring.
-- Batches in turn (`draw_batches=1`): after a draw, the draw records that follow it go to the worker thread
+- Batches in turn (`draw_batches` at 1): after a draw, the draw records that follow it go to the worker thread
   (`prep.c`), which sets them up into its list with slot 1 and its own copies of the draw state
   (`gpu_ds_batch_draw`), while the renderer thread waits. The renderer thread then splices the list and passes over
   those draws (`gpu_ds_batch_done`). The picture is right. A first run showed wrong draws: both threads record into one
@@ -312,7 +312,7 @@ the buffer cache's entries and recency under a lock, the page tracking and the q
 order's barriers deferred with the same prediction, the staging ring and the statistics for each thread, then batches
 in parallel with the check of the dependencies.
 
-### Split runs (`draw_batches=2`): what the validation runs showed
+### Split runs (`draw_batches` at 2): what the validation runs showed
 
 - The worker applies the records before its half (`gpu_ds_batch_apply`) while the renderer thread runs the same
   records. The draw queue frees a record when the renderer thread is done with it, so the front end could put new
@@ -330,8 +330,8 @@ in parallel with the check of the dependencies.
 
 | | The renderer thread a present | fps | Its own draws a present | ns a draw (resolve, setup, binds) |
 | --- | --- | --- | --- | --- |
-| `draw_batches=0` | 12.70 ms | 72.6 | 6,851 | 394, 874, 300 |
-| `draw_batches=2` | 12.73 ms | 72.6 | 4,448 | 542, 1,303, 471 |
+| `draw_batches` at 0 | 12.70 ms | 72.6 | 6,851 | 394, 874, 300 |
+| `draw_batches` at 2 | 12.73 ms | 72.6 | 4,448 | 542, 1,303, 471 |
 
 The worker draws about 2,400 draws a present, at about 2.1 µs each. But each draw that stays on the renderer thread
 costs about 750 ns more, and that cancels the gain.
@@ -434,7 +434,7 @@ route of 160 s:
   `vk_lock` in `vkr_draw`, `mem_lock` in `mem_mapped_run` and the lock of `own_hash` in `range_owned`, which a draw
   takes again for each lookup.
 
-The split loses here. `draw_batches=2` ran at 81.4 fps in two runs, against 91.1 and 92.8 with it off. It made 64
+The split loses here. `draw_batches` at 2 ran at 81.4 fps in two runs, against 91.1 and 92.8 with it off. It made 64
 splits a present. The worker waited in `rdep_wait` 31.6 times a present, as its half sampled a target of the renderer
 thread's half (the deferred passes sample targets that the frame drew a few passes before). The joins waited 2.72 ms
 a present, and the renderer thread's time stayed at 9.07 ms.
@@ -470,7 +470,7 @@ What that setup costs, and what did not cut it (same route, main and the branch 
 - `perf` with DWARF stacks, inclusive in the renderer thread: `render_draw_main` 48% (13% its own), `stage_set_` 18%,
   `tex_resolve` 12% (the memo's checks 10%), `buf_get_` 10%, `vk_uma_read` 8%, `cb_get` 7%, `fs_key` 6%,
   `draw_find` 4%. The hottest source line holds 0.33% of the samples: the cost is spread over the whole path.
-- `draw_prep=1` takes ahead 1.7% of the draws, doubles the resolve on the renderer thread (about 1,560 ns) and adds a
+- `draw_prep` at 1 takes ahead 1.7% of the draws, doubles the resolve on the renderer thread (about 1,560 ns) and adds a
   join of about 490 ns a draw. It ran at 79.4 and 55.2 fps against 84.4 and 72.2 off.
 - A skip of `stage_set_` for a draw whose inputs repeat the draw before it covers little: `DS_BIND`'s generation
   equals the last draw's in 7% of the draws, as each draw binds the constant buffers of its own object. With all the
@@ -504,8 +504,8 @@ base, split, base, split (load averages 7 to 13):
 
 | Build | fps (median of 80 to 150 s) |
 | --- | --- |
-| Base (`draw_batches=0`) | 75.0, 74.8, 77.2, 73.0 |
-| Split as built (`draw_batches=2`) | 65.7 |
+| Base (`draw_batches` at 0) | 75.0, 74.8, 77.2, 73.0 |
+| Split as built (`draw_batches` at 2) | 65.7 |
 | Split, no waits | 75.5, 82.0, 78.2, 78.8 |
 
 With no waits the worker drew about 1,740 of the 3,600 draws a present (6.57 ms of its work), and the joins waited

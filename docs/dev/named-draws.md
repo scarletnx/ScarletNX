@@ -55,8 +55,8 @@ the game. Each step above shortens it. These ideas attack the wait itself:
    thread. A deeper queue, or more images in the swapchain, lets the game go on one more frame.
 4. **Less work on the renderer thread, not more threads.** The record of a frame runs on one thread. The work of
    C (packets that the GPU expands) moves most of it to the GPU, and that shortens the time from the game's submit
-   to the increment. The plan adds no thread: since 2026-11-28 all of this work is with `draw_batches=0`, and
-   `draw_batches=2` (a second draw thread) is not developed further.
+   to the increment. The plan adds no thread: since 2026-11-28 all of this work is with `draw_batches` at 0, and
+   `draw_batches` at 2 (a second draw thread) is not developed further.
 5. **The wait on the host fence.** Where the increment waits for the host GPU, a timeline semaphore that the
    renderer polls at each record (not at the end of a submission) gives it as soon as the GPU passes the point.
 
@@ -124,7 +124,7 @@ a step counts only with its A/B.
 
 ## The problem
 
-The profile is of one Switch 2 world on Windows (RTX 4090, `draw_batches=0`, `fps_limit=0`, `vsync=0`), with
+The profile is of one Switch 2 world on Windows (RTX 4090, `draw_batches` at 0, `fps_limit=0`, `vsync=0`), with
 `profile=1`, `vk_gpu_profile=1` and `draw_timing=1`, after the draw path of [gpu-draw-path.md](gpu-draw-path.md) and
 [draw-templates.md](draw-templates.md) became the only path. The profilers cost about 12 fps (61 to 65 fps without
 them, 51.6 fps in the window below), so the times are high. Read them as shares.
@@ -257,7 +257,7 @@ theory, if the game's own threads keep up.
 
 After the probes, the order is: A and B as one step (`tic_state`, with `pool_map=1`), then C, then the targets marked
 at each pass. The cheaper submits wait for the mirror's fix, and D and E come last. The A/B of A and B compares
-`tic_state=1` with `pool_map=1` against main with `pool_map=0`, as main runs now.
+`tic_state` at 1 with `pool_map=1` against main with `pool_map=0`, as main runs now.
 
 The steps after the probes, each with the gates of item 1:
 
@@ -455,7 +455,7 @@ The first check run had 0 cold slots. The gate wanted `sampled_general`, which o
 The map serves a slot when its layout is GENERAL, and `VK_LAYOUT` gives GENERAL with unified layouts. The gate now
 takes either.
 
-The check run (`pool_map=1`, `tic_state=1`, `tex_events=1`, `tex_recent_ranges=1`, `draw_state_check=1`, 180 s) passed.
+The check run (`pool_map=1`, `tic_state` at 1, `tex_events=1`, `tex_recent_ranges` at 1, `draw_state_check=1`, 180 s) passed.
 In its window in play (8.7 fps with the check), a present had:
 
 - 25,793 slots through the map, of which 19,136 cold (74 %) and 6,029 hot: 3,496 not kept by the memo, 2,533 not
@@ -467,15 +467,15 @@ The pair (100 s a side, `draw_timing=1`; off: `pool_map=0`; on: `pool_map=1` wit
 both sides, at 70 s and 51 s, with 2 and 1 windows in play. So the fps does not compare: 52.4 and 51.0 fps off
 (17.45 and 16.28 ms), 52.6 fps on (17.20 ms). In those windows, the textures part of a stage set was 213 ns off and
 310 ns on. The off side has no pool map, so this does not isolate the state. The next pair adds a side with
-`pool_map=1` and `tic_state=0`.
+`pool_map=1` and `tic_state` at 0.
 
 The three sides (100 s each, `draw_timing=1`, one save and route), in the windows in play after 40 s:
 
 | Side | Windows | fps (mean, range) | Renderer thread, ms a present (mean, range) | Textures part of a set | Commits after a draw |
 | --- | --- | --- | --- | --- | --- |
 | main: `pool_map=0` | 6 | 52.6 (50.7 to 54.7) | 17.21 (16.02 to 18.36) | 209 ns | 78 ns |
-| map: `pool_map=1`, `tic_state=0` | 5 | 50.8 (49.0 to 54.4) | 17.96 (16.35 to 19.09) | 258 ns | 76 ns |
-| on: `pool_map=1`, `tic_state=1`, `tex_events=1`, `tex_recent_ranges=1` | 7 | 53.5 (51.5 to 54.3) | 16.42 (14.82 to 17.36) | 294 ns | 121 ns |
+| map: `pool_map=1`, `tic_state` at 0 | 5 | 50.8 (49.0 to 54.4) | 17.96 (16.35 to 19.09) | 258 ns | 76 ns |
+| on: `pool_map=1`, `tic_state` at 1, `tex_events=1`, `tex_recent_ranges` at 1 | 7 | 53.5 (51.5 to 54.3) | 16.42 (14.82 to 17.36) | 294 ns | 121 ns |
 
 The on side had 7,590 cold slots and 755 hot a present. So:
 
@@ -488,7 +488,7 @@ The on side had 7,590 cold slots and 755 hot a present. So:
   the costly ones. The counts of the sets on each side do not show this yet.
 - `pool_map=1` alone is slower than main, as step 0 found. With the state, the pool map becomes the faster path.
 
-A fourth side split the gain: `pool_map=1`, `tic_state=1`, with `tex_events=0` and `tex_recent_ranges=0` (100 s). Its
+A fourth side split the gain: `pool_map=1`, `tic_state` at 1, with `tex_events=0` and `tex_recent_ranges` at 0 (100 s). Its
 window at 42 s was still in the load (67 fps), so the table takes the windows after 50 s for each side:
 
 | Side | Windows | fps (mean) | Renderer thread, ms a present (mean, range) |
@@ -501,7 +501,7 @@ window at 42 s was still in the load (67 fps), so the table takes the windows af
 `tic_state` alone made 7,420 slots a present cold, as on the full side, but it gave no gain against the pool map
 alone. So the gain of the full side comes from the texture events, or from the two together.
 
-The fourth corner (`pool_map=1`, `tex_events=1`, `tex_recent_ranges=1`, `tic_state=0`, 100 s) had 6 windows after
+The fourth corner (`pool_map=1`, `tex_events=1`, `tex_recent_ranges` at 1, `tic_state` at 0, 100 s) had 6 windows after
 50 s: 49.9 fps in the mean, 18.30 ms a present (15.56 to 19.13). So:
 
 | `pool_map=1` and | ms a present (mean) |
@@ -535,13 +535,13 @@ Slice 2 is items 5 and 6 of the design, behind the setting `fs_cold` (0 or 1, de
 - Item 6: other handles do not end the memo of `fs_key` (`g_fs_last`) or the kept resolve (`kr_handles_hold`) when
   each changed slot is cold, keys no bit, and is not a target of the draw.
 
-The check run (all new settings on, `fs_cold=1`, `draw_state_check=1`) ended at 59 s, in the load, with no window in
+The check run (all new settings on, `fs_cold` at 1, `draw_state_check=1`) ended at 59 s, in the load, with no window in
 play. In its last window, a present had 152 fragment slots from their TIC state, 0.00 different, 83 of 122 fragment
 keys with each slot so, and 25 memo ends kept for cold handles (23 of them of the kept resolve). No warning, and 0
-draws that came out other in 5 windows. A check in play and an A/B pair against `fs_cold=0` are still to come.
+draws that came out other in 5 windows. A check in play and an A/B pair against `fs_cold` at 0 are still to come.
 
 The first pair (all new settings on, `draw_timing=1`) ended at 49 s and 51 s, with one window a side that started in
-the load. So it does not compare. In those windows, with `fs_cold=1`, `fs_key` fell from 471 to 344 ns a draw, the
+the load. So it does not compare. In those windows, with `fs_cold` at 1, `fs_key` fell from 471 to 344 ns a draw, the
 entry's find and check from 804 to 624 ns, and the stage sets from 1,348 to 979 ns. But the on window resolved
 twice as many draws in full (2.88 M against 1.49 M), and its renderer thread took 19.13 ms against 15.20 ms. In
 play, 14,549 fragment slots a present came from their TIC state. The work stopped here on 2026-11-30.
@@ -723,7 +723,7 @@ turns the direction around:
 
 ### What the shadow run of the texture events measured (2026-11-30)
 
-One run with `tex_events_shadow=1` and `pool_map=0`, on the same save and route. The run ended at 45 s, so the
+One run with `tex_events_shadow` at 1 and `pool_map=0`, on the same save and route. The run ended at 45 s, so the
 data comes from the window at 45 s (600 presents in play, 37.6 fps with the shadow's own cost):
 
 | A kept texture at its check | A present |
@@ -870,10 +870,10 @@ given count. A range of more than 64 regions answers yes. A target bumps again o
 range since its last bump. This is the first part of step 3. It changes no setting, because it only cuts bumps that
 no reader could see.
 
-The check run (`tex_events=1`, `tex_recent_ranges=1`, `draw_state_check=1`, 100 s) passed. In 6 windows, 0.00
+The check run (`tex_events=1`, `tex_recent_ranges` at 1, `draw_state_check=1`, 100 s) passed. In 6 windows, 0.00
 claims a present were wrong. In 5 windows, 0 draws came out other. No warning was in the log.
 
-The pair (100 s a side, `draw_timing=1`; the on side has `tex_events=1` and `tex_recent_ranges=1`), in the windows
+The pair (100 s a side, `draw_timing=1`; the on side has `tex_events=1` and `tex_recent_ranges` at 1), in the windows
 after 38 s:
 
 | Side | Windows | fps | Renderer thread, ms a present | Commits after a draw | Lookups through the memo |
@@ -920,7 +920,7 @@ So:
 
 ### What the probe of the take measured (2026-11-30)
 
-The probe (not committed, `tex_events=1`, `tex_recent_ranges=1`, 100 s) timed each part of the take on the texture
+The probe (not committed, `tex_events=1`, `tex_recent_ranges` at 1, 100 s) timed each part of the take on the texture
 path. The windows in play (49.6 to 51.4 fps) had, a present:
 
 | Part | Count a present | ns each | ms a present |

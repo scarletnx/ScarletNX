@@ -30,7 +30,7 @@ built" below). Phase 2 was built before as `pool_map_skip` at 2, gave no gain, a
 before"). Phase 3 has a plan in slices, each with its extension ("Phase 3 in slices"). Its first slices are built and
 always on: the constant banks by address and the runs of draws as one indirect draw. The numbers come from one game's
 title screen race demo on
-Windows (RTX 4090, `draw_batches=0`, `gpu_mirror_sync` at 3, `cb_address` at 1, fps unlocked), from the timer marks of
+Windows (RTX 4090, `draw_batches` at 0, `gpu_mirror_sync` at 3, `cb_address` at 1, fps unlocked), from the timer marks of
 `render_draw_main` (`g_ph` in `src/nx/gpu/vk/render.c`) and from the runtime's sampler.
 
 ## The problem
@@ -732,7 +732,7 @@ word and the scissors, and the resolve reads the vertex format only through the 
 `vertex_format_holds` on each draw. So the compare leaves those out (`g_kr_read`).
 
 With `draw_state_check=1`, 457,000 kept resolves were compared with the full resolve, 157,000 of them an entry's, and
-none differed. In the race with `draw_batches=0`, one run a side (last window of 600 presents):
+none differed. In the race with `draw_batches` at 0, one run a side (last window of 600 presents):
 
 | | Off | On |
 | --- | --- | --- |
@@ -751,7 +751,7 @@ full resolve, and to split the slow ones by the memo that misses.
 
 Step 2 of item 7b in `draw-cost.md` is phase 2 on the CPU side: with `pool_map_skip` at 2, a plain slot whose pool map
 record is valid binds through the map with no resolve, view or sampler of its own. It is on the branch
-`shelve/pool-map-skip-on`. In the race with `draw_batches=0`, 2 runs a side: no map 46.95 fps, the skip 45.65 fps,
+`shelve/pool-map-skip-on`. In the race with `draw_batches` at 0, 2 runs a side: no map 46.95 fps, the skip 45.65 fps,
 and the renderer thread the same (2.11 and 2.10 us a record). So phase 2 gains only together with phase 3, where a
 kept draw does not enter the draw path at all: then the slots that the map holds need no work on the CPU.
 
@@ -769,7 +769,7 @@ counts, not times.
 
 These changes were built or probed for the templates and the continuation draws, and gained nothing. They are listed
 here so that nobody builds them again without a new reason. The numbers come from the race demo with
-`draw_batches=0`, from the probe's own timers or counts. The commit gives the full record.
+`draw_batches` at 0, from the probe's own timers or counts. The commit gives the full record.
 
 | Try | What it gave | Why it went | Commit |
 | --- | --- | --- | --- |

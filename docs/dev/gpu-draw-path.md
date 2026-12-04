@@ -31,7 +31,7 @@ the pool map skip shadow gave no gain, and their code is gone.
 
 ## The problem
 
-With `draw_batches=0`, one game's world on an RTX 4090 runs at about 41 fps. The renderer thread is the limit: it
+With `draw_batches` at 0, one game's world on an RTX 4090 runs at about 41 fps. The renderer thread is the limit: it
 runs about 8,700 records in 21.4 ms of each 24.4 ms present. The GPU is busy 6.9 ms of the present, and the front end
 4.7 ms. A draw costs the renderer thread about 2.6 µs (`draw_timing=1`, ns a draw):
 
@@ -326,7 +326,7 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      that a program of the mirror wrote earlier in the same submission. The binding takes the range's original bytes
      on the CPU (`gmem_need`), so the program's writes must land first, and they are in the commands still being
      recorded: a finish. `vk_mirror_write_in_place`, which writes such a range in the mirror, runs only with
-     `draw_batches=2`. With that gate lifted (a run of 150 s), the finishes stayed at 600 a present: of 1,024 bindings
+     `draw_batches` at 2. With that gate lifted (a run of 150 s), the finishes stayed at 600 a present: of 1,024 bindings
      the check of a CPU read back (`vk_own_cpu_read`, 1,200 presents) refused 1,017, and 6 went in place. The game's
      CPU reads these buffers back each frame, the case where in-place writes drew squares of wrong lighting
      (0cacb9a51a). So the gate is not the cause. To remove the finish, the binding must take its original bytes with
@@ -437,7 +437,7 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
      binds, 600 to 900 removed, about 60 frames a second or more, if the renderer thread stays the limit. The CPU
      still resolves each draw's pipeline and writes its record.
 
-     Part (1), measured on 2026-11-29 in the Switch 2 world (`draw_batches=0`, `gpu_mirror_sync` at 3, `cb_address` at 1,
+     Part (1), measured on 2026-11-29 in the Switch 2 world (`draw_batches` at 0, `gpu_mirror_sync` at 3, `cb_address` at 1,
      `draw_merge` at 1), a present of about 7,270 draws:
      - Draws that the mirror refuses nothing: about 2,550. Inline banks are on about 4,200 draws, but they are no
        refusal for the path: `cb_get` copies them into the upload ring and the draw block takes that copy's address.
@@ -592,12 +592,12 @@ phase line of `draw_timing=1` and in the renderer thread's ms a present.
    writes, and then waits for the renderer thread. The list must keep every write that has not run, or a lost write
    must stop only the reads over its own bytes. Then move the 11,409 constant buffer writes a present to the GPU, a
    copy into a version of the bank that the next draws read by address, as the SM86 draws read theirs.
-9. **`draw_batches=2`.** The batch workers record into lists of their own, and their draws join no run now. Give each
+9. **`draw_batches` at 2.** The batch workers record into lists of their own, and their draws join no run now. Give each
    list its own run, and end the run where the list ends.
 
 ## Measurements before step 1
 
-Measured on 2026-11-28 in one world run (`draw_batches=0`), with a probe that is not committed. Each count is a
+Measured on 2026-11-28 in one world run (`draw_batches` at 0), with a probe that is not committed. Each count is a
 present.
 
 | Bindings | Count | The mirror could serve them | Why not |
@@ -627,7 +627,7 @@ land into the mirror.
 
 ## Measurements of step 1
 
-Measured on 2026-11-28 in world runs (`draw_batches=0`) on the RTX 4090. Each count is a present.
+Measured on 2026-11-28 in world runs (`draw_batches` at 0) on the RTX 4090. Each count is a present.
 
 - **A sync from imports.** A run that made imports for the sync ran at about 5 fps, and copied 87 MB a present. The
   draws then found the imports and read them in place over PCIe, and the write tracking does not watch an import's
@@ -644,7 +644,7 @@ Measured on 2026-11-28 in world runs (`draw_batches=0`) on the RTX 4090. Each co
 
 ## Measurements of step 2
 
-Measured on 2026-11-28 in world runs (`draw_batches=0`, `draw_timing=1`) on the RTX 4090. The times are ns a draw.
+Measured on 2026-11-28 in world runs (`draw_batches` at 0, `draw_timing=1`) on the RTX 4090. The times are ns a draw.
 
 | Phase | Sync only (`=1`) | Bind (`=3`) |
 | --- | --- | --- |
@@ -669,7 +669,7 @@ Measured on 2026-11-28 in world runs (`draw_batches=0`, `draw_timing=1`) on the 
 
 ## Measurements of step 3 (SM86)
 
-Measured on 2026-11-28 in world runs (`draw_batches=0`, `gpu_mirror_sync` at 3) on the RTX 4090. The times are ns a draw.
+Measured on 2026-11-28 in world runs (`draw_batches` at 0, `gpu_mirror_sync` at 3) on the RTX 4090. The times are ns a draw.
 
 | Phase | Step 2 | `cb_address` at 1 |
 | --- | --- | --- |
@@ -692,7 +692,7 @@ Measured on 2026-11-28 in world runs (`draw_batches=0`, `gpu_mirror_sync` at 3) 
 
 A Maxwell vertex or fragment program reads its uniform banks by address the same way. Its draw takes a per-draw block
 for the sizes and the bases, and the push gives where the block starts (`SH_PUSH_BLOCK_AT`). Measured on 2026-11-28 in
-the world of the Switch 1 version of one game (`draw_batches=0`, `gpu_mirror_sync` at 3, `gpu_split=0` from the copy's
+the world of the Switch 1 version of one game (`draw_batches` at 0, `gpu_mirror_sync` at 3, `gpu_split=0` from the copy's
 `.ini`), about 5,900 draws a present, on the RTX 4090. The times are ns a draw. One run with `cb_address` at 0, two with 1.
 
 | Phase | `cb_address` at 0 | `cb_address` at 1 |
@@ -715,7 +715,7 @@ the world of the Switch 1 version of one game (`draw_batches=0`, `gpu_mirror_syn
 ## Measurements of step 4
 
 The per-draw checks of a served range were `vk_buf_pending`, `vk_uma_pending`, `vk_compute_pending` and `pend_hit`
-over `g_pend_any`. A probe timed them in the world of the Switch 2 version of one game (`draw_batches=0`,
+over `g_pend_any`. A probe timed them in the world of the Switch 2 version of one game (`draw_batches` at 0,
 `gpu_mirror_sync` at 3, `cb_address` at 1), at about 40 fps. One read of the clock costs 15 ns on this host, and the numbers
 below are net of it.
 
@@ -745,7 +745,7 @@ After the change, one run of 90 s for each side in the same world:
 
 ## Measurements of step 5
 
-Two pairs of runs of 150 s in the world of the Switch 2 version of one game (`draw_batches=0`, `gpu_mirror_sync` at 3,
+Two pairs of runs of 150 s in the world of the Switch 2 version of one game (`draw_batches` at 0, `gpu_mirror_sync` at 3,
 `cb_address` at 1) on the RTX 4090. The times are ns a draw, from the second pair. The fps are of the world, after the
 load.
 
@@ -765,7 +765,7 @@ load.
 
 ## Measurements of step 5 (Maxwell)
 
-One pair of runs of 150 s in the world of the Switch 1 version of one game (`draw_batches=0`, `gpu_mirror_sync` at 3,
+One pair of runs of 150 s in the world of the Switch 1 version of one game (`draw_batches` at 0, `gpu_mirror_sync` at 3,
 `cb_address` at 1, `gpu_split=0` from the copy's `.ini`) on the RTX 4090. The times are ns a draw.
 
 | | merge off | merge on |
