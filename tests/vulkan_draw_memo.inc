@@ -1591,11 +1591,14 @@ static int check_draw_memo(void) {
     /* A, B, A and B, A, B: the third draw takes the first one's state from the table */
     const MemoDraw aba[] = {{MEMO_GREEN, 0, 0, 0}, {MEMO_BLUE, 0, 0, 0}, {MEMO_GREEN, 0, 0, 0}, {MEMO_BLUE, 0, 0, 0}};
     CHECK(!memo_case(channel, "A, B, A, B", aba, 4, 2, 2));
-    /* one key, two vertex formats (the position from another stream): one entry for the two formats, which each draw
-       after the first takes as the last draw's entry, with no look in the table */
+    /* one key, two vertex formats (the position from another stream). With dynamic vertex input, one entry for the two
+       formats (render.c's vertex_format_replan), which each draw after the first takes as the last draw's entry, with
+       no look in the table. Without it, the format is in the pipeline: two entries of one set, each draw taking its
+       own format's from the table */
     const MemoDraw formats[] = {{MEMO_GREEN, 0, 0, 0}, {MEMO_GREEN, 1, 0, 0}, {MEMO_GREEN, 0, 0, 0},
                                 {MEMO_GREEN, 1, 0, 0}};
-    CHECK(!memo_case(channel, "one state in two vertex formats", formats, 4, 0, 3));
+    CHECK(!memo_case(channel, "one state in two vertex formats", formats, 4, g_vk.vertex_input_dynamic ? 0 : 2,
+                     g_vk.vertex_input_dynamic ? 3 : 2));
     /* a new epoch between: made again (the table keeps within an epoch) */
     const MemoDraw epoch[] = {{MEMO_GREEN, 0, 0, 0}, {MEMO_BLUE, 0, 0, 0}, {MEMO_GREEN, 0, 1, 0}};
     CHECK(!memo_case(channel, "A, B, a new epoch, A", epoch, 3, 0, 0));
@@ -1612,11 +1615,12 @@ static int check_draw_memo(void) {
     CHECK(!empty_header_cases(channel));
     CHECK(!last_cases(channel));
     free(channel);
-    puts("PASS draw memo: A, B, A takes the table, a state in two vertex formats keeps one entry, a new epoch and new "
-         "code make the state again; constant buffers kept past submissions, views, samplers and a stage's last set "
-         "kept in the frame, and CPU, 3D engine and storage result writes, header writes and presents between draws "
-         "drawn as without them; draw_state_check=1 finds no difference; an inline block kept while another changes, staged "
-         "again when it does; a fragment key kept over a copy of a target and made again with the copy; headers that "
-         "name no texture read zeros, their draws drawn and each header said once");
+    puts("PASS draw memo: A, B, A takes the table, a state in two vertex formats keeps one entry where the vertex "
+         "input is dynamic, a new epoch and new code make the state again; constant buffers kept past submissions, "
+         "views, samplers and a stage's last set kept in the frame, and CPU, 3D engine and storage result writes, "
+         "header writes and presents between draws drawn as without them; draw_state_check=1 finds no difference; an "
+         "inline block kept while another changes, staged again when it does; a fragment key kept over a copy of a "
+         "target and made again with the copy; headers that name no texture read zeros, their draws drawn and each "
+         "header said once");
     return 0;
 }
