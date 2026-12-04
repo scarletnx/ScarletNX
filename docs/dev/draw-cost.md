@@ -236,7 +236,7 @@ That is a wait for the scanner in the frame, or the intake that each check does 
 `tex_memo_unwritten` and `quiet_own`.
 
 A probe of 2026-11-29 timed each part of `tex_resolve` on the renderer thread, on the title-screen race with
-`draw_batches=0` (about 47 fps, 6,500 draws a present). Each present had about 10,100 resolves:
+`draw_batches` at 0 (about 47 fps, 6,500 draws a present). Each present had about 10,100 resolves:
 
 | Outcome | A present | ns each | ms a present |
 | --- | --- | --- | --- |

@@ -529,6 +529,19 @@ static const struct {
     {"maxwell_texture_table", "Maxwell programs always take the texture table"},
     {"maxwell_vertex_fetch", "Maxwell vertex programs always fetch their own attributes"},
     {"pool_map_skip", "went with no replacement: it saved no time"},
+    {"draw_batches", "the renderer thread sets up every draw: the worker thread's batches gave no gain"},
+    {"draw_prep", "the renderer thread resolves every draw: the resolve thread gave no gain"},
+    {"fs_cold", "went with no replacement: it saved no time"},
+    {"pool_map_shadow", "went with no replacement: it only measured"},
+    {"tex_events_shadow", "went with no replacement: it only measured"},
+    {"tex_recent_ranges", "went with no replacement: it saved no time"},
+    {"tic_state", "the pool map always keeps the state of each texture header"},
+    {"tic_ways", "each texture header index keeps one state"},
+    {"vk_cont_predraw", "a draw that reads its targets always takes the short setup where it can"},
+    {"vk_cont_retex", "new fragment textures always take the short setup where they can"},
+    {"vk_entry_replan", "a kept draw entry always takes a plan for a new vertex format where it can"},
+    {"vk_fetch_unnamed", "no pipeline names the vertex formats that a program fetches"},
+    {"vk_kr_retex", "went with no replacement: the full setup takes no new fragment textures"},
     {NULL, NULL}};
 const char* ini_deprecated(const char* k) {
     int i;
