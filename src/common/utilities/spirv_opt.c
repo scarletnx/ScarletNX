@@ -32,7 +32,7 @@ enum {
     SPV_OPT_GLSL_FREXP = 51,
     SPV_OPT_GLSL_INTERPOLATE_AT_CENTROID = 76, /* the three that read an input through a pointer operand */
     SPV_OPT_GLSL_INTERPOLATE_AT_OFFSET = 78,
-    SPV_OPT_DECORATION_BUFFER_BLOCK = 3, /* a block under Uniform that the module may write */
+    SPV_OPT_DECORATION_BUFFER_BLOCK = 3,  /* a block under Uniform that the module may write */
     SPV_OPT_DECORATION_NON_WRITABLE = 24, /* memory that no instruction of the module writes */
     SPV_OPT_SWEEPS = 16, /* the most dead code elimination walks the functions: what is left then stays */
     /* what a pass knows of an id */
@@ -45,6 +45,7 @@ enum {
     SPV_OPT_INT = 16,      /* a type: a 32-bit integer of either sign */
     SPV_OPT_BOOL = 32,     /* a type: the boolean */
     SPV_OPT_CONSTANT = 64, /* a constant of one word, true, false or null, and no specialization constant */
+    SPV_OPT_FUNCTION_VARIABLE = 128, /* a Function variable, as value numbering meets it in the walk */
     /* what dead code elimination may do with an instruction */
     SPV_OPT_KEEP = 0,        /* it has an effect, or is gone already */
     SPV_OPT_RESULT = 1,      /* it only makes its result: it goes when nothing uses the result */
@@ -972,7 +973,7 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
     assert(ids <= SIZE_MAX / 64 && blocks <= SIZE_MAX / 64 && edges <= SIZE_MAX / 64 && slots <= SIZE_MAX / 64 &&
            known <= SIZE_MAX / 64);
     uint32_t* replace = calloc(
-        1, (13 * ids + 7 * blocks + 2 + 2 * edges + 3 * slots + known + numbered) * sizeof *replace + 2 * ids + count);
+        1, (16 * ids + 7 * blocks + 2 + 2 * edges + 3 * slots + known + numbered) * sizeof *replace + 2 * ids + count);
     if (!replace) abort();
     uint32_t *sign = replace + ids, *block_of = sign + ids, *type_of = block_of + ids, *value = type_of + ids;
     uint32_t *def = value + ids, *zeros = def + ids, *ones = zeros + ids, *idom = ones + ids, *order = idom + blocks;
@@ -980,7 +981,13 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
     uint32_t *stack = sequence + blocks, *to = stack + 2 * blocks, *from = to + edges;
     uint32_t *slot = from + edges, *constant = slot + 3 * slots, *made = constant + known, nmade = 0;
     uint32_t *leaf = made + numbered, *table = leaf + ids;
-    uint8_t *is = (uint8_t*)(table + 4 * ids), *class_of = is + ids, *count_of = class_of + count;
+    /* by id of a Function variable: the value its last whole store put in it, and the era of that store (stored_at
+       is the walk's era while no instruction since may have written the variable) */
+    uint32_t *stored = table + 4 * ids, *stored_at = stored + ids;
+    /* by id: how many words of the functions' instructions are its number, its own result among them: 2 for a
+       result one instruction reads once, or more than its real uses when a literal happens to be its number */
+    uint32_t* uses = stored_at + ids;
+    uint8_t *is = (uint8_t*)(uses + ids), *class_of = is + ids, *count_of = class_of + count;
 
     /* the declarations: which ids are decorated and how, the variables no instruction can write, and the integer
        and boolean types with their constants (a type comes before the constants of it) */
@@ -1052,6 +1059,8 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
             n++;
         }
         assert(kind < SPV_OPT_PURE || w[2] < bound);
+        for (uint32_t k = 1; k < width; k++)
+            if (w[k] < bound) uses[w[k]]++;
         if (op == SPV_OP_FUNCTION) {
             entry = 1;
         } else if (op == SPV_OP_LABEL) {
@@ -1135,16 +1144,29 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
        it, but for a phi's, which the end fixes. A load of memory the module may write is numbered up to the next
        instruction that may write or branch: epoch counts those. */
     uint32_t block = 0, epoch = 0;
+    /* A load of a Function variable is the value the last store put in the whole variable, when that store is in the
+       load's block and nothing since may have written the variable (spirv-opt's local store and load elimination, in
+       one block): a store through an access chain into it ends that for the variable, and a block's label, a call, a
+       copy, a store through a pointer the walk can't trace to a variable, or any other instruction with an effect
+       ends it for every variable (era). The translators keep the guest's registers in such variables, so what a
+       store's value is known to be (its bits, its few values) reached no later instruction of the block */
+    uint32_t era = 1;
     uint32_t mask = (uint32_t)slots - 1;
     int any = 0;
     n = 0;
+    /* where the instruction before this one is: one that only this one reads gives its words to an instruction wider
+       than the one it replaces, as the module never grows */
+    size_t before = 0;
     for (size_t i = first; i < words; i += module[i] >> 16) {
         uint32_t* w = module + i;
+        const size_t prev = before;
+        before = i;
         uint32_t width = w[0] >> 16, op = w[0] & 0xffff, kind = class_of[n] & 7;
         uint32_t literal = class_of[n] >> 3 & 7, more = class_of[n] >> 6 & 1;
         n++;
         if (kind == SPV_OPT_UNKNOWN) {
             epoch++;
+            era++;
             continue;
         }
         int result = op < 256 && (result_only[op / 32] >> (op % 32) & 1); /* a type, a result, then operands */
@@ -1157,7 +1179,32 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
             def[w[2]] = (uint32_t)i;
         }
         if (kind == SPV_OPT_PLAIN) {
-            if (op == SPV_OP_LABEL) block = block_of[w[1]] - 1;
+            if (op == SPV_OP_LABEL) {
+                block = block_of[w[1]] - 1;
+                era++;
+            }
+            if (op == SPV_OP_VARIABLE && width >= 4 && w[3] == SPV_STORAGE_FUNCTION && w[2] < bound) {
+                is[w[2]] |= SPV_OPT_FUNCTION_VARIABLE;
+            } else if (op == SPV_OP_STORE && width >= 3 && w[1] < bound && w[2] < bound) {
+                /* the variable the pointer is into: itself, or the base of its access chains */
+                uint32_t base = w[1];
+                for (uint32_t depth = 0; depth < 8 && !(is[base] & SPV_OPT_FUNCTION_VARIABLE) && def[base]; depth++) {
+                    const uint32_t* a = module + def[base];
+                    uint32_t aop = a[0] & 0xffff;
+                    if ((aop != SPV_OP_ACCESS_CHAIN && aop != SPV_OPT_OP_IN_BOUNDS_ACCESS_CHAIN) || a[3] >= bound)
+                        break;
+                    base = a[3];
+                }
+                if (base == w[1] && is[base] & SPV_OPT_FUNCTION_VARIABLE) { /* the whole variable */
+                    stored[base] = w[2];
+                    stored_at[base] = era;
+                } else if (is[base] & SPV_OPT_FUNCTION_VARIABLE) /* a part of it */
+                    stored_at[base] = 0;
+                else if (def[base]) /* a pointer some instruction of a function made: it may be into any of them */
+                    era++;
+                /* else a variable declared outside the functions: no Function variable's memory */
+            } else if (!only_result(w, width, op, glsl))
+                era++;
             if (!only_result(w, width, op, glsl)) epoch++; /* a block's last instruction is one of these */
             continue;
         }
@@ -1169,6 +1216,11 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
             is[w[2]] |= SPV_OPT_READ_ONLY; /* a pointer into what its base points into */
         if (is[w[2]] & SPV_OPT_PINNED) continue;
         uint32_t folded = 0, how = SPV_OPT_FOLD_NONE;
+        if (op == SPV_OP_LOAD && width == 4 && w[3] < bound && is[w[3]] & SPV_OPT_FUNCTION_VARIABLE &&
+            stored_at[w[3]] == era && type_of[stored[w[3]]] == w[1]) {
+            folded = stored[w[3]];
+            how = SPV_OPT_FOLD_ID;
+        }
         /* fold looks at a 32-bit integer or a boolean, a select and a bitcast: the rest are not worth its call */
         if (kind == SPV_OPT_PURE && !sign[w[2]] && w[1] < bound &&
             (is[w[1]] & (SPV_OPT_INT | SPV_OPT_BOOL) || op == SPV_OP_SELECT || op == SPV_OP_BITCAST))
@@ -1193,6 +1245,85 @@ size_t spv_opt_values(uint32_t* module, size_t words) {
             }
             zeros[w[2]] = zero;
             ones[w[2]] = one;
+        }
+        /* A field put into a word is one bitfield insert (ucas's rule): (base & ((1 << k) - 1)) | (t << k) is
+           OpBitFieldInsert of t's low 32 - k bits into base at bit k, so a mask of those bits on t goes too. The
+           insert is two words wider than the OR: it takes the words of the shift, when the shift is the instruction
+           just before and only the OR reads it, and the count 32 - k has to be a constant of the module already */
+        if (how == SPV_OPT_FOLD_NONE && op == SPV_OP_BITWISE_OR && width == 5 && prev && is[w[1]] & SPV_OPT_INT &&
+            !sign[w[2]]) {
+            uint32_t* p = module + prev;
+            const uint32_t other = w[3] == p[2] ? w[4] : w[3];
+            const uint32_t* a = other < bound && def[other] ? module + def[other] : NULL;
+            if (p[0] == (5u << 16 | SPV_OP_SHIFT_LEFT_LOGICAL) && (w[3] == p[2] || w[4] == p[2]) && other != p[2] &&
+                p[1] == w[1] && uses[p[2]] == 2 && !sign[p[2]] && !(is[p[2]] & SPV_OPT_PINNED) && p[4] < bound &&
+                is[p[4]] & SPV_OPT_CONSTANT && value[p[4]] >= 1 && value[p[4]] <= 31 && a &&
+                a[0] == (5u << 16 | SPV_OP_BITWISE_AND) && a[1] == w[1]) {
+                const uint32_t k = value[p[4]], low = (1u << k) - 1, high = 0xffffffffu >> k;
+                uint32_t base = 0, insert = p[3];
+                if (a[4] < bound && is[a[4]] & SPV_OPT_CONSTANT && value[a[4]] == low)
+                    base = a[3];
+                else if (a[3] < bound && is[a[3]] & SPV_OPT_CONSTANT && value[a[3]] == low)
+                    base = a[4];
+                const uint32_t* t = insert < bound && def[insert] ? module + def[insert] : NULL;
+                if (t && t[0] == (5u << 16 | SPV_OP_BITWISE_AND) && t[1] == w[1]) {
+                    if (t[4] < bound && is[t[4]] & SPV_OPT_CONSTANT && (value[t[4]] & high) == high)
+                        insert = t[3];
+                    else if (t[3] < bound && is[t[3]] & SPV_OPT_CONSTANT && (value[t[3]] & high) == high)
+                        insert = t[4];
+                }
+                const uint32_t slot_of =
+                    constant_slot(constant, (uint32_t)known - 1, type_of, value, type_of[p[4]], 32 - k);
+                const uint32_t count_id = k == 16 ? p[4] : constant[slot_of];
+                if (base && count_id) {
+                    const uint32_t type = w[1], result = w[2], offset = p[4], shift = p[2];
+                    p[0] = 3u << 16 | SPV_OPT_OP_NOP;
+                    p[3] = 7u << 16 | SPV_OP_BIT_FIELD_INSERT;
+                    p[4] = type;
+                    p[5] = result;
+                    p[6] = base;
+                    p[7] = insert;
+                    p[8] = offset;
+                    p[9] = count_id;
+                    is[shift] = SPV_OPT_GONE;
+                    def[result] = (uint32_t)prev + 3;
+                    before = i = prev + 3;
+                    any = 1;
+                    continue;
+                }
+            }
+        }
+        /* A compare and select of its operands is a min or a max (ucas's rule): x < y ? x : y is min(x, y), and so
+           on for <=, >, >= and the operands the other way, unsigned or signed as the compare is. GLSL.std.450's
+           instruction is a word wider than the select: it takes the words of the compare, when the compare is the
+           instruction just before and only the select reads it */
+        if (how == SPV_OPT_FOLD_NONE && op == SPV_OP_SELECT && width == 6 && prev && glsl && is[w[1]] & SPV_OPT_INT &&
+            !sign[w[2]]) {
+            uint32_t* p = module + prev;
+            const uint32_t compare = p[0] & 0xffff;
+            if (p[0] >> 16 == 5 && compare >= SPV_OP_U_GREATER_THAN && compare <= SPV_OP_S_LESS_THAN_EQUAL &&
+                p[2] == w[3] && uses[p[2]] == 2 && !sign[p[2]] && !(is[p[2]] & SPV_OPT_PINNED) && w[4] != w[5] &&
+                ((p[3] == w[4] && p[4] == w[5]) || (p[3] == w[5] && p[4] == w[4])) && p[3] < bound && p[4] < bound &&
+                type_of[p[3]] == w[1] && type_of[p[4]] == w[1]) {
+                /* the opcodes run U>, S>, U>=, S>=, U<, S<, U<=, S<=: the signed ones are odd */
+                const int is_signed = compare & 1, less = compare >= SPV_OP_U_LESS_THAN, straight = p[3] == w[4];
+                const int min = less == straight;
+                const uint32_t type = w[1], result = w[2], x = p[3], y = p[4], gone = p[2];
+                p[0] = 4u << 16 | SPV_OPT_OP_NOP;
+                p[4] = 7u << 16 | SPV_OP_EXT_INST;
+                p[5] = type;
+                p[6] = result;
+                p[7] = glsl;
+                p[8] =
+                    min ? (is_signed ? SPV_GLSL_S_MIN : SPV_GLSL_U_MIN) : (is_signed ? SPV_GLSL_S_MAX : SPV_GLSL_U_MAX);
+                p[9] = x;
+                p[10] = y;
+                is[gone] = SPV_OPT_GONE;
+                def[result] = (uint32_t)prev + 4;
+                before = i = prev + 4;
+                any = 1;
+                continue;
+            }
         }
         if (how == SPV_OPT_FOLD_VALUE) {
             uint32_t k = constant_slot(constant, (uint32_t)known - 1, type_of, value, w[1], folded);
