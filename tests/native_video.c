@@ -342,6 +342,16 @@ static void check_submit_ways(void) {
         nvideo_backlog_free(&b, dropped, NULL);
         g_ndropped = 0;
     }
+    /* a single Submit with both payload and eos takes one ring slot, matching submission_event */
+    NativeVideoCodec c = {0};
+    NativeVideoBacklog b = {0};
+    nvideo_backlog_forget(&b);
+    for (u32 i = 0; i < 15; i++) assert(nvideo_input_push(&c, 100, i, 0) == (int)i);
+    assert(nvideo_submit_way(&c, &b, 100, 999, 1) == NVIDEO_TAKE);
+    assert(nvideo_input_push(&c, 100, 999, 1) == 15);
+    assert(nvideo_end_pending(&c, &b));
+    assert(nvideo_submit_way(&c, &b, 0, 999, 1) == NVIDEO_TAKE_SAME_END);
+    assert(nvideo_submit_way(&c, &b, 100, 1000, 1) == NVIDEO_REFUSE_KEEP);
 }
 
 static void check_props(void) {
