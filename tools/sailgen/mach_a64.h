@@ -30,6 +30,7 @@ struct SgCtx {
     signed char pin[32]; /* the host register each X register (31: SP) lives in for the whole function, -1 none:
                             x64_codegen.c's choice (a step's or a block's: none, pinned 0) */
     int pinned;      /* pin[] is in use */
+    int mem_seg;     /* translate guest addresses through CPU.mem as a 256-MiB segment table (iOS VAMM) */
     signed char vpin[32]; /* the vector register each V register lives in for the whole function, -1 none (pinned) */
     signed char mempin;   /* the host register the guest memory's base (CPU.mem) is in, -1 none (pinned) */
     int vd[32][2];   /* the same of each SIMD&FP register's doublewords (low, high) */
@@ -44,6 +45,8 @@ struct SgCtx {
     int mem;         /* the virtual register of CPU.mem (guest memory's host address), 0 until read */
     int base_seen[4]; /* a few recent values of sgx_base's, each checked against what made it */
     unsigned base_next;
+    int seg_addr[4], seg_base[4]; /* cached (guest_addr_vreg -> seg_base_vreg) in the block for mem_seg */
+    unsigned seg_next;
     int exclusive[2], exclusive_count, exclusive_next, status; /* a load-exclusive's values, a store's status */
     SgB qc; /* when the instruction so far sets FPSR.QC (sg_FPSR_field_write), 0 for not: stored with its V register */
     int qc_owed; /* a machine's value, any bit of which says FPSR.QC is to be set (mach_codegen.inc's qc_pay), 0 for
@@ -726,8 +729,41 @@ static inline int sgx_base_sum(SgCtx* g, int m, int a) {
    then one load of its own */
 static inline int sgx_base(SgCtx* g, SgD* address, int* disp) {
     SgX* x = sgx(g);
-    int m = sgx_mem(g), a, b, s;
+    int m = sgx_mem(g), a, b, k, s;
     SgXV* v;
+    if (g->mem_seg) {
+        sgx_addr(x, address, disp);
+        if (address->v && !address->inv && !sgx_is_const(address)) {
+            for (k = 0; k < 4; ++k)
+                if (g->seg_addr[k] == address->v && g->seg_base[k] > 0 && g->seg_base[k] < x->nv)
+                    return g->seg_base[k];
+        }
+        SgD eff = *address;
+        if (*disp && (address->inv || sgx_is_const(address) || !address->v)) {
+            eff = sg_d_add_int(g, *address, *disp);
+            *address = eff;
+            *disp = 0;
+        }
+        SgD seg = sg_d_zext(g, sg_d_slice(g, eff, 36, 28), 64);
+        SgD off = sg_d_lsl(g, seg, 3);
+        const SgXSel* s = sgx_mem_form(sgx_sel_mov_64, sgx_sel_mov_64_n, 0);
+        int idx = sgx_reg(x, &off);
+        SgXIns* i = sgx_append(x, SGX_K_SEL);
+        i->sel = s;
+        i->fsel = s;
+        i->w = 64;
+        i->mplace = s->in[0];
+        sgx_in(i, 5, m);
+        sgx_in(i, 6, idx);
+        i->mdisp = 0;
+        i->def = sgx_vreg(x, x->n - 1, 64);
+        if (address->v && !address->inv && !sgx_is_const(address)) {
+            unsigned slot = g->seg_next++ & 3;
+            g->seg_addr[slot] = address->v;
+            g->seg_base[slot] = i->def;
+        }
+        return i->def;
+    }
     sgx_addr(x, address, disp);
     if (!address->v || address->inv || sgx_is_const(address)) return m;
     v = &x->v[address->v];
@@ -759,6 +795,14 @@ static inline int sgx_index(SgX* x, SgD* address) {
     if (sgx_is_const(address) && !address->k) return 0;
 #endif
     return sgx_reg(x, address);
+}
+/* the base register for an access that adds the guest address to it itself (an exclusive's, an atomic's): CPU.mem, or
+   the segment's entry on iOS, where CPU.mem is a table and the displacement sgx_base split off goes back into the address */
+static inline int sgx_base_for(SgCtx* g, SgD* address) {
+    int disp = 0;
+    int base = sgx_base(g, address, &disp);
+    if (disp) *address = sg_d_add_int(g, *address, disp);
+    return base;
 }
 static inline SgD sgx_load(SgCtx* g, SgD address, int bytes, int disp) {
     SgX* x = sgx(g);

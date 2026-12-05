@@ -33,10 +33,22 @@
    to 3.9 GiB, as the end of the code isn't known yet when the layout is made */
 #define LAYOUT39                                                                                                       \
     {0x8000000ull, AS_MAX,          0x1100000000ull, 8 * GIB,         0x100000000ull,                                  \
-     64 * GIB,     0x1300000000ull, 2 * GIB,         0x1380000000ull, 0x13C0000000ull}
+     64 * GIB,     0x1300000000ull, 2 * GIB,         0x1380000000ull, 0x13C0000000ull, 0}
 MemLayout g_layout = LAYOUT39;
 u64 g_as_size = AS_MAX;
 u8* g_mem;
+#if !(defined(__APPLE__) && TARGET_OS_IOS)
+static
+#endif
+u8* g_mem_seg[MEM_SEG_COUNT];
+#if !(defined(__APPLE__) && TARGET_OS_IOS)
+static
+#endif
+u64 g_mem_rev[MEM_REV_COUNT];
+#if !(defined(__APPLE__) && TARGET_OS_IOS)
+static
+#endif
+int g_mem_seg_on;
 _Atomic u64 g_heap_size, g_phys_mapped;
 u64 g_heap_max, g_code_memory, g_main_stack_size;
 u64 g_pool_size = 64 * GIB; /* sparse: only the pages in use take memory */
@@ -464,23 +476,44 @@ static void ext_cut_nl(u64 a, u64 b) {
 }
 /* [a, a + size) decommitted: where its pages are a buffer's, fresh inaccessible ones are mapped over them instead, as
    decommitting shared pages keeps their bytes */
+static void decommit_range_nl(u64 a, u64 size) {
+    if (!g_mem_seg_on) {
+        plat_vm_decommit(GP(a), size);
+        return;
+    }
+    for (u64 at = a, end = a + size; at < end;) {
+        u64 seg_end = (at & ~MEM_SEG_MASK) + MEM_SEG_SIZE;
+        u64 hi = seg_end < end ? seg_end : end;
+        plat_vm_decommit(GP(at), hi - at);
+        at = hi;
+    }
+}
 static void give_back_nl(u64 a, u64 size) {
     u64 end = a + size, at = a;
     for (u32 i = 0; i < g_ext.n && at < end; i++) {
         u64 lo = g_ext.run[i].a > at ? g_ext.run[i].a : at, hi = g_ext.run[i].b < end ? g_ext.run[i].b : end;
         if (lo >= hi) continue;
-        if (lo > at) plat_vm_decommit(GP(at), lo - at);
+        if (lo > at) decommit_range_nl(at, lo - at);
         if (plat_alias_unmap(GP(lo), hi - lo))
             fatal("Could not give back %llu KiB of guest memory a GPU shared", (unsigned long long)((hi - lo) >> 10));
         at = hi;
     }
-    if (at < end) plat_vm_decommit(GP(at), end - at);
+    if (at < end) decommit_range_nl(at, end - at);
     ext_cut_nl(a, end);
 }
+static int seg_ensure_nl(u64 a, u64 size);
 /* host memory under [a, a + size): the host pages it touches committed, whole */
 static int commit_nl(u64 a, u64 size) {
     u64 mask = g_host_page - 1, lo = a & ~mask, hi = (a + size + mask) & ~mask;
-    return plat_vm_commit(GP(lo), hi - lo);
+    if (!g_mem_seg_on) return plat_vm_commit(GP(lo), hi - lo);
+    if (seg_ensure_nl(lo, hi - lo)) return -1;
+    for (u64 at = lo; at < hi;) {
+        u64 seg_end = (at & ~MEM_SEG_MASK) + MEM_SEG_SIZE;
+        u64 slice_hi = seg_end < hi ? seg_end : hi;
+        if (plat_vm_commit(GP(at), slice_hi - at)) return -1;
+        at = slice_hi;
+    }
+    return 0;
 }
 static void decommit_nl(u64 a, u64 size);
 /* the heap's and physical memory's: the renderer's GPU memory where it takes the window (mem_set_placed), host pages
@@ -1008,6 +1041,90 @@ static void layout_for(u64 size) {
     }
     g_layout.kern_end = size;
 }
+/* A game with a system resource size manages its address space itself (nn::os's VammManager): it takes the alias region
+   the kernel reports and asks for 12 GiB of it, mapping pages in with svcMapPhysicalMemory as it grows. The console
+   reports 64 GiB. Here the region is reported at that size and backed as far as the address space reaches: a game that
+   maps past that is refused, and it has no more memory than the app is allowed in any case. Under 12 GiB the heap
+   region (which that game never sets) shrinks to make the room, the alias region taking all that is left above the code */
+static void seg_init_flat(void) {
+    u32 i;
+    g_mem_seg_on = 0;
+    for (i = 0; i < MEM_SEG_COUNT; i++) g_mem_seg[i] = g_mem;
+    for (i = 0; i < MEM_REV_COUNT; i++) g_mem_rev[i] = (u64)i << MEM_SEG_SHIFT;
+}
+static void seg_init_vamm(void) {
+    u32 s, alias_lo = (u32)(g_layout.alias >> MEM_SEG_SHIFT), heap_lo = (u32)(g_layout.heap >> MEM_SEG_SHIFT);
+    u32 total = (u32)(g_as_size >> MEM_SEG_SHIFT);
+    g_mem_seg_on = 1;
+    for (s = 0; s < MEM_SEG_COUNT; s++) {
+        if (s < alias_lo || (s >= heap_lo && s < total))
+            g_mem_seg[s] = g_mem;
+        else
+            g_mem_seg[s] = (u8*)(uintptr_t)(0ull - ((u64)s << MEM_SEG_SHIFT));
+    }
+    for (s = 0; s < MEM_REV_COUNT; s++) {
+        if (s < alias_lo || (s >= heap_lo && s < total))
+            g_mem_rev[s] = (u64)s << MEM_SEG_SHIFT;
+        else
+            g_mem_rev[s] = ~0ull;
+    }
+}
+static u32 seg_host_of_nl(u32 s) {
+    uintptr_t off = (uintptr_t)g_mem_seg[s] + ((u64)s << MEM_SEG_SHIFT) - (uintptr_t)g_mem;
+    if ((u64)off >= g_as_size) return UINT32_MAX;
+    return (u32)(off >> MEM_SEG_SHIFT);
+}
+static int seg_ensure_nl(u64 a, u64 size) {
+    u32 first = (u32)(a >> MEM_SEG_SHIFT), last = (u32)((a + size - 1) >> MEM_SEG_SHIFT);
+    u32 alias_lo = (u32)(g_layout.alias >> MEM_SEG_SHIFT), heap_lo = (u32)(g_layout.heap >> MEM_SEG_SHIFT);
+    u32 s;
+    for (s = first; s <= last; s++) {
+        u32 h = UINT32_MAX, i;
+        if (s >= MEM_SEG_COUNT) return -1;
+        if (seg_host_of_nl(s) != UINT32_MAX) continue;
+        if (s + 1 < MEM_SEG_COUNT) {
+            u32 hn = seg_host_of_nl(s + 1);
+            if (hn != UINT32_MAX && hn > alias_lo && g_mem_rev[hn - 1] == ~0ull) h = hn - 1;
+        }
+        if (h == UINT32_MAX && s > 0) {
+            u32 hp = seg_host_of_nl(s - 1);
+            if (hp != UINT32_MAX && hp + 1 < heap_lo && g_mem_rev[hp + 1] == ~0ull) h = hp + 1;
+        }
+        if (h == UINT32_MAX && s >= 32) {
+            for (i = heap_lo; i > alias_lo; i--)
+                if (g_mem_rev[i - 1] == ~0ull) {
+                    h = i - 1;
+                    break;
+                }
+        }
+        if (h == UINT32_MAX) {
+            for (i = alias_lo; i < heap_lo; i++)
+                if (g_mem_rev[i] == ~0ull) {
+                    h = i;
+                    break;
+                }
+        }
+        if (h == UINT32_MAX) return -1;
+        g_mem_rev[h] = (u64)s << MEM_SEG_SHIFT;
+        g_mem_seg[s] = (u8*)((uintptr_t)g_mem + ((u64)h << MEM_SEG_SHIFT) - ((u64)s << MEM_SEG_SHIFT));
+    }
+    return 0;
+}
+void mem_layout_vamm(void) {
+    if (g_as_size >= 64 * GIB) return;
+    g_layout.alias_virtual = 64 * GIB;
+    if (g_as_size < 12 * GIB) {
+        g_layout.alias = GIB;
+        g_layout.kern = g_as_size - GIB / 4;
+        g_layout.stack = g_layout.kern - GIB / 4;
+        g_layout.stack_size = GIB / 4;
+        g_layout.heap = g_layout.stack - GIB / 4;
+        g_layout.heap_size = GIB / 4;
+        g_layout.alias_size = g_layout.heap - g_layout.alias;
+        g_layout.end = g_layout.alias + g_layout.alias_virtual;
+        seg_init_vamm();
+    }
+}
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/vm_map.h>
@@ -1185,7 +1302,8 @@ void mem_reserve(void) {
     if (nce_wanted() && mem_reserve_identity(SNX_NCE_MOVE_FROM)) return;
 #endif
     g_mem = reserve_tiers();
-    if (!g_mem) fatal("Could not reserve even 5 GiB of address space for the game's memory");
+    if (!g_mem) fatal("Could not reserve even 4 GiB of address space for the game's memory");
+    seg_init_flat();
     if (g_as_size == AS_TOP)
         LOG("memory: %llu GiB of address space reserved, the console's\n", (unsigned long long)(g_as_size >> 30));
     else

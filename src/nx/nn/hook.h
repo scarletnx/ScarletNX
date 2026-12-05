@@ -20,9 +20,13 @@
 #include "common/cpu/aarch64/cpu.h"
 #include "common/cpu/arm/arm.h"
 #include "common/utilities/endian.h"
+#include "nx/memory/mem.h"
 #include "nx/nn/verify.h"
 #include <stddef.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 /* What a hook's versions compare (hookgen's @version): HOOK_SDK the nnSdk version of the SDK label in the module that
    exports the function (x << 16 | y << 8 | z), HOOK_NVN the NVN API version (major << 16 | minor), HOOK_MOVIE the
@@ -95,7 +99,20 @@ struct KEvent* hook_attach_event(CPU* c, u64 event, const char* name);
    close, auto clear): 0 when the SDK exports no such function or handle is 0, and the handle is then the caller's */
 int hook_attach_handle(CPU* c, u64 event, u32 handle);
 /* the host address of guest address a, in integers as GP (memory/mem.h) makes it: under NCE c->mem is 0 */
-static inline u8* hook_host(const CPU* c, u64 a) { return (u8*)(uintptr_t)((uintptr_t)c->mem + a); }
+static inline u8* hook_host(const CPU* c, u64 a) {
+#if defined(__APPLE__) && TARGET_OS_IOS
+    return c->mem ? mem_gp(a) : (u8*)(uintptr_t)a;
+#else
+    return (u8*)(uintptr_t)((uintptr_t)c->mem + a);
+#endif
+}
+static inline u64 hook_guest(const CPU* c, const void* p) {
+#if defined(__APPLE__) && TARGET_OS_IOS
+    return c->mem ? mem_ga(p) : (u64)(uintptr_t)p;
+#else
+    return (u64)((const u8*)(p) - (const u8*)hook_host(c, 0));
+#endif
+}
 /* A field of a guest struct, as a layout hookgen generated from a struct declaration gives it for the module a hook
    was installed in: its offset, in a type of its own per field type, so that hook_get_u32 takes only a u32 field.
    hook_get_<type>(c, L->field, addr) reads the field of the struct at guest address addr, hook_put_<type> writes it,
@@ -328,9 +345,9 @@ static inline f64 hook_f64(const CPU* c, int r) {
 }
 /* an argument past x7 or v7: the 8-byte stack slot slot from the caller's sp, little-endian, a float in its low
    bytes */
-static inline u64 hook_stack_u64(const CPU* c, int slot) { return snx_ld_le64(c->mem + c->x[31] + 8 * (u64)slot); }
+static inline u64 hook_stack_u64(const CPU* c, int slot) { return snx_ld_le64(hook_host(c, c->x[31] + 8 * (u64)slot)); }
 static inline f32 hook_stack_f32(const CPU* c, int slot) {
-    u32 bits = snx_ld_le32(c->mem + c->x[31] + 8 * (u64)slot);
+    u32 bits = snx_ld_le32(hook_host(c, c->x[31] + 8 * (u64)slot));
     f32 f;
     memcpy(&f, &bits, sizeof f);
     return f;
