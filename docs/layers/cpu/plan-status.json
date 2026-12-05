@@ -2,7 +2,7 @@
   "SPDX-License-Identifier": "GPL-3.0-or-later",
   "copyright": "2026 the ScarletNX contributors",
   "schema": 1,
-  "reviewed_base": "18dcae3ebd",
+  "reviewed_base": "58c15a228",
   "items": {
     "A1": {
       "status": "implemented",
@@ -296,7 +296,7 @@
       "note": "Done on the native back ends: native_block_fuzz and its modes (tests/CMakeLists.txt:3841-3862)."
     },
     "T6": {
-      "status": "in_progress",
+      "status": "implemented",
       "evidence": [
         "src/common/cpu/aarch64/cpu.h",
         "tools/sailgen/mach_a32.h",
@@ -304,7 +304,7 @@
         "tests/recompiler_backends.c",
         "tests/CMakeLists.txt"
       ],
-      "note": "Partial. The docs, and the comments of the CPU, sailgen, the harnesses' messages and the tests' CMake, describe the native back ends. A grep still finds LLVM in 131 files of src/, tests/ and tools/sailgen beyond its recorded ends, TableGen records, llvm-mc and the deprecated keys, many of them the old caches' cleanup: not read one by one. arm_x64.c and recompiler_backends.c keep a side 0, LLVM's, that runs nothing."
+      "note": "Done. The docs, and the comments of the CPU, sailgen, the harnesses' messages and the tests' CMake, describe the native back ends. The names of LLVM that remain are the ones #3032 read one by one: the old caches' cleanup, the deprecated keys, the TableGen records that sailgen reads, the llvm-* tools that build and inspect the guest's code, Clang's ThinLTO flag, and the notes that say a path went with LLVM. None of them says that LLVM makes the code. tests/arm_x64.c and tests/recompiler_backends.c hold the native back end to results and hashes recorded while the build had LLVM (--frozen)."
     }
   }
 }

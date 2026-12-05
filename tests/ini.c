@@ -289,9 +289,9 @@ int main(void) {
         folder[0] = 0;
         assert(ini_changed(changed, INI_CHANGED_DEFAULT, list, sizeof list) == 0 && !strcmp(list, ""));
     }
-    /* the perf rows off their default (settings.txt's perf), keys alone with a comma between, one skipped: a row with no
-       default is at it as an LLVM option's INT_MIN (LLVM's own, until set) and as a once text's empty value. The length
-       the whole list takes, whatever the room, the list cut as snprintf cuts */
+    /* the perf rows off their default (settings.txt's perf), keys alone with a comma between, one skipped: a row
+       with no default has the INT_MIN sentinel until it is set, and a text has its empty value. The length the whole
+       list takes, whatever the room, the list cut as snprintf cuts */
     {
         static int level = 1, quiet = 0, threshold = INT_MIN;
         static char driver[16] = "";
@@ -321,9 +321,9 @@ int main(void) {
         driver[0] = 0;
         assert(ini_perf_keys(rows, NULL, list, sizeof list) == 0);
     }
-    /* settings.txt's perf rows as settingsgen makes them: a game's, the recompile's, every Vulkan extension's and every
-       LLVM row; not one the screen shows (shadows), nor the AOT threads, which change only how long a recompile takes.
-       Tables whose rows call no runtime function: the test links none */
+    /* settings.txt's perf rows as settingsgen makes them: a game's, the recompile's and every Vulkan extension's; not
+       one the screen shows (shadows), nor the AOT threads, which change only how long a recompile takes. Tables whose
+       rows call no runtime function: the test links none */
     {
         const IniOpt* o;
         assert((o = ini_find(g_graphics_ini, "resolution")) && (o->flags & INI_PERF));

@@ -1285,7 +1285,7 @@ ADD_LIBRARY = re.compile(r'^\s*add_library\(\s*([A-Za-z0-9_.+-]+)', re.M)
 
 def project_libraries(repo):
     names = set()
-    for path in [repo / 'CMakeLists.txt', *(repo / folder for folder in ('src', 'tests', 'cmake', 'llvm-backend'))]:
+    for path in [repo / 'CMakeLists.txt', *(repo / folder for folder in ('src', 'tests', 'cmake'))]:
         files = [path] if path.is_file() else [*path.rglob('CMakeLists.txt'), *path.rglob('*.cmake')]
         for file in files:
             names.update(ADD_LIBRARY.findall(file.read_text(encoding='utf-8', errors='replace')))
