@@ -254,6 +254,7 @@ typedef struct {
     SnxNativeHeld head; /* first: what snx_native_held_drop and snx_native_held_bytes read */
     void* inner;
     size_t refused;
+    unsigned char key[32]; /* the unit's, made once */
 } CacheHeld;
 static void cache_held_drop(void* held) {
     CacheHeld* c = (CacheHeld*)held;
@@ -276,12 +277,16 @@ int snx_x64_cached_object(SnxCodegen* codegen, size_t first, size_t last, const 
     SnxU64 limit = snx_x64_cache_limit();
     if (!limit && !options->hold)
         return snx_x64_object(codegen, first, last, options, made, object, size, error, error_size);
-    Sha256 s;
-    sha256_init(&s, 0);
-    sha256_put(&s, tag, sizeof tag);
-    snx_x64_unit_facts(codegen, first, last, options, sha256_put, &s);
     unsigned char key[32];
-    sha256_end(&s, key);
+    if (waits)
+        memcpy(key, waits->key, sizeof key);
+    else {
+        Sha256 s;
+        sha256_init(&s, 0);
+        sha256_put(&s, tag, sizeof tag);
+        snx_x64_unit_facts(codegen, first, last, options, sha256_put, &s);
+        sha256_end(&s, key);
+    }
     lock_cache();
     Entry* e = waits || !limit ? NULL : find_locked(key);
     if (e && e->count == count) {
@@ -307,7 +312,8 @@ int snx_x64_cached_object(SnxCodegen* codegen, size_t first, size_t last, const 
     } else if (!rc && inner) {
         /* the first call of a unit not held: its regions wait for the second */
         waits = (CacheHeld*)snx_alloc(sizeof *waits);
-        *waits = (CacheHeld){{cache_held_drop, snx_native_held_bytes(inner)}, inner, refused};
+        *waits = (CacheHeld){{cache_held_drop, snx_native_held_bytes(inner)}, inner, refused, {0}};
+        memcpy(waits->key, key, sizeof key);
         *options->hold = waits;
         return 0;
     }
