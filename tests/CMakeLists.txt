@@ -5704,6 +5704,16 @@ if(UNIX)
     snx_test_target(snx-test-kernel-cores gnu23)
     target_link_libraries(snx-test-kernel-cores PRIVATE scarletnx-common) # its g_rtapi's cas128 (runtime/cas128.c)
         add_test(NAME kernel_cores COMMAND snx-test-kernel-cores)
+    # a waiter on a lock the runtime keeps on the host (nn/sync.c, nn/os_sync.c) lends its priority to the holder,
+    # which a spinning thread of better priority keeps off its core otherwise (the real cores and kernel inheritance)
+    add_executable(snx-test-kernel-lock-inherit kernel_lock_inherit.c)
+    snx_test_target(snx-test-kernel-lock-inherit gnu23)
+    target_include_directories(snx-test-kernel-lock-inherit PRIVATE "${PROJECT_SOURCE_DIR}/src")
+    target_link_libraries(snx-test-kernel-lock-inherit PRIVATE scarletnx-common)
+    snx_hookgen(snx-test-kernel-lock-inherit SPEC "${PROJECT_SOURCE_DIR}/src/nx/nn/hooks.hook")
+    target_compile_options(snx-test-kernel-lock-inherit PRIVATE -Wno-string-concatenation) # os_sync.c's split names
+        add_test(NAME kernel_lock_inherit COMMAND snx-test-kernel-lock-inherit)
+    set_tests_properties(kernel_lock_inherit PROPERTIES TIMEOUT 60)
     # g_hle holds no pointer and nothing of the host's, so a save state writes it as it is (hle_flat.c)
     add_executable(snx-test-hle-flat hle_flat.c)
     snx_test_target(snx-test-hle-flat gnu23)
@@ -6410,8 +6420,9 @@ endif()
 snx_sanitizer_path()
 # the tests with a fatal of their own that build runtime code which stops with a kind of error (platform/log.h's
 # fatal_as, fatal_given): those through their fatal (support/fatal_kind.c)
-foreach(t arm-code-invalidate audio-clock audio-opus crash-runtime-thread fs-service gl-layer gvk-marshal misc-service
-          nn-fs nn-time options-tv-mode os-light-event os-sync-handoff room-service rtapi-miss runtime-linker sm-service)
+foreach(t arm-code-invalidate audio-clock audio-opus crash-runtime-thread fs-service gl-layer gvk-marshal
+          kernel-lock-inherit misc-service nn-fs nn-time options-tv-mode os-light-event os-sync-handoff room-service
+          rtapi-miss runtime-linker sm-service)
     if(TARGET snx-test-${t})
         target_sources(snx-test-${t} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/support/fatal_kind.c")
     endif()
