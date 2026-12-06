@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "common/utilities/vpad_sdl.h"
+#include "common/utilities/tracy.h"
+#include "common/utilities/console_settings.h"
 #include "common/utilities/game_ini.h"
 #include "common/utilities/hotkeys.h"
 #include "common/utilities/key_said.h"
@@ -14,10 +16,11 @@
 #include "common/utilities/notice.h"
 #include "common/utilities/quit_key.h"
 #include "common/utilities/ui_colors.h"
+#include "common/utilities/window_fullscreen.h"
 #include <stdlib.h>
 #include <string.h>
 
-#define QUADS 4096 /* the controls' (vpad.c), a line of letters, the showcase's and the stats' box */
+#define QUADS 12288 /* the controls' (vpad.c), a line of letters, the showcase's, the stats' box and the menu's */
 
 static struct {
     SDL_Window* window;
@@ -31,6 +34,8 @@ static struct {
     char fps_limit[16];    /* its text as read */
     int slot;              /* the save states' slot F7 and F8 use, 1 to state_slots, F9's step */
     char state_save[256], state_load[1024]; /* an unattended run's (state_save, state_load) */
+    SnxSystem console;                      /* whose settings of the Switch's the rest are (console_settings.h) */
+    IniOpt with_set[2];                     /* rows of COMMON_SETS, the console table's with their set function */
     uint32_t saves_done, loads_done;        /* a bit for each of their items done */
     uint64_t quit_by; /* a second Back before this quits (quit_key.h), the first one's line shown until then */
     SnxUiRects rects;
@@ -38,6 +43,12 @@ static struct {
     int over;               /* and with the showcase or the stats, which change every frame */
     SDL_WindowID key_window; /* the window the last key was pressed in, 0 for none: a console's of two (the 3DS's) */
     u32 presents;           /* the frames presented, the showcase's frames a second */
+    int asked_slot;         /* a slot the game's menu asked a save or a load for, once, -1 for F9's own */
+    /* the game's menu (menu_window.c): its events, the window's key action given, 1 taken, 2 quit, 3 an action into
+       *out; and its quads over the picture, 1 while it or a notification of its shows */
+    int (*menu_event)(const SDL_Event* e, int action, int* out);
+    int (*menu_draw)(SnxUiList* l, int w, int h);
+    const uint8_t* (*menu_image)(void); /* the picture its UI_IMAGE quads draw, NULL for none */
     SnxUiQuad quads[QUADS];
 } g_vpad_sdl;
 
@@ -125,14 +136,31 @@ static const IniOpt STATE_LOAD = {.key = "state_load",
                                   .type = INI_TEXT,
                                   .var = g_vpad_sdl.state_load,
                                   .size = sizeof g_vpad_sdl.state_load};
+/* the Switch's rows whose set functions are common code, which the console table leaves out with every other one's */
+static const struct {
+    const char* key;
+    void (*set)(const IniOpt* o, const char* v);
+} COMMON_SETS[] = {{"stats_corner", stats_corner_set}, {"showcase_corner", vpad_showcase_corner_set}};
+static_assert(sizeof COMMON_SETS / sizeof *COMMON_SETS == sizeof g_vpad_sdl.with_set / sizeof *g_vpad_sdl.with_set);
 static const IniOpt* setting(const char* key) {
     if (!strcmp(key, "fps_limit")) return &FPS_LIMIT;
     if (!strcmp(key, "state_save")) return &STATE_SAVE;
     if (!strcmp(key, "state_load")) return &STATE_LOAD;
-    if (!strcmp(key, "state_slots") || !strcmp(key, "state_auto_backup")) return ini_find(g_game_ini, key);
-    return hotkey_setting(key);
+    const IniOpt* o = hotkey_setting(key);
+    if (o) return o;
+    o = snx_console_opt(g_vpad_sdl.console, key);
+    for (size_t i = 0; o && i < sizeof COMMON_SETS / sizeof *COMMON_SETS; ++i)
+        if (!strcmp(key, COMMON_SETS[i].key)) {
+            g_vpad_sdl.with_set[i] = *o;
+            g_vpad_sdl.with_set[i].set = COMMON_SETS[i].set;
+            return &g_vpad_sdl.with_set[i];
+        }
+    return o;
 }
-void snx_vpad_sdl_settings(void) { vpad_settings_also(setting); }
+void snx_vpad_sdl_settings(SnxSystem console) {
+    g_vpad_sdl.console = console;
+    vpad_settings_also(setting);
+}
 uint64_t snx_vpad_window_frame_ns(uint64_t console_ns) {
     return g_vpad_sdl.pace == SNX_PACE_NONE      ? 0
            : g_vpad_sdl.pace == SNX_PACE_CONSOLE ? console_ns
@@ -141,6 +169,7 @@ uint64_t snx_vpad_window_frame_ns(uint64_t console_ns) {
 void snx_vpad_window_open(SDL_Window* window, const char* ini, void (*say)(const char* line),
                           void (*show)(const char* line)) {
     g_vpad_sdl.window = window;
+    g_vpad_sdl.asked_slot = -1;
     g_vpad_sdl.ini = ini ? snx_strdup(ini) : NULL;
     g_vpad_sdl.say = say;
     g_vpad_sdl.show = show;
@@ -252,6 +281,9 @@ void snx_vpad_window_states(int action, const SnxVpadStates* s, const uint8_t* t
     int slot = g_vpad_sdl.slot < 1 || g_vpad_sdl.slot > g_settings.save_state_slots ? 1 : g_vpad_sdl.slot;
     if (action == HOTKEY_NEXT_SLOT) slot = slot % g_settings.save_state_slots + 1;
     g_vpad_sdl.slot = slot;
+    if (g_vpad_sdl.asked_slot >= 0 && action != HOTKEY_NEXT_SLOT) /* the menu's, F9's left as it was */
+        slot = g_vpad_sdl.asked_slot;
+    g_vpad_sdl.asked_slot = -1;
     snx_state_slot_name(name, sizeof name, slot);
     snx_state_slot_label(label, sizeof label, slot, 0);
     snx_state_slot_label(start, sizeof start, slot, 1);
@@ -302,7 +334,7 @@ void snx_vpad_window_none(int action, const char* why) {
     say_shown(line);
 }
 /* the runtime's keys: the quit key's, the fullscreen keys', the menu's, which edits their layout as Android's Back
-   does, and the others' for the console */
+   does where no game's menu took it first (snx_vpad_window_event), and the others' for the console */
 static SnxVpadEvent key_event(const SDL_KeyboardEvent* k, int* action) {
     if (k->repeat) return SNX_VPAD_PASS;
     g_vpad_sdl.key_window = k->windowID;
@@ -339,6 +371,11 @@ static SnxVpadEvent key_event(const SDL_KeyboardEvent* k, int* action) {
         if (g_vpad_sdl.show) g_vpad_sdl.show(line);
         return SNX_VPAD_TAKEN;
     }
+    if (a ==
+        HOTKEY_TRACY) { /* a capture of tracy_capture_seconds, as a Switch game's F10; a build with Tracy binds it */
+        snx_tracy_capture_now();
+        return SNX_VPAD_TAKEN;
+    }
     if (a == HOTKEY_PAUSE) {
         char line[96];
         g_vpad_sdl.paused = !g_vpad_sdl.paused;
@@ -351,11 +388,10 @@ static SnxVpadEvent key_event(const SDL_KeyboardEvent* k, int* action) {
     if (a == HOTKEY_FULLSCREEN || a == HOTKEY_FULLSCREEN_2) { /* the window it was pressed in, of a console's two */
         SDL_Window* w = k->windowID ? SDL_GetWindowFromID(k->windowID) : NULL;
         if (!w) w = g_vpad_sdl.window;
-        if (!SDL_SetWindowFullscreen(w, !(SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN))) {
-            char line[256];
-            snprintf(line, sizeof line, "the window cannot switch fullscreen: %s", SDL_GetError());
-            if (g_vpad_sdl.say) g_vpad_sdl.say(line);
-        }
+        char why[256];
+        if (!snx_window_fullscreen(w, !(SDL_GetWindowFlags(w) & SDL_WINDOW_FULLSCREEN), why, sizeof why) &&
+            g_vpad_sdl.say)
+            g_vpad_sdl.say(why);
         return SNX_VPAD_TAKEN;
     }
     if (a >= 0 && a != HOTKEY_MENU) {
@@ -374,7 +410,26 @@ static SnxVpadEvent key_event(const SDL_KeyboardEvent* k, int* action) {
     }
     return SNX_VPAD_TAKEN;
 }
+void snx_vpad_window_notice(const char* line) {
+    if (g_vpad_sdl.show) g_vpad_sdl.show(line);
+}
+void snx_vpad_window_log(int warn, const char* line) {
+    if (g_vpad_sdl.say)
+        g_vpad_sdl.say(line);
+    else
+        snx_error("%s", line); /* a failure or a fact alike: there is no window to say it in */
+    (void)warn;
+}
+uint64_t snx_vpad_window_ms(void) { return SDL_GetTicks(); }
 SDL_WindowID snx_vpad_window_key_window(void) { return g_vpad_sdl.key_window; }
+SDL_Window* snx_vpad_window_sdl(void) { return g_vpad_sdl.window; }
+void snx_vpad_window_slot(int slot) { g_vpad_sdl.asked_slot = slot; }
+void snx_vpad_window_menu(int (*event)(const SDL_Event* e, int action, int* out),
+                          int (*draw)(SnxUiList* l, int w, int h), const uint8_t* (*image)(void)) {
+    g_vpad_sdl.menu_event = event;
+    g_vpad_sdl.menu_draw = draw;
+    g_vpad_sdl.menu_image = image;
+}
 int snx_vpad_window_pace(void) { return g_vpad_sdl.pace; }
 void snx_vpad_window_set_pace(int pace) { g_vpad_sdl.pace = pace; }
 bool snx_vpad_window_point(const SDL_Event* e, float* x, float* y) {
@@ -409,6 +464,17 @@ SnxVpadEvent snx_vpad_window_event(const SDL_Event* e, int* action) {
     int safe[4];
     float x, y;
     *action = -1;
+    if (g_vpad_sdl.menu_event) { /* the game's menu first: its keys, Back and F2 to open it, its taps while it shows */
+        int also, out = -1;
+        int key = e->type == SDL_EVENT_KEY_DOWN ? hotkey_find(e->key.key, hotkey_mods(e->key.mod), &also) : -1;
+        int took = g_vpad_sdl.menu_event(e, key, &out);
+        if (took == 2) return SNX_VPAD_QUIT;
+        if (took == 3) {
+            *action = out;
+            return SNX_VPAD_ACTION;
+        }
+        if (took) return SNX_VPAD_TAKEN;
+    }
     switch (e->type) {
         case SDL_EVENT_KEY_DOWN: return key_event(&e->key, action);
         case SDL_EVENT_GAMEPAD_ADDED:
@@ -479,11 +545,13 @@ const SnxUiRects* snx_vpad_window_rects(int w, int h) {
     stats_draw(&l, safe, scale, now);
     ui_unlock();
     over |= l.n > before;
+    if (g_vpad_sdl.menu_draw) over |= g_vpad_sdl.menu_draw(&l, w, h); /* it takes ui_lock itself */
     if (how == VPAD_DRAW_HIDDEN && !over && !g_vpad_sdl.over) return NULL;
     int warn = vpad_editing() && now < g_vpad_sdl.quit_by;
     if (how == VPAD_DRAW_LAID || over || g_vpad_sdl.over || !g_vpad_sdl.made || warn != g_vpad_sdl.warned ||
         w != g_vpad_sdl.w || h != g_vpad_sdl.h) {
         if (warn) warning_draw(&l, safe, scale);
+        g_vpad_sdl.rects.image = g_vpad_sdl.menu_image ? g_vpad_sdl.menu_image() : NULL;
         if (!snx_ui_rects(&g_vpad_sdl.rects, &l, w, h) && g_vpad_sdl.say)
             g_vpad_sdl.say("out of memory for the on-screen controls' picture: they are not drawn");
         g_vpad_sdl.made = 1, g_vpad_sdl.warned = warn, g_vpad_sdl.over = over;
@@ -492,11 +560,14 @@ const SnxUiRects* snx_vpad_window_rects(int w, int h) {
     return g_vpad_sdl.rects.count ? &g_vpad_sdl.rects : NULL;
 }
 void snx_vpad_window_render(SDL_Renderer* renderer) {
-    enum { AT_ONCE = 256 };
-    SDL_FRect f[AT_ONCE];
     int w = 0, h = 0;
     const SnxUiRects* rects = SDL_GetCurrentRenderOutputSize(renderer, &w, &h) ? snx_vpad_window_rects(w, h) : NULL;
-    for (size_t i = 0; rects && i < rects->count;) { /* runs of one colour */
+    if (rects) snx_ui_rects_render(renderer, rects);
+}
+void snx_ui_rects_render(SDL_Renderer* renderer, const SnxUiRects* rects) {
+    enum { AT_ONCE = 256 };
+    SDL_FRect f[AT_ONCE];
+    for (size_t i = 0; i < rects->count;) { /* runs of one colour */
         u32 c = rects->rect[i].rgba;
         int n = 0;
         for (; n < AT_ONCE && i < rects->count && rects->rect[i].rgba == c; ++i, ++n)

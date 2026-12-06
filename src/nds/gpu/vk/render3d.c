@@ -16,10 +16,12 @@
    pixel across its edge, which shows what the console has under the edge pixel (shaders/aa.frag). A line is drawn as
    a line, and the clear bitmap by a pass that reads it from texture memory (shaders/clear.frag). */
 #include "nds/gpu/vk/vk.h"
+#include "common/gpu/vk/jobs.h"
 #include "nds/gpu/gpu3d.h"
 #include "nds/gpu/gpu3d_state.h"
 #include "nds/gpu/vk/shaders/poly_spv.h"
 #include "nds/gpu/vk/shaders/post_spv.h"
+#include "snx_settings.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -35,7 +37,7 @@ typedef struct {
     float toon[32][4], edge[8][4], fog_color[4], fog_density[36];
     int32_t disp_cnt, fog_offset, fog_shift, alpha_ref;
     /* the clear plane as the passes over the picture use it (shaders/config3d.glsl, std140's places) */
-    int32_t clear_offset[2], pad[2];
+    int32_t clear_offset[2], scale, pad;
     float clear_color[4], clear_depth, clear_id_unorm;
     int32_t clear_id;
 } Config;
@@ -67,6 +69,19 @@ static struct {
     int first_translucent;
     uint64_t frames;
     bool up, cleared;
+    VkPipelineCache cache; /* the driver's pipelines kept between runs (vk_pipeline_cache), VK_NULL_HANDLE for none */
+    /* async_pipelines: the workers that make the new pipelines while the draws that need them are skipped
+       (common/gpu/vk/jobs.h), each job's pipeline, the job of each pipeline in the making (its index plus 1), whether
+       the draws are skipped now (the last pipeline asked for is not there), and the draws skipped so far */
+    SnxVkJobs pool;
+    struct {
+        uint8_t kind, blend, color_on, attribute_mask;
+        VkPipeline made;
+    } jobs[SNX_VK_JOBS];
+    uint8_t job_of[PIPE_KINDS][BLEND_COUNT][2][16];
+    bool skip, making; /* making: skipped as a worker makes the pipeline, not as the device refused it */
+    uint64_t skipped;
+    char cache_path[1200];
 } g_3d;
 
 NdsVkImage* nds_vk_render3d_image(void) {
@@ -82,10 +97,11 @@ NdsVkImage* nds_vk_render3d_image(void) {
     return g_3d.shown ? g_3d.shown : &g_3d.color;
 }
 
-static VkPipeline pipeline(unsigned kind, unsigned blend, bool color_on, unsigned attribute_mask) {
+/* the pipeline of a kind, a blend, the color's mask and the attributes', made now: VK_NULL_HANDLE where the device
+   refuses it */
+static VkPipeline make(unsigned kind, unsigned blend, bool color_on, unsigned attribute_mask) {
     NdsVk* v = nds_vk();
-    VkPipeline* slot = &g_3d.pipelines[kind][blend][color_on][attribute_mask & 15];
-    if (*slot) return *slot;
+    VkPipeline made = VK_NULL_HANDLE;
     VkPipelineShaderStageCreateInfo stages[2] = {
         {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
          .stage = VK_SHADER_STAGE_VERTEX_BIT,
@@ -182,15 +198,61 @@ static VkPipeline pipeline(unsigned kind, unsigned blend, bool color_on, unsigne
                                          .pColorBlendState = &blending,
                                          .pDynamicState = &dynamic,
                                          .layout = g_3d.layout};
-    if (vkCreateGraphicsPipelines(v->device, VK_NULL_HANDLE, 1, &info, NULL, slot) != VK_SUCCESS) *slot = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(v->device, g_3d.cache, 1, &info, NULL, &made) != VK_SUCCESS) made = VK_NULL_HANDLE;
+    return made;
+}
+/* a job's pipeline made, on a worker */
+static void job_make(void* owner, unsigned job) {
+    (void)owner;
+    g_3d.jobs[job].made =
+        make(g_3d.jobs[job].kind, g_3d.jobs[job].blend, g_3d.jobs[job].color_on, g_3d.jobs[job].attribute_mask);
+}
+/* The pipeline. Without async_pipelines it is made now. With it a worker makes a new one while the draws that need
+   it are skipped: VK_NULL_HANDLE until it is done, as where the device refuses it */
+static VkPipeline pipeline(unsigned kind, unsigned blend, bool color_on, unsigned attribute_mask) {
+    VkPipeline* slot = &g_3d.pipelines[kind][blend][color_on][attribute_mask & 15];
+    uint8_t* job = &g_3d.job_of[kind][blend][color_on][attribute_mask & 15];
+    g_3d.making = false;
+    if (*slot) return *slot;
+    if (*job) {
+        if (!snx_vk_jobs_take(&g_3d.pool, *job - 1u)) return g_3d.making = true, VK_NULL_HANDLE;
+        *slot = g_3d.jobs[*job - 1u].made;
+        *job = 0;
+        return *slot;
+    }
+    g_3d.pool.make = job_make, g_3d.pool.who = "nds gpu", g_3d.pool.thread = "DS pipelines";
+    if (g_settings.async_pipelines && snx_vk_jobs_start(&g_3d.pool, g_settings.pipeline_threads)) {
+        int i = snx_vk_jobs_free(&g_3d.pool);
+        if (i >= 0) { /* with every job in hand the pipeline is asked for again at the next draw */
+            g_3d.jobs[i].kind = (uint8_t)kind, g_3d.jobs[i].blend = (uint8_t)blend;
+            g_3d.jobs[i].color_on = color_on, g_3d.jobs[i].attribute_mask = (uint8_t)(attribute_mask & 15);
+            g_3d.jobs[i].made = VK_NULL_HANDLE;
+            *job = (uint8_t)(i + 1);
+            snx_vk_jobs_queue(&g_3d.pool, (unsigned)i);
+        }
+        g_3d.making = true;
+        return VK_NULL_HANDLE;
+    }
+    *slot = make(kind, blend, color_on, attribute_mask);
     return *slot;
 }
 
 /* ---- the frame's state, as each draw sets it ---- */
 
+/* the pipeline bound, or, where it is not there yet (async_pipelines) or the device refused it, the draws after it
+   skipped until the next one */
 static void use(VkCommandBuffer cb, unsigned kind, unsigned blend, bool color_on, unsigned attribute_mask) {
     VkPipeline p = pipeline(kind, blend, color_on, attribute_mask);
+    g_3d.skip = !p;
     if (p) vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+}
+/* a draw of count vertices from first, unless its pipeline is not there */
+static void draw(VkCommandBuffer cb, uint32_t count, uint32_t first) {
+    if (g_3d.skip) {
+        g_3d.skipped += g_3d.making;
+        return;
+    }
+    if (count) vkCmdDraw(cb, count, 1, first, 0);
 }
 static void mode(VkCommandBuffer cb, int32_t value) {
     vkCmdPushConstants(cb, g_3d.layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 4, &value);
@@ -213,14 +275,14 @@ static VkCompareOp depth_op(const NdsPolygon* p) {
 }
 static int draw_one(VkCommandBuffer cb, uint32_t i) {
     const Drawn* d = &g_3d.drawn[i];
-    if (d->vertex_count) vkCmdDraw(cb, d->vertex_count, 1, d->first_vertex, 0);
+    draw(cb, d->vertex_count, d->first_vertex);
     return 1;
 }
 /* the polygons from i on that are drawn the same way, in one draw */
 static int draw_batch(VkCommandBuffer cb, uint32_t i) {
     uint32_t key = g_3d.drawn[i].key, count = 0, end = i;
     for (; end < g_3d.drawn_count && g_3d.drawn[end].key == key; ++end) count += g_3d.drawn[end].vertex_count;
-    if (count) vkCmdDraw(cb, count, 1, g_3d.drawn[i].first_vertex, 0);
+    draw(cb, count, g_3d.drawn[i].first_vertex);
     return (int)(end - i);
 }
 /* the pipeline polygon i is drawn with: its triangles', or its line's */
@@ -398,7 +460,7 @@ static void draw_translucent(VkCommandBuffer cb, const NdsGpu3D* g) {
             use(cb, PIPE_STENCIL, BLEND_NONE, false, 0);
             depth(cb, VK_COMPARE_OP_ALWAYS, false);
             stencil(cb, VK_COMPARE_OP_ALWAYS, 0, 0xFF, KEEP, KEEP, VK_STENCIL_OP_ZERO, 0x80);
-            vkCmdDraw(cb, 3, 1, 0, 0);
+            draw(cb, 3, 0);
             use_for(cb, i, BLEND_NONE, false, 0);
             mode(cb, 2);
             depth(cb, VK_COMPARE_OP_LESS, false);
@@ -437,7 +499,7 @@ static void draw_translucent(VkCommandBuffer cb, const NdsGpu3D* g) {
     }
 }
 
-static void fill_config(const NdsGpu3D* g, Config* c) {
+static void fill_config(const NdsGpu3D* g, uint32_t scale, Config* c) {
     memset(c, 0, sizeof *c);
     for (unsigned i = 0; i < 32; ++i)
         for (unsigned k = 0; k < 3; ++k) c->toon[i][k] = (float)(g->render_toon_table[i] >> (k * 5) & 0x1F) / 31.0f;
@@ -452,6 +514,7 @@ static void fill_config(const NdsGpu3D* g, Config* c) {
     c->alpha_ref = g->render_alpha_ref;
     uint32_t a1 = g->render_clear_attr1, a2 = g->render_clear_attr2;
     c->clear_offset[0] = (int32_t)(a2 >> 16 & 0xFF), c->clear_offset[1] = (int32_t)(a2 >> 24 & 0xFF);
+    c->scale = (int32_t)scale; /* the picture's pixels a screen pixel has across */
     for (unsigned k = 0; k < 3; ++k) c->clear_color[k] = (float)(a1 >> (k * 5) & 0x1F) / 31.0f;
     c->clear_color[3] = (float)(a1 >> 16 & 0x1F) / 31.0f;
     c->clear_depth = (float)(((a2 & 0x7FFF) * 0x200u) + 0x1FFu) / 16777216.0f;
@@ -495,6 +558,7 @@ static VkDescriptorSet make_set(NdsVkBuffer* stage) {
 /* The scene's rendering begun: the picture, its attributes and its depth, cleared to the clear plane. The plane is its
    color and alpha, its polygon ID and fog bit, its depth, and the stencil's 0xFF */
 static void begin_scene(VkCommandBuffer cb, const NdsGpu3D* g, VkDescriptorSet set) {
+    const NdsVk* v = nds_vk();
     NdsVkImage *color = &g_3d.color, *attribute = &g_3d.attribute, *depth_image = &g_3d.depth;
     uint32_t a1 = g->render_clear_attr1;
     VkAttachmentLoadOp load = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -524,14 +588,14 @@ static void begin_scene(VkCommandBuffer cb, const NdsGpu3D* g, VkDescriptorSet s
         .clearValue = {.depthStencil = {(float)(((g->render_clear_attr2 & 0x7FFF) * 0x200u) + 0x1FFu) / 16777216.0f,
                                         0xFF}}};
     VkRenderingInfo rendering = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                                 .renderArea = {{0, 0}, {NDS_SCREEN_WIDTH, NDS_SCREEN_HEIGHT}},
+                                 .renderArea = {{0, 0}, {NDS_SCREEN_WIDTH * v->scale, NDS_SCREEN_HEIGHT * v->scale}},
                                  .layerCount = 1,
                                  .colorAttachmentCount = 2,
                                  .pColorAttachments = colors,
                                  .pDepthAttachment = &depth_attachment,
                                  .pStencilAttachment = &depth_attachment};
-    VkViewport viewport = {0, 0, NDS_SCREEN_WIDTH, NDS_SCREEN_HEIGHT, 0, 1};
-    VkRect2D scissor = {{0, 0}, {NDS_SCREEN_WIDTH, NDS_SCREEN_HEIGHT}};
+    VkViewport viewport = {0, 0, (float)(NDS_SCREEN_WIDTH * v->scale), (float)(NDS_SCREEN_HEIGHT * v->scale), 0, 1};
+    VkRect2D scissor = {{0, 0}, {NDS_SCREEN_WIDTH * v->scale, NDS_SCREEN_HEIGHT * v->scale}};
     float constants[4] = {(float)(g->render_fog_color & 0x1F) / 31.0f, (float)(g->render_fog_color >> 5 & 0x1F) / 31.0f,
                           (float)(g->render_fog_color >> 10 & 0x1F) / 31.0f,
                           (float)(g->render_fog_color >> 16 & 0x1F) / 31.0f};
@@ -546,12 +610,13 @@ static void begin_scene(VkCommandBuffer cb, const NdsGpu3D* g, VkDescriptorSet s
         depth(cb, VK_COMPARE_OP_ALWAYS, true);
         stencil(cb, VK_COMPARE_OP_ALWAYS, 0xFF, 0xFF, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_REPLACE,
                 0xFF);
-        vkCmdDraw(cb, 3, 1, 0, 0);
+        draw(cb, 3, 0);
     }
 }
 
 /* a pass over a picture, which reads the scene's attributes and depth: its rendering begun */
 static void begin_over(VkCommandBuffer cb, const NdsGpu3D* g, NdsVkImage* color, VkDescriptorSet set) {
+    const NdsVk* v = nds_vk();
     nds_vk_layout(cb, color, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
     VkRenderingAttachmentInfo attachment = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
                                             .imageView = color->view,
@@ -559,12 +624,12 @@ static void begin_over(VkCommandBuffer cb, const NdsGpu3D* g, NdsVkImage* color,
                                             .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
                                             .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
     VkRenderingInfo rendering = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-                                 .renderArea = {{0, 0}, {NDS_SCREEN_WIDTH, NDS_SCREEN_HEIGHT}},
+                                 .renderArea = {{0, 0}, {NDS_SCREEN_WIDTH * v->scale, NDS_SCREEN_HEIGHT * v->scale}},
                                  .layerCount = 1,
                                  .colorAttachmentCount = 1,
                                  .pColorAttachments = &attachment};
-    VkViewport viewport = {0, 0, NDS_SCREEN_WIDTH, NDS_SCREEN_HEIGHT, 0, 1};
-    VkRect2D scissor = {{0, 0}, {NDS_SCREEN_WIDTH, NDS_SCREEN_HEIGHT}};
+    VkViewport viewport = {0, 0, (float)(NDS_SCREEN_WIDTH * v->scale), (float)(NDS_SCREEN_HEIGHT * v->scale), 0, 1};
+    VkRect2D scissor = {{0, 0}, {NDS_SCREEN_WIDTH * v->scale, NDS_SCREEN_HEIGHT * v->scale}};
     float constants[4] = {(float)(g->render_fog_color & 0x1F) / 31.0f, (float)(g->render_fog_color >> 5 & 0x1F) / 31.0f,
                           (float)(g->render_fog_color >> 10 & 0x1F) / 31.0f,
                           (float)(g->render_fog_color >> 16 & 0x1F) / 31.0f};
@@ -590,7 +655,7 @@ void nds_vk_render3d(NdsBoard* board) {
     nds_vram_copy(board, NDS_SPACE_TEXTURE, stage->map);
     nds_vram_copy(board, NDS_SPACE_TEXPAL, stage->map + NDS_VK_TEXPAL);
     Config config;
-    fill_config(g, &config);
+    fill_config(g, v->scale, &config);
     memcpy(stage->map + STAGE_CONFIG, &config, sizeof config);
     uint32_t vertex_count = 0;
     build(g, stage->map + STAGE_VERTICES, &vertex_count);
@@ -616,12 +681,12 @@ void nds_vk_render3d(NdsBoard* board) {
         if (g->render_disp_cnt & (1u << 5)) {
             use(cb, PIPE_POST, BLEND_EDGE, true, 0);
             mode(cb, 1);
-            vkCmdDraw(cb, 3, 1, 0, 0);
+            draw(cb, 3, 0);
         }
         if (g->render_disp_cnt & (1u << 7)) {
             use(cb, PIPE_POST, g->render_disp_cnt & (1u << 6) ? BLEND_FOG_ALPHA : BLEND_FOG, true, 0);
             mode(cb, 2);
-            vkCmdDraw(cb, 3, 1, 0, 0);
+            draw(cb, 3, 0);
         }
         vkCmdEndRendering(cb);
     }
@@ -631,7 +696,7 @@ void nds_vk_render3d(NdsBoard* board) {
         nds_vk_layout(cb, &g_3d.color, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         begin_over(cb, g, &g_3d.blended, set);
         use(cb, PIPE_AA, BLEND_NONE, true, 0);
-        vkCmdDraw(cb, 3, 1, 0, 0);
+        draw(cb, 3, 0);
         vkCmdEndRendering(cb);
         g_3d.shown = &g_3d.blended;
     }
@@ -643,19 +708,20 @@ void nds_vk_render3d(NdsBoard* board) {
 bool nds_vk_render3d_init(char* error, size_t error_size) {
     NdsVk* v = nds_vk();
     VkImageUsageFlags attachment = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    bool ok = nds_vk_image(&g_3d.color, VK_FORMAT_R8G8B8A8_UNORM, NDS_SCREEN_WIDTH, NDS_SCREEN_HEIGHT,
-                           attachment | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                           VK_IMAGE_ASPECT_COLOR_BIT) &&
-              nds_vk_image(&g_3d.attribute, VK_FORMAT_R8G8B8A8_UNORM, NDS_SCREEN_WIDTH, NDS_SCREEN_HEIGHT, attachment,
-                           VK_IMAGE_ASPECT_COLOR_BIT) &&
-              nds_vk_image(&g_3d.depth, v->depth_format, NDS_SCREEN_WIDTH, NDS_SCREEN_HEIGHT,
-                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-                           VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
-              nds_vk_image(&g_3d.blended, VK_FORMAT_R8G8B8A8_UNORM, NDS_SCREEN_WIDTH, NDS_SCREEN_HEIGHT,
-                           attachment | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                               VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-                           VK_IMAGE_ASPECT_COLOR_BIT);
+    bool ok =
+        nds_vk_image(&g_3d.color, VK_FORMAT_R8G8B8A8_UNORM, NDS_SCREEN_WIDTH * v->scale, NDS_SCREEN_HEIGHT * v->scale,
+                     attachment | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT) &&
+        nds_vk_image(&g_3d.attribute, VK_FORMAT_R8G8B8A8_UNORM, NDS_SCREEN_WIDTH * v->scale,
+                     NDS_SCREEN_HEIGHT * v->scale, attachment, VK_IMAGE_ASPECT_COLOR_BIT) &&
+        nds_vk_image(&g_3d.depth, v->depth_format, NDS_SCREEN_WIDTH * v->scale, NDS_SCREEN_HEIGHT * v->scale,
+                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                     VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
+        nds_vk_image(&g_3d.blended, VK_FORMAT_R8G8B8A8_UNORM, NDS_SCREEN_WIDTH * v->scale, NDS_SCREEN_HEIGHT * v->scale,
+                     attachment | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                     VK_IMAGE_ASPECT_COLOR_BIT);
     VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
                                   .image = g_3d.depth.image,
                                   .viewType = VK_IMAGE_VIEW_TYPE_2D,
@@ -716,9 +782,40 @@ bool nds_vk_render3d_init(char* error, size_t error_size) {
     return true;
 }
 
+void nds_vk_pipeline_cache_open(const char* folder) {
+    NdsVk* v = nds_vk();
+    char why[512];
+    size_t loaded = 0;
+    if (!v || g_3d.cache || !folder || !g_settings.vulkan_pipeline_cache) return;
+    if (snx_vk_cache_file(v->phys, folder, "vk_pipelines", g_3d.cache_path, sizeof g_3d.cache_path, why, sizeof why)) {
+        fprintf(stderr, "nds gpu: no pipeline cache kept between runs: %s\n", why);
+        return;
+    }
+    g_3d.cache = snx_vk_pipeline_cache_load(v->device, &v->properties, g_3d.cache_path, &loaded, why, sizeof why);
+    if (why[0]) fprintf(stderr, "nds gpu: %s: %s\n", g_3d.cache_path, why);
+    if (loaded) fprintf(stderr, "nds gpu: the pipeline cache of earlier runs loaded (%zu KB)\n", loaded >> 10);
+}
+
 void nds_vk_render3d_free(void) {
     NdsVk* v = nds_vk();
     if (!v) return;
+    /* the workers stopped, every pipeline begun made, and the ones no draw collected freed */
+    snx_vk_jobs_stop(&g_3d.pool, NULL);
+    for (unsigned i = 0; i < SNX_VK_JOBS; ++i)
+        if (snx_vk_jobs_done(&g_3d.pool, i) && g_3d.jobs[i].made) vkDestroyPipeline(v->device, g_3d.jobs[i].made, NULL);
+    if (g_3d.skipped)
+        fprintf(stderr, "nds gpu: async_pipelines=%d skipped %llu draw%s while their pipelines were made\n",
+                g_settings.async_pipelines, (unsigned long long)g_3d.skipped, g_3d.skipped == 1 ? "" : "s");
+    if (g_3d.cache) { /* every pipeline made: written for the next run */
+        char why[512];
+        size_t saved = 0;
+        if (snx_vk_pipeline_cache_save(v->device, g_3d.cache, g_3d.cache_path, &saved, why, sizeof why))
+            fprintf(stderr, "nds gpu: the pipeline cache could not be written to %s: %s\n", g_3d.cache_path, why);
+        else
+            fprintf(stderr, "nds gpu: the pipeline cache written (%zu KB)\n", saved >> 10);
+        vkDestroyPipelineCache(v->device, g_3d.cache, NULL);
+        g_3d.cache = VK_NULL_HANDLE;
+    }
     for (unsigned k = 0; k < PIPE_KINDS; ++k)
         for (unsigned b = 0; b < BLEND_COUNT; ++b)
             for (unsigned c = 0; c < 2; ++c)

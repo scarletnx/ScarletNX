@@ -35,6 +35,7 @@ int vk_compute_pending(u64, u64);
 int vk_gfx_image_pending(u64, u64);
 int vk_uma_pending(u64, u64);
 void vk_uma_before_write(u64, u64);
+void vk_uma_front_batch(int);
 int vk_buf_pending_unsubmitted(void);
 void vk_submit(u64, u64, u64);
 u64 vk_last_submit(void);
@@ -60,6 +61,8 @@ void vk_query_pred_drop(u32);
 int vk_query_pred_compare(u64, u32*);
 int vk_render_predicate(u64 a, int equal, u32* pred);
 void vk_render_predicate_drop(u32 pred);
+enum { VK_CBV_LAND_RELEASE = 1 }; /* vk.h's */
+void vk_cbv_land_all(int why);
 typedef struct {
     u32 counter, at, len;
     u64 first, end;
@@ -197,10 +200,11 @@ int gmem_read(u64 address, void* data, u64 size) {
     return 1;
 }
 static unsigned shader_writes; /* the landings that told the GPU side's write tracking of their bytes */
+static u8 stamped[8];          /* which pages of 0x30000 to 0x38000 they told of */
 void gpu_mem_written_shader(u64 address, u64 size) {
-    (void)address;
-    (void)size;
     shader_writes++;
+    for (u64 p = address >> 12; size && p <= (address + size - 1) >> 12; p++)
+        if (p >= 0x30 && p < 0x38) stamped[p - 0x30] = 1;
 }
 void vk_rt_before_write(u64 address, u64 size, int whole) {
     (void)address;
@@ -278,6 +282,7 @@ void vk_uma_before_write(u64 a, u64 n) {
     (void)a;
     (void)n;
 }
+void vk_uma_front_batch(int on) { (void)on; }
 int vk_buf_pending_unsubmitted(void) { return unsubmitted; }
 /* a submit: what was recorded becomes the last submission */
 void vk_submit(u64 a, u64 b, u64 c) {
@@ -354,6 +359,8 @@ int vk_query_pred_compare(u64 a, u32* slot) {
     return 1;
 }
 void vk_query_pred_hold(u32 slot) { pred_refs[slot]++; }
+/* no inline constant buffer writes are kept here: nothing to land (cbver.c) */
+void vk_cbv_land_all(int why) { (void)why; }
 void vk_query_pred_drop(u32 slot) {
     assert(pred_refs[slot]);
     pred_refs[slot]--;
@@ -365,6 +372,8 @@ u64 g_vk_cs_open;
 static int uma_on;
 static u64 uma_bound;
 int vk_uma(void) { return uma_on; }
+/* nvdrv.c: no game thread waits on a syncpoint event in these cases */
+int syncpt_events_due(void) { return 0; }
 u64 vk_uma_bound(void) { return uma_bound; }
 
 /* Compare both mapping paths against the byte merge rule, including chunk
@@ -443,9 +452,17 @@ static void check_writeback_merge(void)
 
 					taken_runs(current, expected, n, &runs, &bytes);
 					memcpy(memory + mapping + at, current, sizeof current);
+					memset(stamped, 0, sizeof stamped);
 					vk_lock();
 					vk_write_changed(0x31000 + at, result, original, n);
 					vk_unlock();
+					/* the pages it told the write tracking of: those it wrote a byte on */
+					for (u32 p = 0; p < 8; p++) {
+						int wrote = 0;
+						for (u32 i = 0; i < n && !wrote; i++)
+							wrote = expected[i] != current[i] && ((0x31000 + at + i) >> 12) == 0x30 + p;
+						assert(stamped[p] == wrote);
+					}
 					assert(!memcmp(memory + mapping + at, expected, n));
 					assert(!memcmp(memory + mapping + at + n, current + n, sizeof current - n));
 					assert(!vk_result_landing());
@@ -470,6 +487,23 @@ static void check_writeback_merge(void)
 		}
 	}
 	writeback_direct = 0;
+}
+
+/* A landing tells the write tracking of the pages it wrote, not of its whole range: a 16 KiB result that changed one
+   byte on its fourth page stamps that page alone. Stamped whole, up to 16 MiB moved the generation of every texture
+   over it, and each took a full check */
+static void check_writeback_stamps(void) {
+    static u8 original[0x4000], result[0x4000];
+    memset(original, 0x11, sizeof original);
+    memcpy(result, original, sizeof result);
+    result[0x3345] = 0x22;
+    memset(memory + 0x1000, 0x11, sizeof original); /* memory holds what the shader started from */
+    memset(stamped, 0, sizeof stamped);
+    vk_lock();
+    vk_write_changed(0x31000, result, original, sizeof result);
+    vk_unlock();
+    assert(memory[0x1000 + 0x3345] == 0x22);
+    for (u32 p = 0; p < 8; p++) assert(stamped[p] == (p == 4));
 }
 
 int main(void) {
@@ -780,6 +814,29 @@ int main(void) {
     vk_release_drain();
     assert(!g_rpg[rix_find(g_rpg, RPG_N - 1, 4096)].key && !g_rpg[rix_find(g_rpg, RPG_N - 1, 0x7000)].key);
     assert(lock_depth == 0 && events_signaled == 5 && !events_due); /* payload writes signal nothing */
+    /* the payloads queued in one page count it once in the pending pages (rix_pages): the first one adds it, the ones
+       after it move no count of results added, and the page stays pending, through the other GPU page that shows it
+       too, until the last of them is performed. A payload that isn't whole words keeps a count of its own */
+    const u64 adds0 = atomic_load_explicit(&g_rpages.adds, memory_order_relaxed);
+    assert(!vk_release_pending(0x10200, 4) && pend_empty(&g_rpages));
+    for (u32 i = 0; i < 3; i++) {
+        word4 = 40 + i;
+        vk_submit(0, 0, 0);
+        vk_release_write(0x10200 + 0x100 * i, &word4, 4);
+    }
+    assert(atomic_load_explicit(&g_rpages.adds, memory_order_relaxed) == adds0 + 1 && g_rpages.total == 1);
+    assert(vk_release_pending(0x10f00, 4) && vk_release_pending(0x20200, 4) && !vk_release_pending(0x11000, 4));
+    value = 43;
+    vk_release_write(0x10f01, &value, 1);
+    assert(g_rodd == 1 && g_rpages.total == 2);
+    assert(atomic_load_explicit(&g_rpages.adds, memory_order_relaxed) == adds0 + 2);
+    vk_release_need(0x10200, 4); /* the oldest alone */
+    assert(g_rtail == g_rhead - 3 && snx_ld_le32(memory + 4096 + 0x200) == 40 && g_rpages.total == 2);
+    assert(vk_release_pending(0x10300, 4) && vk_release_pending(0x20300, 4));
+    vk_release_drain();
+    assert(g_rhead == g_rtail && !g_rodd && memory[4096 + 0xf01] == 43 && snx_ld_le32(memory + 4096 + 0x400) == 42);
+    assert(!vk_release_pending(0x10200, 4) && !vk_release_pending(0x20f00, 4) && pend_empty(&g_rpages));
+    assert(!g_rpg[rix_find(g_rpg, RPG_N - 1, 4096)].key);
     /* a dispatch left in the submission being recorded (compute.c on unified memory): the stream's end submits it,
        once, and not one left in an earlier submission */
     u64 submitted = submits;
@@ -789,6 +846,23 @@ int main(void) {
     vk_release_submit();
     assert(submits == submitted + 1);
     g_vk_cs_open = 0;
+    /* a change of a GPU range drains the releases whose payloads are there, with those before them, and no others:
+       a map of fresh GPU memory waited for all of the GPU's queued work */
+    pending = 1;
+    u64 seq1 = g_rtail;
+    word4 = 41;
+    vk_release_write(0x10200, &word4, 4);
+    vk_submit(0, 0, 0); /* the second waits for a later submit than the first */
+    word4 = 42;
+    vk_release_write(0x10300, &word4, 4);
+    vk_release_drain_gpu(0x40000, 0x1000); /* fresh: no payload there */
+    assert(g_rtail == seq1 && g_rhead == seq1 + 2);
+    vk_release_drain_gpu(0x10200, 4);
+    assert(g_rtail == seq1 + 1 && snx_ld_le32(memory + 4096 + 0x200) == 41 && snx_ld_le32(memory + 4096 + 0x300) != 42);
+    vk_release_drain_gpu(0x102fc, 8); /* a range that meets the payload's first bytes only */
+    assert(g_rtail == seq1 + 2 && snx_ld_le32(memory + 4096 + 0x300) == 42 && lock_depth == 0);
+    pending = 0;
 	check_writeback_merge();
+	check_writeback_stamps();
     return 0;
 }

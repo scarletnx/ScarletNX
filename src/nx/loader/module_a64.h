@@ -23,6 +23,10 @@ typedef struct {
     /* the most bytes a unit's object may be, 0 for half of what the back end's calls reach (snx_native_reach): a
        test's smaller one */
     SnxU64 unit_bytes;
+    /* The most bytes of units' regions that wait at once for their assembly: once the units made hold that much, they
+       are assembled before more are made, so a program too large for the machine is made in rounds and never all
+       held. 0: snx_module_wait_budget's of the machine's memory as it is when the units start */
+    SnxU64 wait_bytes;
     /* when set, the snx_aot_ wrappers the descriptor got: one per entry when the profile cache's units link (they call
        them), else none */
     size_t* wrappers;
@@ -40,6 +44,12 @@ typedef struct {
 /* SNX_ABI as this build has it: the layout its modules are written with, which the runtime of the same build checks */
 unsigned snx_module_abi(void);
 /* A 64-bit program's module (module_a64.c): 0, or nonzero with the error said */
+/* The most bytes of units' regions that wait at once on a machine of total bytes of memory, available of them free
+   to take now (snx_memory_total, snx_memory_available; each known or not): the memory available less a margin for
+   what the recompile itself still grows by (an eighth of the total, 512 MiB at least), and no more than a fifth of
+   the total; a fifth of the total where the available is not known, the available less 512 MiB where the total is
+   not, and no bound (UINT64_MAX) where neither is. 0 where the margin is all there is: one unit a thread at a time */
+SnxU64 snx_module_wait_budget(SnxU64 total, int total_known, SnxU64 available, int available_known);
 int snx_build_module_a64(SnxProgram* loaded, const SnxCodegenOptions* options, const SnxModuleBuild* build);
 /* A 32-bit program's module (module_arm.c): its AArch32 blocks and an SnxArmModule. 0, or nonzero with the error said */
 int snx_build_module_arm(SnxProgram* loaded, const SnxCodegenOptions* options, const SnxModuleBuild* build);

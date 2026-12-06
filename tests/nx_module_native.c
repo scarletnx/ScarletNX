@@ -252,21 +252,78 @@ static void units(const char* folder) {
           g_nx_module_native.said);
     asked.ssa = NULL;
     const int counted = !strcmp(snx_native_name(), "x86-64") || !strcmp(snx_native_name(), "arm64");
+    /* a module's units are made whole: every region waits in its stored form, x86-64's too */
     SnxU64 kinds = 0; /* every instruction is of one kind; a function's code may be all its regions', none between */
     for (size_t k = 0; k < sizeof split.kinds / sizeof *split.kinds; ++k) kinds += split.kinds[k];
     SnxU64 between = 0; /* the parts of the code between regions are all of it */
     for (size_t k = 0; k < sizeof split.glue / sizeof *split.glue; ++k) between += split.glue[k];
-    CHECK(!memcmp(&split, &split_again, sizeof split) && !memcmp(&split, &cut, sizeof split) &&
-              (!counted ||
-               (split.instructions >= 8 && split.region_count && split.packed >= 3 * split.instructions &&
-                split.packed < split.bytes && split.bytes % split.instructions == 0 && kinds == split.instructions &&
-                split.regions && split.regions + split.cold + split.pool <= split.code &&
-                split.after_call + split.one_way + split.more_ways + split.no_way == split.leaders &&
-                between + split.regions + split.cold + split.pool == split.code)),
+    /* what waits at most is the split unit's regions in the one, the two halves' in the other: not compared */
+    SnxSsaCount halved = cut;
+    halved.held = split.held;
+    CHECK(!memcmp(&split, &split_again, sizeof split) && !memcmp(&split, &halved, sizeof split) && cut.held &&
+              (!counted || (split.instructions >= 8 && split.region_count && split.packed >= 3 * split.instructions &&
+                            split.packed < split.bytes && split.held > split.packed && split.held < split.bytes &&
+                            split.bytes % split.instructions == 0 && kinds == split.instructions && split.regions &&
+                            split.regions + split.cold + split.pool <= split.code &&
+                            split.after_call + split.one_way + split.more_ways + split.no_way == split.leaders &&
+                            between + split.regions + split.cold + split.pool == split.code)),
           "the module's SSA counted the same at each build and with the unit split: %llu, %llu and %llu instructions, "
-          "%llu bytes as held, %llu packed",
+          "%llu bytes as held, %llu packed, %llu waiting at most",
           (unsigned long long)split.instructions, (unsigned long long)split_again.instructions,
-          (unsigned long long)cut.instructions, (unsigned long long)split.bytes, (unsigned long long)split.packed);
+          (unsigned long long)cut.instructions, (unsigned long long)split.bytes, (unsigned long long)split.packed,
+          (unsigned long long)split.held);
+    /* what waits is held in the bytes it takes: the stored regions, a note of 40 bytes at most with each, and under
+       256 bytes of each of the three functions; a room left at the size it grew to is over that */
+    CHECK(
+        !counted || split.held <= split.packed + 40 * split.region_count + 3 * 256,
+        "the units' regions wait in %llu bytes, over the %llu stored in %llu regions, a note each and three functions",
+        (unsigned long long)split.held, (unsigned long long)split.packed, (unsigned long long)split.region_count);
+    /* a budget of one byte for what waits (wait_bytes): each unit's regions pass it alone, so the units are made and
+       assembled one at a time, round after round: the same module, byte for byte, as with them all waiting at once,
+       the same SSA counted, and less waiting at once */
+    {
+        /* in a folder of its own under the same file name: a module carries its name where the format has a place for
+           it (COFF's export directory, Mach-O's LC_ID_DYLIB), so two of different names differ there */
+        char* aside = at(folder, "units-rounds");
+        char* rounds = at(aside, "units-halves" SUFFIX);
+        SnxSsaCount by_rounds = {0};
+        size_t whole_size = 0, rounds_size = 0;
+        asked.wait_bytes = 1;
+        asked.ssa = &by_rounds;
+        CHECK(!snx_mkdirs(aside) && !build(rounds, asked, options) && !g_nx_module_native.said[0],
+              "the units made in rounds: %s", g_nx_module_native.said);
+        asked.wait_bytes = 0;
+        asked.ssa = NULL;
+        unsigned char* whole = snx_read_file(halves, &whole_size);
+        unsigned char* made = snx_read_file(rounds, &rounds_size);
+        CHECK(whole && made && whole_size == rounds_size && !memcmp(whole, made, whole_size),
+              "a module made in rounds is the same bytes as one whose units all waited (%zu and %zu)", rounds_size,
+              whole_size);
+        CHECK(!counted || (by_rounds.held && by_rounds.held < cut.held && by_rounds.packed == cut.packed &&
+                           by_rounds.instructions == cut.instructions && by_rounds.code == cut.code),
+              "in rounds %llu bytes wait at most, against %llu with every unit waiting; %llu and %llu stored",
+              (unsigned long long)by_rounds.held, (unsigned long long)cut.held, (unsigned long long)by_rounds.packed,
+              (unsigned long long)cut.packed);
+        free(whole);
+        free(made);
+        free(rounds);
+        free(aside);
+    }
+    /* the budget a machine's memory gives: a fifth of the total where that much is available past the margin (an
+       eighth of the total, 512 MiB at least); what is available past the margin where that is less, down to none; a
+       fifth of the total where the available is not known; no bound where nothing is */
+    {
+        const SnxU64 mib = (SnxU64)1 << 20, gib = (SnxU64)1 << 30;
+        CHECK(snx_module_wait_budget(32 * gib, 1, 24 * gib, 1) == 32 * gib / 5, "a PC with memory to spare");
+        CHECK(snx_module_wait_budget(3789 * mib, 1, 1800 * mib, 1) == 3789 * mib / 5, "a phone, most of it free");
+        CHECK(snx_module_wait_budget(3789 * mib, 1, 900 * mib, 1) == 388 * mib, "a phone with other apps resident");
+        CHECK(snx_module_wait_budget(3789 * mib, 1, 400 * mib, 1) == 0, "a phone with less available than the margin");
+        CHECK(snx_module_wait_budget(64 * gib, 1, 9 * gib, 1) == gib,
+              "a large machine with little free: an eighth kept");
+        CHECK(snx_module_wait_budget(8 * gib, 1, 0, 0) == 8 * gib / 5, "the available not known");
+        CHECK(snx_module_wait_budget(0, 0, 2 * gib, 1) == 2 * gib - 512 * mib, "the total not known");
+        CHECK(snx_module_wait_budget(0, 0, 0, 0) == UINT64_MAX, "nothing known: no bound");
+    }
     free(halves);
     /* a ceiling the functions' objects, each one's 1.5 MiB, are over: the first function refused, named */
     asked.unit_bytes = 200;

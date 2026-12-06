@@ -52,7 +52,7 @@ typedef struct {
     u64 pg_sub;
     u64 pg_written; /* vk_pages_written when its copy of GPU-owned bytes was made (buf_get_owned) */
     u32 wseen; /* write-tracking clock when it last matched memory */
-    u32 host_gen; /* g_vb_map_gen when host_cpu was found: 0 never */
+    u32 host_gen; /* vk_buf_map_gen() when host_cpu was found: 0 never */
     u64 host_cpu; /* the guest memory the range shows, ~0 for none (entry_host) */
     VkBuffer buf;
     DevMem mem;
@@ -160,8 +160,16 @@ static void drop_ocopy(Vb* e) {
     e->obuf = VK_NULL_HANDLE;
     e->osig = 0;
 }
+/* the own buffers dropped and the entries freed, each an end of the tokens that name them (vk_buf_own_drops) */
+static alignas(64) _Atomic u64 g_own_drops;
+static void own_dropped(void) {
+    atomic_store_explicit(&g_own_drops, atomic_load_explicit(&g_own_drops, memory_order_relaxed) + 1,
+                          memory_order_release);
+}
+u64 vk_buf_own_drops(void) { return atomic_load_explicit(&g_own_drops, memory_order_acquire); }
 static void vb_free(u32 idx) {
     drop_ocopy(&g_vb[idx]);
+    own_dropped();
     vb_index_remove(g_vb[idx].start, (u32)g_vb[idx].len);
     g_vb[idx].len = 0; /* free: the sweep skips it */
     g_vb[idx].own_next = g_vbfree;
@@ -174,11 +182,8 @@ static struct {
     u32 n;
     u64 bytes;
     u64 copy_src_read; /* vk_buf_copy_src_read */
-    int chain_only;    /* buf_get_ takes no fast path: fast_check asks the chain itself */
-    /* the lookup being made, for the log's counts: its kind (LK_*, set by the entry points) and why the fast path did
-       not bind it (NF_*, set by buf_get_). A window's own lookup keeps those of the storage binding that made it */
-    int lk, nf;
     u64 ahead; /* fills recorded ahead of the submission's rendering passes (vk_cmd_upload) */
+    u64 prefetched; /* entries vk_buf_prefetch fetched ahead (step 1) */
     /* Pending buffer writes, and the work covered by the last consumer barrier. Read-only draws do not
        advance writes. A writable reuse still needs ordering against intervening readers. */
     struct {
@@ -187,7 +192,7 @@ static struct {
         /* owners bound where they are for reading (buf_get_owned, VkOwnRes.read), and how many of those reads the last
            barrier from all work had behind it: a draw writing an owner in place (keep_new) waits for its reads */
         u64 owner_reads, owner_reads_ordered;
-        int reused_write, read_pending, required;
+        int read_pending, required;
     } order;
     /* What writable bindings cost since the start (vk_buf_writable_stats), and up to the last report: guest bytes
        copied for them before their draws (their original bytes and their output's fill), their results' bytes copied
@@ -196,13 +201,23 @@ static struct {
     struct {
         u64 copied, read_back, merged, kept;
     } wstat, wstat_seen;
+    u64 own_made; /* own buffers made since the start: the last one's own_id */
+} g_buffer;
+/* The lookup's state: what the lookup being made and the last one found, which the same thread reads after it, and
+   the scratch of a patch */
+/* one for each draw slot (vk_render_slot), not thread-local: each thread's storage holds every thread-local of the
+   program, at most 16 KiB (the runtime_tls test), and only the threads that set up draws use the lookups' state */
+static struct {
+    int chain_only; /* buf_get_ takes no fast path: fast_check asks the chain itself */
+    /* the lookup being made, for the log's counts: its kind (LK_*, set by the entry points) and why the fast path did
+       not bind it (NF_*, set by buf_get_). A window's own lookup keeps those of the storage binding that made it */
+    int lk, nf;
     /* the runs of the patch being made (patch_note): in r0, or in more (cap of them) once they didn't fit */
     struct {
         VkBufferCopy r0[PATCH_RUNS0];
         VkBufferCopy* more;
         u32 cap;
     } patch;
-    u64 own_made; /* own buffers made since the start: the last one's own_id */
     /* the entry and the own_id of the own buffer the last buf_get bound, 0 when it bound something else
        (vk_buf_own_got) */
     u32 got;
@@ -210,7 +225,8 @@ static struct {
     /* the map of a draw with nothing aliased, staged in the frame map_none_frame - 1 (0: never): draw_map_none */
     VkBuffer map_none;
     u64 map_none_off, map_none_frame;
-} g_buffer;
+} g_lookup[VK_RC_SLOTS];
+#define t_lookup (g_lookup[vk_render_slot()])
 /* why keep_new turned a writable binding away (temporary diagnosis of the writeback cost) */
 enum {
     KF_NONE,
@@ -252,6 +268,8 @@ static void own_unlink(u32 i) {
 static u64 g_copy_stage, g_copy_owned, g_copy_uncached, g_copy_zero, g_copy_calls, g_copy_peak, g_read_bound;
 static u64 g_owned_bound; /* bytes draws read where their owners hold them (buf_get_owned) */
 static u64 g_wb_outputs, g_wb_bytes, g_wb_waits, g_wb_wait_ns, g_wb_reuses;
+/* pending results that the CPU wrote over, merged with its bytes on the GPU in place of a landing (gfx_rebase) */
+static u64 g_merges, g_merge_bytes;
 /* aliasing draws: given the atlas, its pages, bound in place, and why each of the others was not (VK_ALIAS_*). Counted
    always, logged with buffer_copy_stats */
 static u64 g_alias_draws, g_alias_pages, g_alias_inplace, g_alias_why[VK_ALIAS_N];
@@ -353,6 +371,10 @@ typedef struct GfxOut {
     /* GPU-owned input snapshotted before shader writes, read only at the frame fence. */
     u8* initial;
     DevMem initial_mem;
+    /* where the GPU copied the baseline (writable_owned), for a merge that reads it there before the fence: NULL
+       when the baseline is only on the host (an atlas page) */
+    VkBuffer initial_buf;
+    u64 initial_off;
     u64* pages; /* sorted guest CPU pages behind this GPU virtual range */
     u64* vmap;  /* the same pages in the range's order, ~0 for an unmapped one */
     u64 cpu;    /* the guest CPU address of addr when vmap is one run of guest memory, ~0 otherwise */
@@ -360,7 +382,13 @@ typedef struct GfxOut {
     /* earlier pending results were copied into buf on the GPU when it was made (gfx_overlay, atlas_fill): org holds
        guest memory without them until each lands (out_rebase) */
     int composed;
+    /* of a composed logged result, which has no org: guest memory without the earlier results, as it took it or as
+       its last merge read it. gfx_rebase_logged tells the CPU's writes since by it */
+    u8* snap;
     u32 wseen; /* the write tracking clock before its input was read (vk_ww_now): copyable_span skips comparing pages since */
+    /* a merge with its landing kept (gfx_rebase) put guest bytes of then into buf and kept org: org no longer tells
+       the bytes buf holds, so a write since wseen makes it land */
+    int kept_merged;
     /* of a logged result, its writers' logs, each holding a reference: part of log gives the bytes that writer wrote
        of [at, at + len) */
     struct OutLog {
@@ -376,21 +404,31 @@ typedef struct GfxOut {
     struct GfxOut* next;
     /* being set up to be written back on the GPU once its dispatch is recorded (back_record), never pending */
     int back;
+    /* its frame was done while the mirror published pages it covers (land_deferred): ptr is a copy of its staging's
+       bytes, which it frees */
+    int ptr_alloc;
 } GfxOut;
-static GfxOut *g_prep, *g_prep_tail, *g_out, *g_out_tail;
+static GfxOut *g_out, *g_out_tail;
+/* results whose frame was done inside a publish of the mirror (vk_mirror_publishing), over pages it had not
+   published yet: they land after it, in the order their frames were done */
+static GfxOut *g_defer, *g_defer_tail;
+static u64 g_defer_n; /* for the statistics: the results deferred */
+/* the results of the draw or dispatch being set up, for each thread */
+static _Thread_local GfxOut *g_prep, *g_prep_tail;
+static _Thread_local int t_reused_write; /* the draw being set up reuses an output it writes */
 /* The writers being bound that log their writes (vk_buf_copy_writable_logged): each result they write gets a
    reference to their log at vk_buf_writable_commit, once their work is recorded, and none when it is abandoned. The
    GPU thread's */
-static struct {
+static _Thread_local struct {
     GfxOut* o;
     VkWriteLog* log;
     u32 part, at, len;
 } g_pw[32];
-static u32 g_npw;
-static VkWriteLog* g_bind_log; /* the log of the writer vk_buf_copy_writable is binding, NULL when it logs nothing */
-static int g_bind_no_read; /* the writer binds a buffer the program writes but never reads: its input is not copied */
-static int g_bind_any_word; /* the binding is read by device address: an earlier result is taken at any word */
-static u32 g_bind_part;
+static _Thread_local u32 g_npw;
+static _Thread_local VkWriteLog* g_bind_log; /* the log of the writer vk_buf_copy_writable is binding, NULL when it logs nothing */
+static _Thread_local int g_bind_no_read; /* the writer binds a buffer the program writes but never reads: its input is not copied */
+static _Thread_local int g_bind_any_word; /* the binding is read by device address: an earlier result is taken at any word */
+static _Thread_local u32 g_bind_part;
 /* the dispatches' own references to their logs, dropped once the submit that recorded them is done */
 static struct {
     VkWriteLog* log;
@@ -567,6 +605,11 @@ static VkAccessFlags2 out_access(void) {
     return VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
            (g_vk.has_xfb ? VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT : 0);
 }
+/* what a merge into a result's buffer waits for before it writes there: its writers, and the draws before it that
+   read the buffer in place, also as vertices or indices (out_absorb) */
+static VkPipelineStageFlags2 merge_src_stages(void) {
+    return out_stages() | VK_PIPELINE_STAGE_2_VERTEX_ATTRIBUTE_INPUT_BIT | VK_PIPELINE_STAGE_2_INDEX_INPUT_BIT;
+}
 /* an output with its page lists and its original bytes after it, in one block */
 static GfxOut* gfx_out_new(u32 npages, u32 len) {
     /* not calloc: its caller fills the original bytes and out_map the page lists, and zeroing them first was a tenth
@@ -693,10 +736,14 @@ static _Thread_local struct {
 
 static void out_free(GfxOut* o);
 static int back_record(GfxOut* o);
+/* nothing the draw being set up writes waits for its commit (vk_buf_writable_commit would do nothing but count) */
+int vk_buf_writable_none(void) { return !g_npw && !g_prep && !t_reused_write && !vk_uma_prep_mark(); }
+/* A draw that writes nothing has nothing to undo or commit */
 void vk_buf_writable_abort(void) {
+    if (vk_buf_writable_none()) return;
     g_npw = 0;
     vk_uma_writes_abort();
-    g_buffer.order.reused_write = 0;
+    t_reused_write = 0;
     while (g_prep) {
         GfxOut* o = g_prep;
         g_prep = o->next;
@@ -730,13 +777,14 @@ void vk_buf_log_retire(VkWriteLog* l) {
     g_retire[g_nretire++].submit = vk_submit_number();
 }
 void vk_buf_writable_commit(void) {
+    if (vk_buf_writable_none()) return;
     vk_uma_writes_commit();
     for (u32 i = 0; i < g_npw; i++) out_add_log(g_pw[i].o, g_pw[i].log, g_pw[i].part, g_pw[i].at, g_pw[i].len);
     g_npw = 0;
     /* Reusing an output writes its existing buffer without adding another pending result. Count that write
        too, but only after the draw or dispatch was recorded. An abandoned setup must not invent writes. */
-    if (g_prep || g_buffer.order.reused_write) g_buffer.order.writes++;
-    g_buffer.order.reused_write = 0;
+    if (g_prep || t_reused_write) g_buffer.order.writes++;
+    t_reused_write = 0;
     /* the results written back on the GPU after the work just recorded go, never pending; one that can't be is
        pending as any other */
     for (GfxOut **pp = &g_prep, *o; (o = *pp) != NULL;) {
@@ -933,6 +981,7 @@ static void out_block_free(GfxOut* o) {
 static void out_free(GfxOut* o) {
     for (u32 k = 0; k < o->nlogs; k++) vk_wlog_unref(o->logs[k].log);
     free(o->logs);
+    if (o->ptr_alloc) free(o->ptr);
     if (o->keep) vk_own_res_unref(o->keep); /* a made owner stays published: it holds memory's bytes */
     out_block_free(o);
 }
@@ -943,17 +992,70 @@ enum { TAIL_WALK, TAIL_LAND, TAIL_RETIRE, TAIL_MIRROR, TAIL_UMA, TAIL_N };
 static u64 g_tail_calls, g_tail_ns[TAIL_N];
 void vk_buf_frame_done_log(void) {
     vk_lock();
-    u64 calls = g_tail_calls, ns[TAIL_N];
+    u64 calls = g_tail_calls, ns[TAIL_N], deferred = g_defer_n;
     memcpy(ns, g_tail_ns, sizeof ns);
     g_tail_calls = 0;
+    g_defer_n = 0;
     memset(g_tail_ns, 0, sizeof g_tail_ns);
     vk_unlock();
     if (calls)
         LOG("vulkan: the landings of finished submissions over the last 600 presents: %llu calls, %.2f ms finding the "
             "outputs, %.2f ms landing them, %.2f ms retiring logs, %.2f ms in the mirror's done, %.2f ms in the UMA "
-            "done\n",
+            "done, %llu outputs landed after a publish of the mirror\n",
             (unsigned long long)calls, (double)ns[TAIL_WALK] / 1e6, (double)ns[TAIL_LAND] / 1e6,
-            (double)ns[TAIL_RETIRE] / 1e6, (double)ns[TAIL_MIRROR] / 1e6, (double)ns[TAIL_UMA] / 1e6);
+            (double)ns[TAIL_RETIRE] / 1e6, (double)ns[TAIL_MIRROR] / 1e6, (double)ns[TAIL_UMA] / 1e6,
+            (unsigned long long)deferred);
+}
+static void land_out(GfxOut* o, GfxOut* rest) {
+    g_nchg = 0;
+    if (!o->org)
+        land_logged(o);
+    else {
+        vk_write_changed_runs(o->addr, o->ptr, o->org, o->size, chg_add, o);
+        g_buffer.wstat.merged++;
+    }
+    out_pages(o, -1);
+    out_rebase_later(o, rest);
+    if (copy_stats_on()) {
+        g_wb_outputs++;
+        g_wb_bytes += o->size;
+    }
+    out_free(o);
+}
+/* the results deferred inside a publish of the mirror, after it: their landing lands the mirror's pages first (the
+   trap's owner), and then their changed bytes, so the draw's bytes win, as when they land with no publish. Not inside
+   a landing, whose changed runs (g_chg) they would take: that landing calls it when it ends */
+/* a result kept in its owner: its bytes stay there, written, so what is built from them takes the new ones */
+static void land_kept(GfxOut* o) {
+    out_pages(o, -1);
+    gpu_mem_written_shader(o->addr, o->size);
+    vk_own_res_unref(o->keep);
+    out_block_free(o);
+}
+/* o waits for the end of the mirror's publish, after the results that wait already */
+static void defer_add(GfxOut* o) {
+    if (g_defer_tail)
+        g_defer_tail->next = o;
+    else
+        g_defer = o;
+    g_defer_tail = o;
+    o->next = NULL;
+    g_defer_n++;
+}
+void vk_buf_land_deferred(void) {
+    if (!g_defer || t_buffer.out_landing) return;
+    t_buffer.out_landing++;
+    while (g_defer) {
+        GfxOut* o = g_defer;
+        g_defer = o->next;
+        if (!g_defer) g_defer_tail = NULL;
+        o->next = NULL;
+        if (o->keep)
+            land_kept(o);
+        else
+            land_out(o, g_defer);
+    }
+    t_buffer.out_landing--;
 }
 void vk_buf_frame_done(u64 frame) {
     u64 t_part = plat_ns(), t_next;
@@ -976,7 +1078,7 @@ void vk_buf_frame_done(u64 frame) {
     }
     g_out_tail = NULL;
     for (GfxOut* o = g_out; o; o = o->next) g_out_tail = o;
-    atomic_store_explicit(&g_gfx_any, g_out != NULL || done != NULL, memory_order_relaxed);
+    atomic_store_explicit(&g_gfx_any, g_out != NULL || done != NULL || g_defer != NULL, memory_order_relaxed);
     DevMem invalidated = 0;
     t_next = plat_ns();
     g_tail_ns[TAIL_WALK] += t_next - t_part;
@@ -985,11 +1087,11 @@ void vk_buf_frame_done(u64 frame) {
     while (done) {
         GfxOut* o = done;
         done = o->next;
-        if (o->keep) { /* its bytes stay in their owner, written: what is built from them takes the new ones */
-            out_pages(o, -1);
-            gpu_mem_written_shader(o->addr, o->size);
-            vk_own_res_unref(o->keep);
-            out_block_free(o);
+        if (o->keep) { /* behind a result that waits, it waits too, so that the older bytes do not land over its own */
+            if (g_defer)
+                defer_add(o);
+            else
+                land_kept(o);
             continue;
         }
         if (o->mem != invalidated) {
@@ -1003,22 +1105,25 @@ void vk_buf_frame_done(u64 frame) {
             memcpy(o->org, o->initial, o->size);
             o->initial = NULL;
         }
-        g_nchg = 0;
-        if (!o->org)
-            land_logged(o);
-        else {
-            vk_write_changed_runs(o->addr, o->ptr, o->org, o->size, chg_add, o);
-            g_buffer.wstat.merged++;
+        /* Inside a publish of the mirror (its submit lands the frames done), over pages the publish took and has not
+           published yet: landing now finished the GPU's work (vk_mirror_mem_need cannot publish them again), and
+           the publish then gave the pages to the mirror with its bytes, which the CPU's next touch landed over these.
+           It lands after the publish, over the mirror's pages (land_deferred). Its pages stay pending until then.
+           Once one result waits, each later one waits behind it, so that they land in the order of their frames: a
+           later result that landed first had its bytes over the overlap replaced by the older result's */
+        if (g_defer || (vk_mirror_publishing() && vk_mirror_pending(o->addr, o->size))) {
+            u8* copy = malloc(o->size);
+            if (!copy) fatal("Out of memory keeping a graphics storage result");
+            memcpy(copy, o->ptr, o->size);
+            o->ptr = copy;
+            o->ptr_alloc = 1;
+            defer_add(o);
+            continue;
         }
-        out_pages(o, -1);
-        out_rebase_later(o, done);
-        if (copy_stats_on()) {
-            g_wb_outputs++;
-            g_wb_bytes += o->size;
-        }
-        out_free(o);
+        land_out(o, done);
     }
     t_buffer.out_landing--;
+    if (!vk_mirror_publishing()) vk_buf_land_deferred();
     t_next = plat_ns();
     g_tail_ns[TAIL_LAND] += t_next - t_part;
     t_part = t_next;
@@ -1037,7 +1142,7 @@ void vk_buf_frame_done(u64 frame) {
     t_next = plat_ns();
     g_tail_ns[TAIL_MIRROR] += t_next - t_part;
     t_part = t_next;
-    atomic_store_explicit(&g_gfx_any, g_out != NULL, memory_order_relaxed);
+    atomic_store_explicit(&g_gfx_any, g_out != NULL || g_defer != NULL, memory_order_relaxed);
     vk_uma_frame_done(frame);
     g_tail_ns[TAIL_UMA] += plat_ns() - t_part;
 }
@@ -1248,9 +1353,16 @@ static void mem_need_reason(u64 gva, u64 len, int reason) {
     range_map_free(&rm);
     vk_unlock();
 }
-void vk_buf_mem_need(u64 gva, u64 len) { mem_need_reason(gva, len, WB_READ); }
+void vk_buf_mem_need(u64 gva, u64 len) {
+    mem_need_reason(gva, len, WB_READ);
+    if (atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) { /* last: newer than the results above (cbver.c) */
+        vk_lock();
+        vk_cbv_land_gva(gva, len, VK_CBV_LAND_READ, __builtin_return_address(0));
+        vk_unlock();
+    }
+}
 int vk_buf_pending_any(void) { return atomic_load_explicit(&g_gfx_any, memory_order_relaxed); }
-u64 vk_buf_adds(void) { return atomic_load_explicit(&g_out_pages.adds, memory_order_relaxed); }
+u64 vk_buf_adds(void) { return atomic_load_explicit(&g_out_pages.adds, memory_order_acquire); }
 int vk_buf_pending_unsubmitted(void) {
     for (GfxOut* o = g_out; o; o = o->next)
         if (o->frame == vk_submit_number()) return 1;
@@ -1395,7 +1507,8 @@ static int out_copyable(const GfxOut* o, u64 lo, u64 hi) {
     if (o->frame_id + 1 < vk_frame_id() || !host) return 0;
     int written = vk_written_since(host, hi - lo, o->wseen);
     if (written == 0) return 1;
-    if (o->initial || !o->org) return 0; /* the baseline is still being produced by the GPU, or there is none */
+    /* the baseline is still being produced by the GPU, or there is none, or buf no longer holds it */
+    if (o->initial || !o->org || o->kept_merged) return 0;
     const u8* untracked = gmem_ptr_untracked(lo, hi - lo);
     if (untracked) g_checks.compares++;
     return org_holds(host, untracked, o->org + (lo - o->addr), hi - lo, o->wseen, written);
@@ -1424,7 +1537,8 @@ static void copyable_span(void* user, u64 at, u64 from, u64 n) {
     }
     int written = vk_written_since(host, n, c->o->wseen);
     if (written == 0) return;
-    if (c->o->initial || !c->o->org) { /* no original bytes to tell the guest's writes by: it lands first */
+    /* no original bytes to tell the guest's writes by, or buf no longer holds them: it lands first */
+    if (c->o->initial || !c->o->org || c->o->kept_merged) {
         c->ok = 0;
         return;
     }
@@ -1589,7 +1703,7 @@ static int out_still_copyable(const GfxOut* o, u64 gva, u64 len, RangeMap* rm) {
    result took its bytes as they were and lands before it, and it would land over those bytes as written since. A
    game binding a suffix of a storage buffer for each of its passes, about thirty submits a frame, made a new result
    for nearly every one: half a megabyte copied from guest memory and compared at landing each time */
-static int out_take_into_submit(GfxOut* m) {
+static int out_take_into_submit(GfxOut* m, int* later_out) {
     RangePages q;
     OutList l;
     RangeMap rm = {0};
@@ -1604,6 +1718,7 @@ static int out_take_into_submit(GfxOut* m) {
     out_list_free(&l);
     for (GfxOut* o = g_prep; o && !later; o = o->next) later = out_meets(o, m->addr, m->size, &q, &rm);
     range_map_free(&rm);
+    if (later_out) *later_out = later;
     if (later) return 0;
     m->frame = vk_submit_number();
     m->frame_id = vk_frame_id();
@@ -1688,7 +1803,7 @@ static GfxOut* out_absorb(GfxOut* h) {
     }
     g_out_tail = NULL;
     for (GfxOut* o = g_out; o; o = o->next) g_out_tail = o;
-    if (h->frame < vk_submit_number() && !out_take_into_submit(h))
+    if (h->frame < vk_submit_number() && !out_take_into_submit(h, NULL))
         fatal("vulkan: a storage result that took the later ones' bytes could not be written in this submission");
     /* After every earlier read or write of h's buffer (it is read in place, as a vertex or index buffer too), and
        after the later results' writes. In g_out's order: a newer result's bytes over an older one's */
@@ -1713,12 +1828,189 @@ static GfxOut* out_absorb(GfxOut* h) {
     out_list_free(&l);
     return h;
 }
+/* A pending result o that the CPU wrote over since o took its input, made one that took guest memory as it is now:
+   its buffer gets the bytes that landing o would leave in guest memory, on the GPU (result_merge.comp), and its
+   original bytes are guest memory's. Each byte the CPU wrote is then the same in both, and landing o later writes
+   what its draws wrote alone, as before. o is copyable again, and its readers and writers bind it in place. Landed
+   instead, each of them finished all the work recorded first: in one game's world a result of 128 KiB that the CPU
+   wrote into and a draw then bound, about 500 times in 600 presents, 8 ms of the GPU thread each. Only a result of one
+   run of guest memory whose original bytes are guest memory's (not a kept, logged, write-only or GPU-made one), taken
+   into this submission, as its copy back for landing is recorded at the submission's end. 0 when it can't be, with
+   no merge recorded: with nothing recorded where it is refused before the merge (the conditions above, the device's
+   limits, no staging, o not taken), and where no descriptor set is left, after the pass's end
+   and a barrier, with o taken into this submission */
+static int range_owned(u64 gva, u64 len);
+/* The baseline of a result made over owned bytes (writable_owned) is still on its way to host memory, and the GPU
+   copy that makes it was recorded before this point in GPU order: the merge can read it on the GPU. Not while the
+   range is owned, since guest memory then does not hold the owner's bytes that the CPU's writes go over */
+static int baseline_on_gpu(const GfxOut* o) {
+    if (!o->initial_buf) return 0;
+    return !range_owned(o->addr, o->size);
+}
+/* gfx_rebase for a logged result, which has no original bytes: guest memory as the CPU left it, with the words that
+   its writers' logs mark copied over it from its buffer on the GPU (vk_wlog_merge), into its buffer again. That is
+   what its landing gives guest memory, which writes only those words, from its copy back: the merge changes the
+   other words of its buffer only, so its landing stays as recorded and needs no take */
+static int rebase_composed_logged(GfxOut* o);
+static int gfx_rebase_logged(GfxOut* o) {
+    if (o->cpu == ~0ull || o->keep || o->no_input || (o->off & 3) || (o->size & 3) || !o->nlogs ||
+        !gmem_host(o->addr, o->size) || vk_uma_pending(o->addr, o->size) || vk_release_pending(o->addr, o->size) ||
+        range_owned(o->addr, o->size)) /* GPU-owned bytes: guest memory does not hold them yet */
+        return 0;
+    for (u32 k = 0; k < o->nlogs; k++)
+        if ((o->logs[k].at | o->logs[k].len) & 3) return 0;
+    /* a composed one holds earlier pending results' bytes in the words no log marks, which guest memory does not hold
+       until they land: guest memory goes there only where the CPU wrote since (rebase_composed_logged) */
+    if (o->composed) return o->snap ? rebase_composed_logged(o) : 0;
+    VkBuffer in;
+    u64 in_off;
+    u8* p = vk_stage(o->size, 4, &in, &in_off);
+    if (!p) return 0;
+    o->wseen = vk_ww_now(); /* before guest memory is read: a write in between only makes out_copyable compare */
+    read_untracked(o->addr, p, o->size);
+    vk_render_end();
+    copy_barrier(merge_src_stages(), out_access(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    for (u32 k = 0; k < o->nlogs; k++) {
+        const struct OutLog* w = &o->logs[k];
+        if (!vk_wlog_merge(w->log, w->part, 0, w->len, o->buf, o->off + w->at, in, in_off + w->at))
+            return 0; /* out of descriptors: nothing in its buffer changed yet */
+    }
+    copy_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferCopy copy = {in_off, o->off, o->size};
+    rec_CmdCopyBuffer(vk_cmd(), in, o->buf, 1, &copy);
+    copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 out_stages() | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    g_buffer.wstat.copied += o->size;
+    if (copy_stats_on()) {
+        g_merges++;
+        g_merge_bytes += o->size;
+    }
+    return 1;
+}
+/* gfx_rebase_logged for a composed one. Its buffer holds the earlier pending results' bytes in the words that no log
+   of its own marks, and their landings put those bytes in guest memory before its own lands. So the words go as each
+   byte would after those landings: result_merge.comp gives a byte of the buffer that differs from snap (an earlier
+   result's), where guest memory still holds snap's byte, and guest memory's byte for each other byte, as a landing of
+   the earlier result leaves the CPU's write. Then the words that its writers' logs mark come from its buffer, as its
+   own landing writes them. snap then holds guest memory as the merge read it. 0 with nothing in its buffer changed:
+   no descriptor set left, the device's limits or no staging. Each of these was a finish of all the work recorded:
+   in one game's world, 40 to 440 a 600 presents, about 2 ms of the renderer thread each */
+static int rebase_composed_logged(GfxOut* o) {
+    u64 a = g_vk.props.limits.minStorageBufferOffsetAlignment;
+    if (a < 4) a = 4;
+    const u64 words = ((u64)o->size + 3) / 4, gap = (words * 4 + a - 1) & ~(a - 1);
+    /* in: snap from word 0, then guest memory from gap, which the merge writes over (out at in + gap) */
+    if (!vk_result_merge_fits(o->off, 0, gap, gap, o->size)) return 0;
+    VkBuffer in;
+    u64 in_off;
+    u8* p = vk_stage(gap + words * 4, a, &in, &in_off);
+    if (!p) return 0;
+    vk_render_end();
+    copy_barrier(merge_src_stages(), out_access(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    if (!vk_result_merge(o->buf, o->off, in, in_off, gap, in, in_off + gap, o->size)) return 0;
+    copy_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    for (u32 k = 0; k < o->nlogs; k++) {
+        const struct OutLog* w = &o->logs[k];
+        if (!vk_wlog_merge(w->log, w->part, 0, w->len, o->buf, o->off + w->at, in, in_off + gap + w->at))
+            return 0; /* out of descriptors: nothing in its buffer changed yet */
+    }
+    copy_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                 VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    VkBufferCopy copy = {in_off + gap, o->off, o->size};
+    rec_CmdCopyBuffer(vk_cmd(), in, o->buf, 1, &copy);
+    copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                 out_stages() | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    /* the GPU reads in at the submission: snap as it was, then guest memory from host memory once (staging can be
+       memory that the CPU writes only, never reads back), and snap after it */
+    memcpy(p, o->snap, o->size);
+    o->wseen = vk_ww_now(); /* before guest memory is read: a write in between only makes the next check compare */
+    read_untracked(o->addr, o->snap, o->size);
+    memcpy(p + gap, o->snap, o->size);
+    g_buffer.wstat.copied += o->size;
+    if (copy_stats_on()) {
+        g_merges++;
+        g_merge_bytes += o->size;
+    }
+    return 1;
+}
+static int gfx_rebase(GfxOut* o) {
+    if (!o->org) return gfx_rebase_logged(o);
+    /* after a merge with its landing kept, buf holds guest bytes of then where org says the draw's: another merge would
+       take them for the draw's, and a byte the CPU wrote back to its original value since would keep the old one */
+    if (o->kept_merged) return 0;
+    const int gpu_base = o->initial && baseline_on_gpu(o);
+    if (o->cpu == ~0ull || !o->org || (o->initial && !gpu_base) || o->keep || o->no_input || (o->off & 3) ||
+        !gmem_host(o->addr, o->size) || vk_uma_pending(o->addr, o->size) || vk_release_pending(o->addr, o->size) ||
+        range_owned(o->addr, o->size)) /* GPU-owned bytes: guest memory does not hold them yet */
+        return 0;
+    u64 a = g_vk.props.limits.minStorageBufferOffsetAlignment;
+    if (a < 4) a = 4;
+    const u64 words = ((u64)o->size + 3) / 4, gap = (words * 4 + a - 1) & ~(a - 1);
+    /* the ring's offset is aligned to a, so the input's alignment holds whatever offset vk_stage gives */
+    if (!vk_result_merge_fits(o->off, 0, gap, o->off, o->size)) return 0;
+    VkBuffer in;
+    u64 in_off;
+    u8* p = vk_stage(gap + words * 4, a, &in, &in_off);
+    if (!p) return 0;
+    /* A result that a later one meets cannot move to land at this submit's end: it would land over the later one's
+       bytes. Its landing stays as recorded at its own submit's end, and org with it: it lands the bytes its draw
+       changed over guest memory, as a landing here would have. The merge gives this frame's readers the CPU's bytes
+       in its buffer. In one run, 415 of the 475 landings for a draw came from this refusal */
+    int later = 0, landing_kept = 0;
+    if (o->frame != vk_submit_number() && !out_take_into_submit(o, &later)) {
+        if (!later) return 0;
+        landing_kept = 1;
+    }
+    if (!gpu_base) memcpy(p, o->org, o->size);
+    vk_render_end();
+    if (gpu_base) { /* the original bytes from the baseline's copy, with no wait for the fence */
+        copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                     VK_ACCESS_2_TRANSFER_READ_BIT);
+        VkBufferCopy copy = {o->initial_off, in_off, o->size};
+        rec_CmdCopyBuffer(vk_cmd(), o->initial_buf, in, 1, &copy);
+    }
+    copy_barrier(merge_src_stages(), out_access(), VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                 VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+    /* the merge reads its input at the submission, so the guest bytes come after it is recorded: a merge that fails
+       leaves o's original bytes as they were, which landing o still needs */
+    if (!vk_result_merge(o->buf, o->off, in, in_off, gap, o->buf, o->off, o->size)) return 0;
+    copy_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                 out_stages() | VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
+                 VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+    /* guest memory into o's original bytes, and from them into the merge's input: the staging ring can be memory
+       that the CPU writes only (a BAR heap), never one that it reads back. A kept landing keeps org: guest memory
+       goes into the input alone */
+    o->wseen = vk_ww_now(); /* before guest memory is read: a write in between only makes out_copyable compare */
+    if (landing_kept) {
+        read_untracked(o->addr, p + gap, o->size);
+        o->kept_merged = 1;
+    } else {
+        read_untracked(o->addr, o->org, o->size);
+        memcpy(p + gap, o->org, o->size);
+        o->initial = NULL; /* org is the new baseline: guest memory as the merge read it */
+        o->initial_buf = VK_NULL_HANDLE;
+    }
+    g_buffer.wstat.copied += o->size;
+    if (copy_stats_on()) {
+        g_merges++;
+        g_merge_bytes += o->size;
+    }
+    return 1;
+}
 /* A draw or dispatch can read an earlier one's storage result without a round trip through guest RAM. Returns 1 with
    that result's buffer itself in *buf, *off when the newest result over the range covers all of it, unchanged since,
    at an offset that is a multiple of align: from this submit when the reader writes it (its copy back for landing was
    recorded at its submit's end) or taken into it (out_take_into_submit), from this frame otherwise. Returns 2 when
    pending results cover the range and can all be copied over guest memory on the GPU (gfx_overlay), 0 when none do,
-   or after landing them because one can't: the guest wrote its original bytes since. A result counts only with bytes
+   or after landing them because one can't: the guest wrote its original bytes since, and gfx_rebase could not merge
+   them on the GPU. A result counts only with bytes
    of the range (out_meets): two storage buffers sharing a page, one after the other, made each read of one compose
    with the other's results, which gave it nothing. A result of the frame before is read where it is too (transform
    feedback captures the same buffers every frame, over the last frame's capture), its frame's rings held until the
@@ -1758,11 +2050,13 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
        times a frame (114,000 compositions in 600 frames, against 3,600 for an offset or a submit) */
     if (gva >= newest->addr && gva + len <= newest->addr + newest->size) {
         if (!out_still_copyable(newest, gva, len, &rm)) {
-            if (copy_stats_on()) g_wb_draw_miss[newest->frame_id != vk_frame_id() ? 0 : 2]++;
-            out_list_free(&l);
-            range_map_free(&rm);
-            land_reason(WB_DRAW);
-            return 0;
+            if (!gfx_rebase(newest)) {
+                if (copy_stats_on()) g_wb_draw_miss[newest->frame_id != vk_frame_id() ? 0 : 2]++;
+                out_list_free(&l);
+                range_map_free(&rm);
+                land_reason(WB_DRAW);
+                return 0;
+            }
         }
         match = newest;
         count = 1;
@@ -1772,7 +2066,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         for (u32 i = 0; i < l.n; i++) { /* not inside the tail: l holds what the search found */
             GfxOut* o = l.v[i];
             if (!out_meets(o, gva, len, &q, &rm)) continue;
-            if (!out_still_copyable(o, gva, len, &rm)) {
+            if (!out_still_copyable(o, gva, len, &rm) && !gfx_rebase(o)) {
                 if (copy_stats_on()) g_wb_draw_miss[o->frame_id != vk_frame_id() ? 0 : 2]++;
                 out_list_free(&l);
                 range_map_free(&rm);
@@ -1804,12 +2098,12 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
            that doesn't composes a result of its own over it. One whose input was not copied (a write-only binding)
            has no guest memory in its staging either, so a reader of it composes too */
         (match->org || !match->no_input) && (!writable || match->org || g_bind_log) &&
-        (!writable || match->frame == vk_submit_number() || out_take_into_submit(match))) {
+        (!writable || match->frame == vk_submit_number() || out_take_into_submit(match, NULL))) {
         /* Draws may overlap, and the game supplies their storage dependencies through explicit barriers (render.c
            stage_set_): a writable view alone does not create a dependency, unless the setting asks for the
            conservative order (ordered). Read-only consumers and new submissions retain their automatic visibility
            checks. */
-        u64 work = g_vk_drawn + g_vk_dispatches;
+        u64 work = vk_work_id();
         int new_write = match->written > g_buffer.order.visible;
         /* A writable binding below stamps the next generation before its draw is recorded. Later bindings of
            this same draw need no second barrier. After commit, work advances and its consumers see the stamp.
@@ -1838,7 +2132,7 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         }
         if (writable) {
             match->written = g_buffer.order.writes + 1;
-            g_buffer.order.reused_write = 1;
+            t_reused_write = 1;
             g_src_match = match;
             if (match->keep) vk_own_res_wrote(match->keep); /* a landing waits for this submission's draw */
         } else {
@@ -1916,16 +2210,28 @@ static int gfx_composed_pages(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* o
    from another entry over the same memory. The table has a leaf of 1024 pages per 4 MB that has been written, with
    the newest generation in the leaf beside it so whole leaves are skipped */
 #define WW_LEAF_SHIFT 22
-static u32* g_wleaf[AS_TOP >> WW_LEAF_SHIFT];
-static u32 g_wleaf_max[AS_TOP >> WW_LEAF_SHIFT];
+/* Atomic, as vk_written_since_nolock reads them with no lock (render.c's vertex memo): a leaf's stamps, then its
+   newest with release; a table filled, then published with release. The writers hold the renderer's locks. A table is
+   never freed */
+static _Atomic(_Atomic u32*) g_wleaf[AS_TOP >> WW_LEAF_SHIFT];
+static _Atomic u32 g_wleaf_max[AS_TOP >> WW_LEAF_SHIFT];
 /* The CPU writes a GPU stream may see come before its submission or the end of one of its waits: each of those starts
    a write epoch (vk_ww_new_epoch). A leaf scanned whole in an epoch isn't scanned again in it, and a scan covers whole
    leaves, so the textures and buffers checked in one epoch share a few scans: one game made 5,600 of them a frame.
    g_wleaf_seen holds the epoch + 1 whose scans of the leaf its table has taken in (checks only, under vk_lock) */
-static u32 g_wleaf_seen[AS_TOP >> WW_LEAF_SHIFT];
+static _Atomic u32 g_wleaf_seen[AS_TOP >> WW_LEAF_SHIFT];
+static _Atomic u32* wleaf(u64 l) { return atomic_load_explicit(&g_wleaf[l], memory_order_acquire); }
+static u32 wleaf_max(u64 l) { return atomic_load_explicit(&g_wleaf_max[l], memory_order_acquire); }
+static void wleaf_max_set(u64 l, u32 v) { atomic_store_explicit(&g_wleaf_max[l], v, memory_order_release); }
+static u32 wleaf_seen(u64 l) { return atomic_load_explicit(&g_wleaf_seen[l], memory_order_acquire); }
+static u32 wstamp(_Atomic u32* t, u64 pg) {
+    return atomic_load_explicit(&t[pg & ((1u << (WW_LEAF_SHIFT - 12)) - 1)], memory_order_relaxed);
+}
 static _Atomic u32 g_ww_epoch; /* atomic */
-static u32 g_wclock = 1;
-static int g_ww = -1; /* -1 not tried yet, 0 not available, 1 on */
+/* the write clock: written under the renderer's locks, read with no lock by vk_ww_now */
+static _Atomic u32 g_wclock = 1;
+static _Atomic int g_ww = -1; /* -1 not tried yet, 0 not available, 1 on: written under vk_lock */
+static int ww_state(void) { return atomic_load_explicit(&g_ww, memory_order_acquire); }
 /* the pages the stamps above marked since the page cache last took their bytes (vk_ww_dirty_clear): a bit a 4 KiB page
    of guest memory, set with each stamp. NULL until the page cache is on (vk_ww_dirty_init), or when there was no
    memory for it: no bits are set then */
@@ -1966,22 +2272,26 @@ static void ww_mark(u8* p, u64 n) {
     u64 bumped = 0; /* the granules of the generations by address done (addr_gens.h), past the stamps */
     for (u64 pg = o >> 12, e = (o + n - 1) >> 12; pg <= e && pg < (AS_SIZE >> 12); pg++) {
         u64 l = pg >> (WW_LEAF_SHIFT - 12);
-        if (!g_wleaf[l]) {
+        _Atomic u32* tab = wleaf(l);
+        if (!tab) {
             /* a leaf without a table stands for all its pages at its newest generation (ww_mark_range, or a table
                that couldn't be allocated): a new table starts them there */
-            u32* t = calloc(1u << (WW_LEAF_SHIFT - 12), 4);
-            if (t && g_wleaf_max[l])
-                for (u32 i = 0; i < 1u << (WW_LEAF_SHIFT - 12); i++) t[i] = g_wleaf_max[l];
-            g_wleaf[l] = t;
+            _Atomic u32* t = calloc(1u << (WW_LEAF_SHIFT - 12), sizeof *t);
+            const u32 max = wleaf_max(l);
+            if (t && max)
+                for (u32 i = 0; i < 1u << (WW_LEAF_SHIFT - 12); i++) atomic_store_explicit(&t[i], max, memory_order_relaxed);
+            atomic_store_explicit(&g_wleaf[l], t, memory_order_release);
+            tab = t;
         }
-        if (g_wleaf[l]) {
-            g_wleaf[l][pg & ((1u << (WW_LEAF_SHIFT - 12)) - 1)] = g_wclock;
+        if (tab) {
+            atomic_store_explicit(&tab[pg & ((1u << (WW_LEAF_SHIFT - 12)) - 1)],
+                                  atomic_load_explicit(&g_wclock, memory_order_relaxed), memory_order_relaxed);
             if (g_wdirty) g_wdirty[pg >> 6] |= 1ull << (pg & 63);
         } else /* no table: the stamp below stands for the whole leaf */
             ww_dirty_set(l << (WW_LEAF_SHIFT - 12), (l + 1) << (WW_LEAF_SHIFT - 12));
-        g_wleaf_max[l] = g_wclock;
+        wleaf_max_set(l, atomic_load_explicit(&g_wclock, memory_order_relaxed));
         /* after the stamp. Without a table the stamp stands for the whole leaf, and so does the bump */
-        const u64 at = g_wleaf[l] ? pg << 12 : l << WW_LEAF_SHIFT, len = g_wleaf[l] ? 0x1000 : 1ull << WW_LEAF_SHIFT;
+        const u64 at = tab ? pg << 12 : l << WW_LEAF_SHIFT, len = tab ? 0x1000 : 1ull << WW_LEAF_SHIFT;
         if (at + len > bumped) {
             const u64 from = at > bumped ? at : bumped, to = (at + len + (1ull << ADDR_GENS_SHIFT) - 1) &
                                                              ~((1ull << ADDR_GENS_SHIFT) - 1);
@@ -2000,8 +2310,8 @@ static void ww_mark_pages(u64 o, u64 e) {
     const u64 lp = 1ull << (WW_LEAF_SHIFT - 12);
     for (u64 pg = o >> 12, pe = (e + 4095) >> 12; pg < pe;) {
         u64 l = pg >> (WW_LEAF_SHIFT - 12), lend = (l + 1) * lp, end = pe < lend ? pe : lend;
-        if (!g_wleaf[l] && pg == l * lp && end == lend) {
-            g_wleaf_max[l] = g_wclock;
+        if (!wleaf(l) && pg == l * lp && end == lend) {
+            wleaf_max_set(l, atomic_load_explicit(&g_wclock, memory_order_relaxed));
             ww_dirty_set(pg, end);
             addr_gens_bump(ADDR_GENS_CPU, pg << 12, (end - pg) << 12); /* after the stamp, as ww_mark bumps */
         } else
@@ -2040,6 +2350,9 @@ static void ww_mark_range(u64 o, u64 e) {
 #define WW_CHG_N 32
 static WwRange g_wchg[WW_CHG_N];
 static _Atomic int g_wchg_n; /* atomic: read without the lock to skip it */
+/* nonzero from before ww_take_changed empties the list to after its last mark: a reader with no lock
+   (vk_ww_settled) that sees the list empty meanwhile does not yet see the stamps of what it took */
+static _Atomic u32 g_wchg_busy;
 static PMutex g_wchg_lock = PMUTEX_INIT;
 void vk_mem_changed(u64 cpu, u64 len) {
     if (cpu >= AS_SIZE || !len) return;
@@ -2062,10 +2375,13 @@ static void ww_take_changed(void) {
     pm_lock(&g_wchg_lock);
     int n = atomic_load_explicit(&g_wchg_n, memory_order_relaxed);
     memcpy(c, g_wchg, (size_t)n * sizeof *c);
-    atomic_store_explicit(&g_wchg_n, 0, memory_order_relaxed);
+    /* busy before the list reads empty: a reader that sees it empty (acquire) then sees busy too */
+    atomic_fetch_add_explicit(&g_wchg_busy, 1, memory_order_relaxed);
+    atomic_store_explicit(&g_wchg_n, 0, memory_order_release);
     pm_unlock(&g_wchg_lock);
-    if (n) g_wclock++; /* what it marks is newer than every baseline taken before (vk_written_since) */
+    if (n) atomic_store_explicit(&g_wclock, atomic_load_explicit(&g_wclock, memory_order_relaxed) + 1, memory_order_release); /* what it marks is newer than every baseline taken before (vk_written_since) */
     for (int i = 0; i < n; i++) ww_mark_range(c[i].a, c[i].e);
+    atomic_fetch_sub_explicit(&g_wchg_busy, 1, memory_order_release); /* after the stamps: a reader that sees 0 sees them */
 }
 
 /* Scans, on the scanner thread as soon as an epoch starts and on the checks' thread for what it hasn't scanned yet.
@@ -2338,7 +2654,8 @@ static void ww_mark_scanned(u64 o, u64 e) {
 static void ww_take_scanned(void) {
     if (!atomic_load_explicit(&g_wres_n, memory_order_acquire)) return;
     pm_lock(&g_wres_lk);
-    if (atomic_load_explicit(&g_wres_n, memory_order_relaxed)) g_wclock++;
+    if (atomic_load_explicit(&g_wres_n, memory_order_relaxed))
+        atomic_store_explicit(&g_wclock, atomic_load_explicit(&g_wclock, memory_order_relaxed) + 1, memory_order_release);
     pm_lock(&g_wland_lk);
     if (g_wland_n) {
         landed_sort();
@@ -2430,6 +2747,7 @@ void vk_ww_seen(void) {
 u32 vk_ww_epoch(void) {
     return t_buffer.ww_streaming ? t_buffer.ww_stream : atomic_load_explicit(&g_ww_epoch, memory_order_acquire);
 }
+u32 vk_ww_epoch_newest(void) { return atomic_load_explicit(&g_ww_epoch, memory_order_acquire); }
 void vk_ww_stream(int on) {
     t_buffer.ww_streaming = on;
     t_buffer.ww_stream = atomic_load_explicit(&g_ww_epoch, memory_order_acquire);
@@ -2447,14 +2765,14 @@ static void ww_used_epoch(u32 seen) {
    or here) and what the scans found marked. 0, or -1 when the tracking failed (under vk_lock) */
 static int ww_take_leaves(u64 lo, u64 hi, u32 seen) {
     u64 l, a;
-    for (l = lo; l <= hi && (i32)(g_wleaf_seen[l] - seen) >= 0; l++) {}
+    for (l = lo; l <= hi && (i32)(wleaf_seen(l) - seen) >= 0; l++) {}
     if (l > hi) return 0;
     u64 first = hi + 1, last = 0;
     ww_used_epoch(seen);
     if (atomic_load_explicit(&g_wleaf_top, memory_order_relaxed) <= hi)
         atomic_store_explicit(&g_wleaf_top, hi + 1, memory_order_relaxed);
     for (a = l; a <= hi; a++) {
-        if ((i32)(g_wleaf_seen[a] - seen) >= 0) continue;
+        if ((i32)(wleaf_seen(a) - seen) >= 0) continue;
         atomic_store_explicit(&g_wleaf_used[a], seen, memory_order_relaxed);
         if (!(atomic_load_explicit(&g_wleaf_ever[a >> 6], memory_order_relaxed) >> (a & 63) & 1)) {
             atomic_fetch_or_explicit(&g_wleaf_ever[a >> 6], 1ull << (a & 63), memory_order_relaxed);
@@ -2492,7 +2810,7 @@ static int ww_take_leaves(u64 lo, u64 hi, u32 seen) {
     }
     ww_take_scanned();
     for (a = l; a <= hi; a++)
-        if ((i32)(g_wleaf_seen[a] - seen) < 0) g_wleaf_seen[a] = seen;
+        if ((i32)(wleaf_seen(a) - seen) < 0) atomic_store_explicit(&g_wleaf_seen[a], seen, memory_order_release);
     return 0;
 }
 /* the other addresses of a range's pages (mem_alias_peers), noted to be taken in after the memory lock goes; past
@@ -2525,25 +2843,25 @@ static void ww_take_peers(void) {
 /* the scans and changes over [host, host + len) taken in, so the stamps of its pages are up to date: 0, or -1 when
    write tracking can't tell (vk_written_since) */
 static int ww_take(const u8* host, u64 len) {
-    if (!g_ww || !host || !len) return -1;
-    if (g_ww < 0) {
-        g_ww = mem_ww_probe(ww_mark) == 0;
+    if (!ww_state() || !host || !len) return -1;
+    if (ww_state() < 0) {
+        atomic_store_explicit(&g_ww, mem_ww_probe(ww_mark) == 0, memory_order_release);
         LOG("vulkan: %s\n",
-            g_ww ? "write tracking on (caches skip unchanged memory)" : "no write tracking (caches check contents)");
-        if (!g_ww) return -1;
+            ww_state() ? "write tracking on (caches skip unchanged memory)" : "no write tracking (caches check contents)");
+        if (!ww_state()) return -1;
         pc_init(&g_wscan_cv);
         if (!plat_thread(ww_scanner, NULL, (size_t)1 << 20))
             atomic_store_explicit(&g_wscan_on, 1, memory_order_release);
     }
     if (atomic_load_explicit(&g_wscan_failed, memory_order_acquire)) {
-        g_ww = 0;
+        atomic_store_explicit(&g_ww, 0, memory_order_release);
         LOG("vulkan: write tracking failed, caches check contents\n");
         return -1;
     }
     /* Existing cache baselines cannot be ordered against a wrapped clock. Fall back
        to content checks permanently before consuming any dirty pages at wrap. */
-    if (g_wclock == UINT32_MAX) {
-        g_ww = 0;
+    if (atomic_load_explicit(&g_wclock, memory_order_relaxed) == UINT32_MAX) {
+        atomic_store_explicit(&g_ww, 0, memory_order_release);
         return -1;
     }
     u64 o = (u64)(host - g_mem), lo = o >> WW_LEAF_SHIFT, hi = (o + len - 1) >> WW_LEAF_SHIFT, end;
@@ -2566,31 +2884,41 @@ static int ww_take(const u8* host, u64 len) {
             r = ww_take_leaves(peers.r[i].a >> WW_LEAF_SHIFT, (peers.r[i].e - 1) >> WW_LEAF_SHIFT, seen);
     ww_take_peers();
     if (r < 0) {
-        g_ww = 0;
+        atomic_store_explicit(&g_ww, 0, memory_order_release);
         LOG("vulkan: write tracking failed, caches check contents\n");
         return -1;
     }
     if (peers.over) return -1;
     return 0;
 }
-int vk_written_since(const u8* host, u64 len, u32 since) {
-    int r = ww_take(host, len);
-    if (r) return r;
+/* whether a page of [host, host + len) has a stamp after since, from the stamps as they are */
+static int ww_stamped_after(const u8* host, u64 len, u32 since) {
     u64 o = (u64)(host - g_mem);
     for (u64 pg = o >> 12, e = (o + len - 1) >> 12; pg <= e;) {
         u64 l = pg >> (WW_LEAF_SHIFT - 12), lend = (l + 1) << (WW_LEAF_SHIFT - 12);
-        if (g_wleaf_max[l] > since) {
-            if (!g_wleaf[l]) return 1; /* the whole leaf was marked */
+        if (wleaf_max(l) > since) {
+            _Atomic u32* const tab = wleaf(l);
+            if (!tab) return 1; /* the whole leaf was marked */
             for (u64 q = pg; q <= e && q < lend; q++)
-                if (g_wleaf[l][q & ((1u << (WW_LEAF_SHIFT - 12)) - 1)] > since) return 1;
+                if (wstamp(tab, q) > since) return 1;
         }
         pg = lend;
     }
     return 0;
 }
+int vk_written_since(const u8* host, u64 len, u32 since) {
+    int r = ww_take(host, len);
+    return r ? r : ww_stamped_after(host, len, since);
+}
+/* vk_written_since with no lock, where nothing needs taking in (vk_ww_settled); -2 where something does, which the
+   caller asks vk_written_since under its locks. A stamp that the other thread writes meanwhile only makes a range
+   written: the scans of this epoch, which the answer needs, were taken in before the leaves' seen marks were stored */
+int vk_written_since_nolock(const u8* host, u64 len, u32 since) {
+    return vk_ww_settled(host, len) ? ww_stamped_after(host, len, since) : -2;
+}
 int vk_written_quick(const u8* host, u64 len, u32 since) {
-    if (g_ww <= 0 || !host || !len || atomic_load_explicit(&g_wscan_failed, memory_order_acquire) ||
-        g_wclock == UINT32_MAX)
+    if (ww_state() <= 0 || !host || !len || atomic_load_explicit(&g_wscan_failed, memory_order_acquire) ||
+        atomic_load_explicit(&g_wclock, memory_order_relaxed) == UINT32_MAX)
         return -1;
     u64 o = (u64)(host - g_mem), lo = o >> WW_LEAF_SHIFT, hi = (o + len - 1) >> WW_LEAF_SHIFT, end;
     /* a write through another address of these pages reads as none here (vk_written_since takes their peers). Any
@@ -2600,33 +2928,47 @@ int vk_written_quick(const u8* host, u64 len, u32 since) {
     if (vk_uma_import_in(o, o + len, &end) < o + len) return -1; /* pages no scan watches */
     const u32 seen = vk_ww_epoch() + 1;
     for (u64 l = lo; l <= hi; l++)
-        if ((i32)(g_wleaf_seen[l] - seen) < 0) return -1; /* not taken in for this epoch yet */
+        if ((i32)(wleaf_seen(l) - seen) < 0) return -1; /* not taken in for this epoch yet */
     ww_take_changed();
     for (u64 pg = o >> 12, e = (o + len - 1) >> 12; pg <= e;) {
         u64 l = pg >> (WW_LEAF_SHIFT - 12), lend = (l + 1) << (WW_LEAF_SHIFT - 12);
-        if (g_wleaf_max[l] > since) {
-            if (!g_wleaf[l]) return 1; /* the whole leaf was marked */
+        if (wleaf_max(l) > since) {
+            _Atomic u32* const tab = wleaf(l);
+            if (!tab) return 1; /* the whole leaf was marked */
             for (u64 q = pg; q <= e && q < lend; q++)
-                if (g_wleaf[l][q & ((1u << (WW_LEAF_SHIFT - 12)) - 1)] > since) return 1;
+                if (wstamp(tab, q) > since) return 1;
         }
         pg = lend;
     }
     return 0;
 }
-int vk_ww_take(const u8* host, u64 len) {
-    /* nothing to take: the range's leaves taken in for this epoch already, no change noted, no alias and no import */
-    if (g_ww > 0 && host && len && !atomic_load_explicit(&g_wscan_failed, memory_order_acquire) &&
-        g_wclock != UINT32_MAX && !atomic_load_explicit(&g_wchg_n, memory_order_acquire) && !mem_alias_any()) {
-        u64 o = (u64)(host - g_mem), lo = o >> WW_LEAF_SHIFT, hi = (o + len - 1) >> WW_LEAF_SHIFT, end, l;
-        if (vk_uma_import_in(o, o + len, &end) >= o + len) {
-            const u32 seen = vk_ww_epoch() + 1;
-            for (l = lo; l <= hi && (i32)(g_wleaf_seen[l] - seen) >= 0; l++) {}
-            if (l > hi) return 0;
-        }
-    }
-    return ww_take(host, len);
+/* nothing to take in over [host, host + len): its leaves taken in for this epoch already, no change noted, no other
+   address for its pages and no import. Reads only atomics, mem.c's alias map (which needs no lock) and uma.c's table
+   under its own lock, so it needs no other lock.
+
+   The range's own aliases, not any alias: a write through another address of a page reaches the range only where
+   the page has one. While any alias existed this check failed for every range, as one game always has aliased pool
+   pages, and each of its 2,000 checks a frame took the lock (the same reason as vk_written_quick's) */
+int vk_ww_settled(const u8* host, u64 len) {
+    if (ww_state() <= 0 || !host || !len || atomic_load_explicit(&g_wscan_failed, memory_order_acquire) ||
+        atomic_load_explicit(&g_wclock, memory_order_relaxed) == UINT32_MAX ||
+        atomic_load_explicit(&g_wchg_n, memory_order_acquire) || atomic_load_explicit(&g_wchg_busy, memory_order_acquire))
+        return 0;
+    u64 o = (u64)(host - g_mem), lo = o >> WW_LEAF_SHIFT, hi = (o + len - 1) >> WW_LEAF_SHIFT, end, l;
+    if (!mem_alias_clear(o, len)) return 0;
+    if (vk_uma_import_in(o, o + len, &end) < o + len) return 0;
+    const u32 seen = vk_ww_epoch() + 1;
+    for (l = lo; l <= hi && (i32)(wleaf_seen(l) - seen) >= 0; l++) {}
+    return l > hi;
 }
-u32 vk_ww_now(void) { return g_wclock; }
+int vk_ww_take(const u8* host, u64 len) { return vk_ww_settled(host, len) ? 0 : ww_take(host, len); }
+u32 vk_ww_now(void) { return atomic_load_explicit(&g_wclock, memory_order_acquire); }
+int vk_ww_quiet(u32 epoch, u32 clock) {
+    return ww_state() > 0 && !atomic_load_explicit(&g_wscan_failed, memory_order_acquire) && clock != UINT32_MAX &&
+           atomic_load_explicit(&g_wclock, memory_order_acquire) == clock && vk_ww_epoch() == epoch &&
+           !atomic_load_explicit(&g_wchg_n, memory_order_acquire) &&
+           !atomic_load_explicit(&g_wchg_busy, memory_order_acquire);
+}
 int vk_ww_gen(const u8* host, u64 len, u32* gen) {
     if (!host || host < g_mem) return 0;
     return addr_gens_read(ADDR_GENS_CPU, (u64)(host - g_mem), len, gen);
@@ -2639,7 +2981,7 @@ void vk_ww_stats(u32 presents) {
         l[i] = atomic_exchange_explicit(&g_wscan_leaves[i], 0, memory_order_relaxed);
         ns[i] = atomic_exchange_explicit(&g_wscan_ns[i], 0, memory_order_relaxed);
     }
-    if (g_ww > 0 && presents)
+    if (ww_state() > 0 && presents)
         LOG("vulkan: write scans over %u presents: %.1f epochs a present; the scanner %.1f leaves of 4 MiB a present "
             "(%.2f ms), the checks %.1f (%.2f ms, and %.1f the scanner had)\n",
             presents, (double)(e - epoch0) / presents, (double)l[0] / presents, (double)ns[0] / 1e6 / presents,
@@ -2660,7 +3002,7 @@ static int ww_cool_range(u64 a, u64 e) {
     return 1;
 }
 void vk_ww_cool(const u8* host, u64 len) {
-    if (g_ww <= 0 || !host || !len) return;
+    if (ww_state() <= 0 || !host || !len) return;
     u64 o = (u64)(host - g_mem);
     if (o >= AS_SIZE) return;
     if (len > AS_SIZE - o) len = AS_SIZE - o;
@@ -2680,7 +3022,7 @@ void vk_ww_cool(const u8* host, u64 len) {
    trap */
 void vk_ww_watching(u64 lo, u64 hi) {
     const u64 first = lo >> WW_LEAF_SHIFT, last = (hi - 1) >> WW_LEAF_SHIFT;
-    if (g_ww <= 0 || atomic_load_explicit(&g_wscan_failed, memory_order_acquire)) return; /* no baseline to miss it */
+    if (ww_state() <= 0 || atomic_load_explicit(&g_wscan_failed, memory_order_acquire)) return; /* no baseline to miss it */
     ww_claim_all(first, last);
     t_buffer.wstage = &g_wstage_check;
     if (ww_scan_free(lo, hi) < 0) atomic_store_explicit(&g_wscan_failed, 1, memory_order_release);
@@ -2737,7 +3079,9 @@ void vk_ww_open(u64 lo, u64 hi, const u8* bytes, void (*go)(void* ctx), void* ct
    a range vk_written_since(host, len, since) has just found written, so its pages are marked */
 static int page_written(u64 pg, u32 since) {
     u64 l = pg >> (WW_LEAF_SHIFT - 12);
-    return g_wleaf_max[l] > since && (!g_wleaf[l] || g_wleaf[l][pg & ((1u << (WW_LEAF_SHIFT - 12)) - 1)] > since);
+    if (wleaf_max(l) <= since) return 0;
+    _Atomic u32* const tab = wleaf(l);
+    return !tab || wstamp(tab, pg) > since;
 }
 int vk_ww_page_after(u64 cpu, u32 since) { return page_written(cpu >> 12, since); }
 void vk_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, u64), void* user) {
@@ -2817,7 +3161,6 @@ int vk_buf_copy(u64 gva, u64 len, VkBuffer* buf, u64* off) {
     return 1;
 }
 
-static int range_owned(u64 gva, u64 len);
 static int written_since_gva(u64 gva, u64 len, u32 since);
 /* Keep an owned input on the GPU. Only the baseline needed to merge later CPU edits
    is copied to host-cached staging, asynchronously with the draw. */
@@ -2834,6 +3177,8 @@ static int writable_owned(GfxOut* o, u64 gva, u32 len, VkBuffer buf, u64 off) {
     }
     o->initial = vk_stage_back(len, &back, &at, &o->initial_mem);
     if (!o->initial) return 0;
+    o->initial_buf = back;
+    o->initial_off = at;
     vk_render_end();
     vk_guest_read(gva, len, o->ptr, buf, off);
     g_buffer.wstat.copied += len;
@@ -2990,17 +3335,42 @@ typedef struct {
     u64 cpu, len; /* guest memory [cpu, cpu + len) */
     int kind;
     VkOwnRes* res; /* BACK_OWNER: the owner holding it there (no reference); BACK_NEW: one made for it (one) */
-    u64 res_off;   /* where the part's first byte is in res */
+    u64 res_off;   /* where the part's first byte is in res: BACK_NEW, from the start of its first page */
     VkBuffer buf;  /* BACK_IMPORT: the import holding it, and the part's first byte's offset in it */
     u64 off;
 } BackPart;
 #define BACK_PARTS 16
 static u64 g_back_results, g_back_bytes, g_back_owners;
+/* the end of a BACK_NEW part's owner: the end of the part's last page */
+static u64 back_new_end(const BackPart* q) { return (q->cpu + q->len + 0xFFF) & ~0xFFFull; }
+/* whether [cpu, cpu + len), bytes past a binding's edge in a page that the binding shares, can go into the owner made
+   for the binding's pages (back_parts). gva is their GPU address. Nothing must hold them (an import or an owner),
+   and nothing must have work pending over them, as back_can asks of the binding */
+static int back_edge_free(u64 gva, u64 cpu, u64 len) {
+    OwnRange r[1];
+    u64 c = 0;
+    int held = 0;
+    return gmmu_run(gva, len, &c) == len && c == cpu && vk_uma_import_part(cpu, len, &held) == len && !held &&
+           !(own_any() && own_lookup(cpu, len, r, 1)) &&
+           !(atomic_load_explicit(&g_cs_any, memory_order_relaxed) && vk_compute_pending(gva, len)) &&
+           !(atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed) && vk_gfx_image_pending(gva, len)) &&
+           !vk_release_pending(gva, len) && !vk_mirror_pending(gva, len) && !vk_mirror_holds(gva, len);
+}
 /* guest memory [cpu, cpu + len) a part at a time into p (*n of them): an import's where one holds the bytes, an
-   owner's where one does, and where neither does an import made now (make) or else whole pages that an owner made
-   for them can take, as keep_new's (a page shared with the CPU's bytes would trap at each of their writes). 0 when
-   a part can't be any of these, isn't at a multiple of 4 bytes (wlog_merge.comp's words) or there are more parts */
-static int back_parts(u64 cpu, u64 len, int make, BackPart* p, u32* n) {
+   owner's where one does, and where neither does an import made now (make) or else an owner made for the part's
+   whole pages, as keep_new's (a page shared with the CPU's bytes would trap at each of their writes). gva is the GPU
+   address of cpu. The owner takes memory's bytes for the part's pages, and the merge writes only the part's bytes
+   into it.
+
+   A part can begin or end inside a page only at the binding's own edges, and only when nothing holds the rest of
+   that page (back_edge_free). One game binds a 720 by 360 target's 1036800 bytes (253 pages and 512 bytes) for its
+   compute each frame. While a target was published as it was parked, its owner held the range. Without that, each
+   frame's result landed on the CPU from where the shader wrote it: about 0.75 MB a frame, read over the bus at
+   190 MB/s, 4 ms a frame under vk_lock. The frame rate fell from 61 to 45.
+
+   0 when a part can't be any of these, isn't at a multiple of 4 bytes (wlog_merge.comp's words) or there are more
+   parts */
+static int back_parts(u64 gva, u64 cpu, u64 len, int make, BackPart* p, u32* n) {
     u32 k = 0;
     for (u64 c = cpu, e = cpu + len; c < e;) {
         int held;
@@ -3039,8 +3409,13 @@ static int back_parts(u64 cpu, u64 len, int make, BackPart* p, u32* n) {
             p[i].kind = BACK_IMPORT;
             continue;
         }
-        if (((p[i].cpu | p[i].len) & 0xFFF) || !own_traps() || vk_own_cpu_read(p[i].cpu, p[i].len, KEEP_CPU_PRESENTS))
+        const u64 at = p[i].cpu, end = at + p[i].len, lo = at & ~0xFFFull, hi = back_new_end(&p[i]);
+        const u64 at_gva = gva + (at - cpu);
+        if ((lo != at && (at != cpu || !back_edge_free(at_gva - (at - lo), lo, at - lo))) ||
+            (hi != end && (end != cpu + len || !back_edge_free(at_gva + p[i].len, end, hi - end))) || !own_traps() ||
+            vk_own_cpu_read(lo, hi - lo, KEEP_CPU_PRESENTS))
             return 0;
+        p[i].res_off = at - lo;
     }
     *n = k;
     return 1;
@@ -3055,7 +3430,7 @@ static int back_can(u64 gva, u64 len) {
     return vk_uma() && len && !((gva | len) & 3) && gmmu_run(gva, len, &cpu) == len &&
            !(atomic_load_explicit(&g_cs_any, memory_order_relaxed) && vk_compute_pending(gva, len)) &&
            !(atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed) && vk_gfx_image_pending(gva, len)) &&
-           !vk_release_pending(gva, len) && !vk_mirror_pending(gva, len) && back_parts(cpu, len, 0, p, &n);
+           !vk_release_pending(gva, len) && !vk_mirror_pending(gva, len) && back_parts(gva, cpu, len, 0, p, &n);
 }
 static void back_unref(BackPart* p, u32 n) {
     for (u32 i = 0; i < n; i++)
@@ -3070,16 +3445,18 @@ static int back_record(GfxOut* o) {
     BackPart p[BACK_PARTS];
     u32 n = 0, i;
     const struct OutLog* w = o->logs;
-    if (o->nlogs != 1 || w->at || w->len != o->size || o->cpu == ~0ull || !back_parts(o->cpu, o->size, 1, p, &n))
+    if (o->nlogs != 1 || w->at || w->len != o->size || o->cpu == ~0ull ||
+        !back_parts(o->addr, o->cpu, o->size, 1, p, &n))
         return 0;
     for (i = 0; i < n; i++)
         if (p[i].kind == BACK_IMPORT && !p[i].buf && !vk_uma_gpu_write(p[i].cpu, p[i].len, &p[i].buf, &p[i].off))
             return 0; /* nothing recorded yet */
     for (i = 0; i < n; i++) {
         if (p[i].kind != BACK_NEW) continue;
-        /* the bytes memory has there, the program's merged over them below */
-        if (!(p[i].res = vk_own_res_new(p[i].len, VK_OWN_BY_DRAW)) ||
-            !vk_guest_read_device(o->addr + (p[i].cpu - o->cpu), p[i].len, p[i].res->buf, 0)) {
+        /* the bytes memory has in the part's pages, the program's merged over the part's below */
+        const u64 lo = p[i].cpu - p[i].res_off, span = back_new_end(&p[i]) - lo;
+        if (!(p[i].res = vk_own_res_new(span, VK_OWN_BY_DRAW)) ||
+            !vk_guest_read_device(o->addr - (o->cpu - lo), span, p[i].res->buf, 0)) {
             back_unref(p, n);
             return 0;
         }
@@ -3107,7 +3484,8 @@ static int back_record(GfxOut* o) {
             vk_own_res_wrote(p[i].res);
             gpu_mem_written_cpu(p[i].cpu, p[i].len); /* what is built from the bytes takes the new ones */
         } else {
-            vk_own_publish(p[i].cpu, p[i].len, p[i].res, 0);
+            const u64 lo = p[i].cpu - p[i].res_off;
+            vk_own_publish(lo, back_new_end(&p[i]) - lo, p[i].res, 0);
             vk_own_res_unref(p[i].res);
             if (copy_stats_on()) g_back_owners++;
         }
@@ -3204,16 +3582,33 @@ static int copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off, int ordered)
        needs no landing or wait here: a write-only one has none, and another's is copied on the GPU (writable_owned)
        or read as below */
     int back = !pending && logged && back_can(gva, len);
-    if (!pending && !back) gmem_need(gva, len);
-    if (!pending && !back && keep_new(gva, len, bind_align, ordered, buf, off)) return 1;
-    int owned = !pending && range_owned(gva, len);
+    /* Over writes of the mirror's programs in the commands still being recorded, which the CPU reads back (so not in
+       place, above): the original bytes are guest memory's as they are, and the buffer the draw writes takes the
+       mirror's bytes on the GPU, the programs' writes over the CPU's, as an earlier result's are copied over guest
+       memory's (pending 2). Taking guest memory's bytes with the programs' writes in them finished the GPU's work, on
+       the thread that records the draws, once a present in one game's world (about 1 ms). The landing lands each byte
+       that differs from the original, the programs' bytes and the draw's, over the mirror's pages as they land first
+       (the mirror owns them once published). A landing inside the publish waits until it ends (land_deferred): the
+       publish gave the pages to the mirror after it, and the mirror's bytes landed over the draw's (a flicker) */
+    VkBuffer mb = VK_NULL_HANDLE;
+    u64 mo = 0, mcpu = 0;
+    const int from_mirror = !pending && !logged && !back && vk_mirror_pending(gva, len) && !range_owned(gva, len) &&
+                            gmmu_run(gva, len, &mcpu) == len && vk_mirror_slice_at(gva, mcpu, len, &mb, &mo);
+    if (!pending && !back && !from_mirror) gmem_need(gva, len);
+    if (!pending && !back && !from_mirror && keep_new(gva, len, bind_align, ordered, buf, off)) return 1;
+    int owned = !pending && !from_mirror && range_owned(gva, len);
     if (owned) (void)written_since_gva(gva, len, 0); /* establish the CPU-write baseline before the GPU copy */
-    o = gfx_out_new((u32)(((gva & 0xFFF) + len + 0xFFF) >> 12), logged ? 0 : len);
+    o = gfx_out_new((u32)(((gva & 0xFFF) + len + 0xFFF) >> 12), logged && pending != 2 ? 0 : len);
     if (!o) return 0;
     o->back = back;
-    if (logged)
+    if (logged && pending == 2) { /* guest memory's bytes into snap, and its gaps from snap (below) */
+        o->snap = o->org;
         o->org = NULL;
-    else if (pending == 2) { /* guest memory's bytes, with the earlier results copied over them below (out_rebase) */
+        read_untracked(gva, o->snap, len);
+        g_buffer.wstat.copied += len;
+    } else if (logged)
+        o->org = NULL;
+    else if (pending == 2 || from_mirror) { /* guest memory's bytes, with the earlier results copied over them below */
         read_untracked(gva, o->org, len);
         g_buffer.wstat.copied += len;
     } else if (!owned) {
@@ -3242,9 +3637,9 @@ static int copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off, int ordered)
             return 0;
         }
     } else if (pending == 2) {
-        if (logged) { /* the gaps from guest memory, as a read's composition takes them */
-            GapRead g = {gva};
-            (void)gfx_overlay(gva, len, *buf, *off, o->ptr, gap_read, &g);
+        if (logged) { /* the gaps from guest memory as snap holds it */
+            GapCopy g = {o->snap};
+            (void)gfx_overlay(gva, len, *buf, *off, o->ptr, gap_copy, &g);
         } else {
             GapCopy g = {o->org};
             (void)gfx_overlay(gva, len, *buf, *off, o->ptr, gap_copy, &g); /* in place: nothing to stage */
@@ -3268,12 +3663,22 @@ static int copy_writable(u64 gva, u32 len, VkBuffer* buf, u64* off, int ordered)
             rec_CmdFillBuffer(vk_cmd_upload(0), *buf, *off, (len + 3) & ~3ull, 0);
             o->no_input = 1;
         }
+    } else if (from_mirror) { /* the mirror's bytes, after the programs' writes, before the draw's reads and writes */
+        vk_render_end(); /* copies happen outside rendering passes */
+        copy_barrier(VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_COPY_BIT,
+                     VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        const VkBufferCopy r = {mo, *off, len};
+        rec_CmdCopyBuffer(vk_cmd(), mb, *buf, 1, &r);
+        copy_barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                     VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
+        g_buffer.wstat.copied += len;
     } else {
         memcpy(o->ptr, o->org, len);
         g_buffer.wstat.copied += len;
     }
     o->addr = gva;
     o->size = len;
+    o->ptr_alloc = 0;
     o->buf = *buf;
     o->off = *off;
     o->frame = vk_submit_number();
@@ -3449,8 +3854,9 @@ static int draw_output_page(const DrawPage* p, u8* ptr, VkBuffer buf, u64 off, D
    were recorded, after the shaders that wrote them: an aliased draw doesn't wait for earlier results to land in guest
    memory (one game drew about four a frame, each landing everything with a vk_finish). Its outputs keep guest memory as
    their original bytes until those results land (out_rebase). Compute results that haven't landed land for the
-   atlas's pages alone. A result whose original bytes the guest has written since can't be copied whole: it lands
-   first, as in gfx_gpu_src, which submits, and the draw starts its setup over. 1 when a result was copied in */
+   atlas's pages alone. A result whose original bytes the guest has written since can't be copied whole: gfx_rebase
+   merges the guest's bytes into it on the GPU, else it lands first, as in gfx_gpu_src, which submits, and the draw
+   starts its setup over. 1 when a result was copied in */
 /* into l, the pending results on the atlas's pages (p, sorted by key): on a run of its guest pages, or with an unmapped
    page at a GPU page the atlas has unmapped (draw_page_key) */
 static void out_near_atlas(OutList* l, const DrawPage* p, size_t unique) {
@@ -3487,12 +3893,13 @@ static int atlas_fill(DrawPage* p, size_t unique, u8* ptr, VkBuffer atlas, u64 a
     out_list_init(&l);
     if (!t_buffer.out_landing) out_near_atlas(&l, p, unique);
     for (u32 k = 0; k < l.n && !landed; k++) {
-        const GfxOut* o = l.v[k];
+        GfxOut* o = l.v[k];
         for (u64 g = o->addr & ~4095ull, e = o->addr + o->size; g < e && !landed; g += 4096) {
             u64 key = draw_page_key(g), lo = g > o->addr ? g : o->addr, hi = g + 4096 < e ? g + 4096 : e;
             u32 at = draw_page_index(p, unique, key);
             if (at < unique && p[at].key == key &&
-                (!out_copyable(o, lo, hi) || (!(key & (1ull << 63)) && vk_uma_pending_cpu(key << 12, 4096)))) {
+                ((!out_copyable(o, lo, hi) && !gfx_rebase(o)) ||
+                 (!(key & (1ull << 63)) && vk_uma_pending_cpu(key << 12, 4096)))) {
                 land_reason(WB_DRAW);
                 landed = 1;
             }
@@ -3659,16 +4066,16 @@ void vk_buf_alias_counts(u64* atlas, u64* pages, u64* inplace, u64 why[VK_ALIAS_
    a frame with a vertex program that has global memory, each with a set of its own for this map alone */
 #define DRAW_MAP_WORDS 48
 static int draw_map_none(VkBuffer* buf, u64* off) {
-    if (g_buffer.map_none_frame != vk_frame_id() + 1) {
-        u32* map = (u32*)vk_stage(DRAW_MAP_WORDS * 4, vk_stage_align(), &g_buffer.map_none, &g_buffer.map_none_off);
+    if (t_lookup.map_none_frame != vk_frame_id() + 1) {
+        u32* map = (u32*)vk_stage(DRAW_MAP_WORDS * 4, vk_stage_align(), &t_lookup.map_none, &t_lookup.map_none_off);
         if (!map) return 0;
         for (int i = 0; i < 16; i++) map[i] = ~0u;
         for (int i = 16; i < DRAW_MAP_WORDS; i++) map[i] = 0;
         snx_le32_array(map, DRAW_MAP_WORDS); /* the shader reads the table little-endian */
-        g_buffer.map_none_frame = vk_frame_id() + 1;
+        t_lookup.map_none_frame = vk_frame_id() + 1;
     }
-    *buf = g_buffer.map_none;
-    *off = g_buffer.map_none_off;
+    *buf = t_lookup.map_none;
+    *off = t_lookup.map_none_off;
     return 1;
 }
 int vk_buf_draw_prepare(VkDrawStorage* draw) {
@@ -3786,16 +4193,16 @@ static void use(u32 i, VkBuffer* buf, u64* off) {
     Vb* e = &g_vb[i];
     touch(i);
     if (e->own) {
-        g_buffer.got = i;
-        g_buffer.got_id = e->own_id;
+        t_lookup.got = i;
+        t_lookup.got_id = e->own_id;
     }
     if (copy_stats_on()) g_read_bound += e->len;
     *buf = e->buf;
     *off = e->off;
 }
 u32 vk_buf_own_got(u64* id) {
-    *id = g_buffer.got_id;
-    return g_buffer.got;
+    *id = t_lookup.got_id;
+    return t_lookup.got;
 }
 int vk_buf_own_holds(u32 i, u64 id) {
     if (!i || i >= g_nvb || !g_vb[i].len || !g_vb[i].own || g_vb[i].own_id != id) return 0;
@@ -3805,6 +4212,7 @@ int vk_buf_own_holds(u32 i, u64 id) {
 static void drop_own(u32 i) {
     Vb* e = &g_vb[i];
     if (e->own) {
+        own_dropped();
         vk_defer_buffer(e->buf, e->mem);
         own_unlink(i);
         g_buffer.n--;
@@ -3820,13 +4228,13 @@ static void drop_own(u32 i) {
 #define PATCH_MIN (256u << 10)
 /* The runs are copied as they are, however many: past 64 of them, they were joined into one copy from the first to the
    end of the last, and a Switch game's city street, whose CPU writes pages all over a 64 MiB window of indices, copied
-   about 50 MB a frame that way, a quarter of its GPU thread. One patch is made at a time (vk_lock), in g_buffer.patch */
+   about 50 MB a frame that way, a quarter of its GPU thread. One patch is made at a time (vk_lock), in t_lookup.patch */
 typedef struct {
     const u8* src;
     u32 n;
     int whole; /* no room for the runs: from the first to the end of the last, in one copy (the first run's) */
 } Patch;
-static VkBufferCopy* patch_runs(void) { return g_buffer.patch.more ? g_buffer.patch.more : g_buffer.patch.r0; }
+static VkBufferCopy* patch_runs(void) { return t_lookup.patch.more ? t_lookup.patch.more : t_lookup.patch.r0; }
 /* The own buffers' patches since the last statistics line (every 600 presents, buf_frame), and the bytes the buffer
    cache stages for a draw (buf_get_): what a read in place of a region could take instead. The patches' pages by what
    found them (the CPU's writes, a GPU-side write's stamp), their bytes in a region, and the patches with bytes in
@@ -3842,11 +4250,20 @@ typedef struct {
     u64 patches, bytes, cpu_pages, gpu_pages, region_bytes, none[VK_UMA_NONE_N];
     u64 staged, staged_dear, staged_region;
     u64 patch_lk[LK_N], patch_nf[NF_N]; /* the patches' bytes by lookup and by why the fast path did not bind it */
-    /* a draw's read-only storage lookups (sized and bare): bound in place, a pending result bound or composed, and
-       copied by why the fast path did not bind it (NF_*); with their bytes */
-    u64 storage[2][2 + NF_N];
+    u64 prefetched_from; /* g_buffer.prefetched at the last line */
 } GCopy;
 static GCopy g_gcopy;
+/* a draw's read-only storage lookups (sized and bare): bound in place, a pending result bound or composed, and copied
+   by why the fast path did not bind it (NF_*); with their bytes. For each slot of the draws that look (vk_render_slot),
+   each on lines of its own */
+static struct {
+    alignas(64) u64 n[2][2 + NF_N];
+} g_storage_slot[VK_RC_SLOTS];
+static u64 storage_sum(int s, int k) {
+    u64 v = 0;
+    for (u32 i = 0; i < VK_RC_SLOTS; i++) v += g_storage_slot[i].n[s][k];
+    return v;
+}
 static void gcopy_log(void) {
     static const char* const why[VK_UMA_NONE_N] = {"no unified memory", "in a region",     "placed memory",
                                                    "a trapped page",    "unmovable",       "over the cap",
@@ -3865,9 +4282,9 @@ static void gcopy_log(void) {
         (unsigned long long)g_gcopy.patches, (double)g_gcopy.bytes / 1048576.0, (unsigned long long)g_gcopy.cpu_pages,
         (unsigned long long)g_gcopy.gpu_pages, (double)g_gcopy.region_bytes / 1048576.0, at ? line : " none");
     LOG("vulkan: buffer cache staging over the last 600 presents: %.1f MB, %.1f MB of it vertices, indices, windows and "
-        "constant buffers, %.1f MB in a region\n",
+        "constant buffers, %.1f MB in a region; %llu entries fetched ahead of a draw's lookups\n",
         (double)g_gcopy.staged / 1048576.0, (double)g_gcopy.staged_dear / 1048576.0,
-        (double)g_gcopy.staged_region / 1048576.0);
+        (double)g_gcopy.staged_region / 1048576.0, (unsigned long long)(g_buffer.prefetched - g_gcopy.prefetched_from));
     static const char* const lk[LK_N] = {"other",
                                          "draws' read-only storage",
                                          "its windows",
@@ -3884,15 +4301,19 @@ static void gcopy_log(void) {
         "%.1f, %s %.1f; by why the lookup was not bound in place: %s %.1f, %s %.1f, %s %.1f, %s %.1f\n",
         lk[0], mb[0], lk[1], mb[1], lk[2], mb[2], lk[3], mb[3], lk[4], mb[4], lk[5], mb[5], lk[6], mb[6], nf[0],
         mb[LK_N], nf[1], mb[LK_N + 1], nf[2], mb[LK_N + 2], nf[3], mb[LK_N + 3]);
-    const u64* sc = g_gcopy.storage[0];
-    const u64* sb = g_gcopy.storage[1];
+    u64 sc[2 + NF_N], sb[2 + NF_N];
+    for (int k = 0; k < 2 + NF_N; k++) {
+        sc[k] = storage_sum(0, k);
+        sb[k] = storage_sum(1, k);
+    }
     LOG("vulkan: draws' read-only storage lookups over 600 presents (MB): %llu in place (%.1f), %llu pending results "
         "(%.1f); copied: %llu %s (%.1f), %llu %s (%.1f), %llu %s (%.1f), %llu %s (%.1f)\n",
         (unsigned long long)sc[0], (double)sb[0] / 1048576.0, (unsigned long long)sc[1], (double)sb[1] / 1048576.0,
         (unsigned long long)sc[2], nf[0], (double)sb[2] / 1048576.0, (unsigned long long)sc[3], nf[1],
         (double)sb[3] / 1048576.0, (unsigned long long)sc[4], nf[2], (double)sb[4] / 1048576.0,
         (unsigned long long)sc[5], nf[3], (double)sb[5] / 1048576.0);
-    g_gcopy = (GCopy){0};
+    g_gcopy = (GCopy){.prefetched_from = g_buffer.prefetched};
+    for (u32 i = 0; i < VK_RC_SLOTS; i++) g_storage_slot[i] = (typeof(g_storage_slot[0])){0};
 }
 /* len bytes at gva staged for a draw: counted (g_gcopy) */
 static void gcopy_staged(u64 gva, u64 len, int inplace);
@@ -3907,18 +4328,18 @@ static void patch_note(void* user, u64 at, u64 n) {
         r[p->n - 1].size += n;
         return;
     }
-    u32 cap = g_buffer.patch.more ? g_buffer.patch.cap : PATCH_RUNS0;
+    u32 cap = t_lookup.patch.more ? t_lookup.patch.cap : PATCH_RUNS0;
     if (p->n == cap) {
-        VkBufferCopy* more = cap * 2 <= cap ? NULL : realloc(g_buffer.patch.more, (size_t)cap * 2 * sizeof *more);
+        VkBufferCopy* more = cap * 2 <= cap ? NULL : realloc(t_lookup.patch.more, (size_t)cap * 2 * sizeof *more);
         if (!more) { /* the runs so far and this one in one copy */
             p->whole = 1;
             r[0].size = at + n - r[0].dstOffset;
             p->n = 1;
             return;
         }
-        if (!g_buffer.patch.more) memcpy(more, g_buffer.patch.r0, sizeof g_buffer.patch.r0);
-        g_buffer.patch.more = r = more;
-        g_buffer.patch.cap = cap * 2;
+        if (!t_lookup.patch.more) memcpy(more, t_lookup.patch.r0, sizeof t_lookup.patch.r0);
+        t_lookup.patch.more = r = more;
+        t_lookup.patch.cap = cap * 2;
     }
     r[p->n++] = (VkBufferCopy){0, at, n};
 }
@@ -3944,8 +4365,8 @@ static int patch_apply(const Vb* e, Patch* pt) {
     for (u32 k = 0; k < pt->n && vk_uma(); k++) held += vk_uma_held(cpu + r[k].dstOffset, r[k].size) ? r[k].size : 0;
     g_gcopy.patches++;
     g_gcopy.bytes += bytes;
-    g_gcopy.patch_lk[g_buffer.lk] += bytes;
-    g_gcopy.patch_nf[g_buffer.nf] += bytes;
+    g_gcopy.patch_lk[t_lookup.lk] += bytes;
+    g_gcopy.patch_nf[t_lookup.nf] += bytes;
     g_gcopy.region_bytes += held;
     if (held < bytes) g_gcopy.none[vk_uma_none_why(cpu, e->len)]++;
     if (!(p = vk_stream_upload(bytes, vk_stage_align(), &sb, &so))) return 0; /* read by the copy below alone */
@@ -4057,20 +4478,18 @@ static int make_own_(u32 i, VkBuffer sb, u64 so) {
     return 1;
 }
 
-static u32 g_vb_map_gen = 1;
-void vk_buf_mapping_changed(void) {
-    if (!++g_vb_map_gen) g_vb_map_gen = 1;
-}
-u32 vk_buf_map_gen(void) { return g_vb_map_gen; }
+/* the mappings' generation is the GPU's (gpu_map_gen), which a front end's binds translated on its own thread hold for */
+void vk_buf_mapping_changed(void) { gpu_map_changed(); }
+u32 vk_buf_map_gen(void) { return gpu_map_gen(); }
 /* the host bytes of an entry's range, for the write tracking's question about them: kept with the generation of the GPU
    mappings, which a change of either kind moves (vk_buf_mapping_changed). An own buffer asked it each time it was
    checked, translating the range, 1.6% of one game's GPU thread. The question needs no more than the address: the
    pending results were checked already, and the bytes aren't read */
 static const u8* entry_host(Vb* e, u64 gva, u64 len) {
-    if (e->host_gen != g_vb_map_gen) {
+    if (e->host_gen != vk_buf_map_gen()) {
         const u8* p = gmem_host(gva, len);
         e->host_cpu = p ? (u64)(p - g_mem) : ~0ull;
-        e->host_gen = g_vb_map_gen;
+        e->host_gen = vk_buf_map_gen();
     }
     return e->host_cpu == ~0ull ? NULL : GP(e->host_cpu);
 }
@@ -4081,7 +4500,7 @@ static int written_since_gva(u64 gva, u64 len, u32 since) {
     int any = 0;
     for (u64 o = 0; o < len;) {
         u64 cpu = 0, n = gmmu_run(gva + o, len - o, &cpu);
-        if (!n) { /* an unmapped page: nothing writes it (a mapping change moves g_vb_map_gen) */
+        if (!n) { /* an unmapped page: nothing writes it (a mapping change moves vk_buf_map_gen()) */
             n = 0x1000 - ((gva + o) & 0xFFF);
             if (n > len - o) n = len - o;
         } else {
@@ -4284,7 +4703,7 @@ static u64 copy_src_at_once(void) {
    mirror, 4 a pending result or a composition of them, 8 a compute result, 16 guest memory in place, 32 the page
    cache, 64 a buffer of the cache's own or the ring. A stopped GPU's report names them for the draw it stopped in
    (record.c) */
-static u32 g_buf_sources, g_buf_kind; /* g_buf_kind: the bit of the range buf_get is at, 0 for the last one */
+static _Thread_local u32 g_buf_sources, g_buf_kind; /* each thread's. g_buf_kind: the bit of the range buf_get is at, 0 for the last one */
 u32 vk_buf_kind(void) { return g_buf_kind ? g_buf_kind : 64; }
 u32 vk_buf_sources(void) {
     u32 s = g_buf_sources;
@@ -4300,14 +4719,14 @@ static void gcopy_staged(u64 gva, u64 len, int inplace) {
 static int buf_get_(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 align, int inplace);
 static int buf_get(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 align, int inplace) {
     g_buf_kind = 0;
-    g_buffer.got = 0;
+    t_lookup.got = 0;
     int got = buf_get_(gva, len, buf, off, strict, align, inplace);
     if (got) g_buf_sources |= g_buf_kind ? g_buf_kind : 64;
     /* the token names the range's own buffer only when that is what was bound: a lookup inside this one (a result
        composed of others) can have used another entry's */
-    const Vb* e = g_buffer.got ? &g_vb[g_buffer.got] : NULL;
+    const Vb* e = t_lookup.got ? &g_vb[t_lookup.got] : NULL;
     if (!got || (e && (!e->own || e->start != gva || e->len != len || e->buf != *buf || e->off != *off)))
-        g_buffer.got = 0;
+        t_lookup.got = 0;
     return got;
 }
 /* draw_state_check=1, for a range the fast path bound in place at buf, off (uma.c's vk_uma_read): every check of the
@@ -4329,9 +4748,9 @@ static void fast_check(u64 gva, u64 len, VkBuffer buf, u64 off, int strict, u64 
     VkBuffer cb = VK_NULL_HANDLE;
     u64 co = 0;
     const u32 kind = g_buf_kind;
-    g_buffer.chain_only = 1;
+    t_lookup.chain_only = 1;
     const int got = buf_get_(gva, len, &cb, &co, strict, align, inplace);
-    g_buffer.chain_only = 0;
+    t_lookup.chain_only = 0;
     g_buf_kind = kind;
     /* the chain copies a read-only storage binding where imports are dear: only the checks above apply to it */
     const int chain_in_place = !((inplace & IN_FAST) && vk_uma_imports_dear());
@@ -4343,19 +4762,26 @@ static int buf_get_(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 a
     u32 i = 0, epoch = vk_ww_epoch(); /* before anything is checked or read */
     Vb* e = NULL;
     if (!len || len > 0xFFFFFFFFull) return 0; /* no buffer the GPU reads is 4 GB */
+    /* the inline constant buffer writes the renderer keeps there land: the paths below read guest memory, and land
+       only the other kinds of what is pending (cbver.c). The constant banks take their versions before this */
+    if (atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) {
+        vk_lock();
+        vk_cbv_land_gva(gva, len, VK_CBV_LAND_READ, __builtin_return_address(0));
+        vk_unlock();
+    }
     /* With unified memory's page model, a range in one region with no page whose newer bytes are elsewhere (a pending
        result of any kind, a storage image, a queued release, the mirror's writes, a page the runtime wrote: its blk
        bit) is guest memory itself: bound in place with none of the checks below (uma.c's vk_uma_read). A
        blk page, or a range in no region, takes them */
     /* read-only storage (IN_FAST) is dear too where it is copied (a discrete GPU: vk_uma_storage_copied) */
     const int dear = (inplace & IN_DEAR) && vk_uma_imports_dear() && (!(inplace & IN_FAST) || vk_uma_storage_copied());
-    if ((inplace & 3) && vk_uma() && !g_buffer.chain_only && !dear && vk_uma_read(gva, len, align, buf, off)) {
+    if ((inplace & 3) && vk_uma() && !t_lookup.chain_only && !dear && vk_uma_read(gva, len, align, buf, off)) {
         g_buf_kind = 16;
         if (g_settings.draw_state_check) fast_check(gva, len, *buf, *off, strict, align, inplace);
         return 1;
     }
-    if (!g_buffer.chain_only && g_buffer.lk != LK_WINDOW)
-        g_buffer.nf = !vk_uma() ? NF_OFF : !(inplace & 3) ? NF_ASKED_COPY : dear ? NF_DEAR : NF_REFUSED;
+    if (!t_lookup.chain_only && t_lookup.lk != LK_WINDOW)
+        t_lookup.nf = !vk_uma() ? NF_OFF : !(inplace & 3) ? NF_ASKED_COPY : dear ? NF_DEAR : NF_REFUSED;
     if (atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed))
         vk_gfx_image_read_need(gva, len); /* a kept storage image's owner holds older bytes */
     /* over writes of the GPU mirror's programs that haven't landed: read in the mirror, which has them, after them. At
@@ -4369,7 +4795,20 @@ static int buf_get_(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 a
     /* walked only where the mirror is made and owns pages: vk_mirror_on() would make it (a sparse buffer as big as
        the guest's address space) at a game's first lookup, also where no program logs its writes */
     u64 cpu = 0;
-    const int mirror_pending = vk_mirror_pending(gva, len);
+    int mirror_pending = vk_mirror_pending(gva, len);
+    /* but a draw's result pending over them first: one that took the mirror's bytes on the GPU (copy_writable's
+       from_mirror) holds them and the draw's writes, and the mirror has only its programs'. Read in the mirror, a
+       later draw took the bytes from before that draw's writes: one game's shadows came out in squares. A result that
+       covers the range only in part lands first, and the mirror takes its bytes at the slice below */
+    if (mirror_pending && vk_buf_pending(gva, len)) {
+        pending = gfx_gpu_src(gva, len, buf, off, 0, align, 1);
+        if (pending == 1) {
+            g_buf_kind = 4;
+            return 1;
+        }
+        vk_buf_mem_need(gva, len);
+        mirror_pending = vk_mirror_pending(gva, len);
+    }
     const int run = (mirror_pending || vk_mirror_owns_any()) && gmmu_run(gva, len, &cpu) == len;
     if (mirror_pending || (run && vk_mirror_holds_at(cpu, len))) {
         u64 a = (inplace & IN_WINDOW) ? 16 : align ? align : 1;
@@ -4381,12 +4820,13 @@ static int buf_get_(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 a
                    ended the rendering pass at nearly every draw, about 470 passes a frame of one game's race, and
                    the GPU drained at each (30 ms a frame). The mirror's copies of the CPU's bytes take their own
                    barrier (mirror.c) */
-                static u64 barrier_gen;
-                if (barrier_gen != vk_mirror_write_gen()) {
+                static u64 barrier_gen[VK_RC_SLOTS];
+                u64* const gen = &barrier_gen[vk_render_slot()];
+                if (*gen != vk_mirror_write_gen()) {
                     vk_render_end();
                     copy_barrier(VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
-                    barrier_gen = vk_mirror_write_gen();
+                    *gen = vk_mirror_write_gen();
                 }
                 *buf = mb;
                 *off = mo;
@@ -4462,7 +4902,7 @@ static int buf_get_(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 a
         if (e && e->pg_sub == sub && e->epoch == epoch && !(e->off % (align ? align : 1)) &&
             !gpu_mem_dirty_since(e->gw, gva, len)) {
             vk_pages_read(gva, len);
-            e->used = g_vk_present;
+            if (e->used != g_vk_present) e->used = g_vk_present; /* stored only when it changes: the line stays shared */
             *buf = e->buf;
             *off = e->off;
             g_buf_kind = 32;
@@ -4640,7 +5080,7 @@ static int buf_get_(u64 gva, u64 len, VkBuffer* buf, u64* off, int strict, u64 a
            copy engine's source past a sixty-fourth of the memory budget: a texture's upload reads its source once,
            and an 8192x8192 RGBA8 texture's levels took 760 MiB of them that nothing read again, where a phone had
            1 GB available. Such a source takes one once it stays the same, as every other range does */
-        int at_once = len >= PATCH_MIN && g_ww > 0 && (strict != 2 || len <= copy_src_at_once());
+        int at_once = len >= PATCH_MIN && ww_state() > 0 && (strict != 2 || len <= copy_src_at_once());
         /* frequent, so a small code: 0 stays in the staging ring, 1 counts pending, 2 paged, 3 stable range, 4 big
            range with tracked writes */
         SNX_ZONE(z_choice, "vk mem buffer own choice");
@@ -4686,17 +5126,23 @@ int vk_buf_get_at(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
    instead of composing it over guest memory. In one game 216,000 vertex buffer bindings in 600 frames were composed
    that way, each a copy of its range into staging and a GPU copy of the result over it */
 int vk_buf_get_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
-    g_buffer.lk = LK_INPUT;
+    t_lookup.lk = LK_INPUT;
     const int got = buf_get(gva, len, buf, off, 0, align, IN_TRY | IN_DEAR);
-    g_buffer.lk = LK_OTHER;
+    t_lookup.lk = LK_OTHER;
     return got;
 }
 /* a lookup of a draw's read-only storage (len bytes), counted by how it was bound */
 static void storage_count(u64 len, int got) {
-    const int k = !got ? -1 : g_buf_kind == 16 ? 0 : g_buf_kind == 4 || g_buf_kind == 8 ? 1 : 2 + g_buffer.nf;
+    const int k = !got ? -1 : g_buf_kind == 16 ? 0 : g_buf_kind == 4 || g_buf_kind == 8 ? 1 : 2 + t_lookup.nf;
     if (k < 0) return;
-    g_gcopy.storage[0][k]++;
-    g_gcopy.storage[1][k] += len;
+    g_storage_slot[vk_render_slot()].n[0][k]++;
+    g_storage_slot[vk_render_slot()].n[1][k] += len;
+}
+/* a draw's read-only storage of len bytes that its slot (render.c's draw_slots) bound in place, counted as a lookup
+   that bound it in place is */
+void vk_buf_storage_in_place(u64 len) {
+    g_storage_slot[vk_render_slot()].n[0][VK_SREAD_IN_PLACE]++;
+    g_storage_slot[vk_render_slot()].n[1][VK_SREAD_IN_PLACE] += len;
 }
 /* A draw's read-only storage buffer of its own size. Where imports are dear (vk_uma_imports_dear) it took the chain as
    vertices do, and so its own buffer, which each write in place on its pages made patch_dirty copy again on the CPU:
@@ -4704,10 +5150,10 @@ static void storage_count(u64 len, int got) {
    place where the checks of vk_uma_read pass (IN_FAST), as a dispatch's storage is. Vertices, indices, windows of them
    and constant buffers stay copies there: read in place, they cost that race about 2 frames a second */
 int vk_buf_get_storage(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
-    g_buffer.lk = LK_STORAGE;
+    t_lookup.lk = LK_STORAGE;
     const int got = buf_get(gva, len, buf, off, 0, align, IN_TRY | IN_DEAR | IN_FAST);
     storage_count(len, got);
-    g_buffer.lk = LK_OTHER;
+    t_lookup.lk = LK_OTHER;
     return got;
 }
 
@@ -4736,20 +5182,20 @@ int vk_buf_get_storage(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
 typedef struct {
     u64 start, end; /* end 0: none */
     u64 cpu;        /* the guest memory at start, which its run goes on from */
-    u32 used, gen;  /* the present it was last bound at, g_vb_map_gen when its run was last found whole */
+    u32 used, gen;  /* the present it was last bound at, vk_buf_map_gen() when its run was last found whole */
 } Win;
 static Win g_win[WIN_N];
 static u64 g_win_made, g_win_kept, g_win_ended; /* since the last statistics (buffer_copy_stats) */
 static int win_live(Win* w) {
     if (!w->end || (u32)(g_vk_present - w->used) >= WIN_IDLE) return 0;
-    if (w->gen != g_vb_map_gen) { /* the mappings changed since: its own run may not have */
+    if (w->gen != vk_buf_map_gen()) { /* the mappings changed since: its own run may not have */
         u64 cpu = 0, len = w->end - w->start;
         if (gmmu_run(w->start, len, &cpu) < len || cpu != w->cpu) {
             if (copy_stats_on()) g_win_ended++;
             w->end = 0;
             return 0;
         }
-        w->gen = g_vb_map_gen;
+        w->gen = vk_buf_map_gen();
         if (copy_stats_on()) g_win_kept++;
     }
     return 1;
@@ -4779,7 +5225,7 @@ static int win_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
         if (slot < 0) /* all live: the one bound longest ago */
             for (int i = slot = 0; i < WIN_N; i++)
                 if ((i32)(g_win[i].used - g_win[slot].used) < 0) slot = i;
-        g_win[slot] = (Win){start, start + run, cpu, 0, g_vb_map_gen};
+        g_win[slot] = (Win){start, start + run, cpu, 0, vk_buf_map_gen()};
         if (copy_stats_on()) g_win_made++;
     }
     g_win[slot].used = g_vk_present;
@@ -4802,24 +5248,24 @@ static int win_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
 /* a draw's bare read-only storage buffer: in place as vk_buf_get_storage's, else in a window */
 int vk_buf_get_window(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     if (!align) align = g_vk.props.limits.minStorageBufferOffsetAlignment;
-    g_buffer.lk = LK_STORAGE;
-    g_buffer.nf = NF_OFF;
+    t_lookup.lk = LK_STORAGE;
+    t_lookup.nf = NF_OFF;
     int got = vk_uma() && buf_get(gva, len, buf, off, 0, align, IN_ONLY | IN_DEAR | IN_FAST); /* no window needed */
     if (!got) {
-        g_buffer.lk = LK_WINDOW; /* the window's own lookup keeps nf, why this one was not bound in place */
+        t_lookup.lk = LK_WINDOW; /* the window's own lookup keeps nf, why this one was not bound in place */
         got = win_get(gva, len, align, buf, off);
     }
     storage_count(len, got);
-    g_buffer.lk = LK_OTHER;
+    t_lookup.lk = LK_OTHER;
     return got;
 }
 /* A vertex or index range whose extent isn't known (an indirect draw's: the GPU reads the count), in a window as a
    bare storage buffer's: a binding reads on to the window's end, and draws over the same memory share its copy.
    align: the elements' */
 int vk_buf_get_window_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
-    g_buffer.lk = LK_INPUT;
+    t_lookup.lk = LK_INPUT;
     if (vk_uma() && buf_get(gva, len, buf, off, 0, align, IN_ONLY | IN_DEAR)) {
-        g_buffer.lk = LK_OTHER;
+        t_lookup.lk = LK_OTHER;
         return 1;
     }
     /* Its length is a guess, up to the game's limit. A range that starts in the CPU's bytes ends before the first
@@ -4829,23 +5275,28 @@ int vk_buf_get_window_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off
     u64 first = range_first_owned(gva, len);
     if (first > gva && first < gva + len) len = first - gva;
     const int got = win_get(gva, len, align, buf, off);
-    g_buffer.lk = LK_OTHER;
+    t_lookup.lk = LK_OTHER;
     return got;
 }
 /* A draw looks its buffers up one after another, and each lookup waited on two cache misses in a row, its index slot
    and then the entry the slot names: 88% of buf_get's own time in one game. A caller that knows its ranges first
-   fetches every slot (step 0), then every entry they name (step 1), so the misses overlap */
+   fetches every slot (step 0), then every entry they name (step 1), so the misses overlap.
+   Where vertices, indices and constant buffers are read in place (vk_uma, its imports not dear), the fast path binds
+   nearly all of them before the cache is looked at (buf_get_'s vk_uma_read): there step 1's read of the slot was a
+   cache miss of its own, for an entry no lookup then read */
 void vk_buf_prefetch(u64 gva, u64 len, int step) {
     u32 sl;
-    if (!g_vbi || !len || len > 0xFFFFFFFFull) return;
+    if (!g_vbi || !len || len > 0xFFFFFFFFull || (vk_uma() && !vk_uma_imports_dear())) return;
     sl = vb_home(gva, (u32)len);
     if (!step) {
         __builtin_prefetch(&g_vbi[sl]);
         return;
     }
+    g_buffer.prefetched++;
     if (g_vbi[sl].idx && g_vbi[sl].start == gva && g_vbi[sl].len == (u32)len)
         for (size_t o = 0; o < sizeof(Vb); o += 64) __builtin_prefetch((const char*)&g_vb[g_vbi[sl].idx] + o);
 }
+u64 vk_buf_prefetched(void) { return g_buffer.prefetched; }
 /* A dispatch's read-only storage buffer (compute.c), checked with no delay as a constant buffer is: a changed word
    changes the program's result. With unified memory it is read where guest memory holds it, as vertices and constant
    buffers are: the import that holds the range, bound at its offset with no copy (vk_uma_get). An Ounce program binds
@@ -4871,16 +5322,16 @@ int vk_buf_get_strict(u64 gva, u64 len, VkBuffer* buf, u64* off) {
     if (vk_uma() && !(atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed) && vk_gfx_image_pending(gva, len)) &&
         !vk_release_pending(gva, len)) {
         u64 align = g_vk.props.limits.minStorageBufferOffsetAlignment;
-        g_buffer.lk = LK_STRICT;
+        t_lookup.lk = LK_STRICT;
         /* a dispatch's read-only storage: copied as vertices are where storage is (a discrete GPU), else in place */
         const int got = buf_get(gva, len, buf, off, 1, align ? align : 1,
                                 IN_TRY | (vk_uma_storage_copied() ? IN_DEAR | IN_FAST : 0));
-        g_buffer.lk = LK_OTHER;
+        t_lookup.lk = LK_OTHER;
         return got;
     }
-    g_buffer.lk = LK_STRICT;
+    t_lookup.lk = LK_STRICT;
     const int got = buf_get(gva, len, buf, off, 1, vk_stage_align(), IN_NO);
-    g_buffer.lk = LK_OTHER;
+    t_lookup.lk = LK_OTHER;
     return got;
 }
 /* a constant buffer: read in place where it can be, as vertices are, but the pages the runtime wrote (uma.c's front,
@@ -4889,22 +5340,22 @@ int vk_buf_get_uniform(u64 gva, u64 len, VkBuffer* buf, u64* off) {
     return vk_buf_get_uniform_at(gva, len, vk_stage_align(), buf, off);
 }
 int vk_buf_get_uniform_at(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
-    g_buffer.lk = LK_UNIFORM;
+    t_lookup.lk = LK_UNIFORM;
     const int window = align < vk_stage_align();
     const int got = buf_get(gva, len, buf, off, 1, window ? vk_stage_align() : align,
                             IN_TRY | IN_DEAR | (window ? IN_WINDOW : 0));
-    g_buffer.lk = LK_OTHER;
+    t_lookup.lk = LK_OTHER;
     return got;
 }
 int vk_buf_get_copy_src(u64 gva, u64 len, VkBuffer* buf, u64* off) {
-    g_buffer.lk = LK_COPY_SRC;
+    t_lookup.lk = LK_COPY_SRC;
     const int got = buf_get(gva, len, buf, off, 2, vk_stage_align(), IN_NO);
-    g_buffer.lk = LK_OTHER;
+    t_lookup.lk = LK_OTHER;
     return got;
 }
 void vk_buf_storage_counts(u64 counts[2][VK_SREAD_N]) {
     for (int s = 0; s < 2; s++)
-        for (int k = 0; k < VK_SREAD_N; k++) counts[s][k] = g_gcopy.storage[s][k];
+        for (int k = 0; k < VK_SREAD_N; k++) counts[s][k] = storage_sum(s, k);
 }
 u64 vk_buf_copy_src_read(void) { return g_buffer.copy_src_read; }
 
@@ -4938,9 +5389,26 @@ int vk_buf_move(VkCommandBuffer cb, u32 i, DevMem from, u64* bytes) {
     vk_defer_buffer(e->buf, e->mem); /* the frames in flight that read it are done first; its owner goes */
     e->buf = b;
     e->mem = m;
+    /* another buffer: the token of the old one ends (vk_buf_own_got), as at a drop. A memo that held the token bound
+       the old buffer after it was destroyed (vkCmdBindVertexBuffers2 with a destroyed buffer, then the device lost) */
+    e->own_id = ++g_buffer.own_made;
+    own_dropped();
     vk_devmem_owner(m, VK_MOVE_BUF(i));
     *bytes = e->len;
     return 1;
+}
+
+u64 vk_buf_reclaim_ended(u32 before, u64 want) {
+    u64 freed = 0;
+    for (u32 i = g_buffer.head, next; i && freed < want && (i32)(g_vb[i].used - before) < 0; i = next) {
+        next = g_vb[i].own_next;
+        if (gmmu_translate(g_vb[i].start)) continue;
+        const u64 len = g_vb[i].len;
+        freed += len;
+        drop_own(i);
+        vk_defer_bytes(len);
+    }
+    return freed;
 }
 
 u64 vk_buf_reclaim(u32 before, u64 want) {
@@ -4969,7 +5437,7 @@ void vk_buf_ordered(void) {
     vk_uma_ordered();
     g_buffer.order.owner_reads_ordered = g_buffer.order.owner_reads; /* the renderer's barrier is from all commands */
     g_buffer.order.submit = vk_submit_number();
-    g_buffer.order.work = g_vk_drawn + g_vk_dispatches;
+    g_buffer.order.work = vk_work_id();
     g_buffer.order.visible = g_buffer.order.writes;
     g_buffer.order.read_pending = 0;
     g_buffer.order.required = 0;
@@ -5127,6 +5595,7 @@ static void buf_frame(void) {
             (unsigned long long)(wlog[0] - wlog_was[0]), (unsigned long long)(wlog[1] - wlog_was[1]),
             (unsigned long long)(wlog[2] - wlog_was[2]));
         memcpy(wlog_was, wlog, sizeof wlog_was);
+        vk_gfx_image_report(); /* the draws' and the dispatches' storage images, without buffer_copy_stats too */
     }
     if (copy_stats_on() && g_vk_present % 600 == 0) {
         LOG("vulkan: buffer bytes over 600 presents: uncached=%llu zero=%llu calls=%llu peak=%llu staged=%llu owned=%llu bound=%llu owner_bound=%llu writeback=%llu/%llu waits=%llu/%llums reused=%llu\n",
@@ -5190,6 +5659,11 @@ static void buf_frame(void) {
                 "bytes copied over its pages\n",
                 (unsigned long long)g_composed_pages, (double)g_composed_pages_bytes / 1048576.0);
         g_composed_pages = g_composed_pages_bytes = 0;
+        if (g_merges)
+            LOG("vulkan: %llu pending results (%.1f MB) that the CPU wrote over took its bytes on the GPU, with no "
+                "landing\n",
+                (unsigned long long)g_merges, (double)g_merge_bytes / 1048576.0);
+        g_merges = g_merge_bytes = 0;
         LOG("vulkan: writable storage over 600 presents: %llu bytes copied before the draws, %llu read back, %llu "
             "results merged, %llu bindings kept on the GPU\n",
             (unsigned long long)(g_buffer.wstat.copied - g_buffer.wstat_seen.copied),
@@ -5225,7 +5699,6 @@ static void buf_frame(void) {
             (unsigned long long)g_alias_why[VK_ALIAS_ALIGN], (unsigned long long)g_alias_why[VK_ALIAS_WRITE],
             (unsigned long long)g_alias_why[VK_ALIAS_READ], (unsigned long long)g_alias_why[VK_ALIAS_SPLIT],
             (unsigned long long)g_alias_why[VK_ALIAS_CHANGED]);
-        vk_gfx_image_report();
         shape_report();
         pool_report();
         vk_pages_log();

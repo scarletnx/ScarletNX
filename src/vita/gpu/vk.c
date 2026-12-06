@@ -1,14 +1,20 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "vita/gpu/vk.h"
+#include "common/utilities/tracy.h"
+#include "common/gpu/vk/renderdoc.h"
+#include "common/gpu/vk/marks.h"
+#include "common/gpu/vk/gpu_pstate.h"
 #include "common/gpu/vk/device_settings.h"
 #include "common/gpu/vk/gpu_driver_load.h"
 #include "common/gpu/vk/notice.h"
 #include "common/gpu/vk/present_fx.h"
 #include "common/gpu/vk/rects.h"
 #include "common/utilities/vpad_sdl.h"
+#include "common/utilities/window_fullscreen.h"
 #include "common/utilities/window_icon.h"
 #include "snx_settings.h"
+#include <SDL3/SDL.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -107,9 +113,15 @@ static bool choose(SnxVkChoice* c, void* user) {
     want.features.shaderClipDistance = features.features.shaderClipDistance;
     want.features.textureCompressionBC = features.features.textureCompressionBC;
     want.features.depthClamp = features.features.depthClamp;
+    want.features.samplerAnisotropy = features.features.samplerAnisotropy;
     void* const enable[] = {&want, &want12, &want13, v->raster_order ? &want_ro : NULL,
                             v->local_read ? &want_lr : NULL};
     snx_vk_chain(enable, sizeof enable / sizeof *enable);
+    v->checkpoints = snx_vk_marks_choose(c, g_settings.gpu_checkpoints);
+    want.pNext = snx_vk_pacing_choose(&v->pacing, c, g_settings.frame_pacing, want.pNext);
+    char gpl_line[256];
+    want.pNext = snx_vk_gpl_choose(&v->gpl, c, g_settings.pipeline_libraries, want.pNext, gpl_line, sizeof gpl_line);
+    fprintf(stderr, "scarletnx-vita: %s\n", gpl_line);
     if (!snx_vk_choice_create(c, &want, NULL, NULL, 0)) return false;
     VkPhysicalDeviceExternalMemoryHostPropertiesEXT host = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
@@ -121,6 +133,7 @@ static bool choose(SnxVkChoice* c, void* user) {
     v->preserve_infnan = p12.shaderSignedZeroInfNanPreserveFloat32;
     v->bc = features.features.textureCompressionBC;
     v->depth_clamp = features.features.depthClamp;
+    v->anisotropic = features.features.samplerAnisotropy;
     v->timeline = v12.timelineSemaphore;
     VkFormatProperties d16;
     vkGetPhysicalDeviceFormatProperties(phys, VK_FORMAT_D16_UNORM, &d16);
@@ -144,7 +157,8 @@ static bool swapchain_make(VitaVk* v) {
                                .format_count = sizeof formats / sizeof *formats,
                                .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                                .window = snx_vk_window_extent(&v->host, (VkExtent2D){960, 544}),
-                               .views = true};
+                               .views = true,
+                               .unsynced = !g_settings.vsync};
     return snx_vk_swapchain_make(v->phys, v->device, &info, &v->swap);
 }
 static void fx_log(const char* text) { fprintf(stderr, "scarletnx-vita: %s\n", text); }
@@ -166,14 +180,14 @@ bool vita_vk_init(const char* title, char* error, size_t error_size) {
     VitaVk* v = &g.vk;
     if (g.up) return true;
     memset(v, 0, sizeof *v);
-    /* the GPU driver the run asked for (gpu_driver, --gpu-driver=), which the window's instance and surface are made
-       through, and Freedreno's variables: the loader the Switch runtime uses (common/gpu/vk/gpu_driver_load.h). A
-       package that does not load ends the run, saying why, as there */
-    SnxGpuDriverRun driver = {.driver = g_settings.gpu_driver, .freedreno = g_settings.freedreno_variables};
-    snx_gpu_driver_use(&driver);
+    snx_renderdoc_load_window(); /* before the instance: RenderDoc's capture layer is an implicit one */
     if (!snx_vk_window_open("scarletnx-vita", title ? title : "ScarletNX Vita", 960, 544, &v->host, error, error_size))
         return false;
     if (v->host.window) snx_window_icon(v->host.window);
+    /* the window on the whole screen, as the Switch's fullscreen=1 asks, which a phone's launcher always gives */
+    char why[256];
+    if (v->host.window && !snx_window_fullscreen(v->host.window, g_settings.fullscreen, why, sizeof why))
+        fprintf(stderr, "scarletnx-vita: %s\n", why);
     VkExtensionNeed need[2];
     VkExtensionSetting settings[VK_EXTENSION_SETTINGS];
     SnxVkDeviceRequest request = {.who = "scarletnx-vita",
@@ -209,6 +223,11 @@ bool vita_vk_init(const char* title, char* error, size_t error_size) {
     v->family = device.family;
     vkGetDeviceQueue(v->device, v->family, 0, &v->queue);
     vkGetPhysicalDeviceProperties(v->phys, &v->properties);
+    /* the Switch's anisotropy for the samplers render.c makes, as the 3DS's, said with the value in effect */
+    char aniso[256];
+    v->anisotropy = snx_vk_anisotropy(g_settings.anisotropic_filtering, v->anisotropic,
+                                      v->properties.limits.maxSamplerAnisotropy, aniso, sizeof aniso);
+    if (aniso[0]) fprintf(stderr, "scarletnx-vita: %s\n", aniso);
     if (g.copy_why)
         fprintf(stderr, "scarletnx-vita: %s %s: guest memory is copied\n", v->properties.deviceName, g.copy_why);
     vkGetPhysicalDeviceMemoryProperties(v->phys, &v->memory_properties);
@@ -222,6 +241,9 @@ bool vita_vk_init(const char* title, char* error, size_t error_size) {
                                      .poolSizeCount = sizeof sizes / sizeof *sizes,
                                      .pPoolSizes = sizes};
     bool made = snx_vk_ring_init(&v->ring, v->device, v->queue, v->family, VITA_VK_SLOTS, &dp, v->timeline);
+    if (made)
+        v->ring.marks = snx_vk_marks_new(v->phys, v->device, v->family, g_settings.gpu_profile,
+                                         g_settings.gpu_checkpoints, v->checkpoints, "scarletnx-vita", "frame");
     for (unsigned i = 0; i < VITA_VK_SLOTS && made; ++i)
         made = vkCreateSemaphore(v->device, &semaphore, NULL, &v->acquired[i]) == VK_SUCCESS;
     for (unsigned i = 0; i < SNX_VK_SWAP_IMAGES && made; ++i)
@@ -239,6 +261,13 @@ bool vita_vk_init(const char* title, char* error, size_t error_size) {
     }
     g.up = true;
     if (v->host.surface && !swapchain_make(v)) fprintf(stderr, "scarletnx-vita: no swapchain for the window yet\n");
+    if (v->swap.swapchain) {
+        char said[160];
+        snx_vk_present_said(v->swap.mode, g_settings.vsync, said, sizeof said);
+        fprintf(stderr, "scarletnx-vita: %s\n", said);
+        snx_vk_pacing_said(&v->pacing, g_settings.frame_pacing, said, sizeof said);
+        fprintf(stderr, "scarletnx-vita: %s\n", said);
+    }
     if (!fx_init(v)) {
         snprintf(error, error_size, "the frame's draw into the window could not be made on this device");
         vita_vk_free();
@@ -261,6 +290,7 @@ void vita_vk_free(void) {
             if (v->acquired[i]) vkDestroySemaphore(v->device, v->acquired[i], NULL);
         for (unsigned i = 0; i < SNX_VK_SWAP_IMAGES; ++i)
             if (v->rendered[i]) vkDestroySemaphore(v->device, v->rendered[i], NULL);
+        snx_vk_marks_free(v->ring.marks, v->device);
         snx_vk_ring_free(&v->ring);
         vkDestroyDevice(v->device, NULL);
     }
@@ -356,7 +386,9 @@ static bool frame_image(VitaVk* v, uint32_t width, uint32_t height) {
     g.frame_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     return true;
 }
-bool vita_vk_present(VkBuffer buffer, VkDeviceSize offset, uint32_t pitch, uint32_t width, uint32_t height) {
+bool vita_vk_present(VkBuffer buffer, VkDeviceSize offset, uint32_t pitch, VkImage image, uint32_t width,
+                     uint32_t height) {
+    SNX_ZONE(z_present, "vita present"); /* the frame's drawing and present, in a Tracy capture (F10) */
     VitaVk* v = &g.vk;
     if (!g.up || !v->host.surface) return false;
     if (!v->swap.swapchain && !swapchain_make(v)) return false;
@@ -374,11 +406,20 @@ bool vita_vk_present(VkBuffer buffer, VkDeviceSize offset, uint32_t pitch, uint3
     VkCommandBuffer cb = vita_vk_commands();
     image_barrier(cb, g.frame, g.frame_layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                   VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
-    VkBufferImageCopy copy = {.bufferOffset = offset,
-                              .bufferRowLength = pitch,
-                              .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
-                              .imageExtent = {width, height, 1}};
-    vkCmdCopyBufferToImage(cb, buffer, g.frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    if (image) { /* a color surface drawn larger: its top left width by height pixels, whatever its format */
+        VkImageBlit region = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .srcOffsets = {{0, 0, 0}, {(int32_t)width, (int32_t)height, 1}},
+                              .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                              .dstOffsets = {{0, 0, 0}, {(int32_t)width, (int32_t)height, 1}}};
+        vkCmdBlitImage(cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g.frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                       1, &region, VK_FILTER_NEAREST);
+    } else {
+        VkBufferImageCopy copy = {.bufferOffset = offset,
+                                  .bufferRowLength = pitch,
+                                  .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+                                  .imageExtent = {width, height, 1}};
+        vkCmdCopyBufferToImage(cb, buffer, g.frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+    }
     image_barrier(cb, g.frame, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                   VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
                   VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
@@ -410,7 +451,12 @@ bool vita_vk_present(VkBuffer buffer, VkDeviceSize offset, uint32_t pitch, uint3
                            .swapchainCount = 1,
                            .pSwapchains = &v->swap.swapchain,
                            .pImageIndices = &index};
+    snx_renderdoc_present(v->host.instance.instance, ++v->presents);
+    snx_gpu_pstate_present(); /* a kgsl hold lasts while frames are presented */
+    snx_vk_pacing_present(&v->pacing, &v->paced, v->device, v->swap.swapchain,
+                          g_settings.vsync && snx_vpad_window_frame_ns(1) == 1, &pi, "scarletnx-vita");
     r = vkQueuePresentKHR(v->queue, &pi);
+    SNX_FRAME_MARK(); /* a frame of the capture's timeline */
     if (r == VK_ERROR_OUT_OF_DATE_KHR || r == VK_SUBOPTIMAL_KHR) swapchain_make(v);
     return r == VK_SUCCESS || r == VK_SUBOPTIMAL_KHR;
 }

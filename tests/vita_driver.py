@@ -56,6 +56,44 @@ def main():
     run(['--controls=1', '--controls-stick-l-shown=0', '--touch=1', '--launcher-picks=1', '--help'], 0, 'Vita options:')
     run(['--controls=3', 'game.vpk'], 2, 'scarletnx-vita: controls=3 ')
     run(['--touch=x', 'game.vpk'], 2, 'scarletnx-vita: touch=x ')
+    # the Switch's settings a Vita game takes, as the controls' (common/utilities/console_settings.c); one it does not
+    # take said with why
+    run(
+        [
+            '--fullscreen=1',
+            '--upscaler=fsr1',
+            '--vulkan-ban-ignore=x',
+            '--vsync=0',
+            '--volume=40',
+            '--gpu-pstate=auto',
+            '--vk-pipeline-cache=1',
+            '--perf-map=0',
+            '--gdb-jit=0',
+            '--stats=0',
+            '--frame-pacing=2',
+            '--async-pipelines=1',
+            '--pipeline-threads=2',
+            '--renderdoc=',
+            '--log-max=8',
+            '--pipeline-libraries=0',
+            '--prepare-shaders=1',
+            '--compress-prepared-shaders=0',
+            '--vk-gpu-profile=0',
+            '--vk-checkpoints=0',
+            '--help',
+        ],
+        0,
+        'Vita options:',
+    )
+    run(['--gpu-driver=', '--vk-validation=1', '--gamepad-swap-ab=1', '--help'], 0, 'Vita options:')
+    run(['--docked=1', 'game.vpk'], 2, 'scarletnx-vita: --docked=1 does nothing in a Vita game: it has no dock')
+    run(['--log=2', 'game.vpk'], 2, 'scarletnx-vita: --log=2 does nothing in a Vita game: its game log has no levels yet')
+    run(
+        ['--network=1', 'game.vpk'],
+        2,
+        'scarletnx-vita: --network=1 does nothing in a Vita game: it is not offered, and its game plays offline as in '
+        'flight mode',
+    )
     # the key as the .ini writes it, the older spelling: still read, and said once a run with the name now
     out = run(
         ['--vita_hle_trace=1', '--vita_hle_trace=2', '--help'],

@@ -232,6 +232,7 @@ static struct {
     u64 cpu[256], size[256];
     unsigned n;
 } g_written;
+void gpu_mem_will_write_cpu(u64 cpu, u64 size) { (void)cpu, (void)size; } /* no inline constant buffer write pending */
 void gpu_mem_written_cpu(u64 cpu, u64 size) {
     g_written.cpu[g_written.n % 256] = cpu, g_written.size[g_written.n++ % 256] = size;
 }

@@ -9,6 +9,7 @@
    by snx_code_need must hold what it counted), x86-64's counted, and each RISC machine's of this host's byte order
    linked into a module whose relocations land on their symbols, run where the host is MIPS64 or s390x. */
 #include "common/utilities/common.h"
+#include "common/utilities/endian.h"
 #include "common/cpu/recompiler/object/elf_object.h"
 #include "common/cpu/recompiler/loader/code_loader_int.h" /* the regions' use, against snx_code_need's */
 #include "common/cpu/recompiler/mach/native.h"
@@ -938,9 +939,77 @@ done:
 }
 #endif
 
+#ifndef __APPLE__
+/* where the veneer the BL at image's offset at goes to jumps (ADRP X16; ADD X16, X16, #lo12; BR X16), as an offset
+   of the image's too (the page's difference is the same by either): 1, 0 where the BL goes to no veneer */
+static int veneer_target(const unsigned char* image, size_t size, size_t at, uint64_t* veneer, uint64_t* target) {
+    const uint32_t bl = snx_ld_le32(image + at);
+    int64_t d = (int64_t)(bl & 0x3FFFFFFu);
+    d = (d & 0x2000000 ? d - 0x4000000 : d) * 4;
+    *veneer = (uint64_t)((int64_t)at + d);
+    if (*veneer + 12 > size) return 0;
+    const uint32_t adrp = snx_ld_le32(image + *veneer), add = snx_ld_le32(image + *veneer + 4);
+    if ((adrp & 0x9F00001Fu) != 0x90000010u || (add & 0xFFC003FFu) != 0x91000210u ||
+        snx_ld_le32(image + *veneer + 8) != 0xD61F0200u)
+        return 0;
+    int64_t pages = (int64_t)((adrp >> 5 & 0x7FFFF) << 2 | (adrp >> 29 & 3));
+    pages = pages & 0x100000 ? pages - 0x200000 : pages;
+    *target = (uint64_t)((int64_t)(*veneer & ~(uint64_t)0xFFF) + pages * 4096) + (add >> 10 & 0xFFF);
+    return 1;
+}
+/* two calls of one function out of B's reach, the second 4 bytes past its symbol (as a call past a function's entry
+   check is: arm64_codegen.c's call_past): a veneer each, the second's 4 bytes past the first's */
+static int veneer_addends(void) {
+    static const char* const names[3] = {"twice", "filler", "definitions"};
+    enum { MARK = 0x5A17C0DE };
+    const char* exports[1] = {"twice"};
+    unsigned char* data[3] = {NULL, NULL, NULL};
+    size_t size[3] = {0, 0, 0}, i, at;
+    SnxLinkInput inputs[3];
+    SnxLinkOutput linked = {0};
+    char error[1024] = "", what[256];
+    uint64_t veneer[2] = {0, 0}, target[2] = {0, 0};
+    int rc = 1;
+    if (nobj_a64_twice("ext_fn", 4, MARK, &data[0], &size[0], error, sizeof error) ||
+        nobj_filler(EM_AARCH64, 0, (size_t)140 << 20, &data[1], &size[1], error, sizeof error)) {
+        snx_error("%s", error);
+        goto done;
+    }
+    if (definitions(EM_AARCH64, &data[2], &size[2])) goto done;
+    for (i = 0; i < 3; ++i) {
+        inputs[i].data = data[i];
+        inputs[i].size = size[i];
+        inputs[i].name = names[i];
+    }
+    if (snx_link(inputs, 3, exports, 1, "twice.so", &linked, error, sizeof(error))) {
+        snx_error("two far calls of one function: %s", error);
+        goto done;
+    }
+    for (at = 0; at + 16 <= linked.size; at += 4)
+        if (snx_ld_le32(linked.data + at + 12) == MARK && snx_ld_le32(linked.data + at + 8) == 0xd65f03c0u) break;
+    if (at + 16 > linked.size) {
+        snx_error("two far calls of one function: their code is not in the module");
+        goto done;
+    }
+    const int found = veneer_target(linked.data, linked.size, at, &veneer[0], &target[0]) &&
+                      veneer_target(linked.data, linked.size, at + 4, &veneer[1], &target[1]);
+    snprintf(what, sizeof what,
+             "a far call of a function and one 4 bytes past it go through a veneer each, to the function and 4 bytes "
+             "past it (veneers at %llx and %llx, to %llx and %llx)",
+             (unsigned long long)veneer[0], (unsigned long long)veneer[1], (unsigned long long)target[0],
+             (unsigned long long)target[1]);
+    check(found && veneer[0] != veneer[1] && target[1] == target[0] + 4, what);
+    rc = 0;
+done:
+    free(linked.data);
+    for (i = 0; i < 3; ++i) free(data[i]);
+    return rc;
+}
+#endif
+
 static int native_objects(void) {
 #ifndef __APPLE__ /* where the AOT linker writes no ELF module (link_elf.c) */
-    if (far_module() || past_reach()) return 1;
+    if (far_module() || past_reach() || veneer_addends()) return 1;
     {
         char error[1024];
         unsigned char *caller_data, *defs_data;

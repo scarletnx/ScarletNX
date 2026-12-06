@@ -31,6 +31,7 @@
 #include "common/gpu/vk/vk_common.h"
 #include "common/utilities/bits.h"
 #include "common/utilities/spirv_emit.h"
+#include "common/platform/thread.h"
 #include "common/platform/time.h"
 
 int g_vk_preserve_infnan;
@@ -86,7 +87,20 @@ static void lock_site_note(uintptr_t at, int gpu, u64 ns) {
         return;
     }
 }
+/* vk_lock_keep's answers: kept, and not (the renderer thread's to write, with no locked add) */
+static _Atomic u64 g_keep_n[2];
+static u64 g_keep_read[2]; /* what vk_lock_log read last */
 void vk_lock_log(void) {
+    u64 keep[2];
+    for (u32 k = 0; k < 2; k++) {
+        const u64 now = atomic_load_explicit(&g_keep_n[k], memory_order_relaxed);
+        keep[k] = now - g_keep_read[k];
+        g_keep_read[k] = now;
+    }
+    if (keep[0] + keep[1])
+        LOG("vulkan: vk_lock kept from a draw record to the next %llu times in the last 600 presents, let go %llu "
+            "times there\n",
+            (unsigned long long)keep[0], (unsigned long long)keep[1]);
     for (u32 i = 0; i < LOCK_SITES; i++) {
         uintptr_t at = atomic_load_explicit(&g_lock_site[i].at, memory_order_relaxed);
         if (!at) break;
@@ -158,6 +172,22 @@ void vk_unlock(void) {
        pause, part-way through the work that records them */
     if (t_vkdepth == 1 && !t_vkpaused && vk_own_held_any()) vk_own_release_held();
     if (!--t_vkdepth) vk_let_go();
+}
+static int lock_keep(void) {
+    if (t_vkdepth != 1 || t_vkpaused || atomic_load_explicit(&g_vk_waiting, memory_order_seq_cst) ||
+        vk_release_events_due())
+        return 0;
+    if (own_owed_any()) vk_rt_watch_owed();
+    if (vk_own_later_any()) vk_own_release_later();
+    if (vk_own_held_any()) vk_own_release_held();
+    /* a release those made: its events are signaled with no lock held */
+    return !vk_release_events_due();
+}
+int vk_lock_keep(void) {
+    const int kept = lock_keep();
+    _Atomic u64* c = &g_keep_n[!kept];
+    atomic_store_explicit(c, atomic_load_explicit(c, memory_order_relaxed) + 1, memory_order_relaxed);
+    return kept;
 }
 int vk_trylock(void) {
     if (!t_vkdepth && !pm_trylock(&g_vklock)) return 0;
@@ -690,98 +720,28 @@ static void mesh_choose(int has_ext, const VkPhysicalDeviceMeshShaderFeaturesEXT
         LOG("vulkan: mesh draws use VK_EXT_mesh_shader%s\n",
             g_vk.has_task ? " with task shaders" : ", without task shaders");
 }
-/* How the ASTC textures the GPU decodes are held, where it samples BCn but not ASTC (astc_mode, gpu/texture/astc_bc.h).
-   Auto follows the room of the heap images go to as the game runs
-   (vk_astc_auto_trimmed, vk_astc_auto_present); its line says the budget and the use it starts from. vk_mem_use's
-   budget is the one the caches keep within: the driver's, or vk_budget_mb where that is lower. Without
-   VK_EXT_memory_budget both numbers are devmem.c's own, the blocks it took for the use and 80% of the heap's size for
-   the budget, which see nothing other programs take: Auto follows those, and its line says so */
+/* How the ASTC textures the GPU decodes are held, where it samples BCn but not ASTC (astc_textures, gpu/texture/astc_bc.h):
+   said once as the device starts */
 static const char g_astc_exact[] = "decoded to RGBA8, exact, in four times BC7's memory",
-                  g_astc_bc7[] = "decoded to RGBA8 at once and encoded again as BC7 between frames, a quarter of "
-                                 "RGBA8's memory";
+                  g_astc_bc7[] =
+                      "shown at once decoded to RGBA8 and encoded again as BC7 between frames, the RGBA8 image "
+                      "freed then, a quarter of its memory";
 static void astc_choose(void) {
-    u64 usage = 0, budget = 0;
     if (g_vk.feat.textureCompressionASTC_LDR) return; /* sampled as the game's blocks */
-    if (g_settings.astc_mode == 1) {
-        LOG("vulkan: astc_mode=1 (Exact): ASTC textures are %s\n", g_astc_exact);
+    g_vk.astc_at_load = 0;
+    if (g_settings.astc_textures == 1) {
+        LOG("vulkan: astc_textures=1 (Exact): ASTC textures are %s\n", g_astc_exact);
         return;
     }
     if (!g_vk.feat.textureCompressionBC) return; /* RGBA8, which vk_blocks_say's line says */
-    /* An Ounce program's Auto was BC7 at load once, as feat/ounce held them. In one Ounce game's race on a GPU of 16
-       GB, BC7 at load made 54 slow frames where Exact made 7 (its encoder's pace waited for the GPU in the draws that
-       loaded them), and its caches evicted textures they took back within 60 presents about five times as often */
-    g_vk.astc_auto = (SnxAstcAuto){0, 0, 0};
-    g_vk.astc_at_load = g_settings.astc_mode == 3;
-    if (g_settings.astc_mode == 0) {
-        vk_mem_use(&usage, &budget);
-        LOG("vulkan: astc_mode=0 (Auto): ASTC textures that load are %s while heap %d has room, and BC7 from the first "
-            "trim of its caches, past %llu of the %llu MB budgeted, until the room under that is more than any "
-            "trim has left: %llu MB in use as the device starts%s\n",
-            g_astc_exact, vk_mem_heap(), (unsigned long long)(vk_mem_trim_start(budget) >> 20),
-            (unsigned long long)(budget >> 20), (unsigned long long)(usage >> 20),
-            g_vk.has_budget ? ""
-                            : "; the driver has no VK_EXT_memory_budget, so these are the renderer's own numbers, "
-                              "its memory blocks for the use and 80% of the heap's size for the budget, blind to what "
-                              "other programs take");
-    } else if (g_settings.astc_mode == 3)
-        LOG("vulkan: astc_mode=3 (BC7 at load): ASTC textures are encoded as BC7 as they load, a quarter of RGBA8's "
+    g_vk.astc_at_load = g_settings.astc_textures == 2;
+    if (g_vk.astc_at_load)
+        LOG("vulkan: astc_textures=2 (BC7 at load): ASTC textures are encoded as BC7 as they load, a quarter of RGBA8's "
             "memory\n");
     else
-        LOG("vulkan: astc_mode=2 (BC7): ASTC textures are %s\n", g_astc_bc7);
-}
-/* Auto follows the memory here: astc_mode 0, ASTC decoded where BC7 is sampled */
-static int astc_auto_follows(void) {
-    return g_settings.astc_mode == 0 && !g_vk.feat.textureCompressionASTC_LDR &&
-           g_vk.feat.textureCompressionBC;
-}
-/* the use and the budget of a switch's line: "U of B MB budgeted in use, R MB free", or past it */
-static void astc_room(char* out, size_t size, u64 usage, u64 budget) {
-    if (usage <= budget)
-        snprintf(out, size, "%llu of %llu MB budgeted in use, %llu MB free", (unsigned long long)(usage >> 20),
-                 (unsigned long long)(budget >> 20), (unsigned long long)((budget - usage) >> 20));
-    else
-        snprintf(out, size, "%llu MB in use, %llu MB past the %llu budgeted", (unsigned long long)(usage >> 20),
-                 (unsigned long long)((usage - budget) >> 20), (unsigned long long)(budget >> 20));
-}
-void vk_astc_auto_trimmed(u64 usage, u64 left, u64 budget, int force) {
-    char room[160];
-    const u64 mark = vk_mem_trim_start(budget);
-    if (!astc_auto_follows() || !snx_astc_auto_trimmed(&g_vk.astc_auto, left, mark)) return;
-    u32 held = 0;
-    u64 held_bytes = 0;
-    vk_tex_later_exact(&held, &held_bytes);
-    snx_astc_auto_converted(&g_vk.astc_auto, held_bytes);
-    astc_room(room, sizeof room, usage, budget);
-    LOG("vulkan: astc_mode=0 (Auto): ASTC textures are BC7 from now on, %s, and the %u held as RGBA8 (%llu MB) whose "
-        "memory is unchanged too, read again at their next use: heap %d has %s, %s the %llu MB where its caches' trim "
-        "starts%s\n",
-        g_astc_bc7, held, (unsigned long long)(held_bytes >> 20), vk_mem_heap(), room, usage > mark ? "past" : "under",
-        (unsigned long long)(mark >> 20), force ? ", and an image found no memory" : "");
-}
-void vk_astc_auto_present(void) {
-    char room[160];
-    u64 usage, budget;
-    if (!astc_auto_follows() || !g_vk.astc_auto.bc7) return;
-    vk_pipeline_bc7_cache();
-    vk_mem_use(&usage, &budget);
-    const u64 mark = vk_mem_trim_start(budget);
-    /* the band's rule first: the walk over the textures runs only where it would turn Exact */
-    if (usage >= mark || mark - usage <= g_vk.astc_auto.band) return;
-    const u64 held = vk_tex_astc_bc7_bytes();
-    if (!snx_astc_auto_room(&g_vk.astc_auto, usage, mark, held)) return;
-    astc_room(room, sizeof room, usage, budget);
-    LOG("vulkan: astc_mode=0 (Auto): ASTC textures that load from now on are Exact again: heap %d has %s, %llu MB "
-        "under the %llu MB where its caches' trim starts, more than the %llu MB the trims of this run left under it "
-        "at most and the %llu MB its ASTC textures held as BC7 would take more as RGBA8\n",
-        vk_mem_heap(), room, (unsigned long long)((mark - usage) >> 20), (unsigned long long)(mark >> 20),
-        (unsigned long long)(g_vk.astc_auto.band >> 20), (unsigned long long)((held * 3) >> 20));
-}
-void vk_astc_auto_say(void) {
-    if (!astc_auto_follows()) return;
-    LOG("vulkan: astc_mode=0 (Auto): ASTC textures that load now are %s, after %llu switches; the trims left at most "
-        "%llu MB under where they start\n",
-        g_vk.astc_auto.bc7 ? "BC7" : "Exact", (unsigned long long)g_vk.astc_auto.switches,
-        (unsigned long long)(g_vk.astc_auto.band >> 20));
+        LOG("vulkan: astc_textures=0 (Approximate): ASTC textures are %s; those whose blocks hold luminance alone are BC4, "
+            "luminance and alpha BC5, opaque colour on one line a 4x4 block BC1\n",
+            g_astc_bc7);
 }
 
 /* a line of the extension bans (extension_bans.h) for the log */
@@ -1002,7 +962,7 @@ static bool choose_device(SnxVkChoice* c, void* user) {
     WANT(alphaToOne); /* multisampled draws asking for it (pipeline.c) */
     /* BCn, ASTC and ETC2 sampled as they are where the settings ask for it and the device has them, else decoded on
        the GPU as they are uploaded, BCn encoded again as ETC2 where the device samples that; ASTC decoded is encoded
-       again as BC7 where the GPU samples BCn, unless astc_mode asks for exact RGBA8 (astc_choose says which, once the
+       again as BC7 where the GPU samples BCn, unless astc_textures asks for exact RGBA8 (astc_choose says which, once the
        budget is known, and vk_blocks_say how each family is held). With exact RGBA8 only a texture with holes in its
        mapping is BC7 (texture.c). Thus BCn always where the device has it, which native_bc decides the sampling of */
     vk_blocks_want(&have, want);
@@ -1509,7 +1469,8 @@ static bool choose_device(SnxVkChoice* c, void* user) {
        way without it. extension_bans.txt's "warn" lines on it are said (vk_bans_filter): an "off" line could not be
        kept, and the log says so */
     if (!q12.timelineSemaphore)
-        fatal("vulkan: %s has no timeline semaphores, which Vulkan 1.2 requires", g_vk.props.deviceName);
+        fatal_as(SNX_ERROR_GPU_OLD, "vulkan: %s has no timeline semaphores, which Vulkan 1.2 requires",
+                 g_vk.props.deviceName);
     if (vk_ban_find("timelineSemaphore"))
         WARN("vulkan: extension_bans.txt turns timelineSemaphore off on this driver, but the renderer has no way "
              "without it: it stays on\n");
@@ -1643,8 +1604,9 @@ static bool choose_device(SnxVkChoice* c, void* user) {
         uint32_t ban_line = vk_ban_find(VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
         if (ban_line) vk_ban_why(ban_line, ban, sizeof ban);
         if (mode < 0)
-            fatal("settings: vertex_input_dynamic_state=%s is not auto, on or off",
-                  g_settings.vertex_input_dynamic_state);
+            fatal_given(1, &(SnxError){.kind = SNX_ERROR_SETTING_VALUE, .key = "vertex_input_dynamic_state"},
+                        "settings: vertex_input_dynamic_state=%s is not auto, on or off",
+                        g_settings.vertex_input_dynamic_state);
 #if defined(__ANDROID__)
         int android = 1;
 #else
@@ -1664,6 +1626,9 @@ static bool choose_device(SnxVkChoice* c, void* user) {
         else
             LOG("%s\n", line);
     }
+    /* the vertex programs that fetch read their formats from each draw's record, and one pipeline serves every vertex
+       format (render.c's draw_key). A test can name them (vulkan_vertex_formats.inc) */
+    g_vk.fetch_unnamed = 1;
     /* VK_EXT_legacy_vertex_attributes reads an attribute at any byte, which the console does: a stream whose stride
        isn't a multiple of its attributes' components is bound as the guest has it, where each draw of it otherwise
        reads a copy restrided on the GPU (render.c's restride), a dispatch that ends the rendering pass. The extension
@@ -1964,11 +1929,16 @@ static bool choose_device(SnxVkChoice* c, void* user) {
     /* the texture table of SM86 programs (table.c): one set that the renderer writes while draws that bind it are
        pending, with slots that hold nothing yet. vk_pipeline_init decides with the limits and the other caps */
     /* SM86 programs' global memory by device address (ShCaps.gbuf_address, with the texture table): the buffers its
-       bindings come from and their memory get device addresses. vk_pipeline_init decides with the other caps */
-    g_vk.has_gbuf_address = g_shader_sm86 && q12.bufferDeviceAddress && g_vk.feat.shaderInt64;
-    g_vk.has_table_features =
-        g_shader_sm86 && q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
-        q12.descriptorBindingUpdateUnusedWhilePending && g_vk.feat.shaderSampledImageArrayDynamicIndexing;
+       bindings come from and their memory get device addresses, and Maxwell programs' constant banks by address and
+       vertex fetch. vk_pipeline_init decides with the other caps */
+    g_vk.has_gbuf_address = q12.bufferDeviceAddress && g_vk.feat.shaderInt64;
+    /* draw_slots reads them by address too: a slot keeps a bank's address, which no set holds */
+    g_vk.cb_bda = (g_settings.constant_buffers_by_device_address || g_settings.draw_slots) && !g_shader_sm86 &&
+                  q12.bufferDeviceAddress &&
+                  g_vk.feat.shaderInt64;
+    g_vk.has_table_features = q12.descriptorBindingPartiallyBound && q12.descriptorBindingSampledImageUpdateAfterBind &&
+                              q12.descriptorBindingUpdateUnusedWhilePending &&
+                              g_vk.feat.shaderSampledImageArrayDynamicIndexing;
     VkPhysicalDeviceVulkan12Features f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
         .pNext = &f11,
@@ -1977,7 +1947,7 @@ static bool choose_device(SnxVkChoice* c, void* user) {
         .timelineSemaphore = VK_TRUE,
         .hostQueryReset = q12.hostQueryReset,
         .bufferDeviceAddress = g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support ||
-                               g_vk.has_copy_indirect || g_vk.has_inplace_loads || g_vk.has_gbuf_address,
+                               g_vk.has_copy_indirect || g_vk.has_inplace_loads || g_vk.has_gbuf_address || g_vk.cb_bda,
         .shaderFloat16 = q12.shaderFloat16,
         .shaderOutputViewportIndex = q12.shaderOutputViewportIndex,
         .shaderOutputLayer = q12.shaderOutputLayer,
@@ -2694,7 +2664,9 @@ static void gpu_pstate_hold(int mode, int has_drm, const char* boost_lacks) {
 static int create_device(void) {
     /* the GPU's clocks held (gpu_pstate_hold): read here, as an NVIDIA device is made with what holds them */
     int pstate = snx_gpu_pstate_mode(g_settings.gpu_pstate);
-    if (pstate < 0) fatal("settings: gpu_pstate=%s is not auto, on or off", g_settings.gpu_pstate);
+    if (pstate < 0)
+        fatal_given(1, &(SnxError){.kind = SNX_ERROR_SETTING_VALUE, .key = "gpu_pstate"},
+                    "settings: gpu_pstate=%s is not auto, on or off", g_settings.gpu_pstate);
     DeviceChoice d = {.vk = g_vk, .translate = g_spirv_translate, .pstate = pstate};
     VkExtensionSetting settings[VK_EXTENSION_SETTINGS];
     char none[160], err[1024];
@@ -2713,13 +2685,14 @@ static int create_device(void) {
                                   .needs_of = device_needs,
                                   .say = ban_say};
     snx_vk_device_settings(&request, settings);
+    request.pstate = NULL; /* held below, with NVIDIA's boost on the swapchain (gpu_pstate_hold) */
     SnxVkDevice made;
     if (!snx_vk_device_make(&request, &made, err, sizeof err)) {
         /* a table that does not read is the build's fault, and which bans hold would be unknown; a setting that does
            not read stops the game, as the player meant a ban, a hidden command or an extension's value the run would
            otherwise leave as it is */
-        if (made.refused == SNX_VK_REFUSED_TABLE) fatal("vulkan: %s", err);
-        if (made.refused == SNX_VK_REFUSED_SETTING) fatal("settings: %s", err);
+        if (made.refused == SNX_VK_REFUSED_TABLE) fatal_as(SNX_ERROR_GPU_START, "vulkan: %s", err);
+        if (made.refused == SNX_VK_REFUSED_SETTING) fatal_as(SNX_ERROR_SETTING_VALUE, "settings: %s", err);
         WARN("vulkan: %s\n", err);
         /* each device and what it lacks, where the choice said nothing of its own */
         if (made.passed_over && !g_vk.start_failure[0]) start_failure_devices();
@@ -2758,7 +2731,7 @@ static int create_device(void) {
     vk_mem_init(sparse_queue);
     /* the renderer's own allocator (devmem.c): its blocks are 64 MiB at most, and no more than the cap */
     if (!vk_devmem_init(g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support || g_vk.has_copy_indirect ||
-                        g_vk.has_inplace_loads || g_vk.has_gbuf_address))
+                        g_vk.has_inplace_loads || g_vk.has_gbuf_address || g_vk.cb_bda))
         return 0;
     atomic_store_explicit(&g_devmem_ready, 1, memory_order_release);
     { /* a GPU of 4 GiB or less: memory held back for render targets (devmem.c vk_devmem_reserve) */
@@ -3242,7 +3215,8 @@ int vk_init(void) {
     u32 cap;
     /* the instance is made for the version the setting allows, so it is read before. A value it takes not stops the
        game, as a player who wrote vk_api=1.3 would otherwise play the way they meant to leave */
-    if (!vk_api_setting(g_settings.vulkan_api, &cap, why, sizeof why)) fatal("settings: %s", why);
+    if (!vk_api_setting(g_settings.vulkan_api, &cap, why, sizeof why))
+        fatal_given(1, &(SnxError){.kind = SNX_ERROR_SETTING_VALUE, .key = "vk_api"}, "settings: %s", why);
     if (cap) g_vk.api_cap = cap;
     pm_init(&g_vklock);
     pm_init(&g_vk.sc_lock);

@@ -116,6 +116,7 @@ is the best case for the GPU.
 | `conservative` | PR | dynamic with `extendedDynamicState3ConservativeRasterizationMode` and `ExtraPrimitiveOverestimationSize`, else in the PR key |
 | `fs` | FS | the module (or `null_fs()`), in the FS key |
 | `fs_spec` | FS | the module's specialization constants (the alpha test's function, the window's origin, the point sprite's flip), in the FS key |
+| `vs_fetch` | PR | the formats of the attributes a vertex program fetches by address, its module's specialization constants (`SH_SPEC_FETCH`), in the PR key |
 
 Some state goes into every part and into the link, and it is the same for all pipelines of a run. These are the
 `VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT` flag with `has_descriptor_buffers`
@@ -233,6 +234,7 @@ typedef struct {
     u32 arrays;                       /* bits 0, 2, 3, 4 */
     u32 patch, polygon, depth_clamp;  /* 0 where g_vk.dyn_pr makes them dynamic */
     u32 provoking_last, conservative;
+    u32 vs_fetch[16];                 /* the vertex module's fetch constants */
 } PipePrKey;
 typedef struct {
     VkShaderModule fs;                /* or null_fs() */

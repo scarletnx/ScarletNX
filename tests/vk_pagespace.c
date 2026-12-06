@@ -51,7 +51,10 @@ u8* g_mem = g_t.mem;
 u64 g_as_size = 1ull << 39;
 MemLayout g_layout;
 u32 g_vk_present = 1;
-u64 g_vk_drawn, g_vk_dispatches;
+u64 g_vk_dispatches;
+u64 vk_drawn(void) { return 0; }
+u64 vk_work_id(void) { return g_vk_dispatches << 2; } /* render.c's: one number, as no draw is recorded here */
+_Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
 PFN_vkCreateBuffer vkCreateBuffer;
 PFN_vkGetBufferMemoryRequirements vkGetBufferMemoryRequirements;
 PFN_vkDestroyBuffer vkDestroyBuffer;

@@ -230,9 +230,13 @@ static u32 g_nblk, g_capblk;
    until it moves, a run mem_mapped_run found mapped stays mapped, so each thread keeps the runs it found, one per
    megabyte granule of the address they were found for (direct mapped). The GPU thread asks this of every buffer and
    page run it touches, about two million times a second in one game, across more blocks than a few kept runs held:
-   with one run kept, or a handful searched, it took g_mem_lk and searched the blocks for most of them */
+   with one run kept, or a handful searched, it took g_mem_lk and searched the blocks for most of them. 64 slots
+   (granules 64 MB apart shared one) left 6% of the renderer thread's 3.4 million lookups a second in another game's
+   open world to the lock, nearly all of them from a shared slot; 1024 slots (1 GB apart) left 1.2%. But 1024 made
+   t_mem 16 KiB alone, past the 16 KiB of thread-local storage that each thread's stack gives (runtime_tls), so 256
+   slots (256 MB apart) */
 static _Atomic u64 g_unmap_gen = 1;
-#define MEM_RUNS 64
+#define MEM_RUNS 256
 #define MEM_RUN_SLOT(a) (((a) >> 20) & (MEM_RUNS - 1))
 /* this thread's state */
 static _Thread_local struct {
@@ -1644,6 +1648,86 @@ static int migratable_nl(u64 a, u64 size) {
     }
     return 1;
 }
+/* what mem_migrate moves, with holes: the guest's data as migratable_nl takes it, between blocks that are free. A
+   region is whole windows of 2 MiB (uma.c), and a window with a hole of unmapped pages in it was never moved: the
+   storage buffers and windows in it were copied each time the GPU read them, about 1,200 lookups a present in one
+   game's town. The free pages stay as they are, inaccessible, and the buffer's pages behind them unused.
+   pool: a block of pool pages that another address maps too (a view's, its source's) stays where it is, a part of
+   the region that the GPU's buffer takes from the pool's memfd (mem_region_parts); without it such a block refuses
+   the range. In the same town, all of the windows the GPU read and could not have were refused for such pages alone.
+   Its runs of data to move in *runs, *holes when a free block is among them. 0 when there is nothing to have, or a
+   block of another kind */
+static int aliased_block_nl(const MemBlock* b, u64 a, u64 end) {
+    u64 lo = b->addr > a ? b->addr : a, hi = blk_end(b) < end ? blk_end(b) : end;
+    return b->pool && aliased_nl(lo, hi);
+}
+static int migratable_holes_nl(u64 a, u64 size, int pool, u32* runs, int* holes) {
+    u64 end = a + size;
+    u32 n = 0;
+    int in = 0, free_seen = 0, kept = 0;
+    if (!g_nblk || placed_nl(a, size) || (!pool && any_pool_nl(a, size) && aliased_nl(a, end))) return 0;
+    for (u32 i = blk_index_nl(a); i < g_nblk && g_blk[i].addr < end; i++) {
+        const MemBlock* b = &g_blk[i];
+        if (b->state == MS_FREE) {
+            in = 0;
+            free_seen = 1;
+            continue;
+        }
+        if (!data_state(b->state)) return 0;
+        if (b->pool) {
+            u64 lo = b->addr > a ? b->addr : a, hi = blk_end(b) < end ? blk_end(b) : end;
+            if (b->state == MS_SHARED || host_view_nl(b->pool - 1 + (lo - b->addr), hi - lo)) return 0;
+            if (pool && aliased_block_nl(b, a, end)) {
+                in = 0;
+                kept = 1;
+                continue;
+            }
+        }
+        if (!in) n++;
+        in = 1;
+    }
+    if (runs) *runs = n;
+    if (holes) *holes = free_seen;
+    return n != 0 || kept;
+}
+int mem_movable_holes(u64 a, u64 size, int pool, int* holes) {
+    int r;
+    if (!size || (a | size) & (g_host_page - 1) || a < AS_BASE || a + size > AS_END || a + size < a) return 0;
+    mem_lock();
+    r = migratable_holes_nl(a, size, pool, NULL, holes);
+    mem_unlock();
+    return r;
+}
+/* the parts of [a, a + size) side by side, as migratable_holes_nl with pool takes them: the pool's pages that stay
+   (their offset plus 1), and the rest (0). -1 past max, with *n the count */
+static int region_parts_nl(u64 a, u64 size, MemRegionPart* parts, u32 max, u32* n) {
+    u64 end = a + size;
+    *n = 0;
+    for (u32 i = blk_index_nl(a); i < g_nblk && g_blk[i].addr < end; i++) {
+        const MemBlock* b = &g_blk[i];
+        u64 lo = b->addr > a ? b->addr : a, hi = blk_end(b) < end ? blk_end(b) : end;
+        const u64 pool = aliased_block_nl(b, a, end) ? b->pool + (lo - b->addr) : 0;
+        if (*n && *n <= max) {
+            MemRegionPart* l = &parts[*n - 1];
+            if (pool ? l->pool && l->pool + l->size == pool : !l->pool) {
+                l->size += hi - lo;
+                continue;
+            }
+        }
+        if (*n < max) parts[*n] = (MemRegionPart){hi - lo, pool};
+        ++*n;
+    }
+    return *n > max ? -1 : 0;
+}
+int mem_region_parts(u64 a, u64 size, MemRegionPart* parts, u32 max, u32* n) {
+    int r = MEM_BADSTATE;
+    *n = 0;
+    if (!size || (a | size) & (g_host_page - 1) || a < AS_BASE || a + size > AS_END || a + size < a) return r;
+    mem_lock();
+    if (migratable_holes_nl(a, size, 1, NULL, NULL)) r = region_parts_nl(a, size, parts, max, n) ? MEM_NOMEM : 0;
+    mem_unlock();
+    return r;
+}
 int mem_movable(u64 a, u64 size) {
     int r;
     if (!size || (a | size) & (g_host_page - 1) || a < AS_BASE || a + size > AS_END || a + size < a) return 0;
@@ -1666,37 +1750,81 @@ static void pool_give_back_nl(u64 a, u64 size) {
     }
     if (any) pool_set_nl(a, size, 0);
 }
-int mem_migrate(u64 a, u64 size, int fd, u8* view) {
+/* [a, a + size) moves into fd's pages, each data run of it at its offset in the buffer (a hole of free pages stays as
+   it is: migratable_holes_nl). With parts, the pool's pages there that another address maps stay too, and they must
+   still be what mem_region_parts said. A run that can't move puts the ones before it back */
+int mem_migrate(u64 a, u64 size, int fd, u8* view, const MemRegionPart* parts, u32 nparts) {
     u64 end = a + size;
-    u32 at;
     int r = 0, s;
+    u32 nruns = 0, done = 0;
+    u64(*runs)[2] = NULL;
+    MemRegionPart* now = NULL;
     if (!size || (a | size) & (g_host_page - 1) || a < AS_BASE || end > AS_END || end < a) return MEM_BADSTATE;
     mem_lock();
-    if (!migratable_nl(a, size)) {
+    if (!migratable_holes_nl(a, size, parts != NULL, &nruns, NULL)) {
         r = MEM_BADSTATE;
         goto out;
     }
-    if (ext_room_nl(2)) { /* a run cut in two, and this one */
+    if (parts) { /* the GPU's buffer has the pool's pages it was made with: they are the ones mapped here still */
+        u32 n = 0;
+        now = malloc(sizeof *now * nparts);
+        if (!now) {
+            r = MEM_NOMEM;
+            goto out;
+        }
+        if (region_parts_nl(a, size, now, nparts, &n) || n != nparts || memcmp(now, parts, sizeof *now * nparts)) {
+            r = MEM_BADSTATE;
+            goto out;
+        }
+    }
+    runs = malloc(sizeof *runs * (nruns ? nruns : 1));
+    if (!runs || ext_room_nl(nruns + 1)) { /* a run cut in two, and these */
         r = MEM_NOMEM;
         goto out;
     }
-    plat_freeze(GP(a), size);
-    s = plat_vm_share(GP(a), fd, size);
-    plat_thaw();
-    if (s == -2) fatal("Could not move %llu KiB of guest memory to a GPU's buffer", (unsigned long long)(size >> 10));
-    if (s == -3) pool_give_back_nl(a, size); /* not moved, but on fresh pages of its own now */
-    if (s) {
-        r = MEM_NOMEM;
-        goto out;
+    /* the runs first: giving their pool pages back changes the block list */
+    u32 n = 0;
+    for (u32 i = blk_index_nl(a); i < g_nblk && g_blk[i].addr < end; i++) {
+        if (g_blk[i].state == MS_FREE || (parts && aliased_block_nl(&g_blk[i], a, end))) continue;
+        u64 lo = g_blk[i].addr > a ? g_blk[i].addr : a, hi = blk_end(&g_blk[i]) < end ? blk_end(&g_blk[i]) : end;
+        if (n && runs[n - 1][1] == lo)
+            runs[n - 1][1] = hi;
+        else
+            runs[n][0] = lo, runs[n++][1] = hi;
     }
-    pool_give_back_nl(a, size);
-    ext_cut_nl(a, end); /* pages another buffer had are this one's now */
-    for (at = 0; at < g_ext.n && g_ext.run[at].a < a; at++) {}
-    memmove(&g_ext.run[at + 1], &g_ext.run[at], sizeof *g_ext.run * (size_t)(g_ext.n - at));
-    g_ext.run[at] = (ExtRun){a, end, view};
-    g_ext.n++;
+    for (; done < n; done++) {
+        const u64 lo = runs[done][0], hi = runs[done][1];
+        plat_freeze(GP(lo), hi - lo);
+        s = plat_vm_share(GP(lo), fd, lo - a, hi - lo);
+        plat_thaw();
+        if (s == -2)
+            fatal("Could not move %llu KiB of guest memory to a GPU's buffer", (unsigned long long)((hi - lo) >> 10));
+        if (s == -3) pool_give_back_nl(lo, hi - lo); /* not moved, but on fresh pages of its own now */
+        if (s) {
+            r = MEM_NOMEM;
+            break;
+        }
+        pool_give_back_nl(lo, hi - lo);
+        ext_cut_nl(lo, hi); /* pages another buffer had are this one's now */
+        u32 at;
+        for (at = 0; at < g_ext.n && g_ext.run[at].a < lo; at++) {}
+        memmove(&g_ext.run[at + 1], &g_ext.run[at], sizeof *g_ext.run * (size_t)(g_ext.n - at));
+        g_ext.run[at] = (ExtRun){lo, hi, view ? view + (lo - a) : NULL};
+        g_ext.n++;
+    }
+    for (u32 k = 0; r && k < done; k++) { /* the runs moved before the one that couldn't: back on pages of their own */
+        const u64 lo = runs[k][0], hi = runs[k][1];
+        plat_freeze(GP(lo), hi - lo);
+        const int u = plat_vm_unshare(GP(lo), hi - lo);
+        plat_thaw();
+        if (u == -2)
+            fatal("Could not move %llu KiB of guest memory back from a GPU's buffer", (unsigned long long)((hi - lo) >> 10));
+        if (!u) ext_cut_nl(lo, hi);
+    }
 out:
     mem_unlock();
+    free(runs);
+    free(now);
     return r;
 }
 int mem_unmigrate(u64 a, u64 size, u64* moved) {
@@ -1738,6 +1866,24 @@ int mem_pool_any(u64 a, u64 size) {
     r = any_pool_nl(a, size);
     mem_unlock();
     return r;
+}
+u64 mem_pool_run(u64 a, u64 max, u64* off) {
+    u64 n = 0;
+    if (a >= AS_END || !max) return 0;
+    if (max > AS_END - a) max = AS_END - a;
+    mem_lock();
+    u32 i = blk_index_nl(a);
+    if (g_blk[i].pool) {
+        *off = g_blk[i].pool - 1 + (a - g_blk[i].addr);
+        for (; i < g_nblk && g_blk[i].addr < a + max && g_blk[i].pool; i++) {
+            /* a block after a's: its pool pages must follow on from a's */
+            if (g_blk[i].addr > a && g_blk[i].pool - 1 != *off + (g_blk[i].addr - a)) break;
+            n = blk_end(&g_blk[i]) - a;
+        }
+        if (n > max) n = max;
+    }
+    mem_unlock();
+    return n;
 }
 int mem_pool_offset(u64 a, u64* off) {
     int r = -1;

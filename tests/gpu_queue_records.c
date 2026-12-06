@@ -16,7 +16,18 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* the renderer thread's park, held where a test arms it (split_main's change back as it parks) */
+static void park_pause(void);
+#define GQ_PARK_PAUSE() park_pause()
 #include "nx/gpu/gpu_queue.c"
+#include <stdatomic.h>
+#include <sched.h>
+static _Atomic int pause_armed, pause_in, pause_go;
+static void park_pause(void) {
+    if (!atomic_exchange_explicit(&pause_armed, 0, memory_order_seq_cst)) return;
+    atomic_store_explicit(&pause_in, 1, memory_order_seq_cst);
+    while (!atomic_load_explicit(&pause_go, memory_order_seq_cst)) sched_yield();
+}
 
 /* ------------------------------------------------ what gpu_queue.c reaches outside itself */
 void logf_(int lvl, const char* fmt, ...) {
@@ -67,6 +78,14 @@ int gmem_write_cb_now(u64 gva, const void* src, u64 size) {
     note('C', gva, src, size);
     if (gva + size <= sizeof mem) memcpy(mem + gva, src, (size_t)size);
     return 0;
+}
+/* a joined run of constant buffer uploads (gpu_queue.c): each upload in its order, as alone */
+int gmem_write_cb_run(u32 n, const u64* gva, const u8* const* src, const u64* size, u64 lo, u64 hi, int whole) {
+    (void)lo, (void)hi, (void)whole;
+    int r = 0;
+    for (u32 i = 0; i < n; i++)
+        if (gmem_write_cb_now(gva[i], src[i], size[i]) < 0) r = -1;
+    return r;
 }
 int gmem_write_now(u64 gva, const void* src, u64 size) {
     note('W', gva, src, size);
@@ -187,11 +206,12 @@ static void* direct_elsewhere(void* arg) {
 /* ------------------------------------------------ gpu_split=1: the renderer thread runs the records */
 static pthread_mutex_t gate_lk = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t gate_cv = PTHREAD_COND_INITIALIZER;
-static int gate_open, gate_held;
+static int gate_open, gate_held, held_runs;
 /* a record that holds the renderer thread until the gate opens */
 static void held(const void* arg, u64 bytes) {
     (void)arg, (void)bytes;
     pthread_mutex_lock(&gate_lk);
+    held_runs++;
     gate_held = 1;
     pthread_cond_broadcast(&gate_cv);
     while (!gate_open) pthread_cond_wait(&gate_cv, &gate_lk);
@@ -215,6 +235,17 @@ static void* open_later(void* arg) {
     struct timespec ts = {0, 300000000};
     nanosleep(&ts, NULL);
     open_gate();
+    return NULL;
+}
+/* opens the gate each 100 ms until stop is set: a record held twice (by both threads) ends too */
+static _Atomic int opener_stop;
+static void* open_each(void* arg) {
+    (void)arg;
+    struct timespec ts = {0, 100000000};
+    while (!atomic_load_explicit(&opener_stop, memory_order_seq_cst)) {
+        nanosleep(&ts, NULL);
+        open_gate();
+    }
     return NULL;
 }
 static u64 now_ns(void) {
@@ -374,6 +405,29 @@ static int split_main(void) {
     check_log("mode changes");
     CHECK(off_front == behind + 50, "%d of 50 records after the change back ran on the renderer thread",
           off_front - behind);
+    /* a change back to two threads while the renderer thread parks (it read split clear, and has not parked yet),
+       then a change to one thread while it runs a record: that change waits for the record to end */
+    gq_mode(0);
+    atomic_store_explicit(&pause_armed, 1, memory_order_seq_cst);
+    while (!atomic_load_explicit(&pause_in, memory_order_seq_cst)) sched_yield();
+    gq_mode(1);
+    atomic_store_explicit(&pause_go, 1, memory_order_seq_cst);
+    pthread_mutex_lock(&gate_lk);
+    held_runs = 0;
+    pthread_mutex_unlock(&gate_lk);
+    hold(); /* the renderer thread is in a record */
+    pthread_t opener2;
+    pthread_create(&opener2, NULL, open_each, NULL);
+    gq_mode(0);
+    pthread_mutex_lock(&gate_lk);
+    const int still = gate_held, runs = held_runs;
+    pthread_mutex_unlock(&gate_lk);
+    CHECK(!still && runs == 1, "a change to one thread did not wait for the renderer thread's record (it ran %d times)",
+          runs);
+    atomic_store_explicit(&opener_stop, 1, memory_order_seq_cst);
+    pthread_join(opener2, NULL);
+    gq_mode(1);
+    check_log("a change back as the renderer thread parks");
 
     /* gpu_split=2: where one thread measures faster, two probes in a row change to it, and where the split measures
        faster again, two more change back. Each present costs the GPU thread the mode's milliseconds */

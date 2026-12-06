@@ -6,20 +6,26 @@
    folder (a console's ux0:app/<title ID>, its update in ux0:patch/<title ID>) is linked there instead: app/ and patch/
    name the dump's folders, whose files stay where they are */
 #include "vita/runtime/main.h"
+#include "common/utilities/game_log.h"
+#include "common/utilities/tracy.h"
+#include "common/utilities/menu_window.h"
 #include "vita/aot/module.h"
 #include "vita/gpu/present.h"
 #include "vita/hle/hle.h"
 #include "vita/loader/vpk.h"
 #include "vita/platform/input.h"
 #include "vita/runtime/process.h"
+#include "common/cpu/recompiler/jit/jit_settings.h"
 #include "common/utilities/build_info.h"
 #include "common/utilities/cli.h"
 #include "common/utilities/common.h"
+#include "common/utilities/error_kind.h"
 #include "common/platform/file.h"
 #include "common/utilities/game_ini.h"
 #include "common/utilities/ini_lines.h"
 #include "common/utilities/vpad_consoles.h"
 #include "common/utilities/vpad_sdl.h"
+#include "common/utilities/console_settings.h"
 #include "snx_settings.h"
 #include <ctype.h>
 #include <stdio.h>
@@ -28,12 +34,14 @@
 #include <time.h>
 
 /* the common options scarletnx-vita takes (common/utilities/cli.h): a VPK is always extracted, and the Vita runtime
-   has no keys, frame count, fullscreen setting or window-less run */
+   has no keys, frame count or window-less run */
 static const unsigned vita_cli = SNX_CLI_BIT(SNX_CLI_EXTRACT) | SNX_CLI_BIT(SNX_CLI_RECOMPILE) |
                                  SNX_CLI_BIT(SNX_CLI_GAME) | SNX_CLI_BIT(SNX_CLI_UPDATE) | SNX_CLI_BIT(SNX_CLI_DATA) |
                                  SNX_CLI_BIT(SNX_CLI_OUTDIR) | SNX_CLI_BIT(SNX_CLI_OUTPUT) |
                                  SNX_CLI_BIT(SNX_CLI_SECONDS) | SNX_CLI_BIT(SNX_CLI_SHOT) |
-                                 SNX_CLI_BIT(SNX_CLI_SCRIPT) | SNX_CLI_BIT(SNX_CLI_HELP) | SNX_CLI_RECOMPILE_OPTIONS;
+                                 SNX_CLI_BIT(SNX_CLI_SCRIPT) | SNX_CLI_BIT(SNX_CLI_FULLSCREEN) |
+                                 SNX_CLI_BIT(SNX_CLI_HELP) | SNX_CLI_BIT(SNX_CLI_FROM_LAUNCHER) |
+                                 SNX_CLI_RECOMPILE_OPTIONS;
 static void usage(FILE* out) {
     fputs(
         "Usage: scarletnx-vita [OPTIONS] game.vpk\n"
@@ -256,7 +264,7 @@ static int play(const char* folder, const char* ini, bool recompile, double seco
     if (!current && !asked->quiet) printf("Recompiling %s (Vita AArch32)\n", image.name);
     if ((!current && vita_aot_compile(folder, &image, asked, error, sizeof error)) ||
         !vita_native_open(module, &image, &native, error, sizeof error)) {
-        fprintf(stderr, "scarletnx-vita: %s\n", error);
+        snx_error_note(current ? SNX_ERROR_CODE_OLD : SNX_ERROR_RECOMPILE, "scarletnx-vita", "%s", error);
         goto done;
     }
     size_t hint_count = 0;
@@ -287,7 +295,7 @@ static int play(const char* folder, const char* ini, bool recompile, double seco
     }
     process = vita_process_new(&image, folder, error, sizeof error);
     if (!process) {
-        fprintf(stderr, "scarletnx-vita: %s\n", error);
+        snx_error_note(SNX_ERROR_BAD_FILE, "scarletnx-vita", "%s", error);
         goto done;
     }
     process->module = native.module;
@@ -309,12 +317,26 @@ static int play(const char* folder, const char* ini, bool recompile, double seco
     free(header);
     free(sfo);
     free(title);
+    /* a window someone plays at, not a timed run: without the device it would show nothing */
+    if (vita_present_why()[0] && !(seconds > 0)) {
+        snx_error_note(SNX_ERROR_GPU_START, "scarletnx-vita", "no Vulkan device for the game's window: %s",
+                       vita_present_why());
+        vita_present_free();
+        status = 1;
+        goto done;
+    }
     status = vita_run(process, seconds);
+    if (vita_present_lost(error, sizeof error)) {
+        snx_error_note(SNX_ERROR_GPU_LOST, "scarletnx-vita", "%s", error);
+        if (!status) status = 1;
+    }
     vita_present_shot(process);
     vita_gxm_free(process); /* the renderer, before the device it draws on */
     vita_present_free();
+    snx_tracy_shutdown();       /* a capture's lines before the last */
     if (!status) puts("Exit."); /* a run that ended well says so last, as every driver's */
 done:
+    snx_tracy_shutdown(); /* a stop before the end: the capture keeps what came */
     vita_process_free(process);
     vita_native_close(&native);
     vita_image_free(&image);
@@ -338,7 +360,7 @@ int snx_vita_main(int argc, char** argv) {
     int old_lockstep = g_settings.vita_lockstep, old_lockstep_steps = g_settings.vita_lockstep_steps;
     SnxCli cli;
     vpad_console(&snx_vpad_vita);
-    snx_vpad_sdl_settings();
+    snx_vpad_sdl_settings(SNX_SYSTEM_VITA);
     snx_cli_init(&cli, "scarletnx-vita", vita_cli);
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -365,11 +387,15 @@ int snx_vita_main(int argc, char** argv) {
             return 2;
         }
         if (controls) continue;
+        /* one of the Switch's settings a Vita game does not take, said with why */
+        if (snx_console_arg(SNX_SYSTEM_VITA, a, error, sizeof error) < 0) {
+            fprintf(stderr, "scarletnx-vita: %s\n", error);
+            snx_cli_free(&cli);
+            return 2;
+        }
         if (!strncmp(a, "--", 2) && strchr(a, '=')) {
             /* the Vita debug and run tables', --press-len= and --shot-every= being vita_press_len and vita_shot_every
-               (a Switch game's are g_unattended_ini's), vulkan_video (which the Vita's AVC decoder doesn't take yet),
-               the upscaler and the anti-aliasing (the presenter's, gpu/vk.c), a Vulkan extension's (vk_ext_*) and
-               gamepad_map */
+               (a Switch game's are g_unattended_ini's); the Switch's it takes are vpad_arg's above */
             char key[64];
             const char* value = settings_arg(a, key, sizeof key);
             const IniOpt* o = NULL;
@@ -386,18 +412,9 @@ int snx_vita_main(int argc, char** argv) {
                                              : !strcmp(key, "shot_every") ? "vita_shot_every"
                                                                           : key);
                 if (!o) o = ini_find(g_vita_debug_ini, key);
-                if (!o) o = ini_find(g_debug_ini, key);
-                if (!o && (!strcmp(key, "vulkan_video") || !strcmp(key, "upscaler") ||
-                           !strcmp(key, "upscaler_sharpness") || !strcmp(key, "anti_aliasing")))
-                    o = ini_find(g_graphics_ini, key);
-                /* the GPU driver package and Freedreno's variables, the Switch's settings (common/gpu/vk/gpu_driver_load.h) */
-                if (!o && (!strcmp(key, "gpu_driver") || !strcmp(key, "freedreno_env"))) o = ini_find(g_game_ini, key);
-                if (!o) o = ini_find(g_vk_extensions_ini, key); /* a Vulkan extension's, as the 3DS takes them */
             }
             if (o)
                 ini_read(o, value);
-            else if (value && !strcmp(key, "gamepad_map")) /* the input's to read, as the 3DS's */
-                vita_input_map(value);
             else {
                 fprintf(stderr, "scarletnx-vita: unknown setting: %s\n", a);
                 snx_cli_free(&cli);
@@ -430,6 +447,9 @@ int snx_vita_main(int argc, char** argv) {
     }
     bool recompile = cli.flags & SNX_CLI_BIT(SNX_CLI_RECOMPILE);
     double seconds = cli.seconds;
+    /* a stop shows its panel where someone is at the window: not a recompile, whose launcher says it, nor a timed run */
+    snx_error_note_quiet(!!(cli.flags & SNX_CLI_BIT(SNX_CLI_RECOMPILE)) || seconds > 0);
+    snx_error_launched(cli.value[SNX_CLI_FROM_LAUNCHER] != NULL);
     snx_cli_free(&cli);
     if (old_at)
         snx_error("VITA_LOCKSTEP=%s is deprecated, %s: vita_lockstep=%d (docs/user/deprecations.md)", old_at,
@@ -491,10 +511,19 @@ int snx_vita_main(int argc, char** argv) {
             goto done;
         }
     }
-    char *ini = vita_game_file(folder, ".ini"), *name = last_part(folder);
+    char *ini = vita_game_file(folder, ".ini"), *name = last_part(folder), logged[1600];
+    /* the game's log, before any thread of the run's: every line from here in <name>.log too */
+    if (name && snx_game_log_start(folder, name, &g_settings.log_size_limit, logged, sizeof logged))
+        fprintf(stderr, "scarletnx-vita: %s: the run's lines are on the terminal alone\n", logged);
     vpad_set_say(vita_present_say);
     if (name) vpad_settings(folder, name, argc, argv);
+    if (name) snx_menu_window_open(SNX_SYSTEM_VITA, folder, name);       /* the game's menu: Back, F2 or a pad's Home */
+    if (name && snx_tracy_console(folder, name, seconds > 0))
+        fputs("scarletnx-vita: tracy: no capture this run; it goes on without one\n", stderr);
+    if (snx_cli_fullscreen_flag(argc, argv)) g_settings.fullscreen = 1;  /* -f's over the settings' */
+    if (g_settings.button_map[0]) vita_input_map(g_settings.button_map); /* the input's to read, as the 3DS's */
     free(name);
+    snx_jit_settings("scarletnx-vita", g_settings.perf_map, g_settings.gdb_jit_symbols);
     status = play(folder, ini, recompile, seconds, shot, runtime, &asked);
     free(ini);
 done:

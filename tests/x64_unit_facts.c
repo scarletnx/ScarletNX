@@ -143,8 +143,27 @@ static void sha256_vectors(void) {
         for (size_t k = 0; k < 32; ++k) snprintf(hex + 2 * k, 3, "%02x", out[k]);
         if (strcmp(hex, v[i].hex)) fprintf(stderr, "SHA-256 of example %zu: %s, not %s\n", i, hex, v[i].hex);
         check(!strcmp(hex, v[i].hex), "the keys' SHA-256 gives FIPS 180-2's digests");
+        snx_x64_cache_sha256_plain(data, n, out);
+        for (size_t k = 0; k < 32; ++k) snprintf(hex + 2 * k, 3, "%02x", out[k]);
+        if (strcmp(hex, v[i].hex))
+            fprintf(stderr, "SHA-256 of example %zu by the C rounds: %s, not %s\n", i, hex, v[i].hex);
+        check(!strcmp(hex, v[i].hex), "the keys' SHA-256 by the C rounds gives FIPS 180-2's digests");
         free(data);
     }
+    /* the processor's rounds and C's, of every length across three blocks and their ends (55, 56, 63, 64...), from
+       every offset of a word: the same digest */
+    unsigned char text[200 + 8], own[32], plain[32];
+    int by_cpu = 0, differ = 0;
+    for (size_t k = 0; k < sizeof text; ++k) text[k] = (unsigned char)(k * 167 + 13);
+    for (size_t at = 0; at < 8; ++at)
+        for (size_t n = 0; n <= 200; ++n) {
+            snx_x64_cache_sha256(text + at, n, own);
+            by_cpu = snx_x64_cache_sha256_plain(text + at, n, plain);
+            if (memcmp(own, plain, 32) && !differ++)
+                fprintf(stderr, "SHA-256 of %zu bytes at offset %zu: the two ways differ\n", n, at);
+        }
+    check(!differ, "the keys' SHA-256 is the same by the processor's SHA instructions and by the C rounds");
+    printf("x64 unit facts: SHA-256 by %s\n", by_cpu ? "the processor's SHA instructions" : "the C rounds alone");
 }
 
 int main(void) {

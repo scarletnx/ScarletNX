@@ -33,6 +33,10 @@ enum { SGX_ARM_EQ, SGX_ARM_NE, SGX_ARM_CS, SGX_ARM_CC, SGX_ARM_MI, SGX_ARM_PL, S
        SGX_ARM_LS, SGX_ARM_GE, SGX_ARM_LT, SGX_ARM_GT, SGX_ARM_LE, SGX_ARM_COUNT };
 
 /* ---- what mach.h asks of the machine ---- */
+/* the assembler takes a region's records as the passes left them, as x86-64's does: storing each region and making it
+   again gave the same words for a fifth of the code units' CPU. A unit made whole stores them all the same (mach.h's
+   SGX_STORES), so this is for the units that are not: a function made and assembled alone */
+#define SGX_STORED_FORM 0
 #define SGX_NREG 32
 #define SGX_NXREG 32
 #define SGX_FIX 32
@@ -47,6 +51,9 @@ enum { SGX_ARM_EQ, SGX_ARM_NE, SGX_ARM_CS, SGX_ARM_CC, SGX_ARM_MI, SGX_ARM_PL, S
 /* no vector operand is implicit: every one is a field's */
 #define SGX_IMPLICIT_X0 0
 #define SGX_FRAME 31 /* SP, as a load's or a store's base */
+/* a guest access's register offset takes no displacement with it: mach_a64.h makes the memory's base plus the
+   register once a region, each access of it then [that, #displacement] with no ADD of its own */
+#define SGX_MEM_INDEX_OR_DISP 1
 /* the state's address (X19, the callee's) plus SGX_BASE_BIAS: the A64 state's V registers (CPU.v) and the A32 one's
    D registers (SnxArmCPU.d) start 8 past a multiple of 16, so a Q register's LDR or STR of them takes the scaled
    offset (no ADD of the address first) only from 8 past the structure. sga_ldst and sga_fp_ldst take its fields'

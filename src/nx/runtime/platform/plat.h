@@ -78,13 +78,13 @@ int plat_address_space(u64* mapped, u64* largest_free);
 u8* plat_vm_reserve_at(u64 addr, u64 size);
 int plat_vm_commit(u8* p, u64 size);       /* readable and writable; 0, or -1 */
 void plat_vm_decommit(u8* p, u64 size);    /* inaccessible again, and zero when committed next */
-/* committed [p, p + size) becomes the pages of fd (a buffer a GPU shares, that large), shared, readable and writable,
-   holding what it held; and back to fresh private pages holding what it held. 0; -1 with p as it was (ENOSYS but on
+/* committed [p, p + size) becomes the pages of fd from off (a buffer a GPU shares, at least off + size large), shared,
+   readable and writable, holding what it held; and back to fresh private pages holding what it held. 0; -1 with p as it was (ENOSYS but on
    Linux and Android); -3 with p on fresh private pages holding what it held, not fd's; -2 when p couldn't be put back
    either. The caller keeps writers out meanwhile (plat_freeze): of the range it froze, the move keeps what the
    written-page tracking says of each page (a move is no write), and the range takes writes again at plat_thaw; of
    any other, the range reads as written after it */
-int plat_vm_share(u8* p, int fd, u64 size);
+int plat_vm_share(u8* p, int fd, u64 off, u64 size);
 int plat_vm_unshare(u8* p, u64 size);
 /* A buffer of size bytes a GPU takes in place, which guest memory moves into where the driver can't import host
    memory (gpu/vk/uma.c): the descriptor its pages are mapped from, and what the driver imports. On Android an
@@ -98,6 +98,14 @@ void plat_gpu_buffer_free(int fd, void* handle, u64 size);
    ENOSYS elsewhere). plat_dmabuf_limit: the bytes one may hold (udmabuf's size_limit_mb), 0 when there are none */
 int plat_gpu_buffer_dmabuf(int fd, u64 size);
 u64 plat_dmabuf_limit(void);
+/* Linux: a dma-buf of n parts side by side, each size bytes of memfd fd from off, as plat_gpu_buffer_dmabuf's (a list
+   udmabuf, at most udmabuf's list_limit parts): a region's own buffer, with the alias pool's pages (plat_alias_fd)
+   where another address maps them too. Each memfd is sealed against shrinking. The descriptor, or -1 with errno */
+typedef struct {
+    int fd;
+    u64 off, size;
+} PlatDmaPart;
+int plat_gpu_buffer_dmabuf_parts(const PlatDmaPart* parts, u32 n);
 /* What of the process lies in its address space's [lo, hi) and is not the guest's: a mapping with a name (a file, a
    device, a named anonymous mapping such as ART's or the allocator's, a memfd other than the alias pool's) that own
    does not claim (own(a, b): 1 when [a, b) is the caller's; NULL claims none), and a run that nothing maps, which any
@@ -134,6 +142,10 @@ void plat_ww_cool(u8* p, u64 size, void (*cb)(u8* p, u64 size));
    pool with 4 KiB host pages: a view of other pages needs its address and its pool offset at the same place in a host
    page, and the game picks its addresses in 4 KiB steps */
 int plat_alias_init(u64 size); /* 0, or -1 when the host has no pool */
+/* the pool's memfd when a dma-buf may take its pages (sealed against shrinking: plat_gpu_buffer_dmabuf_parts), or -1.
+   A pinned page punched out (a freed range) stays the dma-buf's while the CPU gets a new one: mem.c frees the pool's
+   pages only after their guest pages changed (pages_replaced), which ends a region over them */
+int plat_alias_fd(void);
 /* the pool's [off, off + size) at p in the reservation, readable and writable, watched for writes: 0, or -1. Of a range
    its caller froze (plat_freeze), whose bytes those pool pages hold, it keeps what the written-page tracking says of
    each page, as plat_vm_share does, and the range takes writes again at plat_thaw; any other reads as written */
@@ -215,7 +227,6 @@ void plat_freeze(u8* p, u64 size);
 void plat_thaw(void);
 
 /* ---- the environment */
-int plat_setenv(const char* name, const char* value); /* for this process and what it loads; 0 on success */
 
 /* Host audio output of interleaved signed 16-bit samples, little-endian as the guest's are, implemented by the window
    backend. plat_audio_open gives a paused stream, or NULL when there is no device (always when headless).
@@ -232,15 +243,6 @@ void plat_audio_clear(PAudio* a);
 u32 plat_audio_queued(PAudio* a); /* bytes waiting to be played; 0 without a device */
 void plat_audio_volume(PAudio* a, float volume);
 
-/* Host audio input: a recording device, which the system resamples to mono signed 16-bit at rate. plat_mic_open opens
-   and starts it, the system's default recording device for an empty device or else the first whose name holds device
-   (the default when none does), and gives NULL when there is no device (always when headless). plat_mic_read takes up
-   to frames of what it recorded since, the count taken, and plat_mic_available counts what waits */
-typedef struct PMic PMic;
-PMic* plat_mic_open(u32 rate, const char* device);
-void plat_mic_close(PMic* m);
-u32 plat_mic_available(PMic* m);
-u32 plat_mic_read(PMic* m, i16* samples, u32 frames);
 
 /* ---- crash reports and profiling */
 void plat_install_crash_handler(void);

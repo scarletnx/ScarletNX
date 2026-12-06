@@ -24,6 +24,9 @@ _Alignas(64) _Atomic int g_uma_any;
    allocation counter there; a dispatch that could not take the mirror read the counter in guest memory while the
    dispatch before it had written it in the mirror, and handed out the same records twice */
 _Alignas(64) _Atomic int g_mir_any;
+/* The inline constant buffer writes that guest memory doesn't have yet (gpu/vk/cbver.c): their bytes are in the
+   renderer's versions of the pages until they land */
+_Alignas(64) _Atomic int g_cbv_any;
 
 /* The renderer's copy of each front end's draw state, which the renderer reads in place of the front end's own, and
    of each owner (DrawOwner). A front end gives a group a new generation whenever its bytes change (DsState.gen), so a
@@ -118,14 +121,10 @@ typedef struct {
         } xfb;
     } call;
 } DsRecord;
-/* the renderer's side: the record into its copy, then the renderer's call */
-static void ds_run(const void* arg, u64 bytes) {
-    DsRecord r;
-    memcpy(&r, arg, sizeof r);
-    const u8* p = (const u8*)arg + sizeof r;
-    DsState* c = &g_ds_copy[r.slot].copy;
-    DrawOwner* own = &g_ds_copy[r.slot].own;
-    if (r.fresh) *own = (DrawOwner){0};
+/* the record's groups, chunks and ranges into the copy c, which holds the slot's state from before the record: the
+   bytes after them (the inline indices) */
+static const u8* ds_apply(DsState* c, const DsRecord* rp, const u8* p) {
+    const DsRecord r = *rp;
     for (u32 g = 0; g < DS_GENS; g++)
         if (r.groups >> g & 1) {
             size_t n = g_ds_group_at[g + 1] - g_ds_group_at[g];
@@ -159,6 +158,48 @@ static void ds_run(const void* arg, u64 bytes) {
     }
     c->owner = r.owner;
     memcpy(c->gen, r.gen, sizeof c->gen);
+    return p;
+}
+u64 g_draw_marks[DM_N];
+static u64 g_draw_mark_sums[DM_N], g_draw_mark_n;
+u64 gpu_draw_marks_take(u64 sums[DM_N]) {
+    memcpy(sums, g_draw_mark_sums, sizeof g_draw_mark_sums);
+    const u64 n = g_draw_mark_n;
+    memset(g_draw_mark_sums, 0, sizeof g_draw_mark_sums);
+    g_draw_mark_n = 0;
+    return n;
+}
+/* the last draw record's place in the queue's records other than constant buffer uploads (gq_seq) and its slot, and
+   whether the running one is next. An upload between two draws doesn't keep the second from continuing the first:
+   the continuation looks up its banks again (cb_address) and checks the kept resolve's handles (kr_holds). A Maxwell
+   game's inline uploads came about three a draw, and 2.27 M draws in 600 presents took the full setup for them.
+   passed: the records stepped over (gpu_ds_adjacent_pass), which count as the uploads do */
+static struct {
+    u64 seq, passed;
+    u32 slot;
+    int drew, adjacent;
+} g_ds_adj;
+int gpu_ds_adjacent(void) { return g_ds_adj.adjacent; }
+/* A call that changes nothing that a continuation draw keeps. A reset of the samples-passed
+   counter ends the open query segment, and the continuation begins its own (vk_query_draw after cont_pass_same). A
+   render enable changes only the owner's predicate or whether its draws are off: a continuation is neither kept nor
+   taken with a predicate (cont_keep, cont_draw), and a draw that is off is skipped before the adjacency. Either can
+   end the rendering pass (a copy of the query results), which cont_pass_same sees. Each recorder command records the
+   open draw run first (rec_run_end), so the draws keep their place around the call's commands */
+void gpu_ds_adjacent_pass(void) { g_ds_adj.passed++; }
+/* the renderer's side: the record into its copy, then the renderer's call */
+static void ds_run_record(const void* arg, u64 bytes) {
+    if (g_settings.draw_timing) {
+        memset(g_draw_marks, 0, sizeof g_draw_marks);
+        g_draw_marks[DM_START] = __builtin_readcyclecounter();
+    }
+    DsRecord r;
+    memcpy(&r, arg, sizeof r);
+    DsState* c = &g_ds_copy[r.slot].copy;
+    DrawOwner* own = &g_ds_copy[r.slot].own;
+    if (r.fresh) *own = (DrawOwner){0};
+    const u8* p = ds_apply(c, &r, (const u8*)arg + sizeof r);
+    if (g_settings.draw_timing) g_draw_marks[DM_APPLIED] = __builtin_readcyclecounter();
     /* a render enable of the 3D engine is decided on this side (maxwell/engines.c): its draws and clears are skipped
        while it turns them off, and they take its predicate */
     u32 pred = r.pred;
@@ -176,7 +217,27 @@ static void ds_run(const void* arg, u64 bytes) {
             if (dc.shading_rate == GPU_RATE_LAST) dc.shading_rate = g_rate_last;
             /* the words after the groups: their offset is a multiple of 4, which a u32 needs */
             if (dc.indexed == 3) dc.inline_indices = r.indices ? (const u32*)(const void*)p : NULL;
+            g_draw_marks[DM_CALL] = DRAW_MARK();
+            u64 all_seq, cb_seq;
+            gq_seq(&all_seq, &cb_seq);
+            g_ds_adj.adjacent = g_ds_adj.drew && all_seq - cb_seq - g_ds_adj.passed == g_ds_adj.seq + 1 &&
+                                r.slot == g_ds_adj.slot && !r.fresh;
             g_renderer->draw(c, &dc, own);
+            gq_seq(&all_seq, &cb_seq);
+            g_ds_adj.seq = all_seq - cb_seq - g_ds_adj.passed;
+            g_ds_adj.slot = r.slot;
+            g_ds_adj.drew = 1;
+            g_ds_adj.adjacent = 0;
+            if (g_settings.draw_timing) {
+                const u64 end = __builtin_readcyclecounter();
+                int all = 1;
+                for (int k = 0; k < DM_N; k++) all &= g_draw_marks[k] != 0;
+                if (all) {
+                    g_draw_mark_n++;
+                    for (int k = 1; k < DM_N; k++) g_draw_mark_sums[k] += g_draw_marks[k] - g_draw_marks[k - 1];
+                    g_draw_mark_sums[0] += end - g_draw_marks[DM_UNLOCKED]; /* the record's end, in slot 0 */
+                }
+            }
             break;
         }
         case DR_CLEAR: g_renderer->clear(c, &r.call.c, own); break;
@@ -193,6 +254,14 @@ static void ds_run(const void* arg, u64 bytes) {
             break;
         default: g_renderer->discard(c, r.call.targets); break;
     }
+}
+/* a draw record: the renderer keeps what it holds for the next one when the renderer thread runs that next */
+static void ds_run(const void* arg, u64 bytes) {
+    ds_run_record(arg, bytes);
+    if (g_renderer->record_end) g_renderer->record_end(gq_next_is_call(ds_run));
+}
+static void ds_run_end(void) {
+    if (g_renderer && g_renderer->record_end) g_renderer->record_end(0);
 }
 /* the front end's side: a record of a call with ds, o's predicate and its new capture starts, and the inline indices,
    with the call's own bytes at call */
@@ -305,8 +374,10 @@ static void ds_queue(u32 kind, const DsState* ds, DrawOwner* o, const void* call
         }
     }
 }
+static void calls_named(void);
 void gpu_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     if (!g_renderer->draw) return;
+    calls_named();
     /* a draw predicated on the GPU (gpu.h render_pred) counts too: whether it runs isn't known here without the wait
        the predicate is there to avoid, and the counters made up from this (maxwell/engines.c counter_report) only
        stand in for what the console counts, growing with the work given */
@@ -409,12 +480,28 @@ static void call_run(const void* arg, u64 bytes) {
         case RC_STREAM_END: g_renderer->stream_end(); break;
         case RC_READY: g_renderer->ready(); break;
         case RC_STREAM_RUN: g_renderer->stream_run((int)c.a); break;
-        case RC_SAMPLES_RESET: g_renderer->samples_reset(c.a); break;
+        case RC_SAMPLES_RESET:
+            g_renderer->samples_reset(c.a);
+            gpu_ds_adjacent_pass();
+            break;
         case RC_SAMPLES_ENABLE: g_renderer->samples_enable(c.a, (int)c.b); break;
         case RC_MEM_SEEN: g_renderer->mem_seen(); break;
         case RC_MEM_CHANGED: g_renderer->mem_may_have_changed(); break;
         default: g_renderer->render_predicate_drop(c.a); break;
     }
+}
+/* the names of this file's queued calls, for the stats line of the records' time (gq_name) */
+static void calls_named(void) {
+    static int done;
+    if (done) return;
+    done = 1;
+    static const char* const draws[] = {"draw", "clear", "texture", "discard", "xfb"};
+    static const char* const calls[] = {"barrier", "stream incr", "stream end", "ready", "stream run",
+                                        "samples reset", "samples enable", "mem seen", "mem changed",
+                                        "predicate drop"};
+    gq_name(ds_run, "draw state", draws, 5);
+    gq_on_run_end(ds_run_end);
+    gq_name(call_run, "renderer call", calls, 10);
 }
 static void call_queue(u32 op, u32 a, u32 b) {
     RendererCall c = {op, a, b};

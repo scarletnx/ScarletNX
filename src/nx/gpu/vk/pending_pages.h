@@ -12,7 +12,8 @@
    with a count per page, a count for each group of 64 pages a result covers whole, a bitmap of each group's pages that
    have one, and its pages in all, so a lookup skips what no result covers and a wide range changes one count a group.
    Zeroed is empty. A change is made with vk_lock held, and takes pend_lock too; a lookup holds either one (the
-   renderer's threads vk_lock, a thread that must not wait for the renderer pend_lock).
+   renderer's threads vk_lock, a thread that must not wait for the renderer pend_lock), or none: render.c's texture
+   memo reads with atomic loads (pending_pages.c's PEND_LOAD), and adds after the counts tells it when to look again.
    The same counts are kept again by GPU page, at every GPU page that shows a counted guest page: a page gains them when
    they are added, through the GMMU's index of mappings by guest address (gmmu_aliases), and when a mapping change
    points it at a counted guest page (pend_remap). Asking about a GPU range, hundreds of thousands of times a frame,
@@ -20,11 +21,14 @@
 typedef struct PendLeaf PendLeaf;
 typedef struct PendPages PendPages;
 struct PendPages {
-    PendLeaf* leaf[1u << 16];
-    PendLeaf* gpu[1u << 16]; /* by GPU page: each one's count is that of the guest page the GMMU maps it to */
-    u64 total;    /* every page's count added up */
+    /* atomic: a lookup with no lock reads them (pending_pages.c's PEND_LOAD and PEND_LEAF) */
+    _Atomic(PendLeaf*) leaf[1u << 16];
+    _Atomic(PendLeaf*) gpu[1u << 16]; /* by GPU page: each one's count is that of the guest page the GMMU maps it to */
+    _Atomic u64 total; /* every page's count added up */
     _Atomic u64 adds; /* results added so far: unchanged, no result covers what was checked without a hit since */
-    u64 overflow; /* pages past 2^40 results cover, read as covering every page */
+    /* pages past 2^40 results cover, read as covering every page. Written under pend_lock. Atomic: the texture memo
+       of draws reads it with no lock, and each change also bumps all of ADDR_GENS_GPU after it */
+    _Atomic u64 overflow;
     /* a table every page this one gains or loses is counted in as well, NULL for none: one table then answers whether
        anything at all is pending on a page (g_pend_any) */
     PendPages* also;
@@ -69,7 +73,22 @@ int pend_hit_pages(const PendPages* t, u64 first, u64 last);
 /* the guest pages 64 * g to 64 * g + 63 that a result covers, a bit each (bit 0 the first page) */
 u64 pend_guest_group(const PendPages* t, u64 g);
 /* fn(first, last) after the guest pages first to last (addresses >> 12) gained or lost a result in g_pend_blk, with
-   vk_lock and pend_lock held: uma.c's page tables keep which pages of a region some other place holds newer bytes of */
+   vk_lock and pend_lock held: uma.c's page tables keep which pages of a region some other place holds newer bytes of,
+   and the mirror's sync which pages it must not serve (mirror.c). Two watches at most */
 void pend_set_any_watch(void (*fn)(u64 first, u64 last));
+/* gain(first, last) before another table than own gains the guest pages first to last (addresses >> 12), and
+   gain_va(gva, size) before it gains GPU range [gva, gva + size) by address (pend_add_va), while own counts a page.
+   With vk_lock and pend_lock held, before the counts change: cbver.c lands its pages there first. One watch */
+void pend_set_gain_watch(PendPages* own, void (*gain)(u64 first, u64 last), void (*gain_va)(u64 gva, u64 size));
+/* nonzero when t counts more than than on a guest page first to last: a result that than does not count is there.
+   With vk_lock or pend_lock held */
+int pend_hit_beyond(const PendPages* t, const PendPages* than, u64 first, u64 last);
+/* how deep this thread holds pend_lock: 0 when it does not */
+int pend_lock_depth(void);
+/* pend_guest_group's bits of t less the pages where than counts as much as t: a result that than does not count is
+   there. With vk_lock or pend_lock held */
+u64 pend_guest_group_beyond(const PendPages* t, const PendPages* than, u64 g);
+/* in a watch of pend_set_any_watch: the table whose pages changed (the one given to the add), else NULL */
+const PendPages* pend_watch_table(void);
 
 #endif

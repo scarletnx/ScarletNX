@@ -15,7 +15,8 @@ sailgen --generate ROOTS --backend bits.h --backend FILE... [--profile PROFILE] 
 
 `--extract` copies the definitions of sail-arm's files that the roots reach (`extract.c`). `--generate` writes one C
 function per decode function the roots name, which emits that instruction as a machine's code, and a dispatcher that picks one
-by the decode clauses' fixed bits in their order (`gen.c`): `sg_decode` for every clause, or, for each `decoder NAME
+by the decode clauses' fixed bits in their order (`gen.c`; of 32-bit words, only the clauses the word's top byte
+allows are tried): `sg_decode` for every clause, or, for each `decoder NAME
 FAMILY...` line of the roots, NAME for the clauses of those scattered decode functions alone (AArch32's
 `sg_decode_t16`, the `__DecodeT16` clauses of a T16 halfword's 16 bits, apart from A32's and T32's words). A clause
 whose decode function throws `Error_See` hands the word on to the next clause that matches it, as Sail's decode does
@@ -424,7 +425,11 @@ dropped (a flag two instructions of the block set, a register written twice), co
 nothing reads fold into one (`ADD #1; ADD #2; SUB #3` is nothing; an ADDS's carry is the last addition's, so not
 there), a sum of 0 is its operand where its register is as zero extended as the sum's was, what nothing reads is
 dropped, and an instruction whose result nothing reads but whose flags something does becomes its flags-only
-candidate (SUBS to the zero register: CMP). `sgx_assemble` then gives the
+candidate (SUBS to the zero register: CMP). Last, a general register of the state the region reads once is the
+memory operand of the form that reads it (`ADD r64, [state]`), and one a form tied to it changes and stores back is
+changed where it is (`XOR [state], r64`, `ADD [state], imm`), by the primitive's candidate that takes r/m there; an
+addition that became LEA is ADD again for it unless flags an earlier instruction made are read after it
+(`sgx_fold_state`). `sgx_assemble` then gives the
 virtual registers host ones in one pass (RAX, RCX, RDX, RSI, RDI and R8 to R11; RBX holds the state's address), moving
 a value into the fixed register a form needs (CL, RAX and RDX), out of one it writes, and copying an input a two-operand
 form overwrites where it is read after, and writes each instruction by its encoder; the r/m operand of the same MOV and
@@ -448,7 +453,9 @@ saturating doubling multiplications, the shifts by a register that round or satu
 of a guest's is left to another back end. Guest memory is `CPU.mem` plus the address, a memory operand
 `[M + address + disp]` of the same MOV and MOVZX forms (a byte's and a halfword's store MOV r/m8 and r/m16, the 16-bit
 forms taking the operand-size prefix the opcode column leaves out); an x86 load is already an acquire one, a release
-store is MFENCE after it, a barrier of all accesses MFENCE and one of loads or stores alone nothing (x86's ordering,
+store is a locked OR of 0 into the stack's top word after it (a full barrier at a fraction of MFENCE's time; it
+writes the flags, so conditions still on them are made first), a barrier of all accesses the same and one of loads or
+stores alone nothing (x86's ordering,
 Vol. 3A 10.2.2). The exclusive monitor, the LSE atomics, CAS and CASP, CRC32 and CRC32C call
 `src/common/cpu/recompiler/x64/x64_helpers.c` (cpu.h's ldx, stx, ldxp, stxp and C11 atomics), which the runtime
 library links, through a relocation in an object and at its address in the test; a call spills every value to its
@@ -574,6 +581,28 @@ load-exclusive read, compared at the access's size), the LSE atomics, CAS and CA
 host's own (FEAT_CRC32) or the exact helper, the barriers the guest's (DMB ISH, ISHLD, ISHST), an acquire load DMB ISHLD
 after it and a release store DMB ISH around it, and the ABI (AAPCS64: the state in X19, the frame below the saved X29,
 X30, X19 and X20; X16 and X17 the assembler's). It builds on any host: the code it writes is arm64's.
+
+A guest function compares the target it is entered with (X1) with its start before its frame, in words its address
+alone decides (MOVZ and MOVKs of X16, CMP, B.EQ over a B to another target's way), so a call of one of the program's
+functions at its start comes in past them and gives no target: the unit's own BL goes there, and a call of another
+unit's function is a relocation with that many bytes for its addend (`mach_codegen.inc`'s `past_check`,
+`arm64_codegen.c`'s `mg_entry_at`; `arm64_entry_code`). A JIT unit's call out of it, a call through a slot and
+Windows' functions, whose check stays past the prologue, give the target as before.
+
+A guest's access is LDR or STR at [base, register] or at [base, #displacement], never both: where an access has a
+register and a displacement, guest memory's base plus the register is one ADD a region (`SGX_MEM_INDEX_OR_DISP`,
+`mach_a64.h`'s `sgx_base`), and every access of that register in the region is then one instruction at its own
+displacement (`arm64_access_code`).
+
+AAPCS64 keeps no flag across a call, so a function stores NZCV to the state at a call, a return or a branch out of
+it only where the program reads the flags there: before its units are made, one pass over its functions
+(`mach_codegen.inc`'s `mach_flag_reads`, `SnxNativeOptions.flag_reads`) marks those that read the flags from their
+start before writing them, whose callers keep them, and those a call of which is followed by such a read, whose
+returns keep them; a call or a branch through a register keeps them where any function is marked the first way.
+Two things are the ABI's word alone: a function that writes no flag on some way through it does not hand its
+caller's back, and a read after a call through a register, or of a function outside the program (another module's,
+the run-time compiler's, which is given no marks and stores every flag), finds the last flags stored; the pass counts
+those calls (`snx_arm64_flag_reads`' sites; `arm64_flags_code`).
 
 Windows on Arm's convention is AAPCS64 too, with X18 the system's (no value's here), so the code for it
 (`SNX_ARM64_F_WIN`) is the same words but for a guest function's frame (`arm64_codegen.c`): there its spill slots are

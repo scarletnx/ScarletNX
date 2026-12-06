@@ -53,7 +53,7 @@ static int memo_sequence(GpuChannel* channel, const MemoDraw* draws, u32 n, int 
             maxwell3d_method(channel, 0x369, 1, 1);
         }
         if (draws[i].epoch) vk_ww_new_epoch();
-        u64 drawn = g_vk_drawn;
+        u64 drawn = vk_drawn();
         vk_lock();
         rt_clear(channel, target, MEMO_SIDE, MEMO_SIDE, 0, 0);
         r[0x851] = draws[i].fragment;
@@ -64,7 +64,7 @@ static int memo_sequence(GpuChannel* channel, const MemoDraw* draws, u32 n, int 
         vk_render_draw(&channel->ds, &call, &channel->owner);
         vk_render_end();
         vk_unlock();
-        CHECK(g_vk_drawn == drawn + 1);
+        CHECK(vk_drawn() == drawn + 1);
     }
     for (u32 i = 0; i < n; i++) {
         vk_lock();
@@ -85,8 +85,9 @@ static int memo_sequence(GpuChannel* channel, const MemoDraw* draws, u32 n, int 
 
 /* the sequence three times: first to make its pipelines (a pipeline still being made is kept by no draw), then as it
    is and with draw_state_check=1. The same pixels, each draw's pixels its program's color where its triangle covers
-   them (red, the clear, elsewhere), no difference found, and the table taken by `table` draws in the last two runs */
-static int memo_case(GpuChannel* channel, const char* what, const MemoDraw* draws, u32 n, u64 table) {
+   them (red, the clear, elsewhere), no difference found, the table taken by `table` draws in the last two runs, and at
+   least `kept_min` draws kept in the second */
+static int memo_case(GpuChannel* channel, const char* what, const MemoDraw* draws, u32 n, u64 table, u64 kept_min) {
     u8 px[3][MEMO_DRAWS][2][4];
     u64 kept[3], taken[3], differs[3];
     for (int run = 0; run < 3; run++)
@@ -109,14 +110,15 @@ static int memo_case(GpuChannel* channel, const char* what, const MemoDraw* draw
             CHECK(ok && !memcmp(px[run][i], px[0][i], sizeof px[0][i]));
         }
     }
-    if (taken[1] != table || taken[2] != table || differs[1] || differs[2] || kept[1] < table)
+    if (taken[1] != table || taken[2] != table || differs[1] || differs[2] || kept[1] < kept_min)
         fprintf(stderr,
                 "draw memo, %s: %llu and %llu draws took the table (expected %llu), %llu and %llu differences, %llu "
-                "kept\n",
+                "kept (expected at least %llu)\n",
                 what, (unsigned long long)taken[1], (unsigned long long)taken[2], (unsigned long long)table,
-                (unsigned long long)differs[1], (unsigned long long)differs[2], (unsigned long long)kept[1]);
+                (unsigned long long)differs[1], (unsigned long long)differs[2], (unsigned long long)kept[1],
+                (unsigned long long)kept_min);
     CHECK(taken[1] == table && taken[2] == table && !differs[1] && !differs[2]);
-    CHECK(kept[1] >= table);
+    CHECK(kept[1] >= kept_min);
     return 0;
 }
 
@@ -251,7 +253,7 @@ static int life_event(GpuChannel* channel, int ev) {
 }
 /* the counts a run added */
 typedef struct {
-    u64 past, views, samplers, sets, differs;
+    u64 past, mirrored, views, samplers, sets, differs;
 } LifeCounts;
 /* the sequence with draw_state_check as given, each draw into a target of its own cleared red: their pixels (0, 0) into
    px */
@@ -273,10 +275,11 @@ static int life_sequence(GpuChannel* channel, int tex, const u8* events, u32 n, 
     vk_ww_new_epoch();
     VkDrawCounts before;
     vk_draw_counts(&before);
+    const u64 banks_before = vk_mirror_banks_served();
     for (u32 i = 0; i < n; i++) {
         const u64 target = MEMO_GPU + 0x20000 + i * 0x4000;
         CHECK(!life_event(channel, events[i]));
-        u64 drawn = g_vk_drawn;
+        u64 drawn = vk_drawn();
         vk_lock();
         rt_clear(channel, target, MEMO_SIDE, MEMO_SIDE, 0, 0);
         r[0x851] = tex ? LIFE_TEX_PROGRAM : LIFE_CB_PROGRAM;
@@ -287,7 +290,7 @@ static int life_sequence(GpuChannel* channel, int tex, const u8* events, u32 n, 
         vk_render_draw(&channel->ds, &call, &channel->owner);
         vk_render_end();
         vk_unlock();
-        CHECK(g_vk_drawn == drawn + 1);
+        CHECK(vk_drawn() == drawn + 1);
     }
     for (u32 i = 0; i < n; i++) {
         vk_lock();
@@ -299,6 +302,7 @@ static int life_sequence(GpuChannel* channel, int tex, const u8* events, u32 n, 
     VkDrawCounts after;
     vk_draw_counts(&after);
     counts->past = after.cb[VK_CB_PAST_SUBMIT] - before.cb[VK_CB_PAST_SUBMIT];
+    counts->mirrored = vk_mirror_banks_served() - banks_before;
     counts->views = after.tex[VK_TEX_VIEW_KEPT] - before.tex[VK_TEX_VIEW_KEPT];
     counts->samplers = after.tex[VK_TEX_SAMPLER_KEPT] - before.tex[VK_TEX_SAMPLER_KEPT];
     counts->sets = after.sets_last - before.sets_last;
@@ -343,15 +347,22 @@ static int life_case(GpuChannel* channel, const char* what, int tex, const u8* e
     }
     int counted = !counts[0].differs && !counts[1].differs;
     for (int run = 0; run < 2; run++) {
-        if (keeps & 1) counted &= counts[run].past != 0;
-        if (keeps & 2) counted &= counts[run].views != 0 && counts[run].samplers != 0;
+        /* a bank that the GPU mirror serves is taken at the mirror's address, where it stays past a submission with
+           no entry of the draw's own kept for it: only the run with draw_state_check=1 looks it up so */
+        if (keeps & 1) counted &= counts[run].past != 0 || (!run && counts[run].mirrored != 0);
+        /* with the texture table, a draw's textures come through the table and the pool map, which keep no views or
+           samplers of the draw's own: only the run with draw_state_check=1 looks them up so */
+        const int own_views = run || !g_spirv_translate.tex_table;
+        if ((keeps & 2) && own_views) counted &= counts[run].views != 0 && counts[run].samplers != 0;
         if (keeps & 4) counted &= counts[run].sets != 0;
     }
     if (!counted)
         fprintf(stderr,
-                "draw memo, %s: kept past a submission %llu and %llu; views %llu and %llu; samplers %llu and %llu; "
-                "last sets %llu and %llu; differences %llu and %llu (keeps %d)\n",
+                "draw memo, %s: kept past a submission %llu and %llu, taken from the GPU mirror %llu and %llu; views "
+                "%llu and %llu; samplers %llu and %llu; last sets %llu and %llu; differences %llu and %llu (keeps "
+                "%d)\n",
                 what, (unsigned long long)counts[0].past, (unsigned long long)counts[1].past,
+                (unsigned long long)counts[0].mirrored, (unsigned long long)counts[1].mirrored,
                 (unsigned long long)counts[0].views, (unsigned long long)counts[1].views,
                 (unsigned long long)counts[0].samplers, (unsigned long long)counts[1].samplers,
                 (unsigned long long)counts[0].sets, (unsigned long long)counts[1].sets,
@@ -631,7 +642,7 @@ static int gens_way_again(GpuChannel* channel, u64 header_cpu) {
     CHECK(!gens_draw(channel, 191, "the first pool again", &d));
     return 0;
 }
-static int memo_gens_cases(GpuChannel* channel) {
+static int memo_gens_cases_(GpuChannel* channel) {
     if (vk_uma()) {
         puts("SKIP memo generations: memory is shared with the CPU, where a dispatch writes in place");
         return 0;
@@ -736,6 +747,15 @@ static int memo_gens_cases(GpuChannel* channel) {
            tracking ? "" : " (the CPU's not: no write tracking)");
     return 0;
 }
+/* The memo's own counts, so with the texture entries of tex_ix (option B, on by default) off: those take a texture
+   with no lookup of the memo */
+static int memo_gens_cases(GpuChannel* channel) {
+    const int ix = g_settings.tex_ix;
+    g_settings.tex_ix = 0;
+    const int r = memo_gens_cases_(channel);
+    g_settings.tex_ix = ix;
+    return r;
+}
 
 /* A draw's fragment key kept from the draw before where its texture lies over a render target without being it
    (render.c's fs_key, TexOver): the texture's header reads the 4x4 RGBA8 target at OVER_TARGET as R32F, the same bytes
@@ -792,7 +812,7 @@ static int over_target_cases(GpuChannel* channel) {
         CHECK(!pending_draw(channel, px[1], &kept[1]));
         copies[1] = g_vk_rt_copy_writes;
         /* a color program's draw into the sampled target, and the submission's end that lets a copy be made again */
-        u64 drawn = g_vk_drawn;
+        u64 drawn = vk_drawn();
         vk_lock();
         over_bind(channel, OVER_TARGET);
         r[0x851] = MEMO_GREEN;
@@ -805,7 +825,7 @@ static int over_target_cases(GpuChannel* channel) {
         over_bind(channel, MEMO_GPU + 0x20000);
         vk_unlock();
         vk_release_submit();
-        CHECK(g_vk_drawn == drawn + 1);
+        CHECK(vk_drawn() == drawn + 1);
         CHECK(!pending_draw(channel, px[2], &kept[2]));
         CHECK(!pending_draw(channel, px[3], &kept[3]));
         copies[2] = g_vk_rt_copy_writes;
@@ -866,165 +886,8 @@ static int over_target_cases(GpuChannel* channel) {
     return 0;
 }
 
-/* The pool map in shadow mode (vk/pool_map.c, pool_map_shadow): the texture program's draws fill the record of TIC
-   index 0, which stays valid and agrees with each resolve after it. Each event clears it, and the next draw fills it
-   again: the CPU writes the header between two draws, the GPU writes it back, the texture's image is swapped, a view
-   of the record is destroyed, and the target that a record's texture crops is drawn again. Pixels as without the map,
-   and no difference, in each run, the second with draw_state_check=1 */
-#include "nx/gpu/vk/pool_map.h"
-/* whether the record of TIC index 0 of the draws' texture pool is valid now (the events taken in first) */
-static int pm_valid(GpuChannel* channel) {
-    vk_lock();
-    const int valid = vk_pool_map_valid(channel->ds.bind.tex_pool, 0);
-    vk_unlock();
-    return valid;
-}
-/* one draw of the texture program: its pixel's red against want */
-static int pm_draw(GpuChannel* channel, u8 want, const char* what) {
-    u8 px[4];
-    int kept;
-    CHECK(!pending_draw(channel, px, &kept));
-    if (px[0] + 2 < want || px[0] > want + 2)
-        fprintf(stderr, "pool map, %s: red %u, expected %u\n", what, px[0], want);
-    CHECK(px[0] + 2 >= want && px[0] <= want + 2);
-    return 0;
-}
-/* event cleared the record of TIC index 0: valid after two draws, not valid after event, valid after the next draw */
-#define PM_CLEARS(what, want, ...)                                                                                      \
-    do {                                                                                                               \
-        CHECK(!pm_draw(channel, want, what));                                                                          \
-        CHECK(!pm_draw(channel, want, what));                                                                          \
-        const int before_event = pm_valid(channel);                                                                    \
-        __VA_ARGS__;                                                                                                   \
-        const int after_event = pm_valid(channel);                                                                     \
-        if (!before_event || after_event)                                                                              \
-            fprintf(stderr, "pool map, %s: valid %d before the event and %d after it (expected 1 and 0)\n", what,      \
-                    before_event, after_event);                                                                        \
-        CHECK(before_event && !after_event);                                                                           \
-    } while (0)
-/* every view of the texture tic names destroyed, as the end of its frame destroys them (vk_image_view_destroy) */
-static void pm_views_gone(const u32* tic) {
-    vk_lock();
-    Surf* t = vk_tex_from_tic(tic);
-    for (int i = 0; t && i < t->nsv; i++) vk_pool_map_view_gone(t->sv[i].v);
-    vk_unlock();
-}
-static void pm_swapped(const u32* tic) {
-    vk_lock();
-    vk_pool_map_swapped(vk_tex_from_tic(tic));
-    vk_unlock();
-}
-static int pool_map_cases(GpuChannel* channel) {
-    u32* r = channel->r3d;
-    const int saved_check = g_settings.draw_state_check, saved_map = g_settings.pool_map_shadow;
-    r[0x982] = 2;
-    r[0x8E0] = 256; /* constant buffer 2 of the fragment stage: the texture's handle, 0 */
-    r[0x8E1] = (u32)((LIFE_POOL + 0x200) >> 32);
-    r[0x8E2] = (u32)(LIFE_POOL + 0x200);
-    r3d_cb_bind(channel, 4, 1 | 2u << 4);
-    for (int check = 0; check < 2; check++) {
-        g_settings.draw_state_check = check;
-        g_settings.pool_map_shadow = 1;
-        vk_lock();
-        vk_pool_map_forget();
-        vk_unlock();
-        CHECK(!life_headers(0, 0)); /* the 2x1 R32F texture of 0 and 1: red 0.75 */
-        u8 texels[8] = {0};
-        snx_st_le32(texels + 4, 0x3f800000);
-        CHECK(!gmem_write(LIFE_POOL + 0x400, texels, sizeof texels));
-        vk_ww_new_epoch();
-        vk_lock();
-        rt_clear(channel, MEMO_GPU + 0x20000, MEMO_SIDE, MEMO_SIDE, 0, 0);
-        vk_unlock();
-        PoolMapCounts c0, c1;
-        vk_pool_map_counts(&c0);
-        u32 tic[8], tic_one[8];
-        life_tic(tic, 0);
-        life_tic(tic_one, 1);
-        /* the CPU writes the header between two draws (its red read as one) */
-        PM_CLEARS("the CPU writes the header", 191, {
-            for (u32 i = 0; i < 8; i++) snx_st_le32(GP(MEMO_CPU + (LIFE_POOL - MEMO_GPU)) + i * 4, tic_one[i]);
-            vk_ww_new_epoch();
-        });
-        /* the GPU writes it back */
-        PM_CLEARS("the GPU writes the header", 255, CHECK(!life_headers(0, 0)));
-        /* the texture's image swapped, and a view of the record destroyed */
-        PM_CLEARS("the image swapped", 191, pm_swapped(tic));
-        PM_CLEARS("a view destroyed", 191, pm_views_gone(tic));
-        CHECK(!pm_draw(channel, 191, "after the events"));
-        CHECK(!pm_draw(channel, 191, "after the events"));
-        vk_pool_map_counts(&c1);
-        u64 differ = 0;
-        for (int i = 0; i < POOL_DIFF_N; i++) differ += c1.differ[i] - c0.differ[i];
-        if (differ || c1.agree - c0.agree < 5)
-            fprintf(stderr, "pool map%s: %llu agreed (5 or more expected), %llu differed (none expected)\n",
-                    check ? " with draw_state_check=1" : "", (unsigned long long)(c1.agree - c0.agree),
-                    (unsigned long long)differ);
-        CHECK(!differ && c1.agree - c0.agree >= 5);
-        /* a texture over a target (a copy of it in another format), and the target drawn again */
-        u32 over[8];
-        u8 bytes[32];
-        life_tic(over, 0);
-        over[1] = (u32)OVER_TARGET;
-        over[2] = (u32)(OVER_TARGET >> 32) | 3u << 21;
-        over[4] = (MEMO_SIDE - 1) | 1u << 23;
-        over[5] = (MEMO_SIDE - 1) | 1u << 31;
-        for (u32 i = 0; i < 8; i++) snx_st_le32(bytes + i * 4, over[i]);
-        CHECK(!gmem_write(LIFE_POOL, bytes, 32));
-        vk_ww_new_epoch();
-        vk_lock();
-        rt_clear(channel, OVER_TARGET, MEMO_SIDE, MEMO_SIDE, 0, 1);
-        vk_unlock();
-        vk_release_submit();
-        vk_lock();
-        rt_clear(channel, MEMO_GPU + 0x20000, MEMO_SIDE, MEMO_SIDE, 0, 0);
-        vk_unlock();
-        u8 px[4];
-        int kept;
-        CHECK(!pending_draw(channel, px, &kept));
-        const u8 crop_red = px[0];
-        PM_CLEARS("the cropped target drawn again", crop_red, {
-            vk_lock();
-            over_bind(channel, OVER_TARGET);
-            r[0x851] = MEMO_GREEN;
-            channel->r3d_dirty = ~0u;
-            mx_draw_state_sync(channel);
-            DrawCall call = {.topology = 4, .count = 3, .instances = 1};
-            vk_render_draw(&channel->ds, &call, &channel->owner);
-            vk_render_end();
-            over_bind(channel, MEMO_GPU + 0x20000);
-            vk_unlock();
-            vk_release_submit();
-        });
-        vk_pool_map_counts(&c0);
-        CHECK(!pending_draw(channel, px, &kept));
-        vk_pool_map_counts(&c1);
-        differ = 0;
-        for (int i = 0; i < POOL_DIFF_N; i++) differ += c1.differ[i] - c0.differ[i];
-        CHECK(!differ);
-        CHECK(pm_valid(channel));
-    }
-    g_settings.draw_state_check = saved_check;
-    g_settings.pool_map_shadow = saved_map;
-    vk_lock();
-    vk_pool_map_forget();
-    vk_unlock();
-    CHECK(!life_headers(0, 0));
-    vk_ww_new_epoch();
-    channel->ds.bind.cb_addr[4][2] = 0;
-    channel->ds.bind.cb_size[4][2] = 0;
-    r[0x982] = 0;
-    puts("PASS pool map: a record of a texture pool agrees with each resolve while valid, and a header written by the "
-         "CPU or the GPU, an image swap, a view destroyed and a cropped target drawn again each clear it");
-    return 0;
-}
-
-/* A header that NVN's nvnTexturePoolRegisterTexture writes between two draws, with no submission between them, as an
-   Ounce game's menus register a new texture at an index while the GPU thread replays the work before (nvn_object.c
-   register_texture). No write tracking epoch starts, so only the record of that write as a GPU-side one
-   (gpu_mem_written_cpu) tells the pool map: the record of the index must be cleared before the next compare. The
-   texture and sampler pools of the draws, as an NVN pool over their memory: texture A, the 2x1 R32F texture of 0 and
-   1, then texture B, the same over 1 and 1 */
+/* The texture and sampler pools of the NVN cases, as an NVN pool over their memory: texture A, the 2x1 R32F texture
+   of 0 and 1, then texture B, the same over 1 and 1 */
 #include "gpu/nvn/nvn.hook.h"
 #define PMN_OBJECTS (MEMO_CPU + 0x3c000) /* the memory pool, the texture pool and the two textures' objects */
 static void pmn_texture(u64 at, u64 gpu) {
@@ -1037,74 +900,6 @@ static void pmn_texture(u64 at, u64 gpu) {
     tex.d.depth = 1;
     tex.gpu = gpu;
     memcpy(GP(at), &tex, sizeof tex);
-}
-static int pool_map_nvn_case(GpuChannel* channel) {
-    u32* r = channel->r3d;
-    const int saved_map = g_settings.pool_map_shadow;
-    const u64 pool = PMN_OBJECTS, tp = PMN_OBJECTS + 0x100, a = PMN_OBJECTS + 0x200, b = PMN_OBJECTS + 0x300;
-    NvnPool mem = {0};
-    mem.memory = MEMO_CPU + (LIFE_POOL - MEMO_GPU);
-    mem.gpu = LIFE_POOL;
-    mem.size = 0x1000;
-    memcpy(GP(pool), &mem, sizeof mem);
-    CHECK(nvn_TexturePoolInitialize(NULL, tp, pool, 0, 2));
-    pmn_texture(a, LIFE_POOL + 0x400);
-    pmn_texture(b, LIFE_POOL + 0x800);
-    u8 texels[16] = {0};
-    snx_st_le32(texels + 4, 0x3f800000);
-    snx_st_le32(texels + 8, 0x3f800000);
-    snx_st_le32(texels + 12, 0x3f800000);
-    CHECK(!gmem_write(LIFE_POOL + 0x400, texels, 8));
-    CHECK(!gmem_write(LIFE_POOL + 0x800, texels + 8, 8));
-    CHECK(!life_headers(0, 0)); /* the sampler */
-    r[0x982] = 2;
-    r[0x8E0] = 256; /* constant buffer 2 of the fragment stage: the texture's handle, 0 */
-    r[0x8E1] = (u32)((LIFE_POOL + 0x200) >> 32);
-    r[0x8E2] = (u32)(LIFE_POOL + 0x200);
-    r3d_cb_bind(channel, 4, 1 | 2u << 4);
-    g_settings.pool_map_shadow = 1;
-    vk_lock();
-    vk_pool_map_forget();
-    vk_unlock();
-    nvn_TexturePoolRegisterTexture(NULL, tp, 0, a, 0);
-    vk_ww_new_epoch(); /* the game's submission */
-    vk_lock();
-    rt_clear(channel, MEMO_GPU + 0x20000, MEMO_SIDE, MEMO_SIDE, 0, 0);
-    vk_unlock();
-    u8 px[4];
-    int kept;
-    CHECK(!pending_draw(channel, px, &kept));
-    CHECK(!pending_draw(channel, px, &kept));
-    const int before = pm_valid(channel);
-    nvn_TexturePoolRegisterTexture(NULL, tp, 0, b, 0); /* no submission: the same epoch */
-    const int after = pm_valid(channel);
-    PoolMapCounts c0, c1;
-    vk_pool_map_counts(&c0);
-    CHECK(!pending_draw(channel, px, &kept));
-    CHECK(!pending_draw(channel, px, &kept));
-    vk_pool_map_counts(&c1);
-    u64 differ = 0;
-    for (int i = 0; i < POOL_DIFF_N; i++) differ += c1.differ[i] - c0.differ[i];
-    if (!before || after || differ)
-        fprintf(stderr,
-                "pool map, a header NVN registers in the same epoch: valid %d before and %d after (expected 1 and 0), "
-                "%llu differences after (none expected)\n",
-                before, after, (unsigned long long)differ);
-    CHECK(before && !after && !differ);
-    g_settings.pool_map_shadow = saved_map;
-    vk_lock();
-    vk_pool_map_forget();
-    vk_unlock();
-    CHECK(!life_headers(0, 0));
-    u8 zero[8] = {0};
-    snx_st_le32(zero + 4, 0x3f800000);
-    CHECK(!gmem_write(LIFE_POOL + 0x400, zero, 8));
-    vk_ww_new_epoch();
-    channel->ds.bind.cb_addr[4][2] = 0;
-    channel->ds.bind.cb_size[4][2] = 0;
-    r[0x982] = 0;
-    puts("PASS pool map: a header NVN registers between two draws in one epoch clears its record");
-    return 0;
 }
 /* Work submitted with texture A at index 0, which the GPU thread replays while the game registers B there: it draws
    with A, as the registration lands after it (nvn_object.c descriptor_write). The call on the GPU thread draws once it
@@ -1329,10 +1124,10 @@ static int inline_draw(GpuChannel* channel, u8 px[4], u64* kept, u64* staged) {
     channel->ds.bind.cb_inline[4][3] = DS_CB_BANK2;
     channel->ds.gen[DS_BIND] = ds_generation_next();
     DrawCall call = {.topology = 4, .count = 3, .instances = 1};
-    u64 drawn = g_vk_drawn;
+    u64 drawn = vk_drawn();
     vk_render_draw(&channel->ds, &call, &channel->owner);
     vk_render_end();
-    CHECK(g_vk_drawn == drawn + 1);
+    CHECK(vk_drawn() == drawn + 1);
     Surf* t = vk_rt_find(target);
     CHECK(t);
     if (t) CHECK(!read_pixel_at(t, 0, 0, px));
@@ -1394,7 +1189,7 @@ static int empty_header_draw(GpuChannel* channel, u32 program, u32 handle, u8 px
        handle, its first word, and the table's entries, one each 16 bytes */
     for (u32 k = 0; k < 4; k++) snx_st_le32(GP(MEMO_CPU + (LIFE_POOL + 0x240 + 16 * k - MEMO_GPU)), handle);
     vk_ww_new_epoch();
-    const u64 before = g_vk_drawn;
+    const u64 before = vk_drawn();
     vk_lock();
     rt_clear(channel, target, MEMO_SIDE, MEMO_SIDE, 0, 0);
     r[0x851] = program;
@@ -1408,7 +1203,7 @@ static int empty_header_draw(GpuChannel* channel, u32 program, u32 handle, u8 px
     CHECK(t);
     if (t) CHECK(!read_pixel_at(t, 0, 0, px));
     vk_unlock();
-    *drawn = g_vk_drawn - before;
+    *drawn = vk_drawn() - before;
     return 0;
 }
 static int empty_header_cases(GpuChannel* channel) {
@@ -1644,7 +1439,7 @@ static int last_sequence(GpuChannel* channel, int tex, const u8* events, u32 n, 
                 break;
             default: break;
         }
-        u64 drawn = g_vk_drawn;
+        u64 drawn = vk_drawn();
         vk_lock();
         rt_clear(channel, target, MEMO_SIDE, MEMO_SIDE, 0, 0);
         r[0x851] = tex ? LIFE_TEX_PROGRAM : LIFE_CB_PROGRAM;
@@ -1664,7 +1459,7 @@ static int last_sequence(GpuChannel* channel, int tex, const u8* events, u32 n, 
                 for (u32 b = 0; b < ngone; b++) counts->reused |= views[a] == gone[b];
         }
         vk_unlock();
-        CHECK(g_vk_drawn == drawn + 1);
+        CHECK(vk_drawn() == drawn + 1);
     }
     VkDescriptorHeapStats after;
     vk_descriptor_heaps_get_stats(&after);
@@ -1795,35 +1590,37 @@ static int check_draw_memo(void) {
     }
     /* A, B, A and B, A, B: the third draw takes the first one's state from the table */
     const MemoDraw aba[] = {{MEMO_GREEN, 0, 0, 0}, {MEMO_BLUE, 0, 0, 0}, {MEMO_GREEN, 0, 0, 0}, {MEMO_BLUE, 0, 0, 0}};
-    CHECK(!memo_case(channel, "A, B, A, B", aba, 4, 2));
-    /* one key, two vertex formats (the position from another stream): two entries of one set, each draw taking its
-       own format's */
+    CHECK(!memo_case(channel, "A, B, A, B", aba, 4, 2, 2));
+    /* one key, two vertex formats (the position from another stream). With dynamic vertex input, one entry for the two
+       formats (render.c's vertex_format_replan), which each draw after the first takes as the last draw's entry, with
+       no look in the table. Without it, the format is in the pipeline: two entries of one set, each draw taking its
+       own format's from the table */
     const MemoDraw formats[] = {{MEMO_GREEN, 0, 0, 0}, {MEMO_GREEN, 1, 0, 0}, {MEMO_GREEN, 0, 0, 0},
                                 {MEMO_GREEN, 1, 0, 0}};
-    CHECK(!memo_case(channel, "one state in two vertex formats", formats, 4, 2));
+    CHECK(!memo_case(channel, "one state in two vertex formats", formats, 4, g_vk.vertex_input_dynamic ? 0 : 2,
+                     g_vk.vertex_input_dynamic ? 3 : 2));
     /* a new epoch between: made again (the table keeps within an epoch) */
     const MemoDraw epoch[] = {{MEMO_GREEN, 0, 0, 0}, {MEMO_BLUE, 0, 0, 0}, {MEMO_GREEN, 0, 1, 0}};
-    CHECK(!memo_case(channel, "A, B, a new epoch, A", epoch, 3, 0));
+    CHECK(!memo_case(channel, "A, B, a new epoch, A", epoch, 3, 0, 0));
     /* the program's code written and invalidated between: made again, and the new code drawn */
     const MemoDraw recode[] = {{MEMO_GREEN, 0, 0, 0}, {MEMO_BLUE, 0, 0, 0}, {MEMO_GREEN, 0, 0, 1}};
-    CHECK(!memo_case(channel, "A, B, A's code written, A", recode, 3, 0));
+    CHECK(!memo_case(channel, "A, B, A's code written, A", recode, 3, 0, 0));
     CHECK(!life_cases(channel));
     CHECK(!compute_pending_cases(channel));
     CHECK(!memo_gens_cases(channel));
     CHECK(!over_target_cases(channel));
-    CHECK(!pool_map_cases(channel));
-    CHECK(!pool_map_nvn_case(channel));
     CHECK(!texture_write_case(channel));
     CHECK(!writer_cases(channel));
     CHECK(!inline_block_cases(channel));
     CHECK(!empty_header_cases(channel));
     CHECK(!last_cases(channel));
     free(channel);
-    puts("PASS draw memo: A, B, A and a state in two vertex formats take the table, a new epoch and new code make the "
-         "state again; constant buffers kept past submissions, views, samplers and a stage's last set kept in the "
-         "frame, and CPU, 3D engine and storage result writes, header writes and presents between draws drawn as "
-         "without them; draw_state_check=1 finds no difference; an inline block kept while another changes, staged "
-         "again when it does; a fragment key kept over a copy of a target and made again with the copy; headers that "
-         "name no texture read zeros, their draws drawn and each header said once");
+    puts("PASS draw memo: A, B, A takes the table, a state in two vertex formats keeps one entry where the vertex "
+         "input is dynamic, a new epoch and new code make the state again; constant buffers kept past submissions, "
+         "views, samplers and a stage's last set kept in the frame, and CPU, 3D engine and storage result writes, "
+         "header writes and presents between draws drawn as without them; draw_state_check=1 finds no difference; an "
+         "inline block kept while another changes, staged again when it does; a fragment key kept over a copy of a "
+         "target and made again with the copy; headers that name no texture read zeros, their draws drawn and each "
+         "header said once");
     return 0;
 }

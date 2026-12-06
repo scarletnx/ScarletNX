@@ -94,7 +94,8 @@ Settings g_settings;
 ShCaps g_spirv_translate;
 VkState g_vk;
 u64 g_vk_dispatches;
-u64 g_vk_drawn;
+u64 vk_drawn(void) { return 0; }
+u64 vk_work_id(void) { return g_vk_dispatches << 2; } /* render.c's: one number, as no draw is recorded here */
 u32 g_vk_present;
 VkResourceStats g_vk_resource_stats;
 u8* gmem_host(u64 gva, u64 size) { abort(); }
@@ -106,6 +107,12 @@ int gpu_mem_dirty_since(u64 since, u64 a, u64 sz) { abort(); }
 void gpu_mem_written_cpu(u64 cpu, u64 size) { abort(); }
 void gpu_mem_written_shader(u64 gva, u64 size) { abort(); }
 u32 gpu_pools(GpuPool* out, u32 cap) { abort(); }
+/* the mappings' generation (guest_pools.c), which vk_buf_mapping_changed moves */
+static u32 g_map_gen = 1;
+u32 gpu_map_gen(void) { return g_map_gen; }
+void gpu_map_changed(void) {
+    if (!++g_map_gen) g_map_gen = 1;
+}
 int mem_alias_any(void) { abort(); }
 int mem_alias_clear(u64 a, u64 size) {
     (void)a;
@@ -123,6 +130,8 @@ void pc_signal(PCond* c) { abort(); }
 int pc_wait(PCond* c, PMutex* m, int64_t timeout_ns) { abort(); }
 void pend_add_pages(PendPages* t, u64 first, u64 last, int delta) { abort(); }
 int pend_hit(const PendPages* t, u64 gva, u64 size) { abort(); }
+void pend_lock(void) { abort(); }
+void pend_unlock(void) { abort(); }
 u8* plat_alias_mirror(void) { abort(); }
 uint64_t plat_ns(void) { abort(); }
 int plat_thread(PThreadFn fn, void* arg, size_t stack) { abort(); }
@@ -157,6 +166,7 @@ void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) { abort();
 int vk_guest_read_ahead(u64 gva, u64 size, VkBuffer buf, u64 at) { abort(); }
 int vk_guest_read_device(u64 gva, u64 size, VkBuffer buf, u64 at) { abort(); }
 u64 vk_hash(const void* p, u64 size) { abort(); }
+_Atomic int g_cbv_any; /* renderer.c's: no inline constant buffer writes are kept here */
 u64 vk_hash_copy(void* dst, const void* src, u64 size) { abort(); }
 void vk_land_through(u64 value) { abort(); }
 u64 vk_last_submit(void) { abort(); }
@@ -285,3 +295,8 @@ int main(void) {
     puts("vk_buffer_owned: ok");
     return 0;
 }
+/* the draw slot of this thread (render.c): this test sets up no draws on a worker */
+_Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
+
+/* render.c's and device.c's calls: this test makes none of them */
+u32 vk_uma_prep_mark(void) { return 0; }

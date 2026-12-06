@@ -1,8 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
+#include "common/gpu/vk/renderdoc.h"
 #include "3ds/gpu/present.h"
 #include "3ds/gpu/vk/vk.h"
 #include "3ds/gpu/vk/vk_render.h"
+#include "common/gpu/vk/marks.h"
 #include "common/gpu/vk/device_settings.h"
 #include "common/gpu/vk/vk_common.h"
 #include "common/memory/host.h"
@@ -119,6 +121,13 @@ static bool choose(SnxVkChoice* c, void* user) {
     want.features.samplerAnisotropy = features.features.samplerAnisotropy;
     void* const enable[] = {&want, &want12, &want13, index8 ? &want_index : NULL, objects ? &want_object : NULL};
     snx_vk_chain(enable, sizeof enable / sizeof *enable);
+    v->checkpoints = snx_vk_marks_choose(c, g_settings.gpu_checkpoints);
+    want.pNext = snx_vk_pacing_choose(&v->pacing, c, g_settings.frame_pacing, want.pNext);
+    /* with shader objects no pipeline is made: the libraries would serve nothing */
+    char gpl_line[256];
+    want.pNext = snx_vk_gpl_choose(&v->gpl, c, objects ? 0 : g_settings.pipeline_libraries, want.pNext, gpl_line,
+                                   sizeof gpl_line);
+    if (!objects) fprintf(stderr, "3ds gpu: %s\n", gpl_line);
     if (!snx_vk_choice_create(c, &want, NULL, NULL, 0)) return false;
     v->index8 = index8 && index_features.indexTypeUint8;
     v->shader_object = objects;
@@ -468,22 +477,6 @@ static bool make_copies(SnxCtrVk* v, const SnxCtrProfile* profile, uint64_t* byt
     }
     return true;
 }
-float snx_ctr_vk_anisotropy(int asked, bool feature, float most, char* line, size_t line_size) {
-    if (line_size) line[0] = 0;
-    if (asked < 2) return 0;
-    if (!feature) {
-        snprintf(line, line_size,
-                 "anisotropy=%d asks for anisotropic filtering, which the device has none of: textures are filtered as "
-                 "the game asks",
-                 asked);
-        return 0;
-    }
-    float value = (float)asked < most ? (float)asked : most;
-    snprintf(line, line_size,
-             "anisotropy=%d: a mipmapped texture the game filters linearly is filtered anisotropically, at most %gx%s",
-             asked, (double)value, value < (float)asked ? ", the device's most" : "");
-    return value;
-}
 void snx_ctr_vk_path_line(int asked, SnxVkMemoryModel model, bool copied, const char* refused, uint64_t bytes,
                           uint32_t type, char* line, size_t line_size) {
     static const char* const models[] = {"is its own, a window of it mapped by the CPU",
@@ -610,6 +603,7 @@ static bool init(SnxCtrMemory* memory, bool headless, char* error, size_t error_
     memset(v, 0, sizeof *v);
     /* a window first: a display server and a Vulkan surface make it the output; without one, and in a headless run
        whatever the host has, frames go to the frame dumps only */
+    snx_renderdoc_load_window(); /* before the instance: RenderDoc's capture layer is an implicit one */
     if (headless) {
         if (!snx_vk_headless_open("scarletnx-ctr", &v->host, error, error_size)) return false;
         fprintf(stderr, "3ds gpu: headless: no SDL video, window or surface; frames go to the dumps only\n");
@@ -664,8 +658,8 @@ static bool init(SnxCtrMemory* memory, bool headless, char* error, size_t error_
     vkGetPhysicalDeviceProperties(v->phys, &v->properties);
     vkGetPhysicalDeviceMemoryProperties(v->phys, &v->memory_properties);
     char said[256];
-    v->anisotropy = snx_ctr_vk_anisotropy(g_settings.anisotropic_filtering, v->anisotropic,
-                                          v->properties.limits.maxSamplerAnisotropy, said, sizeof said);
+    v->anisotropy = snx_vk_anisotropy(g_settings.anisotropic_filtering, v->anisotropic,
+                                      v->properties.limits.maxSamplerAnisotropy, said, sizeof said);
     if (said[0]) fprintf(stderr, "3ds gpu: %s\n", said);
     fprintf(stderr, v->shader_object
                         ? "3ds gpu: draws bind shader objects (VK_EXT_shader_object): no pipeline is made\n"
@@ -688,6 +682,8 @@ static bool init(SnxCtrMemory* memory, bool headless, char* error, size_t error_
         snx_ctr_vk_free();
         return false;
     }
+    v->ring.marks = snx_vk_marks_new(v->phys, v->device, v->family, g_settings.gpu_profile, g_settings.gpu_checkpoints,
+                                     v->checkpoints, "3ds gpu", "frame");
     /* a recording opens the renderer's per-slot state, a rendering pass ends with its command buffer, and what the
        renderer kept for a submission goes when it is done */
     v->ring.begin = snx_ctr_vk_render_begin;
@@ -743,6 +739,7 @@ void snx_ctr_vk_free(void) {
                 snx_ctr_track_set(v->memory, v->ram[i].base, v->ram[i].size, SNX_CTR_TRACK_NONE);
         }
         release_ram(v);
+        snx_vk_marks_free(v->ring.marks, v->device);
         snx_vk_ring_free(&v->ring);
         vkDestroyDevice(v->device, NULL);
     }

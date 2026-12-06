@@ -273,6 +273,32 @@ def check_detached_threads(repo):
     return errors
 
 
+RECORD_INPUT = re.compile(r'(?:->|\.)in\[[^\]]*\]\s*(?:[-+|&^]?=)(?!=)\s*([^;,]+)')
+
+
+def check_record_inputs(repo):
+    """a back end record's input (SgXIns' in[k]) is written by sgx_in, which marks it in the record's inset: the
+    passes and the assembler read the inputs inset names alone, so one written past it is none to them. A 0 (an input
+    made none) is written as it is"""
+    errors = []
+    roots = [repo / 'tools/sailgen', repo / 'src/common/cpu/recompiler']
+    for path in sorted(p for root in roots if root.is_dir() for p in root.rglob('*')):
+        if path.suffix not in {'.h', '.inc'} and not (path.suffix == '.c' and 'recompiler' in path.parts):
+            continue
+        source = without_comments(path.read_text(encoding='utf-8', errors='replace'), literals=False)
+        shown = path.relative_to(repo).as_posix()
+        for match in RECORD_INPUT.finditer(source):
+            body = source.rfind('static inline void sgx_in(', 0, match.start())
+            if match.group(1).strip() == '0' or (body >= 0 and source.find('}', body) > match.start()):
+                continue
+            line = source.count('\n', 0, match.start()) + 1
+            errors.append(
+                f"{shown}:{line}: a record's input written without sgx_in: its inset does not name it, and the passes "
+                'and the assembler read the inputs inset names alone'
+            )
+    return errors
+
+
 THREAD32_STUB = re.compile(
     r'(?<![A-Za-z0-9_])(arm_cpu|hook_a32_cpu)\s*\(\s*(?:CPU|SnxArmCPU)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\{([^}]*)\}'
 )
@@ -301,6 +327,29 @@ def check_test_threads(repo):
                     'the registers from the CPU and the CPU from the registers, in one struct, as '
                     "tests/hook_install_a32.c's Thread32 (src/nx/runtime/arm.c does it in KThread)"
                 )
+    return errors
+
+
+WATCH_INIT = re.compile(r'(?<![A-Za-z0-9_])vita_watch_init\s*\(')
+WATCH_FAULTS = re.compile(r'(?<![A-Za-z0-9_])(vita_test_take_faults|vita_watch_fault)\s*\(')
+
+
+def check_watch_faults(repo):
+    """a test that starts the Vita's watch takes its faults: the watch write-protects the guest pages the renderer read,
+    and a CPU device's threads (lavapipe's, the CI's) then write them as they draw into imported memory, a SIGSEGV
+    with no handler where a GPU's writes fault nothing; the runtime installs its handler (vita/runtime/run.c)"""
+    errors = []
+    for path in sorted((repo / 'tests').rglob('*.c')):
+        source = without_comments(path.read_text(encoding='utf-8', errors='replace'), literals=False)
+        start = WATCH_INIT.search(source)
+        if not start or WATCH_FAULTS.search(source):
+            continue
+        line = source.count('\n', 0, start.start()) + 1
+        errors.append(
+            f'{path.relative_to(repo).as_posix()}:{line}: vita_watch_init and no handler of its faults: a CPU '
+            "device's threads write the pages it protects, a SIGSEGV; call vita_test_take_faults "
+            "(tests/support/vita_faults.h) first, as vita/runtime/run.c installs the runtime's"
+        )
     return errors
 
 
@@ -1512,8 +1561,10 @@ def main():
         + check_environment(args.repo.resolve())
         + check_driver_settings(args.repo.resolve())
         + check_test_threads(args.repo.resolve())
+        + check_watch_faults(args.repo.resolve())
         + check_window_pixels(args.repo.resolve())
         + check_detached_threads(args.repo.resolve())
+        + check_record_inputs(args.repo.resolve())
         + check_state_fns(args.repo.resolve())
         + check_dynamic_descriptors(args.repo.resolve())
         + check_packages(args.repo.resolve())

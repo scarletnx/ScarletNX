@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "3ds/aot/ctr_module.h"
+#include "common/utilities/game_log.h"
+#include "common/utilities/tracy.h"
+#include "common/utilities/menu_window.h"
 #include "3ds/loader/smdh.h"
 #include "3ds/aot/ctr_compile.h"
 #include "3ds/aot/ctr_jit.h"
@@ -209,6 +212,12 @@ static int state_save(void* game, const char* path, const uint8_t* thumb, char* 
 static int state_load(void* game, const char* path, char* why, size_t whysize) {
     return snx_ctr_state_load((SnxCtrProcess*)game, path, why, whysize);
 }
+static struct {
+    int argc;
+    char** argv;
+} g_run; /* the command line snx_ctr_aot_command_line gave */
+void snx_ctr_aot_command_line(int argc, char** argv) { g_run.argc = argc, g_run.argv = argv; }
+
 /* between two dispatches: a save states' key asked (F7, F8, F9) and the unattended saves and loads due at ms of the run's
    clock, in states/ of the game's folder as a Switch game's, the screens' last frames their picture */
 static void states_step(SnxCtrProcess* process, const char* directory, double ms) {
@@ -235,6 +244,10 @@ int snx_ctr_aot_run(const char* directory, const SnxCtrSource* game, SnxCtrModel
     SnxCtrNative native = {0};
     char *module_path = NULL, *frame_dir = NULL, *wav = NULL, title[192];
     int result = 1;
+    /* the game's log, before any thread of the run's: every line from here in <name>.log too */
+    char logged[1600];
+    if (snx_game_log_start(directory, snx_path_leaf(directory), &g_settings.log_size_limit, logged, sizeof logged))
+        fprintf(stderr, "scarletnx-3ds: %s: the run's lines are on the terminal alone\n", logged);
     if (!(game ? snx_ctr_image_from_source(game, &image, error, error_size)
               : snx_ctr_image_load(directory, &image, error, error_size)))
         goto done;
@@ -308,8 +321,22 @@ int snx_ctr_aot_run(const char* directory, const SnxCtrSource* game, SnxCtrModel
            snx_build_log_line(), id);
     snx_run_log_line(run, (long long)time(NULL));
     printf("%s\n", run);
+    /* the window's settings, and a run's with none (state_save, state_load), as a GBA or DS run reads them: the game's
+       .ini, the command line, its picks */
+    vpad_console(&snx_vpad_3ds);
+    snx_vpad_sdl_settings(SNX_SYSTEM_3DS);
+    vpad_settings(directory, snx_path_leaf(directory), g_run.argc, g_run.argv);
+    snx_menu_window_open(SNX_SYSTEM_3DS, directory, snx_path_leaf(directory)); /* the game's menu: Back, F2, Home */
+    if (snx_tracy_console(directory, snx_path_leaf(directory), headless))
+        fputs("scarletnx-3ds: tracy: no capture this run; it goes on without one\n", stderr);
     if (!snx_ctr_present_init(process->memory, frame_dir, headless)) {
         printf("The presenter did not start: no frames will be drawn, shown or saved\n");
+        /* a window someone plays at, no budget: it would show nothing */
+        if (!headless && !(seconds > 0) && !limit && frames_limit == UINT64_MAX) {
+            snprintf(error, error_size, "no Vulkan device for the game's window: %s", snx_ctr_present_why());
+            result = SNX_CTR_RUN_NO_GPU;
+            goto done;
+        }
         if (frames_limit != UINT64_MAX && frames_limit > 0) {
             snprintf(error, error_size, "--frames needs a Vulkan presenter");
             result = 1;
@@ -317,11 +344,9 @@ int snx_ctr_aot_run(const char* directory, const SnxCtrSource* game, SnxCtrModel
         }
     } else {
         snx_ctr_vk_pipeline_cache_open(directory); /* before the first draw */
-        { /* the runtime's keys in its window, and the on-screen controls' and keys' settings, from the game's .ini */
+        snx_ctr_vk_prepared_open(directory);       /* with the driver's cache, which its pipelines are made with */
+        {                                          /* the runtime's keys and the on-screen controls in its window */
             char* ini = snx_game_ini(directory, snx_path_leaf(directory));
-            vpad_console(&snx_vpad_3ds);
-            snx_vpad_sdl_settings();
-            vpad_settings(directory, snx_path_leaf(directory), 0, NULL);
             snx_ctr_present_game(directory, ini);
             free(ini);
         }
@@ -337,7 +362,7 @@ int snx_ctr_aot_run(const char* directory, const SnxCtrSource* game, SnxCtrModel
     /* Runs until the game exits or its window is closed, as a Switch game does, or for the --max-blocks, --seconds
        or --frames budget. The dispatch goes in slices so the window's events are seen between them */
     uint64_t executed = 0;
-    bool closed = false, timed = false, ran_frames = frames_limit == 0;
+    bool closed = false, timed = false, ran_frames = frames_limit == 0, lost = false;
     double deadline = seconds > 0 ? snx_seconds() + seconds : 0;
     SnxCtrRunResult state = SNX_CTR_RUN_BUDGET;
     printf("Running ARM11 static AOT%s\n", snx_ctr_space_base(process->space) ? " in a flat 4 GiB space" : "");
@@ -358,6 +383,7 @@ int snx_ctr_aot_run(const char* directory, const SnxCtrSource* game, SnxCtrModel
         /* a service, or a save state loaded only in part, may end the run between two dispatches */
         if (state != SNX_CTR_RUN_BUDGET || process->stopped[0] || (limit && executed >= limit)) break;
         if ((closed = snx_ctr_present_closed())) break;
+        if ((lost = snx_ctr_present_lost(error, error_size))) break;
         if (frames_limit != UINT64_MAX && snx_ctr_present_frames() >= frames_limit) {
             ran_frames = true;
             break;
@@ -365,7 +391,10 @@ int snx_ctr_aot_run(const char* directory, const SnxCtrSource* game, SnxCtrModel
         if ((timed = deadline && snx_seconds() >= deadline)) break;
     }
     SnxArmCPU* cpu = snx_ctr_process_cpu(process);
-    if (state == SNX_CTR_RUN_EXIT) {
+    if (lost) {
+        report_threads(process);
+        result = SNX_CTR_RUN_GPU_LOST;
+    } else if (state == SNX_CTR_RUN_EXIT) {
         /* ExitThread ends the process when it was the last thread, and its r0 means nothing then */
         if (process->last_svc == 0x09)
             printf("Guest's last thread exited: blocks=%" PRIu64 "\n", executed);
@@ -410,8 +439,10 @@ int snx_ctr_aot_run(const char* directory, const SnxCtrSource* game, SnxCtrModel
             if (!result) result = 1;
         }
     }
+    snx_tracy_shutdown();       /* a capture's lines before the last */
     if (!result) puts("Exit."); /* a run that ended well says so last, as every driver's */
 done:
+    snx_tracy_shutdown(); /* a stop before the end: the capture keeps what came */
     ctr_host_faults(NULL, NULL, NULL, NULL);
     snx_ctr_jit_free(jit);
     snx_ctr_present_free();

@@ -4,6 +4,7 @@
    GpuDriverMetadata.kt and native.cpp (SupportsCustomDriver); the rest is ScarletNX's */
 #include "common/utilities/gpu_driver.h"
 #include "common/utilities/common.h"
+#include "common/utilities/c_locale.h"
 #include <yyjson.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,7 +35,7 @@ static int field(yyjson_val* root, const char* key, int needed, char* out, size_
     if (yyjson_is_str(item))
         text = yyjson_get_str(item);
     else if (yyjson_is_num(item)) {
-        snprintf(number, sizeof number, "%.17g", yyjson_get_num(item));
+        snx_snprintf_c(number, sizeof number, "%.17g", yyjson_get_num(item));
         text = number;
     } else {
         shown = yyjson_val_write(item, 0, NULL);

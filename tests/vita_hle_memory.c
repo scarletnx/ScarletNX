@@ -6,6 +6,7 @@
 #include "vita/hle/hle.h"
 #include "vita/gpu/gxm.h"
 #include "common/utilities/common.h"
+#include "support/comma_locale.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -560,6 +561,27 @@ static void libc_field_widths(VitaProcess* p, VitaThread* t, uint32_t mem) {
     strcpy(vita_ptr(p, mem), "%99999999999d");
     assert(CALL(libc, "sprintf", out, mem, 5) == 4096 && text[4095] == '5' && text[0] == ' ');
 }
+/* the game's C library's numbers under a process locale whose decimal point is a comma (a library's
+   setlocale(LC_ALL, "")) are the C locale's: _Stod reads "2.5" whole, sscanf's %f 0.75, sprintf's %.2f writes 0.50 */
+double vita_libc_lc_stod(VitaProcess* p, VitaThread* t, uint32_t string, uint32_t endptr, int32_t pten);
+static void libc_numbers_comma(VitaProcess* p, VitaThread* t) {
+    const VitaHle* libc = vita_hle_table;
+    if (!test_comma_locale()) {
+        test_comma_locale_skip("vita_hle_memory");
+        return;
+    }
+    uint32_t b = words_block(p);
+    float f;
+    strcpy(vita_ptr(p, b), "2.5");
+    assert(vita_libc_lc_stod(p, t, b, b + 0x100, 0) == 2.5 && vita_read32(p, b + 0x100) == b + 3);
+    strcpy(vita_ptr(p, b + 0x200), "0.75"), strcpy(vita_ptr(p, b + 0x240), "%f");
+    assert(CALL(libc, "sscanf", b + 0x200, b + 0x240, b + 0x280) == 1);
+    memcpy(&f, vita_ptr(p, b + 0x280), sizeof f);
+    assert(f == 0.75f);
+    strcpy(vita_ptr(p, b + 0x300), "%.2f");
+    assert(CALL(libc, "sprintf", b + 0x400, b + 0x300, 0, 0x3FE00000u) == 4 && !strcmp(vita_ptr(p, b + 0x400), "0.50"));
+    setlocale(LC_ALL, "C");
+}
 /* a file opened in a mounted archive closes with it: once the archive is unmounted its handle names no file, where it
    would read the archive's freed tables. The archive is a PSARC of one stored file: the header, the manifest's entry
    and the file's (30 bytes each: a hash, the first block, the size and the offset), their blocks' sizes, then the
@@ -588,9 +610,31 @@ static void fios_archive_unmount(VitaProcess* p, VitaThread* t) {
            t->cpu.r[1] == UINT32_MAX);
 }
 
+/* a module whose data passes 16 MB (a large .bss, as a program with big static buffers has): the user memory starts
+   past it, on the next MB, and the memory blocks never land on it */
+static void large_image(const char* folder) {
+    char error[256] = {0};
+    VitaImage image = {0};
+    image.segment_count = 1;
+    image.segment[0] = (VitaSegment){.address = 0x811e0000u, .size = 0x10bf4a0u, .flags = 6};
+    image.segment[0].bytes = calloc(1, image.segment[0].size);
+    assert(image.segment[0].bytes);
+    image.segment[0].bytes[image.segment[0].size - 1] = 0x5a;
+    VitaProcess* p = vita_process_new(&image, folder, error, sizeof error);
+    if (!p) fprintf(stderr, "vita_process_new: %s\n", error);
+    assert(p);
+    if (p->user.base != 0x82300000u) fprintf(stderr, "user memory at 0x%08x\n", (unsigned)p->user.base);
+    assert(p->user.base == 0x82300000u && p->user.next >= p->user.base);
+    assert(*(unsigned char*)vita_ptr(p, 0x811e0000u + 0x10bf4a0u - 1) == 0x5a);
+    uint32_t block = vita_alloc(p, &p->user, 0x10000, 0x1000);
+    assert(block >= 0x82300000u);
+    vita_process_free(p);
+    free(image.segment[0].bytes);
+}
 int main(void) {
     char *root = snx_temp_dir(NULL), *folder = root ? snx_path_join(root, "game") : NULL, error[256] = {0};
     assert(folder && !snx_mkdirs(folder));
+    large_image(folder);
     VitaImage image = {0};
     VitaProcess* p = vita_process_new(&image, folder, error, sizeof error);
     if (!p) fprintf(stderr, "vita_process_new: %s\n", error);
@@ -615,6 +659,7 @@ int main(void) {
     libc_stream_sizes(p, t);
     unmapped_outputs(p, t, mem);
     libc_field_widths(p, t, mem);
+    libc_numbers_comma(p, t);
     fios_archive_unmount(p, t);
     vita_process_free(p);
     assert(!snx_remove_tree(root));

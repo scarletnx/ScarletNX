@@ -6,6 +6,7 @@
    effect */
 #include "3ds/board/clock.h"
 #include "common/utilities/common.h"
+#include "support/comma_locale.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,6 +92,11 @@ int main(void) {
     parse("30fps", SNX_CTR_PACE_CONSOLE, true, 30,
           "fps_limit=30fps is not game, 0 or a whole number of frames a second from 10 to 1000: it takes 30");
     parse("fast", 120, false, 120, "fps_limit=fast is not game or a number of frames a second: it keeps 120");
+    if (test_comma_locale()) { /* a decimal comma the process took from a library: "120.0" is 120, nothing after it */
+        parse("120.0", SNX_CTR_PACE_CONSOLE, true, 120, "");
+        setlocale(LC_ALL, "C");
+    } else
+        test_comma_locale_skip("3ds_clock");
     char text[16];
     snx_pace_text(SNX_CTR_PACE_NONE, text, sizeof text);
     CHECK(!strcmp(text, "0"));

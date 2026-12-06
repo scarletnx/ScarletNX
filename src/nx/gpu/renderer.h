@@ -78,6 +78,9 @@ typedef struct Renderer {
     /* NVN capture control: Begin 0, End 1, Pause 2, Resume 3. Save/import the GPU byte counters without a host read. */
     int (*xfb_control)(u32 owner, u64 control, u32 what, u32 stride, DrawOwner* o);
     void (*draw_texture)(const DsState* ds, const DrawTexture* t);
+    /* the end of a record of one of the calls above (clear, draw, xfb_control, draw_texture, discard): more when the
+       same thread runs another such record next, so what the renderer took for this one can stay for it. NULL: none */
+    void (*record_end)(int more);
     /* A program given as SPIR-V (the GL layer's, compiled from GLSL), which a draw names in DsPrograms.code[] as
        DS_HOST_PROGRAM | id: a vertex (ST_VS) or fragment (ST_FS) module whose resources take shader.h's bindings
        (SNX_VKB_) in its stage's descriptor set, as si describes them (the constant buffers and texture slots it reads,
@@ -291,6 +294,20 @@ extern u64 g_draws; /* the draws given to the renderer (gpu_draw), for the count
 /* the front end's draw and dispatch: what the front end counts and holds back is done here, on its side, and the
    renderer's call does only the renderer's work */
 void gpu_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o);
+/* whether the running draw record came right after a draw record of the same slot, with no record between them, and
+   is not a fresh one */
+int gpu_ds_adjacent(void);
+void gpu_ds_adjacent_pass(void); /* the record that runs now leaves the draw before adjacent */
+/* A probe of a draw record's steps on the renderer's side: counter ticks at each mark of the draw being run (0 where it
+   didn't come there), summed by ds_run for each draw that reached them all. gpu_draw_marks_take: the sums since the
+   last take, and the draws */
+enum { DM_START, DM_APPLIED, DM_CALL, DM_LOCKED, DM_RENDER, DM_MAIN_DONE, DM_RENDER_DONE, DM_UNLOCKING, DM_UNLOCKED,
+       DM_N };
+extern u64 g_draw_marks[DM_N];
+/* a mark's ticks, where the draw_timing setting is on (0, no mark, where it is off). The file that uses it includes
+   nx/runtime/options.h */
+#define DRAW_MARK() (g_settings.draw_timing ? __builtin_readcyclecounter() : 0)
+u64 gpu_draw_marks_take(u64 sums[DM_N]);
 void gpu_clear(const DsState* ds, const DrawClear* c, const DrawOwner* o);
 void gpu_draw_texture(const DsState* ds, const DrawTexture* t);
 void gpu_discard(const DsState* ds, u32 targets);
@@ -338,6 +355,7 @@ extern _Atomic int g_gfx_any;     /* graphics storage-buffer results are pending
 extern _Atomic int g_gfx_img_any; /* graphics storage-image results are pending somewhere */
 extern _Atomic int g_uma_any;     /* writes into guest memory in place are pending somewhere (gpu/vk/uma.c) */
 extern _Atomic int g_mir_any;     /* writes of the GPU mirror's programs are pending somewhere (gpu/vk/mirror.c) */
+extern _Atomic int g_cbv_any;     /* inline constant buffer writes are pending somewhere (gpu/vk/cbver.c) */
 extern _Atomic u64 g_tex_cache_hits, g_tex_cache_misses, g_tex_upload_bytes, g_tex_frees; /* added to atomically */
 
 #endif

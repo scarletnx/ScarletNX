@@ -4,6 +4,7 @@
    none at all. Every block the native back end's: the module; a block it leaves, a host with no native back end for
    AArch32: refused, naming the block */
 #include "common/cpu/recompiler/mach/native.h"
+#include "common/cpu/recompiler/object/link.h"
 #include "common/utilities/common.h"
 #include "common/utilities/endian.h"
 #include "nx/loader/module.h"
@@ -109,6 +110,104 @@ static int build(const char* output) {
     return snx_build_module_arm(&loaded, &options, &job);
 }
 
+/* the successor the first block of a pair jumps to: the second block's key, and no more */
+static size_t pair_next(void* user, uint32_t key, size_t units, size_t count, uint32_t keys[2]) {
+    (void)user, (void)units, (void)count;
+    if (key != START) return 0;
+    keys[0] = START + 8;
+    return 1;
+}
+
+/* the ELF64 symbol named name in object, its binding and visibility as st_info >> 4 and st_other & 3. 1 when the object
+   defines it, 0 otherwise (an object that is no ELF64 is that too) */
+static int elf_defines(const unsigned char* o, size_t size, const char* name, unsigned* bind, unsigned* vis) {
+    if (size < 0x40 || memcmp(o, "\177ELF", 4) || o[4] != 2 || o[5] != 1) return 0;
+    uint64_t shoff = snx_ld_le64(o + 0x28);
+    size_t shentsize = snx_ld_le16(o + 0x3a), shnum = snx_ld_le16(o + 0x3c);
+    if (shentsize < 0x40 || shoff > size || shnum > (size - shoff) / shentsize) return 0;
+    for (size_t s = 0; s < shnum; ++s) {
+        const unsigned char* sh = o + shoff + s * shentsize;
+        if (snx_ld_le32(sh + 4) != 2) continue; /* SHT_SYMTAB */
+        uint64_t sym = snx_ld_le64(sh + 0x18), syms = snx_ld_le64(sh + 0x20);
+        uint32_t link = snx_ld_le32(sh + 0x28);
+        if (link >= shnum) return 0;
+        const unsigned char* strsh = o + shoff + link * shentsize;
+        uint64_t str = snx_ld_le64(strsh + 0x18), strs = snx_ld_le64(strsh + 0x20);
+        if (sym > size || syms > size - sym || str > size || strs > size - str) return 0;
+        for (uint64_t k = 0; k + 24 <= syms; k += 24) {
+            const unsigned char* e = o + sym + k;
+            uint32_t at = snx_ld_le32(e);
+            if (at >= strs || snx_ld_le16(e + 6) == 0) continue; /* undefined */
+            if (strncmp((const char*)o + str + at, name, strs - at)) continue;
+            *bind = e[4] >> 4, *vis = e[5] & 3;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* two blocks in two back ends, the first's end a direct branch to the second: each object defines its block's entry
+   past the checks (XA_), GLOBAL and HIDDEN so the other object's branch can link to it, and the objects link. The first
+   object alone does not link: its branch needs the second's entry */
+static void pair_links(void) {
+    /* B START+8 (the offset 0 of a branch to the next word); ADD r0, r0, #1; BX LR */
+    static const SnxU32 first[1] = {0xEA000000u}, second[2] = {0xE2800001u, 0xE12FFF1Eu};
+    unsigned char *code = NULL, *object[2] = {NULL, NULL};
+    size_t size[2] = {0, 0}, consumed = 0, blocks = 0;
+    char error[256], entry[2][24], exported[24];
+    const char* exports[1] = {exported};
+    SnxLinkInput inputs[2];
+    SnxLinkOutput linked = {0, 0};
+    SnxNativeArm* c[2];
+    int ok = 1;
+    snprintf(entry[0], sizeof entry[0], "XA_%08x", (unsigned)START);
+    snprintf(entry[1], sizeof entry[1], "XA_%08x", (unsigned)(START + 8));
+    snprintf(exported, sizeof exported, "%s", entry[1]);
+    for (int i = 0; i < 2; ++i) c[i] = snx_native_arm_new();
+    code = (unsigned char*)malloc(8);
+    CHECK(c[0] && c[1] && code, "two native AArch32 compilers and their code");
+    if (!c[0] || !c[1] || !code) goto done;
+    /* the first block, its successor the second block's key */
+    snx_st_le32(code, first[0]);
+    ok = snx_native_arm_block(c[0], NULL, code, 1, START, &consumed, pair_next, NULL);
+    CHECK(ok && consumed == 1, "the first block made by its back end, one word: %s", snx_native_arm_why(c[0]));
+    ok = snx_native_arm_object(c[0], &object[0], &size[0], &blocks);
+    CHECK(!ok, "the first back end's object");
+    /* the second block, in the other back end, with no successor */
+    snx_st_le32(code, second[0]), snx_st_le32(code + 4, second[1]);
+    ok = snx_native_arm_block(c[1], NULL, code, 2, START + 8, &consumed, pair_next, NULL);
+    CHECK(ok && consumed == 2, "the second block made by its back end, two words: %s", snx_native_arm_why(c[1]));
+    ok = snx_native_arm_object(c[1], &object[1], &size[1], &blocks);
+    CHECK(!ok, "the second back end's object");
+    if (!object[0] || !object[1]) goto done;
+    /* each object defines its entry, global and hidden. Only the hosts whose back end writes ELF say it this way: a
+       COFF object has no hidden visibility to read, and its link below is what catches a local entry there */
+    for (int i = 0; i < 2; ++i) {
+        unsigned bind = 0, vis = 0;
+        if (memcmp(object[i], "\177ELF", 4)) continue;
+        CHECK(elf_defines(object[i], size[i], entry[i], &bind, &vis), "object %d defines %s", i, entry[i]);
+        CHECK(bind == 1 && vis == 2, "object %d: %s is GLOBAL (bind %u) and HIDDEN (visibility %u)", i, entry[i], bind,
+              vis);
+    }
+    inputs[0] = (SnxLinkInput){object[0], size[0], "first"};
+    inputs[1] = (SnxLinkInput){object[1], size[1], "second"};
+    /* the first object alone leaves its branch with no target */
+    CHECK(snx_link(inputs, 1, NULL, 0, "pair-alone" SUFFIX, &linked, error, sizeof error),
+          "the first object alone does not link");
+    CHECK(strstr(error, entry[1]), "the first object alone names the entry it needs: %s", error);
+    free(linked.data), linked.data = NULL;
+    /* both link, and the module exports the second block's entry */
+    CHECK(!snx_link(inputs, 2, exports, 1, "pair" SUFFIX, &linked, error, sizeof error) && linked.size > 0,
+          "the two objects link into a module: %s", error);
+done:
+    for (int i = 0; i < 2; ++i) {
+        if (c[i]) snx_native_arm_free(c[i]);
+        free(object[i]);
+    }
+    free(code);
+    free(linked.data);
+}
+
 int snx_test_arm_native(const char* folder) {
     char *module = snx_path_join(folder, "a32" SUFFIX), *output = snx_path_join(folder, "a32-left" SUFFIX);
     char wanted[512];
@@ -137,6 +236,8 @@ int snx_test_arm_native(const char* folder) {
     CHECK(rc && !strcmp(g_nx_module_native_arm.said, wanted) && !snx_is_file(output),
           "a host with no native back end for AArch32: %s", g_nx_module_native_arm.said);
     free(output);
+    /* a unit's block branches into another unit's: each entry is global, so the two units link */
+    pair_links();
     free(module);
     return g_nx_module_native_arm.failures;
 }

@@ -170,7 +170,13 @@ static void fold_done(void) {
         c->reported = c->sum_end;
     }
 }
+static void query_draw_locked(VkCommandBuffer cb, u32 owner);
 void vk_query_draw(VkCommandBuffer cb, u32 owner) {
+    t_rec_neutral++; /* a segment's end and begin keep the draw before's bindings (g_rec_seq) */
+    query_draw_locked(cb, owner);
+    t_rec_neutral--;
+}
+static void query_draw_locked(VkCommandBuffer cb, u32 owner) {
     QCounter* c = counter(owner, 0);
     int own = c ? (int)(c - g_qc) + 1 : 0;
     if (g_q.open) {
@@ -194,7 +200,9 @@ void vk_query_draw(VkCommandBuffer cb, u32 owner) {
 }
 void vk_query_pass_end(VkCommandBuffer cb) {
     if (!g_q.open) return;
+    t_rec_neutral++;
     rec_CmdEndQuery(cb, g_qpool, (u32)((g_q.next - 1) % QN));
+    t_rec_neutral--;
     g_q.open = 0;
 }
 void vk_query_flush(VkCommandBuffer cb) {
@@ -266,6 +274,7 @@ void vk_query_enable(u32 owner, int on) {
     }
     c->disabled = !on;
 }
+int vk_query_open(void) { return g_q.open; }
 int vk_query_enabled(u32 owner) {
     QCounter* c = counter(owner, 0);
     return c && c->started && !c->disabled;

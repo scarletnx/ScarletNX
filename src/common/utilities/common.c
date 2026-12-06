@@ -13,6 +13,7 @@
 #endif
 #include "common/utilities/common.h"
 #include "common/platform/thread.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/ascii.h"
 #include "common/utilities/bits.h"
 #include "common/utilities/endian.h"
@@ -239,7 +240,7 @@ char* snx_game_folder(const char* repo, const char* outdir, const char* argv0, c
 }
 int snx_parse_seconds(const char* text, double* seconds) {
     char* end = NULL;
-    return text && (*seconds = strtod(text, &end)) > 0 && !*end && *seconds <= 1e9;
+    return text && (*seconds = snx_strtod(text, &end)) > 0 && !*end && *seconds <= 1e9;
 }
 char* snx_executable(const char* argv0) {
 #ifdef _WIN32
@@ -1667,12 +1668,21 @@ void snx_phases_line(char* out, size_t size, const SnxRecompilePhases* p) {
              p->discovery, p->compile, p->units, p->threads, p->threads == 1u ? "" : "s", p->descriptor, end, peak);
 }
 void snx_ssa_line(char* out, size_t size, const SnxSsaCount* ssa, SnxU64 guest) {
+    char stored[48];
+    if (ssa->packed)
+        snprintf(stored, sizeof stored, "%.1f MiB stored", (double)ssa->packed / 1048576.0);
+    else
+        snprintf(stored, sizeof stored, "none stored");
     snprintf(out, size,
              "ssa: %llu instructions for %llu guest instructions (%.2f each) in %llu regions, %.1f MiB as the back "
-             "end holds it, %.1f MiB stored",
+             "end holds it, %s",
              (unsigned long long)ssa->instructions, (unsigned long long)guest,
              guest ? (double)ssa->instructions / (double)guest : 0.0, (unsigned long long)ssa->region_count,
-             (double)ssa->bytes / 1048576.0, (double)ssa->packed / 1048576.0);
+             (double)ssa->bytes / 1048576.0, stored);
+}
+void snx_ssa_held_line(char* out, size_t size, const SnxSsaCount* ssa) {
+    snprintf(out, size, "ssa held: %.1f MiB at most at once, code units' regions waiting for their assembly",
+             (double)ssa->held / 1048576.0);
 }
 void snx_ssa_kinds_line(char* out, size_t size, const SnxSsaCount* ssa, SnxU64 guest) {
     /* mach.h's order: SEL, LOAD, STORE, STORE_FLAG, SETCC, RET, UNDEF, MACHINE, VEC, COLD, PGET, PSET, then a general

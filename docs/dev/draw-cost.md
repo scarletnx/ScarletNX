@@ -235,6 +235,108 @@ and the epoch moves at each submission and wait. So no event is not no write unt
 That is a wait for the scanner in the frame, or the intake that each check does now, which is most of what is left of
 `tex_memo_unwritten` and `quiet_own`.
 
+A probe of 2026-11-29 timed each part of `tex_resolve` on the renderer thread, on the title-screen race with
+`draw_batches` at 0 (about 47 fps, 6,500 draws a present). Each present had about 10,100 resolves:
+
+| Outcome | A present | ns each | ms a present |
+| --- | --- | --- | --- |
+| The recent slot (`g_tex_recent`) | 8,070 | 19 | 0.15 |
+| A memo hit | 1,900 | 490 | 0.93 |
+| The full path | 114 | 830 | 0.09 |
+
+A memo hit spends about 200 ns in its checks: the way search 34, the headers 59, the pending results 47, the GPU
+writes 12, the surface table 8, the images 7, and the recent slot's test before it 28. It spends about 290 ns after
+them, in `vk_tex_recheck` (`tex_check` with `quiet_own`, and the take of drawn targets). The memo hits are the
+textures that the recent slot refuses because a counter moved (a GPU write anywhere, a result added, an epoch).
+
+So the valid bits are worth about 0.24 ms a present if they take out only the memo's checks, and about 0.9 ms if a
+set bit also stands for the texels and takes out the recheck. The bit must then cover all of what `quiet_own` asks:
+the GPU-side writes on the texture's granules, and the CPU's writes on its pages for the epoch. The second is the
+intake problem above. Step 4 is worth more than step 2: the texture part of the two stage sets of a draw is about
+144 ns each, about 1.9 ms a present, and the kept fragment keys are about 0.3 ms.
+
+The pool map on the same branch, with a warm cache (`pool_map=1 writer_barriers=1`), still loses: 45.6 fps against
+47.4. Its versioned pages are in (about 171 pages and 1.4 MB a present, 45 versions), so the November cost of encoding
+every page is gone. What is left is that a mapped slot still does each step of today's slot: `tex_resolve`, the view,
+the sampler and then `vk_pool_gpu_take`. The texture part of a stage set rose from 138 to 181 ns, because the memo's
+slot entries (`slot_entries`) are off for a mapped program, and `tex_bind_view` and `tex_bind_sampler` went from 7 and
+6 ns to 32 and 33 ns. About 1,900 slots a present took their own words for a view of another surface or layout.
+
+So the GPU route is the map with step 2 in front of it: a valid record skips every step of the slot on the CPU, and
+the GPU reads the map. A slot then costs its handle read and a bit test, about 30 ns, where it costs 181 now. At two
+stage sets a draw and 6,500 draws a present, that is about 1.9 ms a present, and the map's barriers at the writers
+stay as they are. The records and the events of `pool_map_shadow` (headers, surfaces, drawn targets, scale, image
+swaps, views) are most of what step 2 needs. Two are missing:
+
+- **The texels.** A skipped slot runs no `vk_tex_recheck`, so nothing loads a texture that the CPU wrote. The event
+  source is the mirror's sync at each submit (`vk_mirror_submit_sync`), which already names the CPU's writes since
+  the last sync over the pages that draws hold (`vk_written_since`, `vk_written_runs`). The pages of each valid
+  record's texture get a watch of their own in the same walk, with no copy into the mirror. A written run clears the
+  records of the textures over it, through the index of 64 KiB buckets. The next draw that names one resolves it,
+  and its recheck loads the texels. The GPU side's writes come through `ADDR_GENS_WRITE`, as step 1 found.
+- **Results pending over a texture.** A result added over a valid record's texture clears it (`tex_memo_unpended`'s
+  event).
+
+This gives a CPU write the same guarantee as the buffers that the mirror serves with `gpu_mirror_sync` at 3: it reaches
+the draws of the next submission. Today's recheck takes in the scans of its own range at the draw (`vk_ww_take`),
+which can see a write earlier. A guest that writes a texture and submits a draw that reads it submits after the
+write, so the sync of that submission sees it.
+
+The steps on this route:
+
+1. Shadow: each mapped slot computes the skip it would make (a valid record, a matching class, no event since) and
+   still runs today's slot. It counts a skip that today's slot contradicts (another view, sampler or word, or a
+   recheck that loaded the texture), and names the first ones with `draw_state_check=1`. The gate is 0 wrong skips
+   over the race and a Maxwell game.
+2. The skip on, behind a setting. The map gives the GPU a slot of the texture table, and the table is there in each
+   descriptor model: one update-after-bind set with descriptor sets (the model of the runs above), its own buffer
+   with descriptor buffers, and a run of each heap with descriptor heaps. A skip changes no binding, so it works the
+   same in the three. Where the map is not there (no device addresses, no unified layouts, no memory for the map),
+   the draw takes today's slot, as it does now.
+3. The fragment key's texture bits from the records' flags, so `fs_key` also skips the resolve of a kept slot.
+
+Step 1 is in (`pool_map_skip` at 1, in `pool_map_gpu.c`). A record that a slot took through the map, or learned, is
+valid for its view class. Its claim also needs the same number kind and the same TSC index, because a view is made
+from both headers (`vk_tex_bind_view`), and a clean page, because a page that the draw changed is not in the draw's
+map. The events come from the GPU address watch, `vk_surf_wrote`, `vk_rt_drawn`, `surf_changed`, the storage images,
+the pending results (`pend_set_watch`), views destroyed, image swaps (`vk_pool_map_swapped`, at once, as a swap can
+come in the draw's own resolve) and changes of the GPU's page tables. The CPU's writes are asked of the write tracking
+for each valid record at each new write epoch of the renderer thread, as `quiet_own` and `tex_memo_unwritten` ask
+them.
+
+The runs on the race found four causes of wrong claims, now in the model: another number kind, another sampler header
+(same texture and texture header, another view), a page changed in the draw, and an image swap under the same Surf.
+After them, a run of 200 s gave 0 wrong claims and no warnings, at about 19,400 right claims a present in the race
+(8,400 in the part before it). About 2,700 slots a present were never valid, and about 850 were cleared by a CPU
+write.
+
+What the shadow costs, and what the skip will keep of it:
+
+- The judge and the note of each slot, about 170 ns a slot over the map alone (350 ns against 181 for the texture
+  part of a stage set). The skip has neither for a valid slot.
+- The intake of the events, 0.15 to 0.45 ms a present. A repeated event is queued once until a record is made valid
+  again, and a bitmap of the 64 KiB buckets with records lets most events return at once. Without these, a target
+  drawn again at each draw sent about 22,600 events a present, which cost 10.9 ms.
+- The walk of the CPU's writes, 0.8 to 1.4 ms a present, about 1.4 µs for each valid record. Now about 0.05 ms, as
+  below.
+
+The walk is cut. A timer of the quick and the full questions found that the walk ran at the first draw of each epoch,
+before the scanner thread had taken that epoch's leaves in. So each first question about a 4 MiB leaf scanned it on
+the renderer thread: 116 full questions a present at about 7 µs each, against 0.02 ms for all the quick ones. Now a
+record is asked at its first claim in an epoch (`tic_fresh`), with the host addresses that it keeps from the note. On
+the race, all the questions are quick then.
+
+That ask later in the frame cleared 2,338 records a present for CPU writes, where the walk cleared 101. The game
+writes the headers of its next frames beside the ones that a frame reads, and the stamp of a 4 KiB page covers 128
+headers. So a header is now compared by its 32 bytes, which the record keeps, not asked by its page. After that, no
+record was cleared by a CPU write, and the right claims went up from about 9,900 to 20,400 a present.
+
+With twice the valid records, the intake grew to 1.9 ms a present, because most buckets that an event hit held only
+records that were no longer valid. The bit of a bucket now means that it can hold a valid record: an event clears it
+where it finds none, and a record made valid sets its bits again. The list of valid records loses the invalid ones at
+each epoch. A run of 200 s then gave 0 wrong claims, about 20,400 right claims a present, 0.33 ms for the intake and
+0.05 ms for the asks. About 40,000 node visits a present remain, because many records share their buckets.
+
 **8. Render targets published only when memory needs them.** A profile of 2026-11-23 of an Ounce game's race, on a
 discrete GPU whose driver imports guest memory as dma-bufs (udmabuf), found `vk_surf_publish` at 21.5% of the GPU
 thread, its largest phase. 18.1% came from one path: the import branch of `rt_watch` publishes every target drawn

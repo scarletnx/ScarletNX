@@ -48,6 +48,7 @@
    the work that bound them is done. A page's state is kept by granule either way, so everything above holds but
    for the draws' writes in place, which a slab does not take: the owner of a granule is of its buffer, which a join
    replaces. */
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include "nx/gpu/gpu.h"
@@ -156,7 +157,8 @@ static struct {
     PgRegion** region; /* by region of guest memory, NULL where no range was asked for */
     u32 regions, nregion, region_max;
     u32 bound;  /* granules with memory */
-    u32 owners; /* granules with an owner: 0 until a draw first writes here, and nothing is ordered until then */
+    /* granules with an owner: 0 until a draw first writes here, and nothing is ordered until then. Atomic */
+    _Atomic u32 owners;
     u64 writes; /* ranges bound for writing in place so far (vk_pages_written) */
     /* The ranges written in place in the submission being recorded, by GPU address. They are stamped as written by
        the GPU when it goes to the queue (vk_pages_submit), which is when a result copied to the ring was stamped at
@@ -254,7 +256,7 @@ static VkBufferCreateInfo pg_buffer_info(VkBufferCreateFlags flags, u64 size, u3
                  VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                  VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                  (g_vk.has_xfb ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0) |
-                 (g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support || g_vk.has_gbuf_address
+                 (g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support || g_vk.has_gbuf_address || g_vk.cb_bda
                       ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                       : 0),
         .sharingMode = fam[0] != fam[1] ? VK_SHARING_MODE_CONCURRENT : VK_SHARING_MODE_EXCLUSIVE,
@@ -386,7 +388,7 @@ static void gran_drop(PgRegion* r, u64 g) {
     g_pages.stats.let_go++;
     if (q->own) {
         vk_own_res_unref(q->own);
-        g_pages.owners--;
+        atomic_fetch_sub_explicit(&g_pages.owners, 1, memory_order_relaxed);
     }
     free(q);
 }
@@ -560,9 +562,9 @@ static void order_note(PgUse* u, u32* n, int* all, u64 lo, u64 hi, u64 work) {
 }
 /* guest memory [lo, hi) is bound in its region's buffer, to read or to write in place: the barrier it needs first */
 static void order_use(u64 lo, u64 hi, int write, int ordered) {
-    if (!g_pages.owners) return; /* no draw has written here: every binding reads, and the copies take their own */
+    if (!atomic_load_explicit(&g_pages.owners, memory_order_relaxed)) return; /* no draw has written here: every binding reads, and the copies take their own */
     order_begin();
-    u64 work = g_vk_drawn + g_vk_dispatches;
+    u64 work = vk_work_id();
     int wait = order_meets(g_pages.order.wr, g_pages.order.nwr, g_pages.order.wr_all, lo, hi, work);
     if (write) {
         wait = (ordered || g_pages.order.required) &&
@@ -806,9 +808,11 @@ static int bring(PgAsk* a) {
                 q->ck_epoch = a->epoch;
                 q->ck_mask = 0;
             }
-            q->used = g_vk_present;
-            q->given = a->sub;
-            q->ck_mask |= (u16)(((1u << (hi - lo + 1)) - 1) << (lo & (PG_PAGES - 1)));
+            /* each store only where it changes something */
+            if (q->used != g_vk_present) q->used = g_vk_present;
+            if (q->given != a->sub) q->given = a->sub;
+            const u16 m = (u16)(((1u << (hi - lo + 1)) - 1) << (lo & (PG_PAGES - 1)));
+            if ((q->ck_mask & m) != m) q->ck_mask |= m;
         }
         return 1;
     }
@@ -873,6 +877,11 @@ static int bring(PgAsk* a) {
     return 1;
 }
 
+/* the counts of vk_pages_get and vk_pages_read for each slot of the draws that bind (vk_render_slot), each on a line
+   of its own */
+static struct {
+    alignas(64) u64 again, served, served_bytes;
+} g_again_slot[VK_RC_SLOTS];
 int vk_pages_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     PgAsk a;
     u64 t0 = len > PG_PATCH_MIN ? plat_ns() : 0;
@@ -885,16 +894,16 @@ int vk_pages_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     if (got <= 0) return got;
     u64 lo = (a.rg << PG_REGION_SHIFT) + a.at;
     order_use(lo, lo + len, 0, 0);
-    g_pages.stats.served++;
-    g_pages.stats.served_bytes += len;
+    g_again_slot[vk_render_slot()].served++;
+    g_again_slot[vk_render_slot()].served_bytes += len;
     *buf = a.buf;
     *off = a.at - a.bias;
     return 1;
 }
 void vk_pages_read(u64 gva, u64 len) {
     u64 cpu = 0;
-    g_pages.stats.again++;
-    if (g_pages.on > 0 && g_pages.owners && gmmu_run(gva, len, &cpu) == len) order_use(cpu, cpu + len, 0, 0);
+    g_again_slot[vk_render_slot()].again++;
+    if (g_pages.on > 0 && atomic_load_explicit(&g_pages.owners, memory_order_relaxed) && gmmu_run(gva, len, &cpu) == len) order_use(cpu, cpu + len, 0, 0);
 }
 
 int vk_pages_write(u64 gva, u64 len, u64 align, int ordered, VkBuffer* buf, u64* off) {
@@ -930,7 +939,7 @@ int vk_pages_write(u64 gva, u64 len, u64 align, int ordered, VkBuffer* buf, u64*
         /* a draw writes it now, and its writes may come from the compute queue, which a move does not wait for */
         vk_devmem_owner(q->mem, NULL);
         /* the first of all: the reads recorded so far in this submission were not kept */
-        if (!g_pages.owners++) {
+        if (!atomic_fetch_add_explicit(&g_pages.owners, 1, memory_order_relaxed)) {
             order_begin();
             g_pages.order.rd_all = 1;
         }
@@ -1063,6 +1072,12 @@ void vk_pages_forget_all(void) {
 
 void vk_pages_log(void) {
     if (g_pages.on <= 0) return;
+    for (u32 i = 0; i < VK_RC_SLOTS; i++) {
+        g_pages.stats.again += g_again_slot[i].again;
+        g_pages.stats.served += g_again_slot[i].served;
+        g_pages.stats.served_bytes += g_again_slot[i].served_bytes;
+        g_again_slot[i].again = g_again_slot[i].served = g_again_slot[i].served_bytes = 0;
+    }
     const u64* no = g_pages.stats.refused;
     LOG("vulkan: page cache over 600 presents: %llu ranges bound again where they were, %llu ranges of more than "
         "1 MiB looked at in %.1f ms\n",
@@ -1085,7 +1100,7 @@ void vk_pages_log(void) {
             g_pages.nslabs, (unsigned long long)g_pages.stats.joins,
             (double)g_pages.stats.joined_bytes / 1048576.0);
     const u64* wno = g_pages.stats.write_refused;
-    if (g_pages.owners || wno[PG_WNO_ASK] || wno[PG_WNO_CPU])
+    if (atomic_load_explicit(&g_pages.owners, memory_order_relaxed) || wno[PG_WNO_ASK] || wno[PG_WNO_CPU])
         LOG("vulkan: page cache, draws' results: %llu ranges written in place (%.1f MB), %llu refused as a read is "
             "or for another owner on their pages, %llu on pages the CPU wrote lately, %llu bytes made the GPU's, "
             "%llu ranges that could not be trapped; %u granules have an owner, %llu idle ones landed; %llu barriers "
@@ -1093,7 +1108,7 @@ void vk_pages_log(void) {
             (unsigned long long)g_pages.stats.written, (double)g_pages.stats.written_bytes / 1048576.0,
             (unsigned long long)(wno[PG_WNO_ASK] + wno[PG_WNO_OWNER]), (unsigned long long)wno[PG_WNO_CPU],
             (unsigned long long)g_pages.stats.published,
-            (unsigned long long)g_pages.stats.not_trapped, g_pages.owners, (unsigned long long)g_pages.stats.landed,
+            (unsigned long long)g_pages.stats.not_trapped, atomic_load_explicit(&g_pages.owners, memory_order_relaxed), (unsigned long long)g_pages.stats.landed,
             (unsigned long long)g_pages.stats.barriers);
     memset(&g_pages.stats, 0, sizeof g_pages.stats);
 }

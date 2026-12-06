@@ -636,7 +636,7 @@ static void test_guest_memory(const char* dir) {
         CHECK(lseek(fd, 0, SEEK_END) == 2 << 20, "the buffer isn't 2 MiB");
         CHECK(!plat_vm_commit(g, 2u << 20), "commit failed");
         g[12345] = 0x5A;
-        CHECK(!plat_vm_share(g, fd, 2u << 20) && v[12345] == 0x5A, "guest memory did not move into it with its bytes");
+        CHECK(!plat_vm_share(g, fd, 0, 2u << 20) && v[12345] == 0x5A, "guest memory did not move into it with its bytes");
         g[777] = 0x11;
         v[778] = 0x22;
         CHECK(v[777] == 0x11 && g[778] == 0x22, "guest memory moved into it and its mapping aren't one memory");
@@ -1247,17 +1247,16 @@ int main(int argc, char** argv) {
         CHECK(opened && found && probe && probe() == 42, "a library opened was not found, or its function");
         /* its every part read in and mapped, the 4 MB it never reads among them; an address in no object, nothing */
         char said[512];
-#if !defined(__APPLE__)
-        long before = rss_kb(SNX_TEST_DL_PROBE);
-#endif
         size_t got = plat_dl_resident(sym, said, sizeof said);
         printf("  %s\n", said);
 #if defined(__APPLE__) /* dyld lists no object's parts */
         CHECK(!got && strstr(said, "is not read ahead"), "plat_dl_resident said nothing of doing nothing on macOS");
 #else
         CHECK(got >= (4u << 20) && strstr(said, " parts "), "plat_dl_resident did not cover the probe's 4 MB part");
+        /* the probe's mappings hold the 4 MB after it, in all. Not the growth: part of it can be resident before
+           the call, from the loader's touches and the kernel's fault-around (more with large folios). */
         if (strstr(said, "(MADV_POPULATE_READ)"))
-            CHECK(rss_kb(SNX_TEST_DL_PROBE) - before >= 4000,
+            CHECK(rss_kb(SNX_TEST_DL_PROBE) >= 4000,
                   "MADV_POPULATE_READ left the probe's unread part unmapped");
         void* heap = malloc(1u << 20);
         CHECK(heap && !plat_dl_resident(heap, said, sizeof said) && strstr(said, "no loaded object holds the address"),

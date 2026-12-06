@@ -246,6 +246,13 @@ static void land_log(const char* const* by) {
             (unsigned long long)(refused - refused_was), (unsigned long long)(begins - begins_was),
             (double)(refused_bytes - refused_bytes_was) / 1048576.0, (unsigned long long)(many_runs - many_runs_was));
     begins_was = begins, refused_was = refused, refused_bytes_was = refused_bytes, many_runs_was = many_runs;
+    static u64 looks_was, pool_looks_was;
+    u64 looks, pool_looks;
+    own_stage_stats(&looks, &pool_looks);
+    if (looks != looks_was)
+        LOG("vulkan: staging the CPU's bytes of owned memory looked at the owners %llu times and at the pool %llu times\n",
+            (unsigned long long)(looks - looks_was), (unsigned long long)(pool_looks - pool_looks_was));
+    looks_was = looks, pool_looks_was = pool_looks;
     vk_lock();
     for (u32 k = 0; k < VK_OWN_BY_N; k++) {
         u64 un = atomic_exchange_explicit(&g_owned.unread[k], 0, memory_order_relaxed),
@@ -483,7 +490,7 @@ VkOwnRes* vk_own_res_new(u64 size, u32 by) {
                      (g_vk.has_xfb ? VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT : 0) |
                      /* an indirect copy or an in-place read names it by its address
                                              (copy_batch_flush, inplace_note) */
-                                          (g_vk.has_copy_indirect || g_vk.has_inplace_loads
+                                          (g_vk.has_copy_indirect || g_vk.has_inplace_loads || g_vk.cb_bda
                                                ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
                                                : 0),
                                  .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
@@ -647,20 +654,26 @@ void vk_own_res_unref(VkOwnRes* r) { res_release(r); }
    submission in between lets the next result take its buffer and write it before the read. Each thread its own: a
    texture load can let go of vk_lock part-way (vk_submit_upload_wait), and another thread's end of a hold would let
    go of this one's results */
-static _Thread_local struct {
+typedef struct {
     VkOwnRes** r;
     u32 n, cap;
-} t_held;
+} VkOwnHeld;
+static _Thread_local VkOwnHeld t_held;
+/* room in h for more results: 0 when there is none */
+static int held_room(VkOwnHeld* h, u32 more) {
+    if (h->n + more <= h->cap) return 1;
+    u32 cap = h->cap ? h->cap : 256;
+    while (cap < h->n + more) cap *= 2;
+    VkOwnRes** r = (VkOwnRes**)realloc(h->r, cap * sizeof *r);
+    if (!r) return 0;
+    h->r = r;
+    h->cap = cap;
+    return 1;
+}
 /* under vk_lock: r kept until this hold of vk_lock ends. 0 when there is no room to note it: the caller copies it
    now */
 static int res_hold(VkOwnRes* r) {
-    if (t_held.n == t_held.cap) {
-        u32 cap = t_held.cap ? t_held.cap * 2 : 256;
-        VkOwnRes** h = (VkOwnRes**)realloc(t_held.r, cap * sizeof *h);
-        if (!h) return 0;
-        t_held.r = h;
-        t_held.cap = cap;
-    }
+    if (!held_room(&t_held, 1)) return 0;
     res_retain(r);
     t_held.r[t_held.n++] = r;
     return 1;
@@ -1234,6 +1247,7 @@ int vk_own_watch(u64 cpu, u64 size) {
        trapped one */
     const int region = vk_uma_region_held(cpu, size);
     if (!region && vk_uma_held(cpu, size)) return -1;
+    vk_cbv_land(cpu, size, VK_CBV_LAND_OWN); /* no trap over the constant buffer writes kept (cbver.c) */
     if (region) {
         const u64 page = plat_vm_page();
         vk_ww_watching(cpu & ~(page - 1), (cpu + size + page - 1) & ~(page - 1));
@@ -1260,6 +1274,7 @@ static int publish_in_place(u64 cpu, u64 size, VkBuffer src, u64 off) {
 }
 
 static void own_publish(u64 cpu, u64 size, VkOwnRes* r, u64 off, int in_place) {
+    vk_cbv_land(cpu, size, VK_CBV_LAND_OWN); /* the constant buffer writes kept there are older (cbver.c) */
     OwnRange o;
     u8* d;
     if (!size) return;
@@ -1371,6 +1386,7 @@ static VkDeviceAddress res_addr(VkOwnRes* r) {
     }
     return r->addr;
 }
+u64 vk_own_address(void* res, u64 res_off) { return res_addr(res) + res_off; }
 
 /* A dispatch's read of results in place (vk_guest_read_inplace): the runs noted, from base in the buffer read, and
    whether the barrier before the dispatch's reads of them is recorded. Copied into staging and read from there, a

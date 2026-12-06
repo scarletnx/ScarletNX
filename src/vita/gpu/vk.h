@@ -4,6 +4,8 @@
 #define SNX_VITA_VK_H
 #include "common/gpu/vk/ring.h"
 #include "common/gpu/vk/swapchain.h"
+#include "common/gpu/vk/gpl.h"
+#include "common/gpu/vk/pacing.h"
 #include "common/gpu/vk/window.h"
 #include <stdbool.h>
 #include <stdint.h>
@@ -31,6 +33,8 @@ typedef struct {
     bool preserve_infnan; /* shaderSignedZeroInfNanPreserveFloat32: the shaders declare SignedZeroInfNanPreserve */
     bool bc; /* the device samples BC1 to BC3 (textureCompressionBC) */
     bool depth16_blit; /* D16 depth images blit both ways (a depth surface scaled to and from its samples) */
+    bool anisotropic;  /* samplerAnisotropy */
+    float anisotropy;  /* the samplers' anisotropy, snx_vk_anisotropy's: 0 for none */
     bool depth_clamp;  /* the device clamps depth rather than clipping it (depthClamp), as the console does */
     bool timeline;     /* timelineSemaphore: the ring's submissions signal a timeline, not fences */
     VkFormat stencil_format; /* a depth and stencil format it renders to (D24S8, else D32S8), UNDEFINED for none */
@@ -38,9 +42,14 @@ typedef struct {
        primitive order within a draw (VK_EXT_rasterization_order_attachment_access) */
     bool local_read, raster_order;
     SnxVkSwapchain swap;
+    SnxVkPacing pacing; /* frame_pacing's (common/gpu/vk/pacing.h) */
+    SnxVkGpl gpl;       /* pipeline_libraries's (common/gpu/vk/gpl.h): the pipelines linked from parts */
+    bool checkpoints;   /* the device is made with vk_checkpoints' extension (common/gpu/vk/marks.h) */
+    SnxVkPaced paced;
     /* a submission slot's acquired image, a swapchain image's rendering done */
     VkSemaphore acquired[VITA_VK_SLOTS], rendered[SNX_VK_SWAP_IMAGES];
     SnxVkRing ring; /* the submissions in flight, VITA_VK_SLOTS of them */
+    uint64_t presents; /* the frames shown, RenderDoc's captures counting by them */
 } VitaVk;
 
 /* the device and the window (none headless, or without a display). False with the reason when the host has no
@@ -75,5 +84,6 @@ void vita_vk_on_submit(void (*submit)(void));
 /* Shows the framebuffer: width by height pixels, pitch pixels a row, R8G8B8A8 bytes at offset in buffer, scaled into
    the window, the on-screen controls over it. False when nothing was shown: no window, or no swapchain image free this
    time */
-bool vita_vk_present(VkBuffer buffer, VkDeviceSize offset, uint32_t pitch, uint32_t width, uint32_t height);
+bool vita_vk_present(VkBuffer buffer, VkDeviceSize offset, uint32_t pitch, VkImage image, uint32_t width,
+                     uint32_t height);
 #endif

@@ -13,6 +13,8 @@
    from its render target while the GPU keeps that newer than memory, or from the copy that a display transfer made
    of it. */
 #include "3ds/gpu/present.h"
+#include "common/utilities/tracy.h"
+#include "common/gpu/vk/gpu_pstate.h"
 #include "3ds/board/clock.h"
 #include "3ds/input/input.h"
 #include "3ds/gpu/vk/vk.h"
@@ -23,6 +25,7 @@
 #include "common/utilities/bits.h"
 #include "common/gpu/vk/notice.h"
 #include "common/gpu/vk/rects.h"
+#include "common/gpu/vk/renderdoc.h"
 #include "common/gpu/vk/present_fx.h"
 #include "common/gpu/vk/swapchain.h"
 #include "common/utilities/build_info.h"
@@ -32,6 +35,7 @@
 #include "common/utilities/vpad_sdl.h"
 #include "common/utilities/state_header.h"
 #include "common/platform/file.h"
+#include "common/utilities/window_fullscreen.h"
 #include "common/utilities/window_icon.h"
 #include "snx_settings.h"
 #include <signal.h>
@@ -61,6 +65,7 @@ typedef struct {
     unsigned scale;         /* the render scale it shows: 1 is the console's */
 } Frame;
 static struct {
+    char why[1024]; /* the last init's failure */
     SnxCtrVkCompute decode;
     Frame frames[2];
     Frame source_dummy; /* bound where a frame is decoded from the guest, which the shader does not read */
@@ -68,6 +73,7 @@ static struct {
     VkDeviceMemory readback_memory;
     unsigned char* readback_view;
     SnxVkSwapchain swap[2]; /* the combined window's, or each screen's own */
+    SnxVkPaced paced[2];    /* their presents' ids, for frame_pacing */
     /* each screen drawn into the window by the effects (common/gpu/vk/present_fx.h): the upscaler and the
        anti-aliasing as the settings say, or the screen sampled in sharp pixels with both Off. A screen's own, as both
        are drawn in one recording, whose frame slot each keeps its images by */
@@ -104,6 +110,7 @@ static struct {
     char* game;            /* the game's folder with its separator, whose captures/ a screenshot goes in */
     SDL_FingerID finger;   /* the finger holding the touch screen, while one does (by_finger) */
     unsigned up : 1, closed : 1, separate : 1, by_finger : 1, keys : 1;
+    uint64_t presents; /* the frames shown in the first window, RenderDoc's captures counting by them */
 } g_present;
 
 static void image_barrier(VkCommandBuffer cb, VkImage image, VkImageLayout old, VkImageLayout next);
@@ -235,6 +242,7 @@ bool snx_ctr_present_init(SnxCtrMemory* memory, const char* frame_dir, bool head
     if (!snx_ctr_vk_init(memory, headless, why, sizeof why)) {
         fprintf(stderr, "3ds gpu: %s\n", why);
         memset(&g_present, 0, sizeof g_present);
+        snprintf(g_present.why, sizeof g_present.why, "%s", why);
         return false; /* the signal handlers stay for a headless run with no Vulkan device */
     }
     /* the device is up: from here the presenter's free unwinds a partial start too */
@@ -289,12 +297,11 @@ bool snx_ctr_present_init(SnxCtrMemory* memory, const char* frame_dir, bool head
     if (g_present.separate) (void)swap_create(1);
     /* vsync's effect: FIFO waits for the display's refresh, mailbox and immediate do not */
     if (g_present.swap[0].swapchain) {
-        VkPresentModeKHR mode = g_present.swap[0].mode;
-        fprintf(stderr, "3ds gpu: the window shows its images %s (vsync=%d)\n",
-                mode == VK_PRESENT_MODE_FIFO_KHR      ? "at the display's refresh, in order (fifo)"
-                : mode == VK_PRESENT_MODE_MAILBOX_KHR ? "the newest at the next refresh (mailbox)"
-                                                      : "at once, tearing (immediate)",
-                g_settings.vsync);
+        char said[160];
+        snx_vk_present_said(g_present.swap[0].mode, g_settings.vsync, said, sizeof said);
+        fprintf(stderr, "3ds gpu: %s\n", said);
+        snx_vk_pacing_said(&v->pacing, g_settings.frame_pacing, said, sizeof said);
+        fprintf(stderr, "3ds gpu: %s\n", said);
     }
     return true;
 }
@@ -318,6 +325,14 @@ void snx_ctr_present_title(const char* name, const char* addons) {
     snx_window_icon(v->host.window);
 }
 bool snx_ctr_present_ready(void) { return g_present.up; }
+const char* snx_ctr_present_why(void) { return g_present.why; }
+bool snx_ctr_present_lost(char* why, size_t why_size) {
+    const SnxCtrVk* v = g_present.up ? snx_ctr_vk() : NULL;
+    if (!v || v->ring.lost == VK_SUCCESS) return false;
+    snprintf(why, why_size, "the GPU stopped answering (%s): no frame is drawn after it",
+             snx_vk_result_str(v->ring.lost));
+    return true;
+}
 bool snx_ctr_present_windowed(void) { return g_present.swap[0].swapchain || g_present.swap[1].swapchain; }
 bool snx_ctr_present_separate(void) {
     return g_present.up && g_present.separate && g_present.swap[0].swapchain && g_present.swap[1].swapchain;
@@ -569,9 +584,8 @@ static void pointer_event(const SDL_Event* event) {
 }
 /* a window to fullscreen and back, said when the system refuses */
 static void fullscreen(SDL_Window* window, bool on) {
-    if (!SDL_SetWindowFullscreen(window, on))
-        fprintf(stderr, "3ds gpu: the window cannot go %s: %s\n", on ? "fullscreen" : "back from fullscreen",
-                SDL_GetError());
+    char why[256];
+    if (!snx_window_fullscreen(window, on, why, sizeof why)) fprintf(stderr, "3ds gpu: %s\n", why);
 }
 void snx_ctr_present_fullscreen(void) {
     const SnxCtrVk* v = snx_ctr_vk();
@@ -594,6 +608,8 @@ static void key_action(int action) {
         g_present.state_ask = action + 1;
     else if (action == HOTKEY_THREAD_DUMP)
         g_present.dump = true;
+    else if (action == HOTKEY_CAPTURE)
+        (void)snx_renderdoc_capture(1); /* the frame after the next present, said in the log and over the game */
     else if (action == HOTKEY_UPSCALER || action == HOTKEY_ANTI_ALIASING) { /* both screens', for the run */
         int* at = action == HOTKEY_ANTI_ALIASING ? &g_present.fx_config.aa : &g_present.fx_config.upscaler;
         *at = action == HOTKEY_ANTI_ALIASING ? snx_fx_aa_next(*at) : snx_fx_upscale_next(*at);
@@ -712,6 +728,7 @@ static void show_screens(VkCommandBuffer cb, unsigned window, uint32_t index, un
 }
 bool snx_ctr_present_frame(unsigned screen, uint32_t pa, unsigned width, unsigned height, unsigned format,
                            unsigned pitch, uint64_t* hash) {
+    SNX_ZONE(z_present, "3ds present"); /* a screen's drawing and present, in a Tracy capture (F10) */
     if (!g_present.up || screen > 1 || !width || !height || width > MAX_SIDE || height > MAX_SIDE || format > 4)
         return false;
     if (!screen) snx_ctr_vk_pipeline_cache_save(false); /* once the game made no pipeline for a while */
@@ -852,7 +869,13 @@ bool snx_ctr_present_frame(unsigned screen, uint32_t pa, unsigned width, unsigne
                                     .swapchainCount = 1,
                                     .pSwapchains = &g_present.swap[window_index].swapchain,
                                     .pImageIndices = &index};
+        if (!window_index) snx_renderdoc_present(v->host.instance.instance, ++g_present.presents);
+        snx_gpu_pstate_present(); /* a kgsl hold lasts while frames are presented */
+        snx_vk_pacing_present(&v->pacing, &g_present.paced[window_index], v->device,
+                              g_present.swap[window_index].swapchain,
+                              g_settings.vsync && g_present.pace == SNX_PACE_CONSOLE, &present, "3ds gpu");
         VkResult shown = vkQueuePresentKHR(v->queue, &present);
+        if (!window_index) SNX_FRAME_MARK(); /* a frame of the capture's timeline, at the top screen's */
         if (shown == VK_ERROR_OUT_OF_DATE_KHR || shown == VK_SUBOPTIMAL_KHR) (void)swap_create(window_index);
     }
     pump();

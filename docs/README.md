@@ -47,6 +47,13 @@ keeps audits and measurements as they were taken.
 - [Status and roadmap](dev/roadmap.md): what is next
 - [The CPU cost of a draw](dev/draw-cost.md): the plan to cut the GPU thread's work for each draw
 - [Render targets as views of their textures](dev/one-image.md): one image for each guest surface, in place of the copies of drawn targets into textures
+- [A draw-level fast path](dev/draw-fast-path.md): what a draw keeps from the draw before, the phases of a draw, and part D's measured ceilings
+- [A draw path that reads guest memory on the GPU](dev/gpu-draw-path.md): the mirror synced at each submit, constant banks by address, and the per-draw block (design, built in part)
+- [Draw templates and draws that the GPU expands](dev/draw-templates.md): the kept resolve, continuation draws, and runs of draws as one indirect draw (design, built in part)
+- [Draws that the CPU only names](dev/named-draws.md): fragment programs that read their texture kinds, no stage sets for each draw, packets that the GPU expands, and state found by content ID (design)
+- [Parallel draw preparation](dev/parallel-draw-prep.md): the next draw resolved on a second thread (built behind `draw_prep`), and why it lost time
+- [Parallel draw batches](dev/parallel-draw-batches.md): a design for setting up whole batches of draws on worker threads
+- [A rewrite of the draw path](dev/draw-path-rewrite.md): what repeats from draw to draw and frame to frame, and three designs that keep each binding valid by events in place of checks at each draw
 - [Contributing](../CONTRIBUTING.md): game data, checks, commits and pull requests
 
 ## Guest platforms

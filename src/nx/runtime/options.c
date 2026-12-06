@@ -4,8 +4,10 @@
    controls' and the gamepads' from their modules), the command line's overrides over it, its reload while the game
    runs, and the values the game's menu changes, written back */
 #include "nx/runtime/options.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/common.h"
 #include "common/utilities/config_file.h"
+#include "common/utilities/error_kind.h"
 #include "common/utilities/game_ini.h"
 #include "common/utilities/ini_lines.h"
 #include "common/utilities/key_said.h"
@@ -22,7 +24,7 @@
 #include "nx/runtime/platform/gamepad.h"
 #include "nx/runtime/platform/hud.h"
 #include "nx/runtime/platform/log.h"
-#include "nx/runtime/platform/overlay.h"
+#include "common/utilities/overlay.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/unattended.h"
 #include "common/utilities/vpad_showcase.h"
@@ -150,7 +152,7 @@ void options_fps_set(const IniOpt* o, const char* v) {
         atomic_store_explicit(&g_opt_fps, SNX_FPS_GAME, memory_order_relaxed);
         return;
     }
-    d = strtod(v, &end);
+    d = snx_strtod(v, &end);
     if (end == v || d != d) return;
     if (d < 0 || (d >= 1 && d < 2))
         fps = SNX_FPS_GAME;
@@ -219,17 +221,20 @@ void options_ldn_set(const IniOpt* o, const char* v) {
             g_opt_ldn = i;
             return;
         }
-    fatal("settings: ldn=%s is not lan, room or off", v);
+    fatal_given(1, &(SnxError){.kind = SNX_ERROR_SETTING_VALUE, .key = "ldn"},
+                "settings: ldn=%s is not lan, room or off", v);
 }
 void options_room_set(const IniOpt* o, const char* v) {
     (void)o;
-    if (v[strcspn(v, " \t\r")]) fatal("settings: room=%.64s is not host or host:port", v);
+    if (v[strcspn(v, " \t\r")])
+        fatal_given(1, &(SnxError){.kind = SNX_ERROR_SETTING_VALUE, .key = "room"},
+                    "settings: room=%.64s is not host or host:port", v);
 }
 
 /* MB: below 1 no cap but the heap region's own, which also caps a larger one */
 void options_heap_max_set(const IniOpt* o, const char* v) {
     char* end;
-    double mb = strtod(v, &end);
+    double mb = snx_strtod(v, &end);
     (void)o;
     if (end == v || mb != mb) return;
     if (mb < 1)
@@ -253,7 +258,8 @@ static const IniOpt* find_row(const char* key, int* own) {
 }
 
 int snx_setting_known(const char* key) {
-    return find_row(key, NULL) || unattended_known(key) || !strcmp(key, SNX_LAUNCHER_PICKS);
+    return find_row(key, NULL) || unattended_known(key) || !strcmp(key, SNX_LAUNCHER_PICKS) ||
+           !strcmp(key, SNX_FROM_LAUNCHER);
 }
 
 int snx_setting_text(const char* key, char* out, size_t size) {
@@ -534,7 +540,7 @@ static struct {
 /* v, a value of o's, as its word ("Off"): v itself where o's words do not name it */
 static void word_of(const IniOpt* o, const char* v, char* out, size_t n) {
     if (o->type == INI_INT && o->words)
-        ini_word(o, (int)strtod(v, NULL), out, n);
+        ini_word(o, (int)snx_strtod(v, NULL), out, n);
     else
         snprintf(out, n, "%s", v);
 }
@@ -571,8 +577,8 @@ int options_kind_value(const char* key, const char* value, const char* kind) {
              key, kind, key, value, key, now);
         return -1;
     }
-    v = (int)strtod(value, NULL);
-    def = (int)strtod(o->def, NULL);
+    v = (int)snx_strtod(value, NULL);
+    def = (int)snx_strtod(o->def, NULL);
     value_said(o, value, kind_said, sizeof kind_said);
     value_said(o, o->def, def_said, sizeof def_said);
     if (v < lo || v > hi || v == def) {
@@ -586,7 +592,7 @@ int options_kind_value(const char* key, const char* value, const char* kind) {
     if (!ini_at_default(o)) {
         by = given_by(key);
         value_said(o, now, now_said, sizeof now_said);
-        if (strtod(now, NULL) != (double)v)
+        if (snx_strtod(now, NULL) != (double)v)
             LOG("settings: %s=%s, %s, over the %s its %s gives %s\n", key, now_said, by ? by : "", kind_said, def_word,
                 kind);
         else
@@ -595,7 +601,7 @@ int options_kind_value(const char* key, const char* value, const char* kind) {
     }
     /* the default given by a layer as itself, not a value it could not read (ini_read said that one) */
     by = given_by(key);
-    if (!by || strtod(value_of(o), NULL) != (double)def) by = "its default";
+    if (!by || snx_strtod(value_of(o), NULL) != (double)def) by = "its default";
     snprintf(other, sizeof other, "%d", other_v);
     value_said(o, other, other_said, sizeof other_said);
     ini_option(option, sizeof option, key, other);
@@ -778,7 +784,8 @@ static void apply_all(void) {
     for (i = 0; i < g_nstore; i++)
         if (!find_row(g_store[i].key, NULL) && !override_of(g_store[i].key)) apply(g_store[i].key, g_store[i].value);
     for (i = 0; i < g_nover; i++)
-        if (!find_row(g_over[i].key, NULL) && strcmp(g_over[i].key, SNX_LAUNCHER_PICKS))
+        if (!find_row(g_over[i].key, NULL) && strcmp(g_over[i].key, SNX_LAUNCHER_PICKS) &&
+            strcmp(g_over[i].key, SNX_FROM_LAUNCHER))
             apply(g_over[i].key, g_over[i].value);
 }
 
@@ -1088,6 +1095,14 @@ static void launcher_picks(void) {
     }
     for (i = 0; i < g_nover; i++) g_over[i].launcher = strcmp(g_over[i].key, SNX_LAUNCHER_PICKS) != 0;
 }
+/* --from-launcher=1: the launcher reads this run's output, and an error's action goes to it there (error_kind.h) */
+static void from_launcher(void) {
+    const char* v = override_of(SNX_FROM_LAUNCHER);
+    if (v && strcmp(v, "1"))
+        WARN("settings: --%s=%s is not 1: this run is no launcher's, and an error's action starts the launcher\n",
+             SNX_FROM_LAUNCHER, v);
+    snx_error_launched(v && !strcmp(v, "1"));
+}
 
 /* the keys Clean Old Settings would take out, counted for the menu's row */
 static void old_counted(void) {
@@ -1173,23 +1188,49 @@ int options_astc_bc_old(const char* old) {
     if (!strcmp(old, "0")) return -1;
     return -2;
 }
-/* astc_bc, deprecated for astc_mode, read while the file and the command line give astc_mode no value, as memory_fit
-   is */
-static void astc_bc_old(void) {
-    const char* old = ini_deprecated_value("astc_bc");
-    int now;
-    if (!old || override_of("astc_mode") || store_find("astc_mode")) return;
-    now = options_astc_bc_old(old);
+int options_astc_mode_old(const char* old) {
+    if (!strcmp(old, "0") || !strcmp(old, "2")) return 0;
+    if (!strcmp(old, "1")) return 1;
+    if (!strcmp(old, "3")) return 2;
+    return -1;
+}
+static const char* const k_astc_textures_words[] = {"Approximate", "Exact", "BC7 at load"};
+/* astc_mode, deprecated for astc_textures: its Auto turned BC7 only once the GPU's memory filled and back to Exact
+   when room came, so it is BC7 from the start now, as its BC7 was. Read while the file and the command line give
+   astc_textures no value, as memory_fit is; before it, astc_bc, which astc_mode had taken the place of */
+static void astc_textures_old(void) {
+    if (override_of("astc_textures") || store_find("astc_textures")) return;
+    const char* old = ini_deprecated_value("astc_mode");
+    if (old) {
+        const int now = options_astc_mode_old(old);
+        if (now < 0)
+            WARN(
+                "settings: astc_mode=%s, deprecated, is none of 0 to 3: astc_textures takes its default, 0 (Approximate)\n",
+                old);
+        else {
+            char v[4];
+            snprintf(v, sizeof v, "%d", now);
+            store_put("astc_textures", v);
+            WARN("settings: astc_mode=%s, deprecated, is astc_textures=%d (%s) now (docs/user/deprecations.md)\n", old,
+                 now, k_astc_textures_words[now]);
+        }
+        return;
+    }
+    old = ini_deprecated_value("astc_bc");
+    if (!old) return;
+    const int now = options_astc_bc_old(old);
     if (now == -2)
-        WARN("settings: astc_bc=%s, deprecated, is neither 0 nor 1: astc_mode takes its default, 0 (Auto)\n", old);
-    else if (now == -1)
-        WARN("settings: astc_bc=%s, deprecated, was its default: astc_mode takes its own, 0 (Auto), which holds ASTC "
-             "textures as RGBA8 or BC7 by the GPU's memory where the GPU samples BCn but not ASTC "
-             "(docs/user/deprecations.md)\n",
+        WARN("settings: astc_bc=%s, deprecated, is neither 0 nor 1: astc_textures takes its default, 0 (Approximate)\n",
              old);
+    else if (now == -1)
+        WARN(
+            "settings: astc_bc=%s, deprecated, was its default: astc_textures takes its own, 0 (Approximate), which holds ASTC "
+            "textures as BC7 where the GPU samples BCn but not ASTC (docs/user/deprecations.md)\n",
+            old);
     else {
-        store_put("astc_mode", "0");
-        WARN("settings: astc_bc=%s, deprecated, is astc_mode=0 (Auto) now (docs/user/deprecations.md)\n", old);
+        store_put("astc_textures", "0");
+        WARN("settings: astc_bc=%s, deprecated, is astc_textures=0 (Approximate) now (docs/user/deprecations.md)\n",
+             old);
     }
 }
 
@@ -1486,7 +1527,7 @@ int options_settings(char* out, size_t n) {
 static int layer_differs(const IniOpt* o, const char* v) {
     if (!o->def) return v[0] != 0;
     if (o->type == INI_TEXT) return strcmp(v, o->def) != 0;
-    return strtod(v, NULL) != strtod(o->def, NULL);
+    return snx_strtod(v, NULL) != snx_strtod(o->def, NULL);
 }
 /* key appended to out at *at, after ", " but for the first */
 static void key_put(char* out, size_t n, size_t* at, const char* key) {
@@ -1586,6 +1627,7 @@ void ini_open(const char* path) {
             strcmp(g_over[i].key, "emulated_cores") && strcmp(g_over[i].key, "emulated-cores"))
             WARN("--%s is not a setting, so it does nothing\n", g_over[i].key);
     launcher_picks();
+    from_launcher();
     options_old_environment();
     picks_load();
     text = snx_read_file(g_path, &size);
@@ -1611,7 +1653,7 @@ void ini_open(const char* path) {
         free(text);
     }
     memory_fit_old();
-    astc_bc_old();
+    astc_textures_old();
     bc7_cache_gb_old();
     unit_cache_gb_old();
     compress_shader_cache_old();

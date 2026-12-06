@@ -35,11 +35,38 @@ typedef struct {
     int sail_alone;
     /* where not NULL, the unit's SSA as the back end counted it, added to it (mach_codegen.inc's machines) */
     SnxSsaCount* ssa;
+    /* where not NULL, the unit is made whole, in two calls with the same arguments: the first, with *hold NULL, makes
+       every function's regions and leaves them in *hold, with no object; the second assembles them into the object
+       and ends *hold. So a program's units can all be made before the first byte of any (module_a64.c). A first call
+       that leaves *hold NULL made the object already (one held in memory, x64_cache.h). A *hold never given back for
+       its second call is ended by snx_native_held_drop. Not a JIT unit's, which takes no notice */
+    void** hold;
+    /* where not NULL, how the program reads NZCV across its calls (snx_native_flag_reads): a byte for each of the
+       codegen's functions and one more for the program. A back end that takes it (arm64's) stores the flags at a
+       call, a return and a branch out of a function only where they are read there; NULL, at every one */
+    const unsigned char* flag_reads;
 } SnxNativeOptions;
+/* SnxNativeOptions.flag_reads' bits. A function's: it reads the flags before it writes them, from its start; a call
+   of it is followed by a read of them. The program's: some function has the first */
+enum { SNX_FLAGS_IN = 1, SNX_FLAGS_OUT = 2 };
+/* reads (the codegen's function_count + 1 bytes) filled for the back end that makes this host's module, or the
+   triple's (snx_native_target): 1, 0 where that back end takes none (reads is left as it was) */
+int snx_native_flag_reads(const char* triple, const SnxCodegen* codegen, unsigned char* reads);
 
 /* what r's modules are made without (SnxNativeOptions.without), as a test of it asks: words is kept as it is */
 struct snx_recompiler;
 void snx_native_without(struct snx_recompiler* r, const SnxU32* words, size_t count);
+
+/* what a first call leaves in SnxNativeOptions.hold begins with: the function that ends it, and the bytes of memory
+   it keeps until its second call (the unit's regions, and what each function's assembly reads of its making) */
+typedef struct {
+    void (*drop)(void* held);
+    size_t bytes;
+} SnxNativeHeld;
+/* ends what a first call left in SnxNativeOptions.hold and no second call took (NULL: nothing) */
+void snx_native_held_drop(void* held);
+/* the bytes it keeps (NULL: 0) */
+size_t snx_native_held_bytes(const void* held);
 
 /* this host's native back end (mach/native.c): x86-64's on an x86-64 host, arm64's on an arm64 one whose objects are
    ELF or COFF...; 1 where there is one */

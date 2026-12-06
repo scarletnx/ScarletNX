@@ -59,6 +59,7 @@ if(SNX_TEST_SANITIZERS)
         snx_arm_rt scarletnx-recompiler scarletnx-recompiler-shared
         # the driver, its extraction, the first start's setup, the settings and the build's line
         snx_driver snx_nx_module hactool_lib snx_setup snx_settings snx_settings_runtime snx_build_info
+        snx_c_locale # strtod and snprintf in the C locale, which the settings, the common code and the tests link
         snx-test-build-info
         # the game module ahead of time: its builders and its descriptor
         snx_nx_aot snx_nx_descriptor
@@ -81,13 +82,22 @@ if(SNX_TEST_SANITIZERS)
         snx_switch_program
         # the menu, its splash, icon and pads
         scarletnx-gui snx_gui_support snx_gui_ui snx_i18n snx_gui_languages snx_gui_languages_test snx_splash snx-test-splash
-        snx_window_icon snx-test-window-icon snx_pad_sdl snx_gui_pad
+        snx_window_icon snx-test-window-icon snx-test-window-fullscreen snx_pad_sdl snx_gui_pad
         # the notice of the 3DS's, the Vita's and the GBA's windows
         snx_notice
-        # the on-screen controls, their consoles' tables and their side of an SDL window
-        snx_vpad snx_vpad_consoles snx_vpad_sdl
+        # what stops a game, the same for every console: its kinds and text, its panel, the panel's SDL window
+        snx_error snx_error_sdl snx_error_panel
+        # the on-screen controls, their consoles' tables and their side of an SDL window, and the settings each
+        # console takes
+        snx_vpad snx_vpad_consoles snx_vpad_sdl snx_console_settings
         # the save states' file, every console's
         snx_state_file
+        # a renderer's file of what it made, kept for the next run
+        snx_prepared
+        # every console's game menu and F1's text, Tracy's client and F10's captures, RenderDoc's captures
+        snx_menu snx_tracy_client snx_vk_renderdoc
+        # the microphone every console's game hears, from the host's recording device, its noise reduced
+        snx_mic
         # the shader corpus translator, which shaderc_sm86 runs
         snx-shaderc
         # GLSL ES into SPIR-V
@@ -100,6 +110,12 @@ endif()
 find_package(Python3 QUIET COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
     add_test(NAME cpu_plan_tools COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/cpu_plan_tools.py")
+endif()
+# each stop of the Switch runtime that the person playing can do something about names its kind of error, whose panel
+# offers the action that fixes it (src/common/utilities/error_kind.h)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME error_kinds COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/error_kinds.py"
+                                      "${PROJECT_SOURCE_DIR}")
 endif()
 # the GNU extensions with an ISO C counterpart stay out of our own sources (#68)
 if(Python3_Interpreter_FOUND)
@@ -362,7 +378,7 @@ if(TARGET snx_ctr_board)
         add_test(NAME 3ds_ir_${case} COMMAND snx-test-3ds-ir ${case})
     endforeach()
     # mic:u with no input device, as Azahar's
-    add_executable(snx-test-3ds-mic 3ds_mic.c support/3ds_guest.c)
+    add_executable(snx-test-3ds-mic 3ds_mic.c support/3ds_guest.c support/mic_fake.c)
     snx_test_target(snx-test-3ds-mic gnu23)
     target_link_libraries(snx-test-3ds-mic PRIVATE snx_ctr_process)
     add_test(NAME 3ds_mic COMMAND snx-test-3ds-mic)
@@ -455,11 +471,32 @@ if(TARGET snx_ctr_board)
         add_test(NAME 3ds_vk_hidden_commands COMMAND snx-test-3ds-vk-hidden-commands)
         set_tests_properties(3ds_vk_hidden_commands PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     endif()
-    # the samplers' anisotropy for the Switch's setting, and what the run says of it
-    add_executable(snx-test-3ds-vk-anisotropy 3ds_vk_anisotropy.c)
-    snx_test_target(snx-test-3ds-vk-anisotropy gnu23)
-    target_link_libraries(snx-test-3ds-vk-anisotropy PRIVATE snx_ctr_gpu)
-    add_test(NAME 3ds_vk_anisotropy COMMAND snx-test-3ds-vk-anisotropy)
+    # a renderer's background compiles (common/gpu/vk/jobs.c): the workers, each job made and taken once, the hold, the stop
+    add_executable(snx-test-vk-jobs vk_jobs.c "${volk_SOURCE_DIR}/volk.c")
+    set_source_files_properties("${volk_SOURCE_DIR}/volk.c" PROPERTIES COMPILE_OPTIONS "${snx_third_party_flags}")
+    snx_test_target(snx-test-vk-jobs gnu23)
+    target_link_libraries(snx-test-vk-jobs PRIVATE snx_vk_common)
+    add_test(NAME vk_jobs COMMAND snx-test-vk-jobs)
+    set_tests_properties(vk_jobs PROPERTIES TIMEOUT 60)
+    # vk_gpu_profile and vk_checkpoints in a console's renderer (common/gpu/vk/marks.c), on fakes of the driver's calls
+    add_executable(snx-test-vk-marks vk_marks.c "${volk_SOURCE_DIR}/volk.c")
+    set_source_files_properties("${volk_SOURCE_DIR}/volk.c" PROPERTIES COMPILE_OPTIONS "${snx_third_party_flags}")
+    snx_test_target(snx-test-vk-marks gnu23)
+    target_link_libraries(snx-test-vk-marks PRIVATE snx_vk_common)
+    add_test(NAME vk_marks COMMAND snx-test-vk-marks)
+    # frame_pacing in a console's window: each present's id, the wait for the one before (common/gpu/vk/pacing.c)
+    add_executable(snx-test-vk-pacing vk_pacing.c "${volk_SOURCE_DIR}/volk.c")
+    set_source_files_properties("${volk_SOURCE_DIR}/volk.c" PROPERTIES COMPILE_OPTIONS "${snx_third_party_flags}")
+    snx_test_target(snx-test-vk-pacing gnu23)
+    target_link_libraries(snx-test-vk-pacing PRIVATE snx_vk_common)
+    add_test(NAME vk_pacing COMMAND snx-test-vk-pacing)
+    # the samplers' anisotropy for the Switch's setting, and what the run says of it (common/gpu/vk/vk_common.c, which
+    # calls volk's pointers)
+    add_executable(snx-test-vk-anisotropy vk_anisotropy.c "${volk_SOURCE_DIR}/volk.c")
+    set_source_files_properties("${volk_SOURCE_DIR}/volk.c" PROPERTIES COMPILE_OPTIONS "${snx_third_party_flags}")
+    snx_test_target(snx-test-vk-anisotropy gnu23)
+    target_link_libraries(snx-test-vk-anisotropy PRIVATE snx_vk_common)
+    add_test(NAME vk_anisotropy COMMAND snx-test-vk-anisotropy)
     # the RAM as the GPU has it, imported or the device's own memory: the guest's bytes and the GPU's are one memory,
     # in every view, before, during and after the device
     add_executable(snx-test-3ds-vk-ram 3ds_vk_ram.c)
@@ -492,7 +529,7 @@ if(TARGET snx_ctr_board)
     # the GPU's draws against the software renderer, the CPU reference they replaced, scene by scene
     add_executable(snx-test-3ds-vk-draw 3ds_vk_draw.c)
     snx_test_target(snx-test-3ds-vk-draw gnu23)
-    target_link_libraries(snx-test-3ds-vk-draw PRIVATE snx_ctr_gpu_reference)
+    target_link_libraries(snx-test-3ds-vk-draw PRIVATE snx_ctr_gpu_reference snx_prepared)
     add_test(NAME 3ds_vk_draw COMMAND snx-test-3ds-vk-draw)
     # async_pipelines: the draw skipped while its pipeline is made on a worker, then drawn
     add_test(NAME 3ds_vk_draw_async COMMAND snx-test-3ds-vk-draw --async)
@@ -502,6 +539,13 @@ if(TARGET snx_ctr_board)
     # the pipeline cache kept between runs: the file named for the driver, and a failed write made again by the next.
     # Through pipelines, as a device with shader objects makes none (3ds_vk_shader_object checks their binaries)
     add_test(NAME 3ds_vk_draw_pipeline_cache COMMAND snx-test-3ds-vk-draw --pipeline-cache --vk_ext_shader_object=off)
+    # prepare_shaders: a draw's shaders and pipeline kept, then made by a second run before its first draw or on the
+    # workers, packed or not, and a record changed on disk ending the file there
+    add_test(NAME 3ds_vk_draw_prepared COMMAND snx-test-3ds-vk-draw --prepared --vk_ext_shader_object=off)
+    # pipeline_libraries: the pipelines linked from parts, a second one taking the first's parts but one, then their
+    # optimized ones in the links' place; and every scene with each pipeline made whole
+    add_test(NAME 3ds_vk_draw_libraries COMMAND snx-test-3ds-vk-draw --libraries --vk_ext_shader_object=off)
+    add_test(NAME 3ds_vk_draw_whole COMMAND snx-test-3ds-vk-draw --pipeline-libraries=0 --vk_ext_shader_object=off)
     # the stand-in shaders (shaders/standin.vert and standin.frag) given every draw they draw, against the CPU
     # reference
     add_test(NAME 3ds_vk_draw_stand_in COMMAND snx-test-3ds-vk-draw --ctr_stand_in=2)
@@ -559,6 +603,11 @@ if(TARGET snx_ctr_board)
     set_tests_properties(3ds_vk_draw_scaled_layout_effects PROPERTIES SKIP_RETURN_CODE 77
                          ENVIRONMENT "SDL_VIDEO_DRIVER=offscreen")
     if(NOT WIN32 AND Python3_Interpreter_FOUND)
+        # the parts, their links and the optimized pipelines, under Khronos validation
+        add_test(NAME 3ds_vk_draw_libraries_validation
+                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/3ds_vk_validation.py"
+                     $<TARGET_FILE:snx-test-3ds-vk-draw> --libraries --vk_ext_shader_object=off)
+        set_tests_properties(3ds_vk_draw_libraries_validation PROPERTIES SKIP_RETURN_CODE 77)
         # the copies' blits, lookups and compare, under Khronos validation
         add_test(NAME 3ds_vk_draw_scaled_transfer_validation
                  COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/3ds_vk_validation.py"
@@ -621,7 +670,9 @@ if(TARGET snx_ctr_board)
         set_tests_properties(${snx_tests} PROPERTIES SKIP_RETURN_CODE 77)
     endforeach()
     set_tests_properties(3ds_vk_draw 3ds_vk_draw_async 3ds_vk_draw_pipelines 3ds_vk_draw_async_pipelines
-                         3ds_vk_draw_pipeline_cache 3ds_vk_draw_stand_in 3ds_vk_draw_present 3ds_vk_draw_scaled_present
+                         3ds_vk_draw_pipeline_cache 3ds_vk_draw_prepared 3ds_vk_draw_libraries 3ds_vk_draw_whole
+                         3ds_vk_draw_stand_in 3ds_vk_draw_present
+                         3ds_vk_draw_scaled_present
                          PROPERTIES SKIP_RETURN_CODE 77)
     # the GPU's copy of the RAM, page by page: what is copied in and back, and when, and every byte where it belongs
     add_executable(snx-test-3ds-vk-copies 3ds_vk_copies.c)
@@ -805,6 +856,10 @@ if(TARGET snx_ctr_board)
             add_test(NAME 3ds_addons COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/3ds_addons.py"
                 "${SNX_CTR_PROGRAM}")
             set_tests_properties(3ds_addons PROPERTIES TIMEOUT 300)
+            # a run's unattended save states from its command line: one saves a slot, the next loads it
+            add_test(NAME 3ds_states COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/3ds_states.py"
+                "${SNX_CTR_PROGRAM}")
+            set_tests_properties(3ds_states PROPERTIES TIMEOUT 600)
             # a game's console: the command line's, its own Settings', the launcher's, the one its .ini records
             add_test(NAME 3ds_console COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/3ds_console.py"
                 "${SNX_CTR_PROGRAM}")
@@ -921,9 +976,15 @@ add_library(snx_test_common STATIC "${PROJECT_SOURCE_DIR}/src/common/utilities/c
 snx_test_target(snx_test_common c23)
 target_link_libraries(snx_test_common PUBLIC snx_libdeflate) # a control.nacp's titles in deflate
 target_link_libraries(snx_test_common PUBLIC scarletnx-platform) # the clocks (snx_seconds)
+target_link_libraries(snx_test_common PUBLIC snx_c_locale) # snx_parse_seconds's number
 if(WIN32)
     target_link_libraries(snx_test_common PUBLIC advapi32)
 endif()
+# numbers in the C locale (src/common/utilities/c_locale.c) under a process locale with a decimal comma
+add_executable(snx-test-c-locale c_locale.c)
+snx_test_target(snx-test-c-locale gnu23)
+target_link_libraries(snx-test-c-locale PRIVATE snx_test_common)
+add_test(NAME c_locale COMMAND snx-test-c-locale)
 
 # Run Amberlith's card and report (gui/probe.c)
 add_executable(snx-test-gui-probe gui_probe.c "${PROJECT_SOURCE_DIR}/src/gui/probe.c")
@@ -2446,13 +2507,13 @@ if(TARGET OpenSSL::Crypto AND NOT SNX_TOOLS_ONLY)
     snx_hookgen(snx-test-nn-audio-renderer SPEC "${PROJECT_SOURCE_DIR}/src/nx/nn/audio_renderer.hook" A32_MARKED)
     add_test(NAME nn_audio_renderer COMMAND snx-test-nn-audio-renderer)
     # the input streams of the Ounce's SDK (nn/audio_stream.c) over a synthetic microphone, never a real one, and
-    # the noise reduction (runtime/platform/audio_denoise.c): RNNoise built in, and the system's libspeexdsp when it is
-    # there
-    add_executable(snx-test-audio-mic audio_mic.c)
+    # the recording and its noise reduction every console's shares (common/utilities/mic.c and denoise.c): RNNoise
+    # built in, and the system's libspeexdsp when it is there
+    add_executable(snx-test-audio-mic audio_mic.c support/mic_fake.c)
     snx_test_target(snx-test-audio-mic gnu23)
     snx_service_swipc(snx-test-audio-mic)
     snx_hookgen(snx-test-audio-mic SPEC "${PROJECT_SOURCE_DIR}/src/nx/nn/hooks.hook")
-    target_link_libraries(snx-test-audio-mic PRIVATE scarletnx-common snx_rnnoise)
+    target_link_libraries(snx-test-audio-mic PRIVATE scarletnx-common snx_rnnoise snx_tracy_client)
     if(NOT WIN32)
         target_link_libraries(snx-test-audio-mic PRIVATE m)
     endif()
@@ -2570,10 +2631,11 @@ if(SNX_BUILD_NX)
 include("${PROJECT_SOURCE_DIR}/cmake/gui_themes.cmake")
 if(TARGET SDL3::SDL3) # F1's and the Shortcuts pages name the runtime's keys as SDL names them
     add_executable(snx-test-overlay overlay.c tracy_stubs.c
-        "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/overlay.c"
+        "${PROJECT_SOURCE_DIR}/src/common/utilities/overlay.c"
+        "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/overlay_host.c"
         "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ctrl_applet.c"
         "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ctrl_request.c"
-        "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/fatal_screen.c"
+        "${PROJECT_SOURCE_DIR}/src/common/utilities/fatal_screen.c"
         "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/prepare_screen.c"
         "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/wait_screen.c"
         "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c"
@@ -2595,7 +2657,7 @@ if(TARGET SDL3::SDL3) # F1's and the Shortcuts pages name the runtime's keys as 
     add_test(NAME overlay COMMAND snx-test-overlay)
     # the controller applet's dialog: its request, cards and gestures, and its pictures drawn on the CPU
     add_executable(snx-test-ctrl-applet ctrl_applet.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ctrl_applet.c"
-        "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/fatal_screen.c"
+        "${PROJECT_SOURCE_DIR}/src/common/utilities/fatal_screen.c"
         "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ctrl_scan.c"
         "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ctrl_request.c"
         "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c" "${PROJECT_SOURCE_DIR}/src/common/utilities/ui_ring.c" support/ui_raster.c support/ui_shape_ref.c)
@@ -2619,6 +2681,12 @@ snx_test_target(snx-test-vpad gnu23)
 target_link_libraries(snx-test-vpad PRIVATE snx_vpad scarletnx-common snx_splash m)
 target_include_directories(snx-test-vpad PRIVATE "${PROJECT_BINARY_DIR}/generated") # ui.c's theme
 add_test(NAME vpad COMMAND snx-test-vpad)
+# every row of the Switch's settings with its line for each console, and the drivers' reading by those lines
+# (common/utilities/console_settings.c)
+add_executable(snx-test-console-settings console_settings.c)
+snx_test_target(snx-test-console-settings c23)
+target_link_libraries(snx-test-console-settings PRIVATE snx_console_settings scarletnx-common)
+add_test(NAME console_settings COMMAND snx-test-console-settings)
 # a console's own on-screen controls and its game's settings of them (common/utilities/vpad.c)
 add_executable(snx-test-vpad-console vpad_console.c)
 snx_test_target(snx-test-vpad-console c23)
@@ -2634,6 +2702,30 @@ snx_test_target(snx-test-ui-rects c23)
 target_link_libraries(snx-test-ui-rects PRIVATE snx_vpad scarletnx-common m)
 target_include_directories(snx-test-ui-rects PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME ui_rects COMMAND snx-test-ui-rects)
+# the kinds of error, their lines and actions, the record's file and the run's "error: " lines
+# (common/utilities/error_kind.c)
+add_executable(snx-test-error-kind error_kind.c)
+snx_test_target(snx-test-error-kind c23)
+target_link_libraries(snx-test-error-kind PRIVATE snx_error scarletnx-common)
+add_test(NAME error_kind COMMAND snx-test-error-kind "${CMAKE_CURRENT_BINARY_DIR}")
+# the error's panel: its layout from a GBA's window to a phone's, its colours, its keys and presses, Details
+# (common/utilities/error_panel.c)
+if(TARGET snx_error_panel)
+    add_executable(snx-test-error-panel error_panel.c)
+    snx_test_target(snx-test-error-panel c23)
+    target_link_libraries(snx-test-error-panel PRIVATE snx_error_panel snx_vpad scarletnx-common m)
+    target_include_directories(snx-test-error-panel PRIVATE "${PROJECT_BINARY_DIR}/generated") # the YoRHa colours
+    add_test(NAME error_panel COMMAND snx-test-error-panel)
+endif()
+# the panel in an SDL window, its keys and presses, and its own process (common/utilities/error_sdl.c, error_spawn.c), on
+# SDL's dummy video: this test starts itself as the panel's process
+if(TARGET snx_error_sdl AND NOT WIN32)
+    add_executable(snx-test-error-sdl error_sdl.c)
+    snx_test_target(snx-test-error-sdl c23)
+    target_link_libraries(snx-test-error-sdl PRIVATE snx_error_sdl scarletnx-common)
+    add_test(NAME error_sdl COMMAND snx-test-error-sdl)
+    set_tests_properties(error_sdl PROPERTIES ENVIRONMENT "SDL_VIDEO_DRIVER=dummy;SDL_RENDER_DRIVER=software" TIMEOUT 60)
+endif()
 
 add_executable(snx-test-hud hud.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/hud.c"
     "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/ui.c" "${PROJECT_SOURCE_DIR}/src/common/utilities/ui_ring.c")
@@ -2663,9 +2755,9 @@ if(TARGET SDL3::SDL3) # the keys' names are SDL's
     target_link_libraries(snx-test-sdl-desktop-hints PRIVATE SDL3::SDL3)
     add_test(NAME sdl_desktop_hints COMMAND snx-test-sdl-desktop-hints)
 endif()
-# F1's text (runtime/platform/help.c): Ctrl+Shift+F12 while RenderDoc can capture, the debugger while one traces the
+# F1's text (common/utilities/help.c): Ctrl+Shift+F12 while RenderDoc can capture, the debugger while one traces the
 # game
-add_executable(snx-test-help help.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/help.c")
+add_executable(snx-test-help help.c "${PROJECT_SOURCE_DIR}/src/common/utilities/help.c")
 snx_test_target(snx-test-help c23)
 target_include_directories(snx-test-help PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME help COMMAND snx-test-help)
@@ -2711,6 +2803,7 @@ add_test(NAME crash_runtime_thread COMMAND snx-test-crash-runtime-thread)
 
 add_executable(snx-test-ini-deprecated ini_deprecated.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-ini-deprecated gnu23)
+target_link_libraries(snx-test-ini-deprecated PRIVATE snx_c_locale) # ini.c's numbers
 add_test(NAME ini_deprecated COMMAND snx-test-ini-deprecated)
 
 # options.c's TV mode Auto over a faked host power source, a key its .ini gives twice, controls_skin's default as a .ini
@@ -2718,7 +2811,7 @@ add_test(NAME ini_deprecated COMMAND snx-test-ini-deprecated)
 # showcase's and stats's keys; the rest of the runtime stubbed
 add_executable(snx-test-options-tv-mode options_tv_mode.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/options.c")
 snx_test_target(snx-test-options-tv-mode gnu23)
-target_link_libraries(snx-test-options-tv-mode PRIVATE scarletnx-common)
+target_link_libraries(snx-test-options-tv-mode PRIVATE scarletnx-common snx_error) # --from-launcher's note
 add_test(NAME options_tv_mode COMMAND snx-test-options-tv-mode)
 # the game's .ini and picks through tests/config_files.h's situations (config_files_options.c), a process each
 add_test(NAME config_files_options COMMAND snx-test-options-tv-mode --config-files game.ini)
@@ -2778,13 +2871,14 @@ target_link_libraries(snx-test-joycon2-sdl PRIVATE scarletnx-common snx_pad_sdl 
 target_include_directories(snx-test-joycon2-sdl PRIVATE "${PROJECT_BINARY_DIR}/generated")
 add_test(NAME joycon2_sdl COMMAND snx-test-joycon2-sdl)
 
-add_executable(snx-test-fatal-screen fatal_screen.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/platform/fatal_screen.c")
+add_executable(snx-test-fatal-screen fatal_screen.c "${PROJECT_SOURCE_DIR}/src/common/utilities/fatal_screen.c")
 snx_test_target(snx-test-fatal-screen gnu23)
 target_link_libraries(snx-test-fatal-screen PRIVATE scarletnx-common)
 add_test(NAME fatal_screen COMMAND snx-test-fatal-screen)
 
 add_executable(snx-test-ini ini.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c")
 snx_test_target(snx-test-ini gnu23)
+target_link_libraries(snx-test-ini PRIVATE snx_c_locale) # ini.c's numbers
 add_test(NAME ini COMMAND snx-test-ini)
 # the settings' names on a command line, each key's with a - for each _ (tools/settingsgen's settings_args.c): sorted,
 # each read back as its key, none a common option's
@@ -3070,7 +3164,7 @@ if(SNX_TRACY)
 endif()
 add_test(NAME startup_options COMMAND snx-test-startup)
 if(SNX_TRACY)
-    # the Tracy client's lifetime (runtime/platform/tracy.c) over a stand-in client, Tracy's headers without its
+    # the Tracy client's lifetime (common/utilities/tracy.c) over a stand-in client, Tracy's headers without its
     # library: the gate shut before the start and for good after the stop, the client started and stopped once
     add_executable(snx-test-tracy-state tracy_state.c)
     snx_test_target(snx-test-tracy-state gnu23)
@@ -3084,7 +3178,7 @@ if(SNX_TRACY)
     add_test(NAME tracy_state COMMAND snx-test-tracy-state)
 endif()
 
-# the profiler's macros without its client (runtime/platform/tracy.h): none evaluates an argument, so a clock read or a
+# the profiler's macros without its client (common/utilities/tracy.h): none evaluates an argument, so a clock read or a
 # lookup written into one costs nothing in a build without Tracy; and nvn_queue.h's context setter likewise
 add_executable(snx-test-tracy-off tracy_off.c)
 snx_test_target(snx-test-tracy-off c23)
@@ -3383,7 +3477,8 @@ if(NOT SNX_TOOLS_ONLY)
     # tex_upload (gpu/vk/texture.c) into the staging buffer: block-linear rows against the layout, mip levels, 3D,
     # pitch linear, a converted format; a format uploaded as it is needs no level-sized buffer
     add_executable(snx-test-tex-upload-rows tex_upload_rows.c tracy_stubs.c
-                   "${PROJECT_SOURCE_DIR}/src/nx/gpu/texture/blocklinear.c") # g_gob_native, which astc_kind.h reads
+                   "${PROJECT_SOURCE_DIR}/src/nx/gpu/texture/blocklinear.c" # g_gob_native, which astc_kind.h reads
+                   "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/addr_gens.c")      # texture.c's tex_take_drawn
     snx_test_target(snx-test-tex-upload-rows gnu23)
     target_link_libraries(snx-test-tex-upload-rows PRIVATE snx_nx_flags)
     add_test(NAME tex_upload_rows COMMAND snx-test-tex-upload-rows)
@@ -3430,7 +3525,7 @@ if(NOT SNX_TOOLS_ONLY)
     # read through its mapping
     add_executable(snx-test-pipeline-file pipeline_file.c tracy_stubs.c)
     snx_test_target(snx-test-pipeline-file gnu23)
-    target_link_libraries(snx-test-pipeline-file PRIVATE snx_nx_flags snx_zstd scarletnx-common snx_vk_common)
+    target_link_libraries(snx-test-pipeline-file PRIVATE snx_nx_flags snx_zstd scarletnx-common snx_vk_common snx_prepared)
     add_test(NAME pipeline_file COMMAND snx-test-pipeline-file)
     add_executable(snx-test-vk-pipeline-probe-flags vk_pipeline_probe_flags.c)
     snx_test_target(snx-test-vk-pipeline-probe-flags gnu23)
@@ -3464,6 +3559,15 @@ if(NOT SNX_TOOLS_ONLY)
     snx_test_target(snx-test-bc7-cache gnu23)
     target_link_libraries(snx-test-bc7-cache PRIVATE snx_nx_flags snx_xxhash scarletnx-common scarletnx-platform)
     add_test(NAME bc7_cache COMMAND snx-test-bc7-cache)
+    # the BC7 encoder's choices (gpu/vk/bc7_choices.c), without a GPU: a strip's words land at its place in its level's,
+    # the game's file, packed by zstd, gives them back in the next run, and a file of another version, cut short or
+    # not zstd's is said
+    if(NOT WIN32) # mkdtemp and truncate
+        add_executable(snx-test-bc7-choices bc7_choices.c tracy_stubs.c)
+        snx_test_target(snx-test-bc7-choices gnu23)
+        target_link_libraries(snx-test-bc7-choices PRIVATE snx_nx_flags snx_zstd scarletnx-common scarletnx-platform)
+        add_test(NAME bc7_choices COMMAND snx-test-bc7-choices)
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         # The real cache saver with a fake driver: compilation defers periodic snapshots without losing dirty work.
         # Include only its implementation; sanitizer-retained callback tables make whole-file linker GC unsuitable.
@@ -3488,12 +3592,25 @@ if(NOT SNX_TOOLS_ONLY)
     # renderdoc= without the library, RenderDoc's program that started the game, and renderdoc= loading it; the capture
     # key's capture and renderdoc_frames', what the stats box is told, the notices over the game and the write's
     # progress lines (a thread the test lets tick), and RenderDoc's own captures. A process each
-    add_executable(snx-test-vk-renderdoc vk_renderdoc.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/renderdoc.c")
+    add_executable(snx-test-vk-renderdoc vk_renderdoc.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/renderdoc.c"
+        "${PROJECT_SOURCE_DIR}/src/common/gpu/vk/renderdoc.c")
     snx_test_target(snx-test-vk-renderdoc gnu23)
     target_link_libraries(snx-test-vk-renderdoc PRIVATE snx_nx_flags)
     foreach(case none missing started setting write theirs)
         add_test(NAME vk_renderdoc_${case} COMMAND snx-test-vk-renderdoc ${case})
     endforeach()
+    # the game's menu in a console's window (common/utilities/menu_window.c), under SDL's offscreen driver
+    add_executable(snx-test-menu-window menu_window.c)
+    snx_test_target(snx-test-menu-window gnu23)
+    target_link_libraries(snx-test-menu-window PRIVATE snx_menu snx_vpad_consoles)
+    target_include_directories(snx-test-menu-window PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}") # support/
+    add_test(NAME menu_window COMMAND snx-test-menu-window)
+    set_tests_properties(menu_window PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # RenderDoc's lines in a console's window (common/gpu/vk/renderdoc_window.c): its say and notice take them
+    add_executable(snx-test-vk-renderdoc-window vk_renderdoc_window.c)
+    snx_test_target(snx-test-vk-renderdoc-window gnu23)
+    target_link_libraries(snx-test-vk-renderdoc-window PRIVATE snx_vk_renderdoc)
+    add_test(NAME vk_renderdoc_window COMMAND snx-test-vk-renderdoc-window)
     # vertex_input_dynamic_state (gpu/vk/vertex_input.c): its values, read from a .ini without it and with it, the
     # ban the table holds for stand-in devices and the log line of each case
     include("${PROJECT_SOURCE_DIR}/cmake/vk_extension_bans.cmake")
@@ -3502,7 +3619,7 @@ if(NOT SNX_TOOLS_ONLY)
     add_executable(snx-test-vk-vertex-input vk_vertex_input.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/vertex_input.c"
                    "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c" ${snx_vk_extension_bans_sources})
     snx_test_target(snx-test-vk-vertex-input c23)
-    target_link_libraries(snx-test-vk-vertex-input PRIVATE snx_nx_flags)
+    target_link_libraries(snx-test-vk-vertex-input PRIVATE snx_nx_flags snx_c_locale) # ini.c's numbers
     add_test(NAME vk_vertex_input COMMAND snx-test-vk-vertex-input)
     # gpu_pstate (common/gpu/vk/gpu_pstate.c) against a stand-in kernel, ioctl wrapped at link time, on a stand-in /sys
     # and /dev: its values, auto and on on discrete and integrated GPUs, a level set on the PC, each refusal said
@@ -3534,9 +3651,10 @@ if(NOT SNX_TOOLS_ONLY)
     # condition that turns them off named, and the dynamic pre-rasterization state each device member gives where the
     # table of bans holds none for it
     add_executable(snx-test-vk-pipeline-parts vk_pipeline_parts.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/vk/pipeline_parts.c"
-                   ${snx_vk_extension_bans_sources})
+                   ${snx_vk_extension_bans_sources} "${volk_SOURCE_DIR}/volk.c")
     snx_test_target(snx-test-vk-pipeline-parts gnu23)
-    target_link_libraries(snx-test-vk-pipeline-parts PRIVATE snx_nx_flags)
+    target_link_libraries(snx-test-vk-pipeline-parts PRIVATE snx_nx_flags snx_vk_common) # the off reasons, every renderer's
+    set_source_files_properties("${volk_SOURCE_DIR}/volk.c" PROPERTIES COMPILE_OPTIONS "${snx_third_party_flags}")
     add_test(NAME vk_pipeline_parts COMMAND snx-test-vk-pipeline-parts)
     # an Ounce's shading rate image (gpu/vk/shading_rate_table.c, shading_rate.glsl): the extension each stand-in
     # device takes, each palette entry's value, the NVN palette, and the conversion's body run on the CPU
@@ -3562,7 +3680,7 @@ if(NOT SNX_TOOLS_ONLY)
                        "${PROJECT_SOURCE_DIR}/src/nx/runtime/ini.c" "${volk_SOURCE_DIR}/volk.c")
         set_source_files_properties("${volk_SOURCE_DIR}/volk.c" PROPERTIES COMPILE_OPTIONS "${snx_third_party_flags}")
         snx_test_target(snx-test-vk-bans gnu23)
-        target_link_libraries(snx-test-vk-bans PRIVATE snx_nx_flags snx_vk_common)
+        target_link_libraries(snx-test-vk-bans PRIVATE snx_nx_flags snx_vk_common snx_c_locale) # ini.c's numbers
         add_test(NAME vk_extension_bans COMMAND snx-test-vk-bans)
         # the commands each Vulkan device extension requires (common/gpu/vk/extension_commands.c), with no GPU: the
         # table tools/vkcmdgen generates from the registry, its depends, a stand-in device's check and the hide list
@@ -3694,6 +3812,8 @@ if(NOT WIN32)
             target_link_libraries(snx-test-sail-${m} PRIVATE snx_driver "${SNX_UNICORN_LIBRARY}" ${CMAKE_DL_LIBS})
             snx_decodetree_a64(snx-test-sail-${m})
             if(m STREQUAL "arm64")
+                # its records checked as it makes them, as the x86-64 test's are
+                target_compile_definitions(snx-test-sail-${m} PRIVATE SGX_CHECK_RECORDS=1)
                 snx_sailgen_a64_arm64(snx-test-sail-${m})
             else()
                 snx_sailgen_a64_risc(snx-test-sail-${m} ${gen})
@@ -3735,6 +3855,8 @@ if(SNX_X64)
     snx_test_target(snx-test-sail-x64 gnu23)
     target_include_directories(snx-test-sail-x64 PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
     target_link_libraries(snx-test-sail-x64 PRIVATE snx_driver ${CMAKE_DL_LIBS})
+    # its records checked as it makes them (mach.h): a short one's other part unread, every input in its inset
+    target_compile_definitions(snx-test-sail-x64 PRIVATE SGX_CHECK_RECORDS=1)
     snx_decodetree_a64(snx-test-sail-x64)
     snx_sailgen_a64_x64(snx-test-sail-x64)
     if(SNX_QEMU_REF)
@@ -4275,7 +4397,10 @@ foreach(family IN ITEMS
 endforeach()
 # the families with no frozen file (LLVM alone's ends, recorded where the build had LLVM): held to QEMU where the build has
 # its reference, else made alone
-foreach(family IN ITEMS "copies;INS_general;INS_element" "polynomials;PMUL_v;PMULL_p8")
+# integer_fields: the words mach_codegen.inc makes itself (BFM's one mask, EXTR by shifts of the register's size, the
+# reversals' rotation) and those of sums, products and shift amounts of 32 bits
+foreach(family IN ITEMS "copies;INS_general;INS_element" "polynomials;PMUL_v;PMULL_p8"
+        "integer_fields;BFM;SBFM;UBFM;EXTR;MADD_w;MSUB_w;MADD_x;MSUB_x;LSLV;LSRV;ASRV;RORV;REV16;REV32")
     list(POP_FRONT family name)
     add_test(NAME recompiler_backends_${name}_made COMMAND snx-test-recompiler-backends --refused --ops ${family})
     if(SNX_QEMU_REF)
@@ -5005,6 +5130,25 @@ if(NOT WIN32)
     target_link_libraries(snx-test-arm64-loop-code PRIVATE snx_driver ${CMAKE_DL_LIBS})
     snx_decodetree_a64(snx-test-arm64-loop-code)
     add_test(NAME arm64_loop_code COMMAND snx-test-arm64-loop-code)
+    # a guest access's address: memory's base plus the register made once a region (arm64_access_code.c)
+    add_executable(snx-test-arm64-access-code arm64_access_code.c)
+    snx_test_target(snx-test-arm64-access-code gnu23)
+    target_link_libraries(snx-test-arm64-access-code PRIVATE snx_driver ${CMAKE_DL_LIBS})
+    snx_decodetree_a64(snx-test-arm64-access-code)
+    add_test(NAME arm64_access_code COMMAND snx-test-arm64-access-code)
+    # NZCV stored at a call or a return only where the program reads it there (arm64_flags_code.c)
+    add_executable(snx-test-arm64-flags-code arm64_flags_code.c)
+    snx_test_target(snx-test-arm64-flags-code gnu23)
+    target_link_libraries(snx-test-arm64-flags-code PRIVATE snx_driver ${CMAKE_DL_LIBS})
+    snx_decodetree_a64(snx-test-arm64-flags-code)
+    add_test(NAME arm64_flags_code COMMAND snx-test-arm64-flags-code)
+    # where a long block is cut into regions: after as many of its own instructions whatever waits before it
+    # (native_block_cuts.c)
+    add_executable(snx-test-native-block-cuts native_block_cuts.c)
+    snx_test_target(snx-test-native-block-cuts gnu23)
+    target_link_libraries(snx-test-native-block-cuts PRIVATE snx_driver ${CMAKE_DL_LIBS})
+    snx_decodetree_a64(snx-test-native-block-cuts)
+    add_test(NAME native_block_cuts COMMAND snx-test-native-block-cuts)
     # how its functions are entered: the check before the frame, a call of the unit's own past it (arm64_entry_code.c)
     add_executable(snx-test-arm64-entry-code arm64_entry_code.c)
     snx_test_target(snx-test-arm64-entry-code gnu23)
@@ -5225,6 +5369,11 @@ if(TARGET snx_vita_program)
     snx_test_target(snx-test-vita-hle-memory gnu23)
     target_link_libraries(snx-test-vita-hle-memory PRIVATE snx_vita_program)
     add_test(NAME vita_hle_memory COMMAND snx-test-vita-hle-memory)
+    # sceAudioIn over a fake recording device (vita_audio_in.c, support/mic_fake.c)
+    add_executable(snx-test-vita-audio-in vita_audio_in.c support/mic_fake.c)
+    snx_test_target(snx-test-vita-audio-in gnu23)
+    target_link_libraries(snx-test-vita-audio-in PRIVATE snx_vita_program)
+    add_test(NAME vita_audio_in COMMAND snx-test-vita-audio-in)
     # the save states: what a load puts back of a process the test drives through the imports (vita_state.c)
     add_executable(snx-test-vita-state vita_state.c)
     snx_test_target(snx-test-vita-state gnu23)
@@ -5271,6 +5420,16 @@ if(TARGET snx_vita_program)
     target_link_libraries(snx-test-vita-render-memory PRIVATE snx_vita_program)
     add_test(NAME vita_render_memory COMMAND snx-test-vita-render-memory)
     set_tests_properties(vita_render_memory PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # the same at resolution 2: the memory as at 1x, byte for byte
+    add_test(NAME vita_render_memory_x2 COMMAND snx-test-vita-render-memory --resolution=2)
+    set_tests_properties(vita_render_memory_x2 PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    # the pipeline a draw takes: a program released and another made in its place, its shader where the first
+    # one's was freed, takes its own; a fragment program's shader for each format of the textures it samples
+    add_executable(snx-test-vita-render-shaders vita_render_shaders.c)
+    snx_test_target(snx-test-vita-render-shaders gnu23)
+    target_link_libraries(snx-test-vita-render-shaders PRIVATE snx_vita_program)
+    add_test(NAME vita_render_shaders COMMAND snx-test-vita-render-shaders)
+    set_tests_properties(vita_render_shaders PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     # the save states with the GPU's work in them: waited for by a save, the renderer made again by a load, on an
     # importing device and on a copying one (vita_state_gpu.c)
     add_executable(snx-test-vita-state-gpu vita_state_gpu.c)
@@ -5358,7 +5517,7 @@ if(SNX_TOOLS_ONLY)
     add_executable(snx-test-audio-out audio_out.c)
     snx_test_target(snx-test-audio-out gnu23)
     snx_service_swipc(snx-test-audio-out hle/services/audio.swipc)
-    snx_hookgen(snx-test-audio-out SPEC "${PROJECT_SOURCE_DIR}/src/nx/nn/codec.hook")
+    snx_hookgen(snx-test-audio-out SPEC "${PROJECT_SOURCE_DIR}/src/nx/nn/codec.hook" A32_MARKED)
     target_sources(snx-test-audio-out PRIVATE "${PROJECT_SOURCE_DIR}/src/nx/nn/version.c")
     target_compile_definitions(snx-test-audio-out PRIVATE SNX_NO_H264)
     if(NOT WIN32)
@@ -5369,7 +5528,7 @@ else()
     add_executable(snx-test-audio-opus audio_out.c)
     snx_test_target(snx-test-audio-opus gnu23)
     snx_service_swipc(snx-test-audio-opus hle/services/audio.swipc)
-    snx_hookgen(snx-test-audio-opus SPEC "${PROJECT_SOURCE_DIR}/src/nx/nn/codec.hook")
+    snx_hookgen(snx-test-audio-opus SPEC "${PROJECT_SOURCE_DIR}/src/nx/nn/codec.hook" A32_MARKED)
     target_sources(snx-test-audio-opus PRIVATE "${PROJECT_SOURCE_DIR}/src/nx/nn/version.c")
     target_link_libraries(snx-test-audio-opus PRIVATE FFmpeg::avcodec)
     if(NOT WIN32)
@@ -5565,6 +5724,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_libraries(snx-test-plat-wait-slots PRIVATE scarletnx-common)
     target_link_libraries(snx-test-plat-wait-slots PRIVATE scarletnx-platform)
     add_test(NAME plat_wait_slots COMMAND snx-test-plat-wait-slots)
+    # the short timed waits, which watch the word and don't go to the system (common/platform/thread.c)
+    add_executable(snx-test-plat-short-wait plat_short_wait.c)
+    snx_test_target(snx-test-plat-short-wait gnu23)
+    target_link_libraries(snx-test-plat-short-wait PRIVATE SDL3::SDL3)
+    target_link_libraries(snx-test-plat-short-wait PRIVATE scarletnx-common)
+    target_link_libraries(snx-test-plat-short-wait PRIVATE scarletnx-platform)
+    add_test(NAME plat_short_wait COMMAND snx-test-plat-short-wait)
     set_tests_properties(plat_wait_slots PROPERTIES TIMEOUT 60)
     add_executable(snx-test-plat-cpus plat_cpus.c)
     snx_test_target(snx-test-plat-cpus gnu23)
@@ -5777,13 +5943,20 @@ add_test(NAME unattended_script COMMAND snx-test-unattended-script "${CMAKE_CURR
 add_executable(snx-test-deprecated-env deprecated_env.c "${PROJECT_SOURCE_DIR}/src/nx/runtime/deprecated_env.c")
 snx_test_target(snx-test-deprecated-env gnu23)
 add_test(NAME deprecated_env COMMAND snx-test-deprecated-env)
+# a console's game log: its lines from threads, a crash's, no terminal, the cut past log_max, the runs before
+# (common/utilities/game_log.c), each case a process of the test's own
+add_executable(snx-test-game-log game_log.c)
+snx_test_target(snx-test-game-log gnu23)
+target_link_libraries(snx-test-game-log PRIVATE scarletnx-common)
+add_test(NAME game_log COMMAND snx-test-game-log)
+set_tests_properties(game_log PROPERTIES TIMEOUT 120)
 # the log's file, early lines, stamps, redirect, limits, fatal and crash mode (platform/log.c)
 add_executable(snx-test-platform-log platform_log.c "${PROJECT_SOURCE_DIR}/src/common/platform/file.c"
         "${PROJECT_SOURCE_DIR}/src/common/platform/file_map.c" "${PROJECT_SOURCE_DIR}/src/common/platform/file_share.c"
         "${PROJECT_SOURCE_DIR}/src/common/platform/file_replace.c"
         "${PROJECT_SOURCE_DIR}/src/common/platform/thread.c")
 snx_test_target(snx-test-platform-log gnu23)
-target_link_libraries(snx-test-platform-log PRIVATE scarletnx-common) # the runs' logs: snx_list_dir, snx_file_time
+target_link_libraries(snx-test-platform-log PRIVATE snx_error scarletnx-common) # the runs' logs: snx_list_dir, snx_file_time
 add_test(NAME platform_log COMMAND snx-test-platform-log "${CMAKE_CURRENT_BINARY_DIR}")
 if(NOT WIN32 AND TARGET SDL3::SDL3) # SDL3 is there with a driver that draws (cmake/dependencies.cmake)
     # written-page tracking, decommit, pread, file maps, replace, folders, waits and threads (platform/plat_posix.c,
@@ -6101,6 +6274,9 @@ if(SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
     add_executable(snx-test-vk-cb-windows vk_cb_windows.c)
     snx_test_target(snx-test-vk-cb-windows c23)
     add_test(NAME vk_cb_windows COMMAND snx-test-vk-cb-windows)
+    add_executable(snx-test-vk-draw-gates vk_draw_gates.c)
+    snx_test_target(snx-test-vk-draw-gates c23)
+    add_test(NAME vk_draw_gates COMMAND snx-test-vk-draw-gates)
     add_executable(snx-test-vk-inline-bank vk_inline_bank.c)
     snx_test_target(snx-test-vk-inline-bank c23)
     add_test(NAME vk_inline_bank COMMAND snx-test-vk-inline-bank)
@@ -6232,3 +6408,20 @@ if(SNX_UNICORN_INCLUDE_DIR AND SNX_UNICORN_LIBRARY)
     endforeach()
 endif()
 snx_sanitizer_path()
+# the tests with a fatal of their own that build runtime code which stops with a kind of error (platform/log.h's
+# fatal_as, fatal_given): those through their fatal (support/fatal_kind.c)
+foreach(t arm-code-invalidate audio-clock audio-opus crash-runtime-thread fs-service gl-layer gvk-marshal misc-service
+          nn-fs nn-time options-tv-mode os-light-event os-sync-handoff room-service rtapi-miss runtime-linker sm-service)
+    if(TARGET snx-test-${t})
+        target_sources(snx-test-${t} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/support/fatal_kind.c")
+    endif()
+endforeach()
+
+# a console's prepared shaders' file (common/gpu/vk/prepared.c): records back in their order, packed or not, another
+# key starting over, a record cut, changed or refused ending the reading there, the most size, a file replaced whole
+if(TARGET snx_prepared)
+    add_executable(snx-test-prepared-file prepared_file.c)
+    snx_test_target(snx-test-prepared-file gnu23)
+    target_link_libraries(snx-test-prepared-file PRIVATE snx_prepared scarletnx-common)
+    add_test(NAME prepared_file COMMAND snx-test-prepared-file)
+endif()

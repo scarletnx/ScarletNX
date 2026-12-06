@@ -132,6 +132,11 @@ int snx_native_object(SnxCodegen* codegen, size_t first, size_t last, const SnxN
     return 0;
 }
 
+void snx_native_held_drop(void* held) {
+    if (held) ((SnxNativeHeld*)held)->drop(held);
+}
+size_t snx_native_held_bytes(const void* held) { return held ? ((const SnxNativeHeld*)held)->bytes : 0; }
+
 int snx_native_cached_object(SnxCodegen* codegen, size_t first, size_t last, const SnxNativeOptions* options,
                              unsigned char* made, unsigned char** object, size_t* size, int* reused, char* error,
                              size_t error_size) {
@@ -139,6 +144,12 @@ int snx_native_cached_object(SnxCodegen* codegen, size_t first, size_t last, con
         return snx_x64_cached_object(codegen, first, last, options, made, object, size, reused, error, error_size);
     *reused = 0;
     return snx_native_object(codegen, first, last, options, made, object, size, error, error_size);
+}
+
+int snx_native_flag_reads(const char* triple, const SnxCodegen* codegen, unsigned char* reads) {
+    if (triple ? !snx_native_target(triple) : snx_x64_available() || !snx_arm64_available()) return 0;
+    snx_arm64_flag_reads(codegen, reads, NULL);
+    return 1;
 }
 
 #ifdef __APPLE__

@@ -13,8 +13,8 @@
    (MG_VPIN(k), the k-th, MG_NVPINS) and the vector registers no value may take (MG_XRESERVED: the callee's).
    MG_FAR_JUMPS where its jumps have a longer form (Unit.far), MG_POOL_REACH how far the code goes past the first LDR of
    a literal before the literals are put in it (mg_pool_island), MG_DIRECT_ENTRY where a function's entry checks its
-   target before the frame, so that a call of its start comes in past the check (mg_direct): how far back a call reaches
-   one so with no relocation's help.
+   target before the frame, so that a call of its start, from its unit or another, comes in past the check (mg_direct,
+   mg_entry_at).
 
    Each basic block's instructions are sailgen's emitters', appended to one SSA region (registers read once, flags
    reused, constants folded) and assembled when the block ends. The guest's registers are in the CPU structure at
@@ -108,8 +108,7 @@ typedef struct {
     int dispatch, d_label, mismatch_label;
     int start_label; /* the function's first word, its entry for any target */
 #ifdef MG_DIRECT_ENTRY
-    size_t first;   /* the unit's first function in the codegen */
-    size_t* sym_of; /* each function of the unit's made already: its symbol's index + 1, 0 where none */
+    size_t first, last; /* the unit's functions in the codegen: first up to last */
 #endif
     int nstubs, cap_stubs;
     /* the function's BRs through a recovered jump table (MG_JTAB): each one's table, its label, the guest address of its
@@ -136,10 +135,74 @@ typedef struct {
        machine's emitters, and whether a region or the function's end is being assembled (its bytes are not it) */
     int glue_part, glue_depth, glue_off;
     size_t glue_at;
-    /* the region being assembled ends in a piece of the machine's (region_glue): the literals' island, which went
-       between the region and the piece where there was one, is the piece's to place, not the region's end's */
-    int glue_last;
+    /* the pieces of the machine's (region_glue) the region so far begins with: they wait for the block after them,
+       or for the next flush, and are assembled with it */
+    int pieces;
+    /* the function's regions, each closed where it ends and held (with its HeldUnit) until the function's last one
+       is: then they are assembled in order (assemble_held). A JIT unit's holds none: each is assembled where it ends */
+    SgXHeld held;
+    /* every function of the unit is made before the first is assembled (mach_object with options->hold): the held
+       regions are all the unit's, each function's a range of them (FnHeld) */
+    int whole;
+    /* where the function being assembled started, to put the unit back as it was when it fails: its bytes, jumps,
+       relocations and symbols, and the counts */
+    size_t at0, fix0, rel0, sym0;
+    struct SgXSeen seen0;
 } Unit;
+/* what a region's assembly reads of the unit, as it was where the region was closed: the pins its own stores and
+   loads take (a piece has its own, SgXIns' mpins) and the function's instruction being made, which a failure names */
+typedef struct {
+    SnxU64 dirty, sel;
+    SnxU32 vdirty, vsel;
+    size_t at;
+} HeldUnit;
+/* it in few bytes, a program's regions each having one: a byte that says of each set of pins none (0), all (1) or
+   the bytes that follow (2), then those, then the instruction's index by sevens of bits. At most 35 bytes */
+#define HELD_UNIT_MOST 35
+static size_t held_unit_pack(const HeldUnit* as, unsigned char* out) {
+    const SnxU64 wide[2] = {as->dirty, as->sel};
+    const SnxU32 narrow[2] = {as->vdirty, as->vsel};
+    size_t n = 1, at = as->at;
+    int k;
+    out[0] = 0;
+    for (k = 0; k < 2; ++k) {
+        const int kind = !wide[k] ? 0 : wide[k] == ~(SnxU64)0 ? 1 : 2;
+        out[0] |= (unsigned char)(kind << 2 * k);
+        if (kind == 2) memcpy(out + n, &wide[k], 8), n += 8;
+    }
+    for (k = 0; k < 2; ++k) {
+        const int kind = !narrow[k] ? 0 : narrow[k] == ~(SnxU32)0 ? 1 : 2;
+        out[0] |= (unsigned char)(kind << (4 + 2 * k));
+        if (kind == 2) memcpy(out + n, &narrow[k], 4), n += 4;
+    }
+    do {
+        out[n++] = (unsigned char)((at & 0x7F) | (at > 0x7F ? 0x80 : 0));
+        at >>= 7;
+    } while (at);
+    return n;
+}
+static HeldUnit held_unit_unpack(const unsigned char* in) {
+    SnxU64 wide[2];
+    SnxU32 narrow[2];
+    size_t n = 1, at = 0;
+    unsigned shift = 0;
+    int k;
+    for (k = 0; k < 2; ++k) {
+        const int kind = in[0] >> 2 * k & 3;
+        wide[k] = kind == 1 ? ~(SnxU64)0 : 0;
+        if (kind == 2) memcpy(&wide[k], in + n, 8), n += 8;
+    }
+    for (k = 0; k < 2; ++k) {
+        const int kind = in[0] >> (4 + 2 * k) & 3;
+        narrow[k] = kind == 1 ? ~(SnxU32)0 : 0;
+        if (kind == 2) memcpy(&narrow[k], in + n, 4), n += 4;
+    }
+    for (;; shift += 7) {
+        at |= (size_t)(in[n] & 0x7F) << shift;
+        if (!(in[n++] & 0x80)) break;
+    }
+    return (HeldUnit){wide[0], wide[1], narrow[0], narrow[1], at};
+}
 
 static void* grow(void* p, size_t* cap, size_t need, size_t each) {
     if (need <= *cap) return p;
@@ -208,8 +271,13 @@ static void mg_entry(Unit* u, size_t index, SnxU64 start);
 /* the unit's functions check their target before the frame (mg_check), and a call of one's start comes in past it,
    with no target in SGX_FN_TARGET: 1, 0 where the entry is mg_entry's */
 static int mg_direct(const Unit* u);
-/* if (e != start) goto label, before the prologue */
+/* if (e != start) goto label, before the prologue: mg_entry_at(u, start) bytes, whatever the function is */
 static void mg_check(Unit* u, SnxU64 start, int label);
+/* how far past its symbol the function at start is entered by a call of its start: a value of start alone, so that
+   a call from another unit comes in there too (its relocation's addend) */
+static size_t mg_entry_at(const Unit* u, SnxU64 start);
+/* call_sym of a function entered past its check: no target in SGX_FN_TARGET, the relocation that far past sym */
+static void call_past(Unit* u, const char* sym, SnxU64 start, int tail);
 /* after the prologue: if (snx_stale[index]) { c->pc = given ? e : start; return; }, where options->stale */
 static void mg_stale(Unit* u, size_t index, int given, SnxU64 start);
 #endif
@@ -281,7 +349,7 @@ enum {
     GLUE_ISLAND,
     GLUE_PARTS
 };
-/* a piece of the machine's as a region's last instruction (below): the checks and the frame go through it */
+/* a piece of the machine's as a region's last instruction (below): what the machine wrote between regions */
 static void region_glue(Unit* u, int op, long long imm, int disp, SnxU64 k0);
 static void glue_count(Unit* u) {
     u->g->x.seen.glue[u->glue_part] += u->b.n - u->glue_at;
@@ -297,7 +365,9 @@ static void glue_out(Unit* u) {
     glue_count(u);
     u->glue_part = GLUE_OTHER;
 }
-#define jmp(u, label)                 (glue_in((u), GLUE_JUMP), jmp((u), (label)), glue_out(u))
+#define jmp(u, label)                 region_glue((u), SGX_FN_JMP, 0, (label), 0)
+/* a label bound where the region's bytes end: the region's instruction too, so that one can go on past a label */
+#define bind(u, label)                region_glue((u), SGX_FN_BIND, 0, (label), 0)
 #define jcc(u, cc, label)             (glue_in((u), GLUE_JUMP), jcc((u), (cc), (label)), glue_out(u))
 #define pins_of(u, b, store, caller)  (glue_in((u), GLUE_PINS), pins_of((u), (b), (store), (caller)), glue_out(u))
 #define prologue(u)                   region_glue((u), SGX_FN_PROLOGUE, 0, 0, 0)
@@ -306,15 +376,16 @@ static void glue_out(Unit* u) {
 #define calldyn(u, tail)              (glue_in((u), GLUE_CALL), calldyn((u), (tail)), glue_out(u))
 #define set_target(u, target)         (glue_in((u), GLUE_CALL), set_target((u), (target)), glue_out(u))
 #define call_sym(u, sym, tail)        (glue_in((u), GLUE_CALL), call_sym((u), (sym), (tail)), glue_out(u))
+#define call_past(u, sym, start, t)   (glue_in((u), GLUE_CALL), call_past((u), (sym), (start), (t)), glue_out(u))
 #define check_return(u, next)         region_glue((u), SGX_FN_CHECK_RETURN, (long long)(next), 0, 0)
-#define poll_then(u, resume)          (glue_in((u), GLUE_CALL), poll_then((u), (resume)), glue_out(u))
-#define poll_jz(u, label)             (glue_in((u), GLUE_CALL), poll_jz((u), (label)), glue_out(u))
-#define poll_slow(u, resume)          (glue_in((u), GLUE_CALL), poll_slow((u), (resume)), glue_out(u))
+#define poll_then(u, resume)          region_glue((u), SGX_FN_POLL_THEN, (long long)(resume), 0, 0)
+#define poll_jz(u, label)             region_glue((u), SGX_FN_POLL_JZ, 0, (label), 0)
+#define poll_slow(u, resume)          region_glue((u), SGX_FN_POLL_SLOW, (long long)(resume), 0, 0)
 #define jtab_jump(u, k)               (glue_in((u), GLUE_DISPATCH), jtab_jump((u), (k)), glue_out(u))
 #define jtab_emit(u)                  (glue_in((u), GLUE_DISPATCH), jtab_emit(u), glue_out(u))
-#define mg_undef(u, address, word)    (glue_in((u), GLUE_TRAP), mg_undef((u), (address), (word)), glue_out(u))
-#define mg_svc(u, next, n, direct)    (glue_in((u), GLUE_TRAP), mg_svc((u), (next), (n), (direct)), glue_out(u))
-#define mg_brk(u, address, imm)       (glue_in((u), GLUE_TRAP), mg_brk((u), (address), (imm)), glue_out(u))
+#define mg_undef(u, address, word)    region_glue((u), SGX_FN_UNDEF, (long long)(address), 0, (SnxU64)(word))
+#define mg_svc(u, next, n, direct)    region_glue((u), SGX_FN_SVC, (long long)(next), (direct), (SnxU64)(n))
+#define mg_brk(u, address, imm)       region_glue((u), SGX_FN_BRK, (long long)(address), 0, (SnxU64)(imm))
 #define mg_entry(u, index, start)     region_glue((u), SGX_FN_ENTRY, (long long)(start), 0, (SnxU64)(index))
 #define mg_check(u, start, label)     region_glue((u), SGX_FN_CHECK, (long long)(start), (label), 0)
 #define mg_stale(u, index, given, s)  region_glue((u), SGX_FN_STALE, (long long)(s), (given), (SnxU64)(index))
@@ -325,7 +396,6 @@ static void glue_out(Unit* u) {
 #define mg_if_stale(u, index, label)  region_glue((u), SGX_FN_IF_STALE, (long long)(index), (label), 0)
 #define mg_if_x_not(u, r, value, l)   region_glue((u), SGX_FN_IF_X_NOT, (long long)(value), (l), (SnxU64)(r))
 #define mg_if_pc_not(u, value, label) region_glue((u), SGX_FN_IF_PC_NOT, (long long)(value), (label), 0)
-#define mg_target_pc(u)               (glue_in((u), GLUE_CALL), mg_target_pc(u), glue_out(u))
 
 static void pins(Unit* u, int store) { pins_of(u, &u->b, store, 0); }
 /* the region's own stores of the pins (UNDEF's flush, the spill and reload around a helper's call) are assembled
@@ -391,20 +461,13 @@ static void fname(char* out, size_t size, const char* prefix, SnxU64 address) {
 }
 
 #ifdef MG_DIRECT_ENTRY
-/* a call of callee's start comes in past its check, no target given, where callee is this function or one the unit
-   made before it, within MG_DIRECT_ENTRY of here: the call is resolved in the unit then. One made later may be
-   another back end's yet, whose entry reads the target */
+/* a call of callee's start comes in past its check, no target given: every function of the codegen is made by this
+   back end with its check before the frame (mg_direct), so the entry is where mg_entry_at says, in this unit or in
+   another (the relocation's addend). Not out of a JIT unit, whose symbols are its own */
 static int past_check(const Unit* u, const SnxFunction* callee) {
     size_t i = (size_t)(callee - u->codegen->functions);
-    const Sym* s;
     if (!mg_direct(u)) return 0;
-    if (i == u->index)
-        s = &u->syms[u->nsyms - 1];
-    else if (i >= u->first && i < u->index && u->sym_of[i - u->first])
-        s = &u->syms[u->sym_of[i - u->first] - 1];
-    else
-        return 0;
-    return u->b.n - (s->at + s->entry) < MG_DIRECT_ENTRY;
+    return !u->options->jit || (i >= u->first && i < u->last);
 }
 #endif
 /* call(): F_target directly where the target is one of the codegen's functions (not routed through its slot),
@@ -418,7 +481,7 @@ static void call_target(Unit* u, SnxU64 target, int tail) {
 #ifdef MG_DIRECT_ENTRY
     if (callee && past_check(u, callee)) {
         fname(sym, sizeof sym, "F_", target);
-        call_sym(u, sym, tail);
+        call_past(u, sym, target, tail);
         return;
     }
 #endif
@@ -488,23 +551,60 @@ static void qc_pay(Unit* u) {
     u->g->qc_owed = 0;
 }
 
-/* the region so far assembled, and the block's state forgotten: the next instruction starts a new one */
-static void flush(Unit* u) {
-    SgCtx* g = u->g;
-    int k;
-    qc_pay(u);
-#ifdef MG_HOST_FP_HELPER
-    for (k = 0; k < g->x.n && !u->host_fp; ++k)
-        u->host_fp = MG_HOST_FP_HELPER(g->x.ins[k].sym); /* only a call keeps a symbol */
-#endif
+static void forget(Unit* u);
+/* the closed region the back end holds assembled where the unit's bytes end; then, where the machine's literals have
+   a reach (MG_POOL_REACH), their island if the code is that far past the first that waits: decided here, where the
+   place is known, and not where the region was made */
+static void region_assemble(Unit* u) {
     glue_count(u);
     u->glue_off = 1;
-    if (g->x.n) sgx_assemble_region(&u->a, &g->x);
+    sgx_region_assemble(&u->a, &u->g->x);
     u->glue_off = 0;
     u->glue_at = u->b.n;
 #ifdef MG_POOL_REACH
-    if (!u->glue_last && u->a.nrips && u->b.n - u->a.rips[0].at > MG_POOL_REACH) mg_pool_island(u);
+    if (u->a.nrips && u->b.n - u->a.rips[0].at > MG_POOL_REACH) mg_pool_island(u);
 #endif
+}
+/* the region so far closed and held for the function's assembly (a JIT unit's assembled here), and the block's state
+   forgotten: the next instruction starts a new one */
+static void flush(Unit* u) {
+    SgCtx* g = u->g;
+    qc_pay(u);
+#ifdef MG_HOST_FP_HELPER
+    for (int k = 0; k < g->x.n && !u->host_fp; ++k)
+        u->host_fp = MG_HOST_FP_HELPER(g->x.ins[k].sym); /* only a call keeps a symbol */
+#endif
+    if (g->x.n) {
+        sgx_region_close(&g->x);
+        if (g->x.direct)
+            region_assemble(u);
+        else {
+            const HeldUnit as = {u->cur_dirty, u->pin_sel, u->vcur_dirty, u->vpin_sel, u->at};
+            unsigned char note[HELD_UNIT_MOST];
+            sgx_region_hold(&g->x, &u->held, note, held_unit_pack(&as, note));
+        }
+    }
+    u->pieces = 0;
+    forget(u);
+}
+/* the function's held regions assembled, in the order they were closed, each with the unit as it was there: the
+   first byte of the function's code is written here, once every region of it is made */
+static void assemble_held(Unit* u, size_t off, size_t end) {
+    const HeldUnit now = {u->cur_dirty, u->pin_sel, u->vcur_dirty, u->vpin_sel, u->at};
+    SgXTake t = {.at = off};
+    const unsigned char* note;
+    while (sgx_region_take(&u->g->x, &u->held, &t, end, &note)) {
+        const HeldUnit as = held_unit_unpack(note);
+        u->cur_dirty = as.dirty, u->pin_sel = as.sel, u->vcur_dirty = as.vdirty, u->vpin_sel = as.vsel, u->at = as.at;
+        region_assemble(u);
+    }
+    if (!u->whole) sgx_held_begin(&u->g->x, &u->held);
+    u->cur_dirty = now.dirty, u->pin_sel = now.sel, u->vcur_dirty = now.vdirty, u->vpin_sel = now.vsel, u->at = now.at;
+}
+/* the block's state forgotten: what the next instruction reads, it reads from the guest's state */
+static void forget(Unit* u) {
+    SgCtx* g = u->g;
+    int k;
     g->x.end_dead = 0;
     g->x.end_vdead = 0;
     for (k = 0; k < 32; ++k) g->gpr[k] = g->vd[k][0] = g->vd[k][1] = g->vx[k] = g->gk_known[k] = 0;
@@ -517,6 +617,7 @@ static void flush(Unit* u) {
 
 /* flush where control goes on at target (the next instruction, a branch's): what is dead there needs no store */
 static SnxU64 dead_at(Unit* u, SnxU64 target);
+static SnxU64 flags_dead_from(const Unit* u, size_t index);
 static SnxU32 vdead_at(Unit* u, SnxU64 target);
 static void flush_to(Unit* u, SnxU64 target) {
     u->g->x.end_dead = dead_at(u, target);
@@ -544,12 +645,26 @@ enum {
     SGX_FN_PROLOGUE,
     SGX_FN_LEAVE,
     SGX_FN_ENTRY,
-    SGX_FN_ENTRY_FP
+    SGX_FN_ENTRY_FP,
+    SGX_FN_POLL_THEN,
+    SGX_FN_POLL_JZ,
+    SGX_FN_POLL_SLOW,
+    SGX_FN_TAILDYN_PC,
+    SGX_FN_JMP,
+    SGX_FN_PINS,
+    SGX_FN_UNDEF,
+    SGX_FN_SVC,
+    SGX_FN_BRK,
+    SGX_FN_BIND
 };
 static inline void sgx_machine_op(SgXAsm* a, int at, const unsigned char* r) {
     Unit* u = (Unit*)a->machine;
     SgXIns* i = &a->x->ins[at];
+    /* a piece's emitter reads the pins as they were where the piece was made, not as the unit has them by now */
+    const SnxU64 dirty = u->cur_dirty, sel = u->pin_sel;
+    const SnxU32 vdirty = u->vcur_dirty, vsel = u->vpin_sel;
     (void)r;
+    if (i->mpins) u->cur_dirty = i->kv[1], u->pin_sel = i->psel, u->vcur_dirty = i->pvdirty, u->vpin_sel = i->pvsel;
     switch (i->op) {
     case SGX_FN_JCC: jcc(u, i->cc, i->disp); break;
 #ifdef MG_POLL_INLINE
@@ -558,9 +673,9 @@ static inline void sgx_machine_op(SgXAsm* a, int at, const unsigned char* r) {
            taken, to the header where no poll is pending, else to the poll's stub (imm) */
         int skip = new_label(u);
         jcc(u, i->cc ^ 1, skip);
-        poll_jz(u, i->disp);
-        jmp(u, (int)i->imm);
-        bind(u, skip);
+        (poll_jz)(u, i->disp); /* the emitters themselves: their names alone are a region's instruction, as below */
+        (jmp)(u, (int)i->imm);
+        (bind)(u, skip);
         break;
     }
 #endif
@@ -598,17 +713,39 @@ static inline void sgx_machine_op(SgXAsm* a, int at, const unsigned char* r) {
 #ifdef MG_ENTRY_STALE
     case SGX_FN_ENTRY_FP: (mg_entry_fp)(u); break;
 #endif
+    /* a backward branch's poll (resume imm; in line, the label disp, and its stub's slow way), and the tail call of
+       the target in CPU.pc, a bound stub's other way out */
+    case SGX_FN_POLL_THEN: (poll_then)(u, (SnxU64)i->imm); break;
+#ifdef MG_POLL_INLINE
+    case SGX_FN_POLL_JZ: (poll_jz)(u, i->disp); break;
+    case SGX_FN_POLL_SLOW: (poll_slow)(u, (SnxU64)i->imm); break;
+#endif
+#ifdef MG_BOUND
+    case SGX_FN_TAILDYN_PC:
+        mg_target_pc(u);
+        calldyn(u, 1);
+        break;
+#endif
+    case SGX_FN_JMP: (jmp)(u, i->disp); break;      /* to the label disp */
+    case SGX_FN_PINS: pins(u, i->disp); break;      /* the selected pins loaded, or (disp) stored */
+    /* the traps: an undefined word (k0) at the address imm, SVC k0 that returns to imm (disp: called directly), and
+       BRK k0 at imm */
+    case SGX_FN_UNDEF: (mg_undef)(u, (SnxU64)i->imm, (SnxU32)i->kv[0]); break;
+    case SGX_FN_SVC: (mg_svc)(u, (SnxU64)i->imm, (unsigned)i->kv[0], i->disp); break;
+    case SGX_FN_BRK: (mg_brk)(u, (SnxU64)i->imm, (unsigned)i->kv[0]); break;
+    case SGX_FN_BIND: (bind)(u, i->disp); break;    /* the label disp, here */
     case SGX_FN_CALLDYN: calldyn(u, 0); break;      /* the target in SGX_FN_TARGET (in[0]) */
     case SGX_FN_TAILDYN: calldyn(u, 1); break;
     default: sg_fail("a machine instruction of no kind", i->op, 0);
     }
+    u->cur_dirty = dirty, u->pin_sel = sel, u->vcur_dirty = vdirty, u->vpin_sel = vsel;
 }
 static void machine_target(Unit* u, int op, SgD target) {
     SgX* x = &u->g->x;
     int v = sgx_reg(x, &target);
     SgXIns* i = sgx_append(x, SGX_K_MACHINE);
     i->op = (unsigned char)op;
-    i->in[0] = v;
+    sgx_in(i, 0, v);
     i->fixed[0] = SGX_FN_TARGET;
     i->calls = 1;
 }
@@ -618,15 +755,22 @@ static void machine_target(Unit* u, int op, SgD target) {
    when called after them */
 static void region_glue(Unit* u, int op, long long imm, int disp, SnxU64 k0) {
     SgXIns* i;
-    qc_pay(u); /* FPSR.QC as the region leaves it, before the piece: flush would put it after the region's last */
+    /* a block's instructions before it are a region of their own, as they were (its FPSR.QC and, where the machine
+       has them, its literals' island before the piece); the pieces in a row wait together, a few hundred at most */
+    if (u->g->x.n > u->pieces || u->pieces >= 256) flush(u);
     i = sgx_append(&u->g->x, SGX_K_MACHINE);
     i->op = (unsigned char)op;
     i->imm = imm;
     i->disp = disp;
     i->kv[0] = k0;
-    u->glue_last = 1;
-    flush(u);
-    u->glue_last = 0;
+    if (op != SGX_FN_BIND && op != SGX_FN_JMP) {
+        /* the pins as they are here, which the emitter reads when the region is assembled: a label's binding and a
+           jump to one read none (pins_of alone reads them, and the machines' calls of the runtime) */
+        i->mpins = 1;
+        i->kv[1] = u->cur_dirty, i->psel = u->pin_sel, i->pvdirty = u->vcur_dirty, i->pvsel = u->vpin_sel;
+    }
+    ++u->pieces;
+    forget(u);
 }
 /* a call of the guest address target (tail: then return): call_target's code */
 static void region_call(Unit* u, SnxU64 target, int tail) { region_glue(u, SGX_FN_CALL, (long long)target, tail, 0); }
@@ -994,7 +1138,7 @@ static int sys(Unit* u, SnxU32 word) {
             int r = sgx_reg(x, &v);
             SgXIns* i = sgx_append(x, SGX_K_STORE);
             i->w = 64;
-            i->in[0] = r;
+            sgx_in(i, 0, r);
             i->disp = (int)offsetof(CPU, tpidr);
             return 1;
         }
@@ -1052,14 +1196,14 @@ static int vload(SgCtx* g, SgD address, int bytes) {
     SgX* x = sgx(g);
     const SgXVForm* f = v_form(bytes, 0);
     int disp = 0, base, index;
-    base = sgx_base(g, &address, &disp), index = sgx_reg(x, &address);
+    base = sgx_base(g, &address, &disp), index = sgx_index(x, &address);
     return sgx_vins(x, f, f->reg, 0, NULL, 0, f->rm, SGX_VM_GUEST, base, index, disp, 0, 0);
 }
 static void vstore(SgCtx* g, SgD address, int r, int bytes) {
     SgX* x = sgx(g);
     const SgXVForm* f = v_form(bytes, 1);
     int disp = 0, base, index, in[4] = {0, 0, 0, 0};
-    base = sgx_base(g, &address, &disp), index = sgx_reg(x, &address);
+    base = sgx_base(g, &address, &disp), index = sgx_index(x, &address);
     in[(int)f->reg] = r;
     sgx_vins(x, f, f->rm, 0, in, 0, f->rm, SGX_VM_GUEST, base, index, disp, 0, 0);
 }
@@ -1345,10 +1489,19 @@ static int bitfield(Unit* u, SnxU32 word) {
     unsigned sf = word >> 31, opc = word >> 29 & 3, n = word >> 22 & 1, immr = word >> 16 & 63, imms = word >> 10 & 63;
     unsigned rn = word >> 5 & 31, rd = word & 31, d = sf ? 64 : 32;
     SgD v, r;
-    if ((word >> 23 & 0x3F) != 0x26 || (opc != 0 && opc != 2) || n != sf || (!sf && (immr > 31 || imms > 31))) return 0;
+    if ((word >> 23 & 0x3F) != 0x26 || opc == 3 || n != sf || (!sf && (immr > 31 || imms > 31))) return 0;
     v = xzr_or(g, rn);
     if (!sf) v = sg_d_slice(g, v, 31, 0);
-    if (opc == 2) {
+    if (opc == 1) {
+        /* BFM: Rd with one field of it Rn's bits, one mask and not the Sail's two (wmask, then tmask) */
+        if (rd == 31) return 1;
+        r = sg_GPR_read(g, rd);
+        if (!sf) r = sg_d_slice(g, r, 31, 0);
+        if (imms >= immr)
+            sg_d_set_slice(g, &r, imms - immr, 0, sg_d_slice(g, v, imms, immr)); /* BFXIL */
+        else
+            sg_d_set_slice(g, &r, d - immr + imms, d - immr, sg_d_slice(g, v, imms, 0)); /* BFI, BFC */
+    } else if (opc == 2) {
         if (imms == d - 1) r = sg_d_lsr(g, v, immr);                   /* LSR */
         else if (imms + 1 == immr) r = sg_d_lsl(g, v, d - 1 - imms);   /* LSL */
         else if (imms >= immr) r = sg_d_zext(g, sg_d_slice(g, v, imms, immr), d); /* UBFX, UXTB, UXTH */
@@ -1373,14 +1526,35 @@ static int reverse(Unit* u, SnxU32 word) {
     if (!sf) v = sg_d_slice(g, v, 31, 0);
     if (!opc)
         r = MG_RBIT(u, v);
-    else if (opc == 1 && sf) { /* REV16's halves of X: each byte with its neighbour */
-        SgD m = sgx_const(64, 0x00FF00FF00FF00FFull);
-        r = sg_d_or(g, sg_d_and(g, sg_d_lsr(g, v, 8), m), sg_d_lsl(g, sg_d_and(g, v, m), 8));
+    else if (opc == 1 && sf) {
+        /* REV16's halves of X: each byte with its neighbour. The odd bytes are v less its even ones, so the mask is
+           one constant in a register and not two */
+        SgD even = sg_d_and(g, v, sgx_const(64, 0x00FF00FF00FF00FFull));
+        r = sg_d_or(g, sg_d_lsl(g, even, 8), sg_d_lsr(g, sg_d_xor(g, v, even), 8));
     } else {
         sgx_flat(sgx(g), &v);
         r = SGX_OP(sgx(g), rev, w, v);
-        if (opc != 2 + sf) r = sg_d_or(g, sg_d_lsl(g, r, w / 2), sg_d_lsr(g, r, w / 2)); /* the halves back in order */
+        if (opc != 2 + sf) r = sg_d_ror(g, r, w / 2); /* the halves back in order */
     }
+    if (rd != 31) sg_GPR_write(g, rd, sf ? r : sg_d_zext(g, r, 64));
+    return 1;
+}
+
+/* EXTR: the w bits from lsb up of Rn:Rm, by shifts of w bits and not the Sail's concatenation of 2w; a rotation where
+   the two are one register (ROR's alias) */
+static int extract(Unit* u, SnxU32 word) {
+    SgCtx* g = u->g;
+    unsigned sf = word >> 31, lsb = word >> 10 & 63, rm = word >> 16 & 31, rn = word >> 5 & 31, rd = word & 31;
+    unsigned w = sf ? 64 : 32;
+    if ((word & 0x7FA00000u) != 0x13800000u || (word >> 22 & 1) != sf || lsb >= w) return 0;
+    SgD lo = xzr_or(g, rm), hi = xzr_or(g, rn), r;
+    if (!sf) lo = sg_d_slice(g, lo, 31, 0), hi = sg_d_slice(g, hi, 31, 0);
+    if (!lsb)
+        r = lo;
+    else if (rn == rm)
+        r = sg_d_ror(g, lo, lsb);
+    else
+        r = sg_d_or(g, sg_d_lsr(g, lo, lsb), sg_d_lsl(g, hi, w - lsb));
     if (rd != 31) sg_GPR_write(g, rd, sf ? r : sg_d_zext(g, r, 64));
     return 1;
 }
@@ -1873,7 +2047,8 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
     int terminal = 0;
     snx_a64_decode_word(word, u->codegen->features, &insn);
     /* a long block is several regions: the guest's registers are in the state at each one's end */
-    if (x->n > SGX_MAXI - SGX_MAXI / 4 || x->nv > SGX_MAXV - SGX_MAXV / 4 || x->nb > SGX_MAXB - SGX_MAXB / 4)
+    if (x->n - u->pieces > SGX_MAXI - SGX_MAXI / 4 || x->nv > SGX_MAXV - SGX_MAXV / 4 ||
+        x->nb > SGX_MAXB - SGX_MAXB / 4)
         flush_to(u, address);
     /* the branches leave the region, and MRS and MSR are FPSR's; before a compare, its flags kept for the branch */
     if (g->qc_owed && (insn.flow != SNX_A64_FLOW_PLAIN || insn.op == SNX_A64_OP_SYS || writes_nzcv(word))) qc_pay(u);
@@ -1904,8 +2079,8 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
             if (!k) return 0;
             break;
         }
-        if (bitfield(u, word) || reverse(u, word) || fp_ldst(u, word, address) || simd_imm(u, word) ||
-            simd_scalar_cvt(u, word) || simd_copy(u, word))
+        if (bitfield(u, word) || reverse(u, word) || extract(u, word) || fp_ldst(u, word, address) ||
+            simd_imm(u, word) || simd_scalar_cvt(u, word) || simd_copy(u, word))
             break;
         {
             int v = struct_ldst(u, word);
@@ -1928,7 +2103,8 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
             if (insn.op != SNX_A64_OP_LDXP) g->word |= 31u << 10;
             if (insn.op != SNX_A64_OP_STXR) g->word |= 31u << 16;
         }
-        if ((word >> 25 & 7) == 7 && (x->n > SGX_MAXI / 4 || x->nv > SGX_MAXV / 4 || x->nb > SGX_MAXB / 4)) {
+        if ((word >> 25 & 7) == 7 &&
+            (x->n - u->pieces > SGX_MAXI / 4 || x->nv > SGX_MAXV / 4 || x->nb > SGX_MAXB / 4)) {
             /* an Advanced SIMD instruction by its elements may take most of a region: it begins one */
             flush_to(u, address);
             g->start = x->n;
@@ -1992,7 +2168,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
                     if ((dead >> k & 1) && g->gpr[k] && !(g->pinned && g->pin[k] >= 0)) {
                         SgXIns* st = sgx_append(x, SGX_K_STORE);
                         st->w = 64;
-                        st->in[0] = g->gpr[k];
+                        sgx_in(st, 0, g->gpr[k]);
                         st->disp = (int)(offsetof(CPU, x) + 8 * (size_t)k);
                     }
                 for (k = 0; k < 32; ++k)
@@ -2006,7 +2182,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
                                 if (g->vd[k][h]) {
                                     SgXIns* st = sgx_append(x, SGX_K_STORE);
                                     st->w = 64;
-                                    st->in[0] = g->vd[k][h];
+                                    sgx_in(st, 0, g->vd[k][h]);
                                     st->disp = sgx_vd_offset(k, h);
                                 }
                         }
@@ -2024,6 +2200,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
     case SNX_A64_FLOW_BL:
         target = snx_a64_branch_target(&insn, address);
         sg_GPR_write(g, 30, sgx_const(64, next));
+        x->end_dead = flags_dead_from(u, index);
         flush(u);
         call_masks(u, index);
         if (!call_or_stub(u, target, 0)) return 0;
@@ -2034,6 +2211,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
         if (!sg_decode(g) || x->unmade || !g->branched) return 0; /* it writes the link register */
         machine_target(u, SGX_FN_CALLDYN, g->target);
         call_masks(u, index);
+        x->end_dead = flags_dead_from(u, index);
         flush(u);
         after_call(u);
         check_return(u, next);
@@ -2059,11 +2237,11 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
                 SgXIns* st = sgx_append(x, SGX_K_STORE);
                 SgXIns* j;
                 st->w = 64;
-                st->in[0] = v;
+                sgx_in(st, 0, v);
                 st->disp = (int)offsetof(CPU, pc);
                 j = sgx_append(x, SGX_K_MACHINE);
                 j->op = SGX_FN_JTAB;
-                j->in[0] = v;
+                sgx_in(j, 0, v);
                 j->fixed[0] = SGX_FN_TARGET;
                 j->imm = k;
                 j->mclobber = MG_JTAB_CLOBBER;
@@ -2078,7 +2256,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
             int v = sgx_reg(x, &t);
             SgXIns* st = sgx_append(x, SGX_K_STORE);
             st->w = 64;
-            st->in[0] = v;
+            sgx_in(st, 0, v);
             st->disp = (int)offsetof(CPU, pc);
             flush(u);
 #ifdef MG_BOUND
@@ -2088,10 +2266,9 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
                 region_call(u, bound, 1);
                 bind(u, other);
             }
-            if (!u->dispatch) {
-                mg_target_pc(u);
-                calldyn(u, 1);
-            } else
+            if (!u->dispatch)
+                region_glue(u, SGX_FN_TAILDYN_PC, 0, 0, 0);
+            else
 #endif
                 jmp(u, u->d_label);
         } else {
@@ -2108,9 +2285,10 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
             int v = sgx_reg(x, &t);
             SgXIns* st = sgx_append(x, SGX_K_STORE);
             st->w = 64;
-            st->in[0] = v;
+            sgx_in(st, 0, v);
             st->disp = (int)offsetof(CPU, pc);
         }
+        x->end_dead = flags_dead_from(u, index);
         flush(u);
         leave(u);
         terminal = 1;
@@ -2132,7 +2310,10 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
     }
     /* off the end, or the next instruction not the function's (its addresses are sorted: next is the following
        index's where the function has it) */
-    if (!terminal && !(index + 1 < f->count && snx_function_address(f, index + 1) == next)) { region_call(u, next, 1); }
+    if (!terminal && !(index + 1 < f->count && snx_function_address(f, index + 1) == next)) {
+        x->end_dead = dead_at(u, next);
+        region_call(u, next, 1);
+    }
     return 1;
 }
 
@@ -2348,6 +2529,215 @@ static void vregs_of(SnxU32 w, SnxU32* use, SnxU32* def) {
 
 /* each instruction's live-in set (u->live), by the successors (the next where it falls through, an inner branch's
    target; LIVE_ALL past the function): backward passes until nothing changes. NULL where it can't be had */
+#ifdef MG_FLAGS_AT_CALLS
+/* ---- NZCV across calls (SnxNativeOptions.flag_reads) ----
+   AAPCS64 keeps no flag across a call, so a function's code takes NZCV as dead at a call, a return and a branch out
+   of it, and stores none of it there, but where the program itself reads the flags: a function that reads them
+   before it writes them, from its start (SNX_FLAGS_IN: a call of it and a branch to it keep them), and one a call
+   of which is followed by a read of them (SNX_FLAGS_OUT: its returns keep them, and those of the functions it
+   branches to, which return for it). The byte past the functions' is the program's: SNX_FLAGS_IN where any function
+   has it (a call or a branch through a register may reach it, so each keeps them).
+   What is taken from the ABI, with no way to hold it to the program: a call leaves the caller's flags nobody's (a
+   function that writes none on its way does not hand its caller's back), and a read after a call through a register,
+   or of a function outside the program, reads what was last stored (mach_flag_reads counts those calls: where the
+   callee returns, each is code whose flags are not exact). A function's
+   switch (a branch through a register to its own code) hands its cases no flag of the function's caller: with them
+   inside the function it is exact (the branch reads every flag, as a table recovered too far has cases anywhere). So does code the program's functions do not hold: another
+   module's, the run-time compiler's. */
+/* whether a branch to target finds the flags read: a function's start by its byte, any other place (the middle of
+   a function) read for all that is known */
+static int flags_read_at(const SnxCodegen* c, const unsigned char* reads, SnxU64 target) {
+    const SnxFunction* g = snx_codegen_function(c, target);
+    return g ? reads[g - c->functions] & SNX_FLAGS_IN : 1;
+}
+/* and a call of it: what is no function of the program reads none (the ABI's rule) */
+static int flags_read_by(const SnxCodegen* c, const unsigned char* reads, SnxU64 target) {
+    const SnxFunction* g = snx_codegen_function(c, target);
+    return g ? reads[g - c->functions] & SNX_FLAGS_IN : 0;
+}
+/* whether word w reads NZCV, *def 1 where it writes all four, by A64's encoding groups (the Arm ARM's C4.1): the
+   instructions that read a flag are B.cond, the conditional selects and compares, ADC and SBC, FCSEL and FCCMP, MRS
+   NZCV, CFINV, AXFLAG and XAFLAG, and RMIF, SETF8 and SETF16 keep some of them (read, as far as this goes); no load,
+   store or other branch reads one. A word of no group here reads them, for all that is known */
+static int nzcv_of(SnxU32 w, int* def) {
+    const int s = w >> 29 & 1, ands = (w >> 29 & 3) == 3;
+    *def = 0;
+    switch (w >> 25 & 15) {
+        case 8:
+        case 9: /* data processing, immediate: ADDS and SUBS, ANDS */
+            if ((w & 0x1F800000) == 0x11000000) *def = s;
+            if ((w & 0x1F800000) == 0x12000000) *def = ands;
+            return 0;
+        case 10:
+        case 11:                                                         /* branches, exceptions, system */
+            if ((w & 0xFF000000) == 0x54000000) return (w & 0xE) != 0xE; /* B.cond, BC.cond */
+            if ((w & 0xFFFFFFE0) == 0xD51B4200) return *def = 1, 0;      /* MSR NZCV */
+            return (w & 0xFFFFFFE0) == 0xD53B4200 ||
+                   (w & 0xFFFFF09F) == 0xD500401F; /* MRS NZCV; CFINV, XAFLAG, AXFLAG */
+        case 4:
+        case 6:
+        case 12:
+        case 14: return 0; /* loads and stores */
+        case 5:
+        case 13:                                                                         /* data processing, register */
+            if ((w & 0x1F000000) == 0x0A000000) return *def = ands, 0;                   /* ANDS, BICS */
+            if ((w & 0x1F000000) == 0x0B000000) return *def = s, 0;                      /* ADDS, SUBS */
+            if ((w & 0x1FE00000) == 0x1A000000) return *def = s && !(w >> 10 & 0x3F), 1; /* ADC, SBC; RMIF, SETF */
+            if ((w & 0x1FE00000) == 0x1A400000) return *def = 1, 1;                      /* CCMN, CCMP */
+            if ((w & 0x1FE00000) == 0x1A800000) return 1;                                /* CSEL, CSINC, CSINV, CSNEG */
+            if ((w & 0x1FE00000) == 0x1AC00000) return *def = s, 0; /* two sources: SUBPS's flags */
+            return 0;
+        case 7:
+        case 15:                                                    /* SIMD and floating point */
+            if ((w & 0x5F200C00) == 0x1E200400) return *def = 1, 1; /* FCCMP, FCCMPE */
+            if ((w & 0x5F200C00) == 0x1E200C00) return 1;           /* FCSEL */
+            if ((w & 0x5F203C00) == 0x1E202000) *def = 1;           /* FCMP, FCMPE */
+            return 0;
+        default: return 1;
+    }
+}
+/* how the instruction of f at address a (its word w) reads NZCV: 1 where an instruction of the program does (a
+   call's callee, what a branch through a register may reach), 2 where it is a return whose callers read them; *def 1
+   where it writes them or leaves them another's (a call). A branch through a register with a recovered table is a
+   switch's (*jumps 1: the function's own liveness has it read every flag; the program's pass follows it nowhere), any
+   other one leaves the function; a system call and a trap read none */
+static int flags_use(const SnxCodegen* c, const unsigned char* reads, const SnxFunction* f, const SnxA64Insn* insn,
+                     SnxU32 w, SnxU64 a, int* def, int* jumps) {
+    const size_t self = (size_t)(f - c->functions), n = c->function_count;
+    *def = *jumps = 0;
+    switch (insn->flow) {
+        case SNX_A64_FLOW_BL: *def = 1; return flags_read_by(c, reads, snx_a64_branch_target(insn, a)) != 0;
+        case SNX_A64_FLOW_BLR: *def = 1; return reads[n] & SNX_FLAGS_IN;
+        case SNX_A64_FLOW_RET: return reads[self] & SNX_FLAGS_OUT ? 2 : 0;
+        case SNX_A64_FLOW_BR: {
+            SnxU64 cases[SNX_JUMP_TABLE_MAX];
+            *jumps = snx_codegen_jump_table((SnxCodegen*)c, a, cases, SNX_JUMP_TABLE_MAX) != 0;
+            return reads[n] & SNX_FLAGS_IN;
+        }
+        case SNX_A64_FLOW_SVC:
+        case SNX_A64_FLOW_BRK:
+        case SNX_A64_FLOW_UNDEF: return 0;
+        default: return nzcv_of(w, def);
+    }
+}
+/* f's NZCV alone under reads: 1 where its start reads the flags before it writes them (a return's read, of flags
+   the function wrote none of, is not one: the caller's are not handed back). Each call a read follows marks its
+   callee SNX_FLAGS_OUT, and a function marked so marks those it branches to; a function newly marked is one to scan
+   again (again's byte). A call
+   so followed whose callee takes no mark is counted, where sites is not NULL: [0] through a register, [1] of a
+   function outside the program; and [2] the branches through a register a marked function leaves by. work: room for
+   4 bytes and 2 ints an instruction */
+static int flags_scan(const SnxCodegen* c, const SnxFunction* f, unsigned char* reads, unsigned char* work, int* succ,
+                      unsigned char* again, size_t* sites) {
+    const size_t n = f->count, self = (size_t)(f - c->functions);
+    unsigned char *use = work, *def = work + n, *live = work + 2 * n, *flow = work + 3 * n;
+    size_t i, start = n;
+    int changed, passes = 0;
+    for (i = 0; i < n; ++i) {
+        const SnxU64 a = snx_function_address(f, i);
+        SnxU32 w = 0;
+        SnxA64Insn insn;
+        int d = 0, jumps = 0, falls;
+        (void)snx_codegen_word((SnxCodegen*)c, a, &w);
+        snx_a64_decode_word(w, c->features, &insn);
+        use[i] = (unsigned char)flags_use(c, reads, f, &insn, w, a, &d, &jumps);
+        def[i] = (unsigned char)d;
+        live[i] = 0;
+        flow[i] = (unsigned char)insn.flow;
+        if (a == f->start) start = i;
+        falls = insn.flow != SNX_A64_FLOW_B && insn.flow != SNX_A64_FLOW_BR && insn.flow != SNX_A64_FLOW_RET &&
+                insn.flow != SNX_A64_FLOW_UNDEF && insn.flow != SNX_A64_FLOW_BRK;
+        /* -1 none, -2 out with the flags read there, -3 out with them dead */
+        succ[2 * i] = !falls                                                 ? -1
+                      : i + 1 < n && snx_function_address(f, i + 1) == a + 4 ? (int)i + 1
+                      : flags_read_at(c, reads, a + 4)                       ? -2
+                                                                             : -3;
+        succ[2 * i + 1] = -1;
+        if (insn.flow == SNX_A64_FLOW_B || insn.flow == SNX_A64_FLOW_BC) {
+            const SnxU64 t = snx_a64_branch_target(&insn, a);
+            succ[2 * i + 1] = snx_function_contains(f, t) ? (int)index_of(f, t) : flags_read_at(c, reads, t) ? -2 : -3;
+            if (!snx_function_contains(f, t) && (reads[self] & SNX_FLAGS_OUT)) {
+                const SnxFunction* g = snx_codegen_function(c, t);
+                if (g && !(reads[g - c->functions] & SNX_FLAGS_OUT))
+                    reads[g - c->functions] |= SNX_FLAGS_OUT, again[g - c->functions] = 1;
+            }
+        }
+        if (sites && insn.flow == SNX_A64_FLOW_BR && !jumps && (reads[self] & SNX_FLAGS_OUT)) ++sites[2];
+    }
+    /* live: 1 a read ahead, 2 a return's */
+    do {
+        changed = 0;
+        for (i = n; i-- > 0;) {
+            int out = 0, k;
+            for (k = 0; k < 2; ++k) {
+                const int sx = succ[2 * i + k];
+                out |= sx == -2 ? 1 : sx >= 0 ? live[sx] : 0;
+            }
+            out = use[i] | (def[i] ? 0 : out);
+            if (out != live[i]) live[i] = (unsigned char)out, changed = 1;
+        }
+    } while (changed && ++passes < 64);
+    if (changed) return -1; /* no fixed point */
+    for (i = 0; i + 1 < n; ++i) {
+        const SnxFunction* g = NULL;
+        if ((flow[i] != SNX_A64_FLOW_BL && flow[i] != SNX_A64_FLOW_BLR) || succ[2 * i] < 0 || !live[succ[2 * i]])
+            continue;
+        if (flow[i] == SNX_A64_FLOW_BL) {
+            SnxU32 w = 0;
+            SnxA64Insn insn;
+            const SnxU64 a = snx_function_address(f, i);
+            (void)snx_codegen_word((SnxCodegen*)c, a, &w);
+            snx_a64_decode_word(w, c->features, &insn);
+            g = snx_codegen_function(c, snx_a64_branch_target(&insn, a));
+        }
+        if (!g) {
+            if (sites) ++sites[flow[i] == SNX_A64_FLOW_BL];
+        } else if (!(reads[g - c->functions] & SNX_FLAGS_OUT))
+            reads[g - c->functions] |= SNX_FLAGS_OUT, again[g - c->functions] = 1;
+    }
+    return start < n && live[start] & 1;
+}
+/* reads: the codegen's functions' bytes and the program's, as above; sites, where not NULL, the three counts of
+   flags_scan. A scan's marks are other functions' premises: a function whose returns come to keep the flags is
+   scanned again, and every one when a function comes to read them from its start (its callers are any), until a
+   round marks nothing; with no end in 16 rounds every flag is kept. The counts cost a scan of every function more */
+static void mach_flag_reads(const SnxCodegen* c, unsigned char* reads, size_t* sites) {
+    const size_t n = c->function_count;
+    size_t i, most = 1, left = n;
+    unsigned char *work, *again = (unsigned char*)malloc(n + 1);
+    int *succ, round;
+    memset(reads, 0, n + 1);
+    if (sites) sites[0] = sites[1] = sites[2] = 0;
+    for (i = 0; i < n; ++i)
+        if (c->functions[i].count > most) most = c->functions[i].count;
+    work = (unsigned char*)malloc(4 * most);
+    succ = (int*)malloc(2 * most * sizeof *succ);
+    if (again) memset(again, 1, n + 1);
+    for (round = 0; work && succ && again && left && round < 16; ++round) {
+        int all = 0;
+        for (i = 0; i < n; ++i) {
+            int in;
+            if (!again[i]) continue;
+            again[i] = 0;
+            in = flags_scan(c, &c->functions[i], reads, work, succ, again, NULL);
+            if (in < 0) goto all;
+            if (in && !(reads[i] & SNX_FLAGS_IN)) reads[i] |= SNX_FLAGS_IN, reads[n] |= SNX_FLAGS_IN, all = 1;
+        }
+        if (all) memset(again, 1, n);
+        for (i = 0, left = 0; i < n; ++i) left += again[i];
+    }
+    if (work && succ && again && !left) {
+        /* the counts, by one more scan of each function under the marks as they ended */
+        for (i = 0; sites && i < n; ++i) (void)flags_scan(c, &c->functions[i], reads, work, succ, again, sites);
+        free(work), free(succ), free(again);
+        return;
+    }
+all:
+    free(work), free(succ), free(again);
+    memset(reads, SNX_FLAGS_IN | SNX_FLAGS_OUT, n + 1);
+}
+#endif
+
 static void liveness(Unit* u, const SnxFunction* f) {
     SnxU64 *use, *def;
     SnxU32 *vuse, *vdef;
@@ -2390,6 +2780,23 @@ static void liveness(Unit* u, const SnxFunction* f) {
             SnxU64 t = snx_a64_branch_target(&insn, a);
             succ[2 * i + 1] = snx_function_contains(f, t) ? (int)index_of(f, t) : -2; /* -2: out, all live */
         }
+#ifdef MG_FLAGS_AT_CALLS
+        if (u->options->flag_reads) {
+            /* NZCV by the program's own reads of it across calls: a call's, a return's and a register branch's
+               (every register still read), and out of the function (-3: all live but the flags) */
+            const unsigned char* reads = u->options->flag_reads;
+            int k, d = 0, jumps = 0;
+            if (insn.flow == SNX_A64_FLOW_BL || insn.flow == SNX_A64_FLOW_BLR || insn.flow == SNX_A64_FLOW_RET ||
+                insn.flow == SNX_A64_FLOW_BR) {
+                if (!flags_use(u->codegen, reads, f, &insn, w, a, &d, &jumps) && !jumps) use[i] &= ~LIVE_NZCV;
+                if (d) def[i] |= LIVE_NZCV;
+            }
+            for (k = 0; k < 2; ++k)
+                if (succ[2 * i + k] == -2 &&
+                    !flags_read_at(u->codegen, reads, k ? snx_a64_branch_target(&insn, a) : a + 4))
+                    succ[2 * i + k] = -3;
+        }
+#endif
         u->live[i] = 0;
         u->vlive[i] = 0;
     }
@@ -2427,6 +2834,8 @@ static void liveness(Unit* u, const SnxFunction* f) {
             for (k = 0; k < 2; ++k) {
                 int sx = succ[2 * i + k];
                 if (sx == -2) out = LIVE_ALL, vout = ~0u;
+                else if (sx == -3)
+                    out |= LIVE_ALL & ~LIVE_NZCV, vout = ~0u;
                 else if (sx >= 0)
                     out |= u->live[sx], vout |= u->vlive[sx];
             }
@@ -2441,8 +2850,20 @@ static void liveness(Unit* u, const SnxFunction* f) {
 /* what is dead where control goes to instruction index (or past the function: nothing), for the store pass; SP and
    what no register is never */
 static SnxU64 dead_at(Unit* u, SnxU64 target) {
-    if (!u->live || !snx_function_contains(u->f, target)) return 0;
+    if (!u->live) return 0;
+    if (!snx_function_contains(u->f, target)) {
+#ifdef MG_FLAGS_AT_CALLS
+        /* out of the function: the flags where nothing of the program reads them there */
+        if (u->options->flag_reads && !flags_read_at(u->codegen, u->options->flag_reads, target)) return LIVE_NZCV;
+#endif
+        return 0;
+    }
     return ~u->live[index_of(u->f, target)] & LIVE_ALL & ~((SnxU64)1 << 31);
+}
+/* the flags dead where the function's instruction at index, a call or a return, ends a region: every register is the
+   callee's or the caller's to read, the flags only where liveness has the instruction read them */
+static SnxU64 flags_dead_from(const Unit* u, size_t index) {
+    return u->live && index < u->f->count ? ~u->live[index] & LIVE_NZCV : 0;
 }
 static SnxU32 vdead_at(Unit* u, SnxU64 target) {
     if (!u->vlive || !snx_function_contains(u->f, target)) return 0;
@@ -2670,7 +3091,6 @@ static void choose_pins(Unit* u, const SnxFunction* f) {
         for (i = 0; i < f->count; ++i) {
             SnxU32 w = 0, vuse = 0, vdef = 0, m;
             SnxU64 wt, use, def;
-            unsigned r;
             if (f->leaders[i]) rd = wr = vrd = vwr = 0, memseen = 0;
             (void)snx_codegen_word((SnxCodegen*)u->codegen, snx_function_address(f, i), &w);
             wt = 1ull << (3 * loop[i]);
@@ -2698,11 +3118,10 @@ static void choose_pins(Unit* u, const SnxFunction* f) {
             for (m = vuse | vdef; m; m &= m - 1) vuses[snx_ctz32(m)] += wt;
             regs_of(w, &use, &def);
             if (use == LIVE_ALL) continue; /* a call, a return, what isn't classified: a flush anyway */
-            for (r = 0; r < 32; ++r) {
-                SnxU32 bit = 1u << r;
-                if ((use >> r & 1) && !(wr & bit) && !(rd & bit)) weight[r] += wt, rd |= bit;
-                if ((def >> r & 1) && !(wr & bit)) weight[r] += wt, wr |= bit;
-            }
+            for (m = (SnxU32)use & ~wr & ~rd; m; m &= m - 1) weight[snx_ctz32(m)] += wt;
+            rd |= (SnxU32)use & ~wr;
+            for (m = (SnxU32)def & ~wr; m; m &= m - 1) weight[snx_ctz32(m)] += wt;
+            wr |= (SnxU32)def;
         }
     }
     nhosts = fixed ? MG_NPINS_FIXED : MG_NPINS;
@@ -2738,11 +3157,68 @@ static void choose_pins(Unit* u, const SnxFunction* f) {
     free(succ), free(loop); /* sk's too */
 }
 
-/* the function's code, or 0 (the unit as it was) where an instruction isn't this back end's */
-static int function(Unit* u, const SnxFunction* f, size_t index) {
-    size_t i, at0 = u->b.n, fix0 = u->nfixups, rel0 = u->nrelocs, sym0 = u->nsyms;
+/* ---- a function in two steps: made (function_make: every region of it closed, and held unless the unit is a JIT
+   one), then assembled (function_end: the held regions' bytes, the cold paths, the constants, the frame and the
+   jumps). The steps follow one another (function), or, where the unit is made whole, every function's first step
+   comes before any function's second (mach_object), with what the second reads of the first kept between them
+   (FnHeld) ---- */
+
+/* where the function's bytes start: the assembler's lists emptied, its symbol made, the unit's marks taken */
+static void function_begin(Unit* u, const SnxFunction* f) {
+    char sym[40];
+    u->at0 = u->b.n, u->fix0 = u->nfixups, u->rel0 = u->nrelocs, u->sym0 = u->nsyms;
+    u->seen0 = u->g->x.seen;
+    u->glue_part = GLUE_OTHER, u->glue_depth = 0, u->glue_off = 0, u->glue_at = u->b.n;
+    u->nframe = 0;
+    u->a.cold.n = 0;
+    u->a.ncjumps = u->a.nccalls = 0;
+    u->a.npool = u->a.nrips = 0;
+    u->a.slots_max = 0;
+    fname(sym, sizeof sym, "F_", f->start);
+    u->syms = (Sym*)grow(u->syms, &u->cap_syms, u->nsyms + 1, sizeof *u->syms);
+    u->syms[u->nsyms].name = strdup(sym);
+    u->syms[u->nsyms].at = u->b.n;
+    u->syms[u->nsyms].entry = 0;
+    u->nsyms++;
+}
+/* what the region assembler asks of the unit, once the function's pins are chosen */
+static void function_pins(Unit* u) {
+    u->a.pin_cs = pins_cs;
+    u->a.fixed_fault = fixed_fault;
+    u->a.pin_flush = pins_flush;
+    u->a.pinned = u->a.xpinned = 0;
+    for (int i = 0; i < 32; ++i) {
+        if (u->pin[i] >= 0) u->a.pinned |= 1u << u->pin[i];
+        if (u->vpin[i] >= 0) u->a.xpinned |= 1u << u->vpin[i];
+    }
+    if (u->mempin >= 0) u->a.pinned |= 1u << u->mempin;
+}
+/* the unit as it was before the function, which is not made */
+static void function_undo(Unit* u, size_t held0, int lab0) {
+    size_t i;
+    u->b.n = u->at0;
+    u->nfixups = u->fix0;
+    for (i = u->rel0; i < u->nrelocs; ++i) free(u->relocs[i].sym);
+    u->nrelocs = u->rel0;
+    for (i = u->sym0; i < u->nsyms; ++i) free(u->syms[i].name);
+    u->nsyms = u->sym0;
+    u->g->x.n = 0;
+    u->g->x.nv = 1;
+    u->g->x.nb = 1;
+    u->g->x.unmade = 0;
+    u->g->x.seen = u->seen0;
+    u->g->qc_owed = 0;
+    u->held.n = held0;
+    u->pieces = 0;
+    u->nlabels = lab0;
+}
+
+/* the function's regions made, or 0 (the unit as it was) where an instruction isn't this back end's. *entry: a call
+   of its start comes in past its check (MG_DIRECT_ENTRY) */
+static int function_make(Unit* u, const SnxFunction* f, size_t index, int* entry) {
+    size_t i;
+    const size_t held0 = u->whole ? u->held.n : 0;
     int lab0 = u->nlabels, ok = 1, single_entry = 0;
-    const struct SgXSeen seen0 = u->g->x.seen;
     SnxU64 pin_rest = 0;
     SnxU32 vpin_rest = 0;
 #ifdef MG_DIRECT_ENTRY
@@ -2752,17 +3228,17 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
 #endif
     jmp_buf jb;
     jmp_buf* saved = g_fail;
-    char sym[40];
     u->f = f;
-    u->glue_part = GLUE_OTHER, u->glue_depth = 0, u->glue_off = 0, u->glue_at = u->b.n;
-    u->glue_last = 0; /* a function left in the middle of a region's assembly had it set */
+    u->pieces = 0; /* a function left in the middle had some waiting */
+    if (!u->g->x.direct && !u->whole) sgx_held_begin(&u->g->x, &u->held); /* and some held */
     u->index = index;
     u->at = f->count;
-    u->nframe = 0;
-    u->a.cold.n = 0;
-    u->a.ncjumps = u->a.nccalls = 0;
-    u->a.npool = u->a.nrips = 0;
-    u->a.slots_max = 0;
+    *entry = 0;
+    /* a unit made whole writes nothing yet: its marks are where nothing of the function is */
+    if (u->whole)
+        u->at0 = u->b.n, u->fix0 = u->nfixups, u->rel0 = u->nrelocs, u->sym0 = u->nsyms, u->seen0 = u->g->x.seen;
+    else
+        function_begin(u, f);
     u->host_fp = 0;
     u->nstubs = 0;
     u->njtabs = 0;
@@ -2779,12 +3255,6 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     u->d_label = u->dispatch ? new_label(u) : -1;
     u->mismatch_label = new_label(u);
     u->start_label = new_label(u);
-    fname(sym, sizeof sym, "F_", f->start);
-    u->syms = (Sym*)grow(u->syms, &u->cap_syms, u->nsyms + 1, sizeof *u->syms);
-    u->syms[u->nsyms].name = strdup(sym);
-    u->syms[u->nsyms].at = u->b.n;
-    u->syms[u->nsyms].entry = 0;
-    u->nsyms++;
     bind(u, u->start_label);
     flush(u); /* no block state of another function's */
     choose_pins(u, f);
@@ -2793,16 +3263,8 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     memcpy(u->g->pin, u->pin, sizeof u->pin);
     memcpy(u->g->vpin, u->vpin, sizeof u->vpin);
     u->g->mempin = u->mempin;
-    u->a.pin_cs = pins_cs;
-    u->a.fixed_fault = fixed_fault;
-    u->a.pinned = u->a.xpinned = 0;
-    for (i = 0; i < 32; ++i) {
-        if (u->pin[i] >= 0) u->a.pinned |= 1u << u->pin[i];
-        if (u->vpin[i] >= 0) u->a.xpinned |= 1u << u->vpin[i];
-    }
-    if (u->mempin >= 0) u->a.pinned |= 1u << u->mempin;
+    function_pins(u);
     u->g->x.src = -1;
-    u->a.pin_flush = pins_flush;
     /* the prologue loads the pins live where the function starts; the mismatch's path (another entry) the others */
     if (u->pinned && u->live && f->count && snx_function_address(f, 0) == f->start) {
         u->pin_sel = u->live[0];
@@ -2814,7 +3276,9 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     if (mg_direct(u)) {
         other = new_label(u);
         mg_check(u, f->start, other);
-        u->syms[sym0].entry = u->b.n - u->syms[sym0].at;
+        flush(u); /* the check's bytes, before the frame's */
+        *entry = 1;
+        if (!u->whole) u->syms[u->sym0].entry = mg_entry_at(u, f->start);
     }
     pin_sel = u->pin_sel, vpin_sel = u->vpin_sel;
 #endif
@@ -2894,7 +3358,7 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
         u->cur_dirty = ~(SnxU64)0, u->vcur_dirty = ~0u; /* the dispatch block's: a BR's way in too */
         if (pin_rest || vpin_rest) {
             u->pin_sel = pin_rest, u->vpin_sel = vpin_rest;
-            pins(u, 0);
+            region_glue(u, SGX_FN_PINS, 0, 0, 0);
             u->pin_sel = ~(SnxU64)0, u->vpin_sel = ~0u;
         }
         region_glue(u, SGX_FN_DISPATCH, lab0, 0, 0);
@@ -2918,6 +3382,26 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
 #ifdef MG_JTAB
     region_glue(u, SGX_FN_JTABS, 0, 0, 0);
 #endif
+    flush(u); /* the pieces still waiting */
+out:
+    g_fail = saved;
+    if (!ok) function_undo(u, held0, lab0);
+    return ok;
+}
+
+/* the function's bytes: its regions held from off up to end assembled in order, then its cold paths, its constants,
+   its frame and its jumps. lab0: its first label, the unit's count before it. 0 (the unit as it was) where it
+   cannot be: a word's (u->at) or the function's finish (the reach of a jump, the frame, mg_finish's again) */
+static int function_end(Unit* u, size_t off, size_t end, int lab0) {
+    int ok = 1;
+    jmp_buf jb;
+    jmp_buf* saved = g_fail;
+    g_fail = &jb;
+    if (setjmp(jb)) {
+        ok = 0;
+        goto out;
+    }
+    assemble_held(u, off, end);
     /* the cold paths (the FP helpers' calls), then the constant pool */
     glue_count(u);
     u->glue_off = 1;
@@ -2930,32 +3414,26 @@ static int function(Unit* u, const SnxFunction* f, size_t index) {
     u->g->x.seen.cold += cold_end - hot_end;
     u->g->x.seen.pool += u->b.n - cold_end;
     /* the frame's size, in the prologue and every epilogue; the labels' jumps */
-    if (!mg_finish(u, fix0)) {
+    if (!mg_finish(u, u->fix0)) {
         ok = 0;
         goto out;
     }
-    u->syms[sym0].size = u->b.n - u->syms[sym0].at;
-    u->g->x.seen.code += u->b.n - at0;
+    u->syms[u->sym0].size = u->b.n - u->syms[u->sym0].at;
+    u->g->x.seen.code += u->b.n - u->at0;
 out:
     g_fail = saved;
-    if (!ok) {
-        /* as it was: another back end makes this one */
-        u->b.n = at0;
-        u->nfixups = fix0;
-        for (i = rel0; i < u->nrelocs; ++i) free(u->relocs[i].sym);
-        u->nrelocs = rel0;
-        for (i = sym0; i < u->nsyms; ++i) free(u->syms[i].name);
-        u->nsyms = sym0;
-        u->g->x.n = 0;
-        u->g->x.nv = 1;
-        u->g->x.nb = 1;
-        u->g->x.unmade = 0;
-        u->g->x.seen = seen0;
-        u->g->qc_owed = 0;
-    }
-    u->nfixups = ok ? u->nfixups : fix0;
+    if (!ok) function_undo(u, u->whole ? u->held.n : 0, lab0);
+    u->nfixups = ok ? u->nfixups : u->fix0;
     u->nlabels = lab0; /* a function's labels are its own */
     return ok;
+}
+
+/* the function's code, or 0 (the unit as it was) where an instruction isn't this back end's: made and assembled */
+static int function(Unit* u, const SnxFunction* f, size_t index) {
+    const int lab0 = u->nlabels;
+    int entry = 0;
+    if (!function_make(u, f, index, &entry)) return 0;
+    return function_end(u, 0, u->held.n, lab0);
 }
 
 #ifdef MG_COFF
@@ -3215,11 +3693,114 @@ static int write_object(Unit* u, unsigned char** object, size_t* size) {
 }
 #endif
 
+/* ---- a unit made whole (options->hold): its functions' regions all made and held (the first call, which leaves
+   *hold), then assembled into the object (the second, with that *hold, which it ends) ---- */
+
+/* what a function's assembly reads of its making, kept from the one to the other */
+typedef struct {
+    size_t off, end; /* its regions among the unit's held */
+    size_t jt;       /* its jump tables, then their slots, among MachHeld's (jt) */
+    size_t njslots;
+    SnxU64 pin_wr;
+    SnxU32 vpin_wr;
+    unsigned reserved, xreserved;
+    int nlabels, d_label, mismatch_label, start_label, njtabs;
+    signed char pin[32], vpin[32], mempin;
+    unsigned char made, pinned, dispatch, host_fp, entry;
+} FnHeld;
+typedef struct {
+    SnxNativeHeld head; /* first: what snx_native_held_drop and snx_native_held_bytes read */
+    SgXHeld held;
+    FnHeld* fn; /* the unit's functions, in order */
+    unsigned char* jt;
+    size_t jt_n, jt_cap;
+    struct SgXSeen seen;
+} MachHeld;
+static void mach_held_drop(void* held) {
+    MachHeld* h = (MachHeld*)held;
+    sgx_held_free(&h->held);
+    free(h->fn), free(h->jt), free(h);
+}
+static void fn_keep(const Unit* u, MachHeld* h, FnHeld* fn, size_t off, int entry) {
+    const size_t tabs = (size_t)u->njtabs * sizeof *u->jtabs, slots = u->njslots * sizeof *u->jslots;
+    fn->off = off, fn->end = u->held.n;
+    h->jt = (unsigned char*)grow(h->jt, &h->jt_cap, h->jt_n + tabs + slots, 1);
+    fn->jt = h->jt_n;
+    if (tabs) memcpy(h->jt + h->jt_n, u->jtabs, tabs);
+    if (slots) memcpy(h->jt + h->jt_n + tabs, u->jslots, slots);
+    h->jt_n += tabs + slots;
+    fn->njtabs = u->njtabs, fn->njslots = u->njslots;
+    fn->pin_wr = u->pin_wr, fn->vpin_wr = u->vpin_wr;
+    fn->reserved = u->a.reserved, fn->xreserved = u->a.xreserved;
+    fn->nlabels = u->nlabels, fn->d_label = u->d_label, fn->mismatch_label = u->mismatch_label;
+    fn->start_label = u->start_label;
+    memcpy(fn->pin, u->pin, sizeof fn->pin);
+    memcpy(fn->vpin, u->vpin, sizeof fn->vpin);
+    fn->mempin = u->mempin;
+    fn->pinned = (unsigned char)u->pinned, fn->dispatch = (unsigned char)u->dispatch;
+    fn->host_fp = (unsigned char)u->host_fp, fn->entry = (unsigned char)entry;
+}
+static void fn_back(Unit* u, const MachHeld* h, const FnHeld* fn, const SnxFunction* f, size_t index, int lab0) {
+    const size_t tabs = (size_t)fn->njtabs * sizeof *u->jtabs, slots = fn->njslots * sizeof *u->jslots;
+    size_t cap = (size_t)u->cap_labels;
+    int l;
+    u->f = f, u->index = index, u->at = f->count;
+    u->jtabs = (struct JTab*)grow(u->jtabs, &u->cap_jtabs, (size_t)fn->njtabs, sizeof *u->jtabs);
+    u->jslots = (int*)grow(u->jslots, &u->cap_jslots, fn->njslots, sizeof *u->jslots);
+    if (tabs) memcpy(u->jtabs, h->jt + fn->jt, tabs);
+    if (slots) memcpy(u->jslots, h->jt + fn->jt + tabs, slots);
+    u->njtabs = fn->njtabs, u->njslots = fn->njslots;
+    u->pin_wr = fn->pin_wr, u->vpin_wr = fn->vpin_wr;
+    u->a.reserved = fn->reserved, u->a.xreserved = fn->xreserved;
+    u->d_label = fn->d_label, u->mismatch_label = fn->mismatch_label, u->start_label = fn->start_label;
+    memcpy(u->pin, fn->pin, sizeof u->pin);
+    memcpy(u->vpin, fn->vpin, sizeof u->vpin);
+    u->mempin = fn->mempin;
+    u->pinned = fn->pinned, u->dispatch = fn->dispatch, u->host_fp = fn->host_fp;
+    /* its labels, none bound yet: a region's instruction binds each where it is assembled */
+    u->label_at = (long long*)grow(u->label_at, &cap, (size_t)fn->nlabels, sizeof *u->label_at);
+    u->cap_labels = (int)cap;
+    for (l = lab0; l < fn->nlabels; ++l) u->label_at[l] = -1;
+    u->nlabels = fn->nlabels;
+}
+/* one function of the unit: made and assembled; or, of a unit made whole, made alone (h's first call: second 0), or
+   assembled from what was kept (the second), made again first where *remake (its assembly could not take a word) */
+static int unit_function(Unit* u, const SnxFunction* f, size_t index, MachHeld* h, FnHeld* fn, int second, int remake) {
+    const int lab0 = u->nlabels;
+    if (!u->whole) return function(u, f, index);
+    if (!second || remake) {
+        const size_t off = u->held.n;
+        /* made again: its leaders were counted the first time */
+        struct SgXSeen* const seen = &u->g->x.seen;
+        const SnxU64 leaders[5] = {seen->leaders, seen->after_call, seen->one_way, seen->more_ways, seen->no_way};
+        int entry = 0;
+        if (!function_make(u, f, index, &entry)) return 0;
+        if (second)
+            seen->leaders = leaders[0], seen->after_call = leaders[1], seen->one_way = leaders[2],
+            seen->more_ways = leaders[3], seen->no_way = leaders[4];
+        fn_keep(u, h, fn, off, entry);
+        u->nlabels = lab0;
+        if (!second) return 1;
+    }
+    fn_back(u, h, fn, f, index, lab0);
+    function_begin(u, f);
+    function_pins(u);
+#ifdef MG_DIRECT_ENTRY
+    if (fn->entry) u->syms[u->sym0].entry = mg_entry_at(u, f->start);
+#endif
+    return function_end(u, fn->off, fn->end, lab0);
+}
+
 static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const SnxNativeOptions* options,
                        unsigned char* made, unsigned char** object, size_t* size, char* error, size_t error_size,
                        unsigned host) {
     Unit u;
     size_t i, count = 0, need = 4096;
+    const int whole = options->hold && !options->jit;
+    MachHeld* h = whole ? (MachHeld*)*options->hold : NULL;
+    const int second = h != NULL;
+    int remake = 0;
+    size_t waited = 0;
     *object = NULL;
     *size = 0;
     memset(made, 0, last - first);
@@ -3241,14 +3822,7 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
     u.codegen = codegen;
     u.options = options;
 #ifdef MG_DIRECT_ENTRY
-    u.first = first;
-    u.sym_of = (size_t*)calloc(last - first + 1, sizeof *u.sym_of);
-    if (!u.sym_of) {
-        free(u.g);
-        free(u.b.p);
-        snprintf(error, error_size, "out of memory");
-        return -1;
-    }
+    u.first = first, u.last = last;
 #endif
     u.a.b = &u.b;
     u.a.machine = &u;
@@ -3258,10 +3832,30 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
     u.g->x.features = host;
     u.g->x.flags_ins = -1;
     u.g->x.base = SGX_BASE;
+    sgx_own(&u.g->x);
     u.g->x.nv = 1;
     u.g->x.nb = 1;
     u.g->x.count = options->ssa != NULL;
     u.g->x.direct = options->jit;
+    u.whole = whole;
+    u.g->x.store = whole;
+    if (second) {
+        /* what the first call left: the regions (this unit's own from here on), and what was counted of them */
+        u.held = h->held;
+        h->held = (SgXHeld){0};
+        u.g->x.seen = h->seen;
+        /* the room they waited in, not only the bytes: what the unit held of the memory */
+        waited = u.held.cap + (last - first) * sizeof *h->fn + h->jt_cap;
+    } else if (whole) {
+        h = (MachHeld*)calloc(1, sizeof *h);
+        if (h) h->fn = (FnHeld*)calloc(last - first ? last - first : 1, sizeof *h->fn);
+        if (!h || !h->fn) {
+            free(h), free(u.g), free(u.b.p);
+            snprintf(error, error_size, "out of memory");
+            return -1;
+        }
+        h->head.drop = mach_held_drop;
+    }
     u.g->x.state_x0 = (int)offsetof(CPU, x);
     u.g->x.state_x1 = (int)(offsetof(CPU, x) + sizeof(((CPU*)0)->x));
     for (i = first; i < last; ++i) {
@@ -3271,10 +3865,12 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
             u.b.cap = u.b.cap * 2 + codegen->functions[i].count * 400 + 4096;
             u.b.p = (unsigned char*)realloc(u.b.p, u.b.cap);
         }
+        FnHeld* const fn = whole ? &h->fn[i - first] : NULL;
+        if (second && !fn->made) continue; /* not made by the first call, which said why */
         u.again = u.fp_entry = 0;
-        made[i - first] = (unsigned char)function(&u, &codegen->functions[i], i);
+        made[i - first] = (unsigned char)unit_function(&u, &codegen->functions[i], i, h, fn, second, remake);
         if (!made[i - first] && (u.again || u.fp_entry))
-            made[i - first] = (unsigned char)function(&u, &codegen->functions[i], i);
+            made[i - first] = (unsigned char)unit_function(&u, &codegen->functions[i], i, h, fn, second, 0);
         if (u.b.n > u.b.cap) {
             /* past the buffer: grown, and made again, its symbol and relocations too */
             for (; u.nrelocs > relocs; --u.nrelocs) free(u.relocs[u.nrelocs - 1].sym);
@@ -3303,6 +3899,7 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
                     /* made again, that instruction undefined */
                     u.none = (SnxU64*)grow(u.none, &u.cap_none, u.nnone + 1, sizeof *u.none);
                     u.none[u.nnone++] = address;
+                    remake = 1; /* a unit made whole: this function's regions too */
                     --i;
                     continue;
                 }
@@ -3312,13 +3909,26 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
             }
         }
         u.nnone = 0;
+        remake = 0;
+        if (fn) fn->made = made[i - first];
         count += made[i - first];
-#ifdef MG_DIRECT_ENTRY
-        if (made[i - first]) u.sym_of[i - first] = u.nsyms;
-#endif
         if (options->jit && !made[i - first]) break;
     }
     if (options->jit && count != last - first) count = 0;
+    if (whole && !second) {
+        /* the regions wait in h; the object is the second call's */
+        sgx_held_trim(&u.held);
+        if (h->jt_n) {
+            unsigned char* jt = (unsigned char*)realloc(h->jt, h->jt_n);
+            if (jt) h->jt = jt, h->jt_cap = h->jt_n;
+        }
+        h->held = u.held;
+        h->head.bytes = h->held.cap + (last - first) * sizeof *h->fn + h->jt_cap;
+        u.held = (SgXHeld){0};
+        h->seen = u.g->x.seen;
+        *options->hold = h;
+        count = 0;
+    }
     if (count) {
         int coff = 0;
 #ifdef MG_COFF
@@ -3337,15 +3947,22 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
     free(u.none);
     free(u.live_buf), free(u.exits_buf), free(u.vlive_buf), free(u.dsync), free(u.vdsync);
     free(u.jtabs), free(u.jslots);
-#ifdef MG_DIRECT_ENTRY
-    free(u.sym_of);
-#endif
+    {
+        const size_t most = u.held.most;
+        sgx_held_free(&u.held);
+        u.held.most = second ? waited : most;
+    }
+    if (second) {
+        mach_held_drop(h);
+        *options->hold = NULL;
+    }
     free(u.a.cold.p), free(u.a.pool), free(u.a.rips), free(u.a.cjumps), free(u.a.ccalls);
-    if (options->ssa) {
+    if (options->ssa && !(whole && !second)) {
         const struct SgXSeen* seen = &u.g->x.seen;
         options->ssa->instructions += seen->ins;
         options->ssa->bytes += seen->ins * sizeof(SgXIns);
         options->ssa->packed += seen->packed;
+        options->ssa->held += u.held.most;
         for (i = 0; i < SGX_SEEN_KINDS; ++i) options->ssa->kinds[i] += seen->kind[i];
         options->ssa->code += seen->code;
         options->ssa->regions += seen->bytes;
@@ -3366,6 +3983,7 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
 
 /* the machine's emitters are defined after this file, by their own names */
 #undef jmp
+#undef bind
 #undef jcc
 #undef pins_of
 #undef prologue
@@ -3374,6 +3992,7 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
 #undef calldyn
 #undef set_target
 #undef call_sym
+#undef call_past
 #undef check_return
 #undef poll_then
 #undef poll_jz
@@ -3393,4 +4012,3 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
 #undef mg_if_stale
 #undef mg_if_x_not
 #undef mg_if_pc_not
-#undef mg_target_pc

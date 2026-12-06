@@ -317,6 +317,24 @@ static inline u64 gpu_dma_span(const GpuDmaSide* s, u32 lines, u32 line) {
     i64 p = gpu_dma_pitch(s);
     return lines ? (u64)(p < 0 ? -p : p) * (lines - 1) + line : 0;
 }
+/* the guest bytes [b[0], b[1]) that a side can touch, with lines of line bytes, or more: a pitch linear side's span, or
+   a block linear surface from its start to the end of the slab of slice z. The sizes are the game's: a range past 0
+   or 2^64 ends at the bottom or the top of the address space */
+static inline void gpu_dma_side_bounds(const GpuDmaSide* s, u32 lines, u32 line, u64 b[2]) {
+    if (!s->bl) {
+        const u64 down = (u64)-gpu_dma_low(s, lines); /* gpu_dma_low is 0 or less, and above INT64_MIN */
+        b[0] = s->addr >= down ? s->addr - down : 0;
+        if (__builtin_add_overflow(b[0], gpu_dma_span(s, lines, line), &b[1])) b[1] = ~0ull;
+        return;
+    }
+    const u64 gob = 8ull << s->bh, rows = ((u64)s->h + gob - 1) / gob * gob,
+              depth = (((u64)s->z >> s->bd) + 1) << s->bd;
+    u64 bytes;
+    b[0] = s->addr;
+    if (__builtin_mul_overflow(((u64)s->wb + 63) / 64 * 64, rows, &bytes) ||
+        __builtin_mul_overflow(bytes, depth, &bytes) || __builtin_add_overflow(s->addr, bytes, &b[1]))
+        b[1] = ~0ull;
+}
 /* whether a pitch linear source's lines are read one by one, packed (line k at k * line), and not as their span: when
    the span is more than twice their bytes. A 256x256 region of an 8192 texel wide RGBA8 surface is 256 lines of
    1 KiB, 32 KiB apart: 256 KiB read for its lines, 8 MiB for its span */
@@ -370,6 +388,7 @@ int gmem_write(u64 gva, const void* src, u64 size);
 int gmem_write_by(u64 gva, const void* src, u64 size, int kind, u32 format, u64 surface);
 /* a constant buffer upload (LOAD_CONSTANT_BUFFER): gmem_write, stamped with gpu_mem_written_cb */
 int gmem_write_cb(u64 gva, const void* src, u64 size);
+int gmem_write_cb_run(u32 n, const u64* gva, const u8* const* src, const u64* size, u64 lo, u64 hi, int whole);
 /* gmem_read and gmem_write in halves, for a copy made of many small runs (a block linear row's 16 byte runs): the
    hooks once over the span the runs fall in (gmem_need before reading it, gmem_before_write before writing it and
    gpu_mem_written after), then the runs without them */
@@ -499,6 +518,9 @@ void gpu_set_write_watch(void (*fn)(u64 cpu, u64 n));
    its guest memory), once the write's generation is published: gpu_mem_dirty_since sees it before fn is called */
 void gpu_set_gva_watch(void (*fn)(u64 gva, u64 n));
 u64 gpu_mem_generation(void);   /* the last generation fully published */
+/* the last generation published by a write other than a constant buffer upload (gpu_mem_written_cb): at or below a
+   generation g, every write since g was an upload, and gpu_mem_dirty_since(g, ...) tells the ranges they touched */
+u64 gpu_mem_generation_other(void);
 /* [gva, gva + size) watched from now: a GPU-side write on a page of its 2 MiB granules moves
    gpu_mem_granules_generation. 0 where it can't be (gpu_page_check=1, or past the GPU's addresses) */
 int gpu_mem_watch(u64 gva, u64 size);
@@ -620,6 +642,21 @@ extern void (*g_gpu_mem_changed)(u64 cpu_addr, u64 len); /* the renderer's side 
    results overlap (size > 0), and before anything the game can observe (gpu_signal_point, size 0). whole: the caller
    writes every byte of [gva, gva + size) (gmem_write, gmem_before_write's own argument) */
 extern void (*g_gpu_before_write)(u64 gva, u64 size, int whole);
+/* The renderer's side of a run of n inline constant buffer writes (gmem_write_cb_run, gmem_write_cb_now), each
+   size[i] bytes at src[i] for gva[i]. after 0: before the write of guest memory, 1 when the renderer took them (guest
+   memory is not written now). after 1: after that write, for a renderer that takes them also where it writes guest
+   memory (its check). NULL where the renderer has none */
+extern int (*g_gpu_cb_write)(u32 n, const u64* gva, const u8* const* src, const u64* size, int after);
+/* The renderer's read of [gva, gva + size) into dst where it holds inline constant buffer writes there that guest
+   memory does not have: 1 when it read them, 0 when the caller reads as it would (which lands them) */
+extern int (*g_gpu_cb_read)(u64 gva, void* dst, u64 size);
+/* The renderer's side of a write of guest memory [cpu, cpu + size) that the runtime is about to make itself (not
+   through gmem_write and its gmem_before_write): the inline constant buffer writes that it holds there land first, as
+   the runtime's write is the newer. site is the code that writes. NULL where the renderer has none */
+extern void (*g_gpu_cb_land)(u64 cpu, u64 size, const void* site);
+/* call before the runtime writes guest memory [cpu, cpu + size) directly, with memcpy to GP() and a
+   gpu_mem_written_cpu after it */
+void gpu_mem_will_write_cpu(u64 cpu, u64 size);
 extern _Atomic int g_gpu_releases; /* the renderer holds releases waiting to happen (renderer.h release_need) */
 /* what a change of backing changes (g_gpu_mapping_begin's kind) */
 enum {

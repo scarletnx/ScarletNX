@@ -542,7 +542,10 @@ version up to the one the renderer runs it at, an extension it is made with; any
 extension's, does not hold). A driver that lists an extension without one of them (NVIDIA's
 `VK_EXT_depth_clamp_control` without `vkCmdSetDepthClampRangeEXT`) would have the renderer call a null pointer: the
 extension goes off as an `off` line takes one out, its features and their structures with it, and the device is made
-again without it, once. Every renderer's device takes that check, in the one way they make it (below). One the device
+again without it, once. A command the renderer tests for NULL before each call is the exception
+(`snx_vk_optional_commands` there: `vkGetQueueCheckpointData2NV`, which NVIDIA's driver leaves out of
+`VK_NV_device_diagnostic_checkpoints`): its extension stays on, and a warning names the command and what goes without
+it. Every renderer's device takes that check, in the one way they make it (below). One the device
 can't go without
 (a window's swapchain, what 1.3 took in on a 1.2 device) fails the start, saying so, and so does a device made again
 that still lacks a command. The log says each, with the driver and its version (here a command
@@ -554,13 +557,15 @@ vulkan: VK_EXT_conditional_rendering is off on llvmpipe (LLVM 22.1.8, 256 bits) 
 ```
 
 `vk_debug_hide_commands` ([Settings](../user/settings.md#debug)) has the check take the commands it lists as missing, to
-test that path on any driver; a 3DS or Vita game takes it too. `vulkan_headless_hidden_commands` hides
+test that path on any driver (one the renderer goes without is also unloaded from volk, as such a driver leaves it); a
+3DS or Vita game takes it too. `vulkan_headless_hidden_commands` hides
 `vkCmdSetDepthClampRangeEXT` and `vkCmdBeginConditionalRenderingEXT` and runs every check of `vulkan_headless` on the
 device made again without the extensions of the two that the driver has on; `3ds_vk_hidden_commands` makes the 3DS's
 device again without `VK_EXT_shader_object`, and `vita_vk_device` the Vita's without
 `VK_KHR_dynamic_rendering_local_read`, by the check and by its setting; `vk_extension_commands` checks the table, the
-`depends`, a stand-in device's check and the hide list; `vkcmdgen` the generator on registries of its own and on the
-build's; and `vk_extension_settings` that every device extension a renderer can turn on has its `setting @VK_...` line.
+`depends`, a stand-in device's check, a command the renderer goes without and the hide list; `vkcmdgen` the generator
+on registries of its own and on the build's; and `vk_extension_settings` that every device extension a renderer can
+turn on has its `setting @VK_...` line.
 
 ```sh
 ctest --test-dir build -R 'vk_extension_commands|vk_extension_settings|vkcmdgen|vk_extension_bans'

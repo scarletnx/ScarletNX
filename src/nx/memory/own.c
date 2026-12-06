@@ -54,10 +54,14 @@
 #include "snx_settings.h"
 
 OwnState g_own = {.lk = PMUTEX_INIT, .trap_lk = PMUTEX_INIT};
+static _Atomic u64 g_own_adds; /* own_adds */
 /* this thread lets go of the producer's lock in a landing that goes on without it (land_pages, land_start) */
 static _Thread_local int t_own_window;
-#define OWN_REGION_SHIFT 22 /* the 4 MB regions of g_own.region */
+#define OWN_REGION_SHIFT 16 /* the 64 KiB regions of g_own.region (OwnState.region) */
 static void cover_nl(const Own* o, u32 d) {
+    if (d == 1) /* pages the GPU owns now: own_gen moves (render.c's slots ask their own pages then) */
+        atomic_store_explicit(&g_own.gen, atomic_load_explicit(&g_own.gen, memory_order_relaxed) + 1,
+                              memory_order_release);
     if (!g_own.region || o->hi <= o->lo) return;
     for (u64 r = o->lo >> OWN_REGION_SHIFT, e = (o->hi - 1) >> OWN_REGION_SHIFT; r <= e && r < g_own.nregion; r++)
         atomic_fetch_add_explicit(&g_own.region[r], d, memory_order_release);
@@ -208,6 +212,7 @@ static void insert_nl(u32 i, const Own* o) {
     cover_nl(o, 1);
     atomic_store_explicit(&g_own.nown, atomic_load_explicit(&g_own.nown, memory_order_relaxed) + 1,
                           memory_order_release);
+    atomic_fetch_add_explicit(&g_own_adds, 1, memory_order_release);
 }
 static int page_owned_nl(u64 page) {
     u32 i = first_after_nl(page);
@@ -378,6 +383,7 @@ static void own_replace(u64 lo, u64 hi, const Own* nw, u32 n, ResList* rel) {
                 sizeof *g_own.ent * (size_t)(atomic_load_explicit(&g_own.nown, memory_order_relaxed) - to));
     atomic_store_explicit(&g_own.nown, atomic_load_explicit(&g_own.nown, memory_order_relaxed) - removed + added,
                           memory_order_release);
+    if (added) atomic_fetch_add_explicit(&g_own_adds, 1, memory_order_release);
     for (u32 k = 0; k < n; k++) {
         g_own.ent[from + k] = nw[k];
         cover_nl(&nw[k], 1);
@@ -1006,6 +1012,7 @@ int own_begin(u64 addr, u64 size, void* res, u64 res_off) {
     return 0;
 }
 
+u64 own_adds(void) { return atomic_load_explicit(&g_own_adds, memory_order_acquire); }
 u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
     u64 end = addr + size;
     u32 i, n = 0;
@@ -1039,20 +1046,29 @@ static int ext_stage(u64 a, u64 end, u8* dst) {
     }
     return 1;
 }
-/* the CPU's bytes of [a, b) into dst at a - addr: a page an owner is on through the mirror (its CPU bytes are in the
-   pool), page by page, and each run of pages no entry is on as it is, with one look under the lock. A page landed
-   meanwhile reads the same through either. A look for each page, in a range of 16 MiB with two small owners that one
-   game's draws bound whole, was most of the renderer thread's locks (17 million in a minute) */
+/* the CPU's bytes of [a, b) into dst at a - addr: each run of pages entries are on through the mirror (their CPU bytes
+   are in the pool), a block's pool memory at a time, and each run of pages no entry is on as it is, with one look under
+   the lock for each run. A page landed meanwhile reads the same through either. A look for each page, in a range of 16
+   MiB with two small owners that one game's draws bound whole, was most of the renderer thread's locks (17 million in
+   a minute); a watch over a whole render target staged page by page was, with a look at the pool for each page, the
+   largest part of another game's renderer thread */
 static void stage_cpu(u64 addr, u64 a, u64 b, u8* dst, const u8* mirror) {
     while (a < b) {
         u64 page = a & ~(g_own.page - 1), end = page + g_own.page, off;
         int owned;
         pm_lock(&g_own.lk);
+        atomic_fetch_add_explicit(&g_own.stage_looks, 1, memory_order_relaxed);
+        const u32 n = atomic_load_explicit(&g_own.nown, memory_order_relaxed);
         u32 i = first_after_nl(page);
-        owned = i < atomic_load_explicit(&g_own.nown, memory_order_relaxed) && g_own.ent[i].lo < end;
+        owned = i < n && g_own.ent[i].lo < end;
         /* none: no entry before the page of the next one, which starts past this page */
-        if (!owned)
-            end = i < atomic_load_explicit(&g_own.nown, memory_order_relaxed) ? g_own.ent[i].lo & ~(g_own.page - 1) : b;
+        if (!owned) end = i < n ? g_own.ent[i].lo & ~(g_own.page - 1) : b;
+        /* through the mirror: every page of the entries that each start before the pages of the ones before end */
+        else if (mirror)
+            for (; i < n && g_own.ent[i].lo < end && end < b; i++) {
+                const u64 e = (g_own.ent[i].hi + g_own.page - 1) & ~(g_own.page - 1);
+                if (e > end) end = e;
+            }
         pm_unlock(&g_own.lk);
         if (end > b) end = b;
         if (owned && !mirror) { /* in place: the page's shadow (own_stage landed a page with none first) */
@@ -1076,9 +1092,21 @@ static void stage_cpu(u64 addr, u64 a, u64 b, u8* dst, const u8* mirror) {
                     WARN("memory: the CPU's bytes of trapped page %llx have no copy: read as zero\n",
                          (unsigned long long)page);
             }
-        } else if (owned && !mem_pool_offset(a, &off))
-            memcpy(dst + (a - addr), mirror + off, (size_t)(end - a));
-        else if (!owned || !ext_stage(a, end, dst + (a - addr)))
+        } else if (owned) {
+            /* a block's pool memory at a time; a page out of the pool through a buffer's view, or as it is */
+            for (u64 at = a; at < end;) {
+                u64 run = mem_pool_run(at, end - at, &off);
+                atomic_fetch_add_explicit(&g_own.stage_pool_looks, 1, memory_order_relaxed);
+                if (run) {
+                    memcpy(dst + (at - addr), mirror + off, (size_t)run);
+                    at += run;
+                    continue;
+                }
+                run = ((at & ~(g_own.page - 1)) + g_own.page < end ? (at & ~(g_own.page - 1)) + g_own.page : end) - at;
+                if (!ext_stage(at, at + run, dst + (at - addr))) memcpy(dst + (at - addr), GP(at), (size_t)run);
+                at += run;
+            }
+        } else
             memcpy(dst + (a - addr), GP(a), (size_t)(end - a));
         a = end;
     }
@@ -1361,6 +1389,7 @@ void own_drop(u64 addr, u64 size) {
     if (g_own.hooks.dropped) g_own.hooks.dropped(lo, hi - lo);
     res_release(&rel);
 }
+u64 own_gen(void) { return atomic_load_explicit(&g_own.gen, memory_order_acquire); }
 u64 own_landings(void) { return atomic_load_explicit(&g_own.lands, memory_order_relaxed); }
 u64 own_faults(void) { return atomic_load_explicit(&g_own.faults, memory_order_relaxed); }
 u64 own_land_bytes(void) { return atomic_load_explicit(&g_own.land_bytes, memory_order_relaxed); }
@@ -1369,6 +1398,10 @@ void own_begin_stats(u64* begins, u64* refused, u64* refused_bytes, u64* many_ru
     *refused = atomic_load_explicit(&g_own.refused, memory_order_relaxed);
     *refused_bytes = atomic_load_explicit(&g_own.refused_bytes, memory_order_relaxed);
     *many_runs = atomic_load_explicit(&g_own.many_runs, memory_order_relaxed);
+}
+void own_stage_stats(u64* looks, u64* pool_looks) {
+    *looks = atomic_load_explicit(&g_own.stage_looks, memory_order_relaxed);
+    *pool_looks = atomic_load_explicit(&g_own.stage_pool_looks, memory_order_relaxed);
 }
 void own_land_times(u64 bytes[OWN_BY_N], u64 wait_ns[OWN_BY_N], u64 copy_ns[OWN_BY_N], u64 fill_ns[OWN_BY_N]) {
     for (int i = 0; i < OWN_BY_N; i++) {

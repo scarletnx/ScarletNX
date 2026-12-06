@@ -46,13 +46,13 @@ if(BUILD_TESTING)
     set_tests_properties(shaderc_sm86 PROPERTIES FIXTURES_REQUIRED shaderc_sm86 TIMEOUT 60
         PASS_REGULAR_EXPRESSION "2 shaders: 2 translated, 0 unsupported, 0 failed")
     # the same through the texture table, and through the pool map in a storage buffer and by device address
-    # (ShCaps.pool_map), each module checked by the spirv-val that snx-shaderc runs from PATH, where there is one
+    # (ShCaps.pool_map), and with constant banks by address (ShCaps.cb_address), each module checked by the spirv-val that snx-shaderc runs from PATH, where there is one
     find_program(SNX_SHADERC_SPIRV_VAL spirv-val)
     if(SNX_SHADERC_SPIRV_VAL)
-        foreach(form "tex-table" "pool-map" "gbuf-address")
+        foreach(form "tex-table" "pool-map" "gbuf-address" "cb-address")
             set(snx_form_args --${form})
-            if(form STREQUAL "gbuf-address")
-                set(snx_form_args --pool-map --gbuf-address)
+            if(form STREQUAL "gbuf-address" OR form STREQUAL "cb-address")
+                set(snx_form_args --pool-map --${form})
             endif()
             add_test(NAME shaderc_sm86_${form} COMMAND $<TARGET_FILE:snx-shaderc> "${snx_shaderc_corpus}" --sm86
                                                        --validate ${snx_form_args})
@@ -230,6 +230,17 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     set_tests_properties(vulkan_vertex_restride vulkan_vertex_restride_off PROPERTIES TIMEOUT 60
         ENVIRONMENT "SNX_TEST_NVN_CASE=vertex_restride;VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    # each vertex attribute format a float input reads (check_vertex_formats) under the validation layer: through the
+    # vertex program's own fetch where the device has it, else the device's vertex input
+    add_test(NAME vulkan_vertex_formats COMMAND snx-test-vulkan -H --vk-validation=1)
+    set_tests_properties(vulkan_vertex_formats PROPERTIES TIMEOUT 60
+        ENVIRONMENT "SNX_TEST_NVN_CASE=vertex_formats;VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+    # the index draws where a draw that samples its target is drawn two times (no fragment interlock), each draw under
+    # the pre-draw probe: a stage's textures part is kept there too, and a continuation draw keeps a vertex texture
+    add_test(NAME vulkan_index_draws_predraw COMMAND snx-test-vulkan -H --vk-ext-fragment-shader-interlock=off)
+    set_tests_properties(vulkan_index_draws_predraw PROPERTIES TIMEOUT 120
+        ENVIRONMENT "SNX_TEST_NVN_CASE=index_draws")
     # the mesh draws alone under the validation layer when it is installed, with the mesh and task stages as shader
     # objects where the device draws with them (gpu/vk/shader_objects.c): their stages, flags and binds checked
     add_test(NAME vulkan_mesh_shader_objects COMMAND snx-test-vulkan -H --vk-ext-mesh-shader=on --vk-validation=1)
@@ -357,13 +368,42 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
         TIMEOUT 120 SKIP_RETURN_CODE 77 ENVIRONMENT "VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
     # every check again with the constant buffers in windows of the staging ring on lavapipe, which Automatic leaves
-    # out there (gpu/vk/cb_windows.h): its linear rasterizer, which they overrun, off. Descriptor buffers, as lavapipe's
-    # Automatic is heaps, which take no windows. A line that says they are bound one by one fails it
+    # out there (gpu/vk/cb_windows.h): its linear rasterizer, which they overrun, off. With descriptor buffers, and
+    # with heaps (lavapipe's Automatic), whose sets' addresses go in the push slots the windows leave free. A line that
+    # says they are bound one by one fails it
     add_test(NAME vulkan_headless_cb_windows
         COMMAND snx-test-vulkan -H --vk-descriptors-mode=1 --vk-cb-windows=1 --vk-validation=1)
-    set_tests_properties(vulkan_headless_cb_windows PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
-        ENVIRONMENT "LP_PERF=no_rast_linear;VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
+    add_test(NAME vulkan_headless_cb_windows_heaps
+        COMMAND snx-test-vulkan -H --vk-descriptors-mode=2 --vk-cb-windows=1 --vk-validation=1)
+    set_tests_properties(vulkan_headless_cb_windows vulkan_headless_cb_windows_heaps PROPERTIES TIMEOUT 120
+        SKIP_RETURN_CODE 77 ENVIRONMENT "LP_PERF=no_rast_linear;VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
         FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR;constant buffers bound one by one")
+    # every check again with each Maxwell graphics program's constant buffers read by device address, from its stage's
+    # table (vk_cb_bda, gpu/vk/render.c cb_table), with descriptor sets and windows' push block. A line that says it is
+    # off fails it
+    add_test(NAME vulkan_headless_cb_bda
+        COMMAND snx-test-vulkan -H --vk-descriptors-mode=0 --vk-cb-windows=1 --vk-cb-bda=1 --vk-validation=1)
+    set_tests_properties(vulkan_headless_cb_bda PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+        ENVIRONMENT "LP_PERF=no_rast_linear;VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR;constant buffers by device address: off")
+    # the constant buffer slots of draw_slots (gpu/vk/render.c cb_table_slots): the CPU's writes between submissions,
+    # the slots a second draw keeps, under validation, and again with draw_state_check, which resolves each kept slot
+    # again and compares
+    add_test(NAME vulkan_headless_draw_slots COMMAND snx-test-vulkan -H --vk-descriptors-mode=0 --vk-cb-windows=1
+        --draw-slots=1 --vk-validation=1)
+    add_test(NAME vulkan_headless_draw_slots_uma COMMAND snx-test-vulkan -H --vk-descriptors-mode=0 --vk-cb-windows=1
+        --draw-slots=2 --vk-memory=2 --uma-copies=1 --vk-validation=1)
+    add_test(NAME vulkan_headless_draw_slots_check COMMAND snx-test-vulkan -H --vk-descriptors-mode=0
+        --vk-cb-windows=1 --draw-slots=2 --vk-memory=2 --uma-copies=1 --draw-state-check=1)
+    set_tests_properties(vulkan_headless_draw_slots vulkan_headless_draw_slots_uma PROPERTIES TIMEOUT 120
+        SKIP_RETURN_CODE 77
+        ENVIRONMENT "SNX_TEST_NVN_CASE=cb_slots;LP_PERF=no_rast_linear;VK_KHRONOS_VALIDATION_REPORT_FLAGS=error"
+        FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR;SKIP constant buffer slots")
+    set_tests_properties(vulkan_headless_draw_slots_uma PROPERTIES FAIL_REGULAR_EXPRESSION
+        "vulkan validation:;failed: VK_ERROR;SKIP constant buffer slots;SKIP slot events")
+    set_tests_properties(vulkan_headless_draw_slots_check PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77
+        ENVIRONMENT "SNX_TEST_NVN_CASE=cb_slots;LP_PERF=no_rast_linear"
+        FAIL_REGULAR_EXPRESSION "failed: VK_ERROR;SKIP constant buffer slots;SKIP slot events;draw_state_check=1: a draw")
     # every check again with graphics descriptors in heaps (vk_descriptors_mode=2), which the default, Automatic, takes
     # only on a GPU that shares the system's memory: a discrete GPU runs the default with sets. A device without
     # VK_EXT_descriptor_heap skips it, as the buffers' tests do without VK_EXT_descriptor_buffer
@@ -553,6 +593,12 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
         add_test(NAME vulkan_uma_region_table COMMAND snx-test-vulkan -H --uma-copies=2)
         set_tests_properties(vulkan_uma_region_table PROPERTIES TIMEOUT 60 ENVIRONMENT "SNX_TEST_UMA_ONLY=region_table"
             FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
+        # a region over a view's source takes the pool's pages where they are (gpu/vk/uma.c region_make): a write
+        # through the view is found and read at the source, the GPU's write there is read through the view, and the
+        # view's end puts the source's pages back with it
+        add_test(NAME vulkan_uma_region_view COMMAND snx-test-vulkan -H --uma-copies=2)
+        set_tests_properties(vulkan_uma_region_view PROPERTIES TIMEOUT 60 ENVIRONMENT "SNX_TEST_UMA_ONLY=region_view"
+            FAIL_REGULAR_EXPRESSION "vulkan validation:;failed: VK_ERROR")
         # a region that the host has no room to move back stays with its pages (gpu/vk/uma.c imp_let_go)
         add_test(NAME vulkan_uma_region_stays COMMAND snx-test-vulkan -H --uma-copies=2)
         set_tests_properties(vulkan_uma_region_stays PROPERTIES TIMEOUT 60 ENVIRONMENT "SNX_TEST_UMA_ONLY=region_stays"
@@ -614,8 +660,10 @@ if(BUILD_TESTING AND SNX_TEST_VULKAN)
     else()
         set(snx_astc_plat runtime/platform/plat_posix.c runtime/platform/plat_sdl.c)
     endif()
+    # support/fatal_kind.c: cmd.c's and astc.c's stops with a kind of error, through the test's own fatal
     add_executable(snx-test-astc-vulkan "${PROJECT_SOURCE_DIR}/tests/astc_vulkan.c" "${PROJECT_SOURCE_DIR}/tests/tracy_stubs.c"
-        "${PROJECT_SOURCE_DIR}/tests/support/astc.c" gpu/vk/astc.c gpu/vk/bc7_cache.c
+        "${PROJECT_SOURCE_DIR}/tests/support/fatal_kind.c"
+        "${PROJECT_SOURCE_DIR}/tests/support/astc.c" gpu/vk/astc.c gpu/vk/bc7_cache.c gpu/vk/bc7_choices.c
         gpu/vk/blocklinear.c gpu/texture/blocklinear.c gpu/vk/texconv.c "${PROJECT_SOURCE_DIR}/tests/support/etc2.c"
         "${PROJECT_SOURCE_DIR}/tests/support/bcn.c"
         gpu/vk/cmd.c gpu/vk/descriptors.c gpu/vk/descriptor_heaps.c gpu/vk/descriptor_objects.c

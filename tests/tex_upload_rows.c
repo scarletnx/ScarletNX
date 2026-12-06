@@ -280,7 +280,10 @@ void vk_both_queues(VkSharingMode* mode, u32* count, const u32** families) {
     *count = 0;
     *families = NULL;
 }
-VkCommandBuffer vk_astc_stream_cmd(void) { abort(); }
+VkCommandBuffer vk_astc_stream_cmd(void) {
+    fprintf(stderr, "tex_upload took the ASTC stream\n");
+    abort();
+}
 VkBuffer vk_astc_stream_bl(u64 size, u64* cap_out) {
     (void)size, (void)cap_out;
     abort();
@@ -291,6 +294,15 @@ u8* vk_stream_upload(u64 size, u64 align, VkBuffer* buf, u64* off) {
 }
 int vk_release_pending(u64 gva, u64 len) {
     (void)gva, (void)len;
+    abort();
+}
+/* no storage image is kept in the model: a texture's check has none to publish */
+int vk_gfx_image_pending_besides(u64 gva, u64 size, const Surf* self) {
+    (void)gva, (void)size, (void)self;
+    return 0;
+}
+void vk_gfx_image_mem_need(u64 gva, u64 size) {
+    (void)gva, (void)size;
     abort();
 }
 const Renderer* g_renderer; /* read by the stream's check alone */
@@ -372,6 +384,14 @@ int vk_bc7_encode_kept(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 
     (void)cb, (void)t, (void)dst, (void)level, (void)z, (void)nz, (void)y, (void)n;
     abort();
 }
+int vk_bc7_encode_kept_levels(VkCommandBuffer cb, Surf* t, VkImage dst, u32 level, u32 levels) {
+    (void)cb, (void)t, (void)dst, (void)level, (void)levels;
+    abort();
+}
+u64 vk_bc7_cache_find(const u64 key[2]) {
+    (void)key;
+    abort();
+}
 /* surface.c's, for a storage image over a target, which no case here samples: an unoptimized build keeps the call, and
    the test links at every level with this, which aborts if a case ever reaches it */
 int vk_rt_same_layout(const Surf* s, u32 w, u32 h, int bl, u32 bh, u32 pitch) {
@@ -381,7 +401,10 @@ int vk_rt_same_layout(const Surf* s, u32 w, u32 h, int bl, u32 bh, u32 pitch) {
 /* render.c's pass: open while g_pass_open, which a test sets as a draw's pass would be; a copy's barriers end it, as
    vk_surf_use ends the pass before a barrier */
 static int g_pass_open;
-u64 g_vk_drawn, g_vk_dispatches;
+u64 g_vk_dispatches;
+static u64 g_drawn; /* the draws this test counts */
+u64 vk_drawn(void) { return g_drawn; }
+u64 vk_work_id(void) { return (g_vk_dispatches + g_drawn) << 2; } /* render.c's: a number for each draw */
 int vk_render_begun(void) { return g_pass_open; }
 void vk_render_end_at(const char* file, int line) {
     (void)file;
@@ -610,6 +633,7 @@ static int g_drawn_fresh;
 static u32 g_drawn_searches;
 static u64 g_take_gen_now = 1;
 u64 vk_rt_take_gen(void) { return g_take_gen_now; }
+u64 vk_rt_reloads_skipped(void) { return 0; } /* surface.c's count for vk_tex_take_log: no clears here */
 int vk_rt_drawn_fresh(Surf* s) {
     (void)s;
     return g_drawn_fresh;
@@ -666,7 +690,8 @@ Surf* vk_rt_find(u64 gva) {
     return NULL;
 }
 void vk_rt_note_read(Surf* s) { (void)s; }
-void vk_pool_map_swapped(const Surf* t) { (void)t; }
+void vk_surf_changed(u64 gva) { (void)gva; }
+_Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
 u64 vk_sample_hash(u64 gva, u64 len) {
     (void)gva;
     return len;
@@ -684,7 +709,7 @@ u32 vk_tex_made(const Surf* t) { /* gpu/vk/tex_report.c's count, which no test h
 void vk_surf_touch(Surf* s) { (void)s; }
 void vk_surf_relist(Surf* s) { (void)s; }
 void vk_surf_textures(void (*fn)(Surf* t, void* ctx), void* ctx) { (void)fn, (void)ctx; }
-int vk_astc_bc7(void) { return 0; } /* no texture here is marked to be read again (vk_tex_later_exact) */
+int vk_astc_bc7(void) { return 0; } /* the textures here are not ASTC */
 /* astc.c's: no texture here is held by its blocks' kind (no device samples BCn), so none of it is reached but the
    format's test */
 u32 vk_astc_bcn(VkFormat f) {
@@ -710,6 +735,15 @@ u64 vk_surf_reclaim(int list, u32 before, u64 want, int lossy) {
 u64 vk_rt_reclaim_superseded(u32 before, u64 want) {
     (void)before, (void)want;
     return 0;
+}
+/* surface.c's: a copy's views and image go when the frames are done, and its bytes with them */
+void vk_rt_copy_free(Surf* x) {
+    for (int i = 0; i < x->nsv; i++) vk_defer_image(VK_NULL_HANDLE, 0, x->sv[i].v, VK_NULL_HANDLE);
+    if (x->att) vk_defer_image(VK_NULL_HANDLE, 0, x->att, VK_NULL_HANDLE);
+    if (x->att_linear) vk_defer_image(VK_NULL_HANDLE, 0, x->att_linear, VK_NULL_HANDLE);
+    vk_defer_image(x->img, x->mem, VK_NULL_HANDLE, VK_NULL_HANDLE);
+    vk_defer_bytes(x->bytes);
+    free(x);
 }
 u64 vk_tex_reclaim_superseded(u32 before, u64 want) {
     (void)before, (void)want;
@@ -1007,22 +1041,43 @@ int vk_image_resident(VkImage img, u8* want, const u64* keys, u32 n, u64* bytes)
     }
     return 1;
 }
-/* sparse residency: none here either */
+/* sparse residency: none here either, but for the image the checks of textures with levels turn on (g_sparse.on): two
+   levels of one block each and no mip tail, bound as asked (bound: block b's bit) or finding no memory (fail) */
+static struct {
+    int on, fail;
+    u8 bound;
+    u32 binds;
+} g_sparse;
+static const VkSparseShape g_sparse_shape = {.gran = {64, 64, 1},
+                                             .layers = 1,
+                                             .levels = 2,
+                                             .tail_first = 2,
+                                             .per_layer = 2,
+                                             .first = {0, 1, 2},
+                                             .bx = {1, 1},
+                                             .by = {1, 1},
+                                             .bz = {1, 1}};
 int vk_image_create_sparse(const VkImageCreateInfo* ii, VkImage* img) {
     (void)ii, (void)img;
     return 0;
 }
 int vk_image_create_sparse_min(const VkImageCreateInfo* ii, VkImage* img, u64 min) {
-    (void)ii, (void)img, (void)min;
-    return 0;
+    (void)ii, (void)min;
+    if (!g_sparse.on) return 0;
+    *img = (VkImage)(uintptr_t)0x5BA;
+    return 1;
 }
 const VkSparseShape* vk_image_sparse_shape(VkImage img) {
     (void)img;
-    return NULL;
+    return g_sparse.on ? &g_sparse_shape : NULL;
 }
 int vk_image_sparse_bind(VkImage img, const u8* bits, const u64* keys, u64* bytes) {
-    (void)img, (void)bits, (void)keys, (void)bytes;
-    return -1;
+    (void)img, (void)keys;
+    if (!g_sparse.on || g_sparse.fail) return -1;
+    g_sparse.bound = bits[0] & 3;
+    g_sparse.binds++;
+    *bytes = ((g_sparse.bound & 1) + (g_sparse.bound >> 1)) * 0x10000ull;
+    return 1;
 }
 void vk_image_sparse_place(VkImage img, int system) { (void)img, (void)system; }
 void vk_image_sparse_mover(VkImage img, void* mover) { (void)img, (void)mover; } /* no defrag here */
@@ -1038,6 +1093,10 @@ int vk_image_sparse_bound(VkImage img, u32 layer, u32 level, u32 y0, u32 y1, u32
 }
 void vk_surf_bytes(Surf* s, u64 bytes) { s->bytes = bytes; }
 void vk_mem_trim(u64 extra, int force) { (void)extra, (void)force; }
+/* the stretches of the runtime's own work that the reports' spans leave out (stamp.c), counted */
+static u32 g_stretch_begins, g_stretch_ends;
+void vk_stamp_runtime_begin(void) { g_stretch_begins++; }
+void vk_stamp_runtime_end(void) { g_stretch_ends++; }
 void vk_mem_use(u64* usage, u64* budget) { *usage = 0, *budget = 1ull << 30; }
 int vk_mem_pressed(void) { return 0; }
 /* the block linear layout: GOBs of 64 bytes by 8 rows in blocks of 1 << bh by 1 << bd GOBs, gob_w of them across a
@@ -1269,6 +1328,7 @@ static void count_copy_image(VkCommandBuffer cb, VkImage src, VkImageLayout sl, 
    settled too: the target's next draw moves the count */
 static void check_take_skip(void) {
     Surf t = tex(64, 64, 1, 1, 4, 2, 0, 1), s = tex(64, 64, 1, 1, 4, 2, 0, 1);
+    const u32 stretches = g_stretch_begins;
     s.is_rt = 1;
     s.sw = s.w;
     s.sh = s.h;
@@ -1297,9 +1357,83 @@ static void check_take_skip(void) {
     tex_take_drawn(&t);
     tex_take_drawn(&t);
     CHECK(g_drawn_searches == 5 && g_image_copies == 1); /* taken once */
+    /* the one search that copied is one stretch of the runtime's own work; those that copied nothing are none */
+    CHECK(g_stretch_begins == stretches + 1 && g_stretch_ends == g_stretch_begins);
+    /* a texture sampled from level 1 on (made at half its resolution): its level 0 gets its memory back for the
+       target drawn for it, which is copied into it, and the texture samples from level 0 again */
+    Surf half = tex(64, 64, 1, 2, 4, 2, 0, 1);
+    half.sparse = half.shed = 1;
+    half.lod_floor = 1;
+    half.wgen = 9;
+    g_sparse.on = 1;
+    g_sparse.bound = 2; /* level 1 alone */
+    g_drawn_target = &s;
+    g_drawn_fresh = 1;
+    s.wgen++;
+    g_take_gen_now++;
+    g_image_copies = 0;
+    tex_take_drawn(&half);
+    CHECK(g_image_copies == 1 && half.lod_floor == 0 && g_sparse.bound == 3);
+    /* where the level finds no memory, the target is not copied into it, and is counted: tried again at the next
+       bind */
+    const u64 unbound = vk_tex_take_unbound();
+    half.lod_floor = 1;
+    g_sparse.bound = 2;
+    g_sparse.fail = 1;
+    s.wgen++;
+    g_take_gen_now++;
+    g_image_copies = 0;
+    tex_take_drawn(&half);
+    CHECK(g_image_copies == 0 && half.lod_floor == 1 && g_sparse.bound == 2 && vk_tex_take_unbound() == unbound + 1);
+    g_sparse.fail = 0;
+    g_sparse.on = 0;
     g_drawn_target = NULL;
     g_drawn_fresh = 0;
     vkCmdCopyImage = NULL;
+}
+
+static void no_format_features(VkPhysicalDevice phys, VkFormat format, VkFormatProperties* props) {
+    (void)phys, (void)format;
+    memset(props, 0, sizeof *props);
+}
+static void one_mib(VkDevice dev, VkImage img, VkMemoryRequirements* req) {
+    (void)dev, (void)img;
+    *req = (VkMemoryRequirements){.size = 1u << 20, .alignment = 0x10000};
+}
+/* Under memory pressure a texture with levels is made with its finest level never bound, sampled from the next one on
+   (texture_half_res, Always here). Not one with drawn targets over its memory: its texels come from them, and the
+   first level's would go into memory that is not there */
+static void check_create_over_targets(void) {
+    const VkFmt f = {.vk = VK_FORMAT_R8G8B8A8_UNORM, .bpp = 4, .bw = 1, .bh = 1, .conv = VKC_NONE};
+    const int half = g_settings.texture_half_res, sparse = g_vk.sparse, resident = g_vk.resident,
+              min_lod = g_vk.has_view_min_lod;
+    const VkBool32 residency = g_vk.feat.sparseResidencyImage2D;
+    Surf s = tex(64, 64, 1, 1, 4, 2, 0, 1);
+    s.is_rt = 1;
+    g_settings.texture_half_res = 2;
+    g_vk.sparse = g_vk.resident = g_vk.has_view_min_lod = 1;
+    g_vk.feat.sparseResidencyImage2D = VK_TRUE;
+    vkGetPhysicalDeviceFormatProperties = no_format_features;
+    vkGetImageMemoryRequirements = one_mib;
+    g_sparse.on = 1;
+    g_drawn_target = NULL;
+    Surf* alone = tex_create(GVA, 64, 64, 1, 1, 2, VK_IMAGE_VIEW_TYPE_2D, f, 0x08, 1, 2, 0, 0, 0, 0x10000, 0, 0, 0);
+    CHECK(alone && alone->shed && alone->lod_floor == 1); /* nothing drawn over it: at half its resolution */
+    g_drawn_target = &s;
+    const u32 images = g_crop_images;
+    g_crop_images = 1; /* an image of the cache's: the whole texture's */
+    Surf* over = tex_create(GVA, 64, 64, 1, 1, 2, VK_IMAGE_VIEW_TYPE_2D, f, 0x08, 1, 2, 0, 0, 0, 0x10000, 0, 0, 0);
+    CHECK(over && !over->shed && !over->sparse && over->lod_floor == 0); /* over a drawn target: whole */
+    g_drawn_target = NULL;
+    g_crop_images = images;
+    free(alone);
+    free(over);
+    g_sparse.on = 0;
+    vkGetPhysicalDeviceFormatProperties = NULL;
+    vkGetImageMemoryRequirements = NULL;
+    g_settings.texture_half_res = half;
+    g_vk.sparse = sparse, g_vk.resident = resident, g_vk.has_view_min_lod = min_lod;
+    g_vk.feat.sparseResidencyImage2D = residency;
 }
 
 /* A copy of a target for a draw's read (rt_crop: a read narrower than the target, or in another format; vk_rt_snapshot:
@@ -1865,6 +1999,10 @@ static void check_resident_floor(void) {
     /* another image short of memory (vk_tex_shed): a level coarser releases level 0's page, and there is no coarser
        level with bricks to go to after it */
     t.bytes = 4 * 0x10000;
+    /* not while it holds pixels taken from drawn targets, which memory has not */
+    t.took_drawn = 1;
+    CHECK(!vk_tex_can_coarsen(&t) && vk_tex_coarser(&t) == 0 && t.lod_floor == 0 && g_res.bound[1]);
+    t.took_drawn = 0;
     CHECK(vk_tex_coarser(&t) == 0x10000 && t.lod_floor == 1 && !g_res.bound[1] && g_res.bound[4]);
     CHECK(!vk_tex_can_coarsen(&t) && vk_tex_coarser(&t) == 0);
     g_vk.has_view_min_lod = 0;
@@ -2197,18 +2335,18 @@ static void check_copy_counts(void) {
     CHECK(!memcmp(&n, &(VkRtCopyCounts){0}, sizeof n));
     /* a draw's pass is open (a draw since the copies of the cases before): its first texture, a corner, ends it; its
        second, the full target in another format, finds it ended */
-    g_vk_drawn++;
+    g_drawn++;
     g_pass_open = 1;
     CHECK(rt_crop(&rt, 792, 448, NULL) != &rt && !g_pass_open);
     CHECK(rt_crop(&rt, 800, 448, &as) != &rt);
     /* the next draw: a corner in another format with its pass open, then a read of what was copied, reused */
-    g_vk_drawn++;
+    g_drawn++;
     g_pass_open = 1;
     Surf* both = rt_crop(&rt, 800, 440, &as);
     CHECK(both && both != &rt && rt_crop(&rt, 800, 440, &as) == both && g_image_copies == 3);
     /* a draw sampling its target, after a texture barrier; then a dispatch's read of the target scaled 2x at the
        guest's size, its blit outside the pass */
-    g_vk_drawn++;
+    g_drawn++;
     g_vk_texture_epoch++;
     rt.wgen++;
     g_pass_open = 1;
@@ -2259,7 +2397,7 @@ static void check_copy_counts(void) {
     vk_rt_copy_counts(&n);
     CHECK(!memcmp(&n, &(VkRtCopyCounts){0}, sizeof n));
     /* a corner copied again after a barrier, in a present of its own: the line's numbers are that present's */
-    g_vk_drawn++;
+    g_drawn++;
     g_vk_texture_epoch++;
     rt.wgen++;
     g_pass_open = 1;
@@ -2285,13 +2423,17 @@ static void check_copy_counts(void) {
 int main(void) {
     fill();
     check_take_skip();
+    check_create_over_targets();
     check_tex_moves();
     check_crop_reuse();
     check_copy_counts();
     g_vk.alloc_cap = 256ull << 20;
     /* the video's picture: 1920 wide in 4 byte pixels, rows of whole pieces, 16 GOBs a block */
     Surf a = tex(1920, 136, 1, 1, 4, 4, 0, 1);
+    const u32 stretches = g_stretch_begins;
     upload_and_check(&a, GUEST, 1);
+    /* an upload is a stretch of the runtime's own work, begun and ended */
+    CHECK(g_stretch_begins > stretches && g_stretch_ends == g_stretch_begins);
     /* rows that end inside a piece (27 pixels of 4 bytes, 108 bytes), and its mip levels with their shrunk blocks */
     Surf b = tex(27, 50, 1, 3, 4, 3, 0, 1);
     upload_and_check(&b, GUEST, 1);
@@ -2717,3 +2859,6 @@ int main(void) {
     printf("tex_upload_rows: %u checks passed\n", checks);
     return 0;
 }
+/* surface.c's views of the surfaces' layouts */
+VkImageLayout vk_surf_layout(const Surf* s) { return s->layout; }
+

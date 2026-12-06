@@ -2,6 +2,7 @@
    Copyright 2026 the ScarletNX contributors */
 #include "nx/gpu/vk/pipeline_stats.h"
 #include <stdio.h>
+#include "common/utilities/c_locale.h"
 #include "common/utilities/common.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
@@ -119,9 +120,12 @@ static void stats_rows(VkPipeline p, const char* what, const u64 programs[6]) {
             case VK_PIPELINE_EXECUTABLE_STATISTIC_FORMAT_UINT64_KHR:
                 fprintf(f, ",%llu\n", (unsigned long long)st[i].value.u64);
                 break;
-            default:
-                fprintf(f, ",%g\n", st[i].value.f64);
+            default: {
+                char number[32]; /* the CSV's decimal point whatever the locale */
+                snx_snprintf_c(number, sizeof number, "%g", st[i].value.f64);
+                fprintf(f, ",%s\n", number);
                 break;
+            }
             }
         }
     }

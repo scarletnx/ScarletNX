@@ -268,6 +268,7 @@ static void image_write_cpu(const NvdecPic* pic, u64 cpu, u64 bytes) {
     /* 4:2:0 chroma of an odd size covers the last column and row too, as nvdec.c's rows on the GPU do */
     const u32 pairs = (pic->w + 1) / 2, rows = (pic->h + 1) / 2;
     own_acquire(cpu, bytes);
+    gpu_mem_will_write_cpu(cpu, bytes);
     for (u32 r = 0; r < pic->h; r++)
         memcpy(GP(pic->luma + (u64)r * pic->pitch_y), pic->plane[0] + (i64)r * pic->stride[0], pic->w);
     for (u32 r = 0; r < rows; r++) {

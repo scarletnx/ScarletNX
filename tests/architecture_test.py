@@ -115,6 +115,36 @@ class ArchitectureTests(unittest.TestCase):
         both = 'void o(void) { SDL_CreateWindowAndRenderer("t", 1, 1, 0, &w, &r); }\n'
         self.assertEqual(len(self.window_errors({'src/nx/a.c': both})), 1)
 
+    def record_input_errors(self, files):
+        with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
+            root = Path(temporary)
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding='ascii')
+            return architecture.check_record_inputs(root)
+
+    def test_a_record_input_written_past_sgx_in_is_rejected(self):
+        errors = self.record_input_errors(
+            {
+                'tools/sailgen/mach_a64.h': 'static void f(SgXIns* i, int r) {\n    i->in[0] = r;\n}\n',
+                'src/common/cpu/recompiler/x64/x64_vec.c': 'void g(SgX* x) { x->ins[2].in[5] = 7; }\n',
+                'src/common/cpu/recompiler/mach/mach_codegen.inc': 'void h(SgXIns* j) { j->in[1] |= 4; }\n',
+            }
+        )
+        self.assertEqual(len(errors), 3)
+        self.assertIn("tools/sailgen/mach_a64.h:2: a record's input written without sgx_in", errors[-1])
+
+    def test_sgx_in_a_zero_a_read_and_a_comment_pass(self):
+        files = {
+            'tools/sailgen/mach.h': (
+                'static inline void sgx_in(SgXIns* i, int k, int v) {\n    i->in[k] = v;\n    i->inset |= 1;\n}\n'
+                'static void z(SgXIns* s) {\n    s->in[2] = 0; /* not s->in[2] = v */\n'
+                '    if (s->in[0] == 3) sgx_in(s, 1, 4);\n}\n'
+            ),
+            'tools/sailgen/isel.c': 'void t(void) { r.in[k] = e.cell[k]; }\n',
+        }
+        self.assertEqual(self.record_input_errors(files), [])
+
     def detach_errors(self, files):
         with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
             root = Path(temporary)
@@ -174,6 +204,33 @@ class ArchitectureTests(unittest.TestCase):
             'SnxArmCPU* arm_cpu(CPU* c) {\n    (void)c;\n    return NULL;\n}\n',
         }
         self.assertEqual(self.thread_errors(files), [])
+
+    def watch_errors(self, files):
+        with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
+            root = Path(temporary)
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding='ascii')
+            return architecture.check_watch_faults(root)
+
+    def test_a_test_that_starts_the_watch_without_its_faults_is_rejected(self):
+        files = {
+            'tests/vita_a.c': '/* vita_test_take_faults() is not called */\nint main(void) {\n'
+            '    return !vita_watch_init(p);\n}\n',
+        }
+        errors = self.watch_errors(files)
+        self.assertEqual(len(errors), 1)
+        self.assertIn('tests/vita_a.c:3: vita_watch_init and no handler of its faults', errors[0])
+        self.assertIn('call vita_test_take_faults (tests/support/vita_faults.h)', errors[0])
+
+    def test_a_test_that_takes_the_watchs_faults_passes(self):
+        files = {
+            'tests/vita_b.c': 'int main(void) {\n    vita_test_take_faults();\n    return !vita_watch_init(p);\n}\n',
+            'tests/vita_c.c': 'static void on(int s, siginfo_t* i, void* c) { (void)vita_watch_fault((uintptr_t)i); }\n'
+            'int main(void) { return !vita_watch_init(p); }\n',
+            'tests/vita_d.c': 'const char* s = "vita_watch_init(p)";\n',
+        }
+        self.assertEqual(self.watch_errors(files), [])
 
     def device_errors(self, files):
         with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:

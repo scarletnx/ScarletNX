@@ -56,11 +56,97 @@ u32 shader_atomic_wrap_loop(DirectCtx* c, u32 old_var, u32 pointer, u32 value, i
 static u32 cbuf_window(DirectCtx* c, u32 bank, u32 element) {
     if (!c->cbw_push || bank >= 18 || !(c->cbw_banks >> bank & 1)) return element;
     const u32 word = bank / 2;
-    u32 packed = spv_emit_push_component_f32(&c->emit, c->cbw_pointer, c->cbw_push, shader_u32(c, c->cbw_member + word / 4),
-                                             shader_u32(c, word & 3), c->u32_type);
+    u32 packed = shader_push_read(c, c->cbw_push, c->cbw_member + word / 4, word & 3, c->u32_type);
     if (bank & 1) packed = spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, packed, shader_u32(c, 16));
     const u32 offset = spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, packed, shader_u32(c, 0xFFFF));
     return spv_emit_iadd_u32(&c->emit, c->u32_type, element, offset);
+}
+/* where the per-draw block (SNX_VKB_DRAW) starts in its window, in 16-byte units: z of the push block's member
+   words_member (SH_PUSH_BLOCK_AT). With draw_index, a vertex program adds DrawIndex blocks to it, and a fragment
+   program takes the vertex program's place where SH_SPEC_DRAW_VARYING says the vertex program gives it: its code's
+   parameter where the code is a function of the place (block_place), else each invocation's own (shader_block_lane) */
+u32 shader_block_at(DirectCtx* c) { return c->block_place ? c->block_place : shader_block_lane(c); }
+u32 shader_block_lane(DirectCtx* c) {
+    if (c->lane_place && c->lane_place_block == c->emit.block) return c->lane_place;
+    const u32 at = spv_emit_push_component_f32(&c->emit, c->cbw_pointer, c->cbw_push, shader_u32(c, c->place_member),
+                                               shader_u32(c, c->place_comp), c->u32_type);
+    u32 place = at;
+    if (c->dx_id)
+        place = spv_emit_iadd_u32(&c->emit, c->u32_type, at,
+                                  spv_emit_binary(&c->emit, SPV_OP_I_MUL, c->u32_type,
+                                                  spv_emit_load(&c->emit, c->u32_type, c->dx_id),
+                                                  shader_u32(c, SH_DRAW_STRIDE)));
+    else if (c->dx_in) {
+        const u32 on = spv_emit_binary(&c->emit, SPV_OP_I_NOT_EQUAL, c->bool_type,
+                                       shader_spec(c, SH_SPEC_DRAW_VARYING, 0), c->zero);
+        const u32 given = spv_emit_unary(&c->emit, SPV_OP_CONVERT_F_TO_U, c->u32_type,
+                                         spv_emit_load(&c->emit, c->f32_type, c->dx_in));
+        place = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, on, given, at);
+    }
+    c->lane_place = place;
+    c->lane_place_block = c->emit.block;
+    return place;
+}
+/* word component of the push block's member member, as a type (a float or a u32): from the push, or with draw_index
+   from the block's copy of the draw's push words (render.c copies pc[] there), as a run's draws share one push */
+u32 shader_push_read(DirectCtx* c, u32 push, u32 member, u32 component, u32 type) {
+    if (!c->dx_id && !c->dx_in)
+        return spv_emit_push_component_f32(&c->emit, spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, type),
+                                           push, shader_u32(c, member), shader_u32(c, component), type);
+    const u32 word = shader_draw_word(c, c->push_off[member] / 4 + component);
+    return type == c->u32_type ? word : spv_emit_unary(&c->emit, SPV_OP_BITCAST, type, word);
+}
+/* docs/dev/gpu-draw-path.md step 3 (ShCaps.cb_address): word k of the per-draw block (SNX_VKB_DRAW) at
+   shader_block_at */
+u32 shader_draw_word(DirectCtx* c, u32 k) {
+    const u32 at = shader_block_at(c);
+    return spv_emit_uniform_component(&c->emit, c->cba_draw_ptr, c->cba_draw, c->zero,
+                                      spv_emit_iadd_u32(&c->emit, c->u32_type, at, shader_u32(c, k / 4)),
+                                      shader_u32(c, k & 3), c->u32_type);
+}
+/* the 64-bit device address in the per-draw block's words k (low) and k + 1 (high) */
+u32 shader_draw_address(DirectCtx* c, u32 k) {
+    const u32 t64 = c->cba_u64;
+    const u32 low = spv_emit_int_convert(&c->emit, t64, shader_draw_word(c, k), 0);
+    const u32 high = spv_emit_int_convert(&c->emit, t64, shader_draw_word(c, k + 1), 0);
+    return spv_emit_binary(&c->emit, SPV_OP_BITWISE_OR, t64, low,
+                           spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, t64, high,
+                                           spv_emit_constant64(&c->emit, t64, 32)));
+}
+/* the word component of element of a bank read by device address: a load from the bank's base in the per-draw block
+   (SH_DRAW_CB_BASE). A word at the bank's size in the block (SH_DRAW_CB_SIZES) or past it reads 0, as the console
+   reads 0 past a bank's size. Its load reads the base's word, which the renderer keeps at a valid word */
+static u32 cbuf_address_load(DirectCtx* c, u32 bank, u32 element, u32 component) {
+    const int fs = (int)c->cba_fs;
+    u32 packed = shader_draw_word(c, (fs ? SH_DRAW_CB_SIZES_FS : SH_DRAW_CB_SIZES) + bank / 2);
+    if (bank & 1)
+        packed = spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, packed, shader_u32(c, 16));
+    const u32 size = spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, packed, shader_u32(c, 0xFFFF));
+    const u32 word = spv_emit_iadd_u32(
+        &c->emit, c->u32_type,
+        spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, c->u32_type, element, shader_u32(c, 2)), component);
+    const u32 inside = spv_emit_binary(&c->emit, SPV_OP_U_LESS_THAN, c->bool_type, word, size);
+    const u32 t64 = c->cba_u64;
+    const u32 base = shader_draw_address(c, (fs ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2 * bank);
+    const u32 safe = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, inside, word, c->zero);
+    const u32 offset =
+        spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, t64, spv_emit_int_convert(&c->emit, t64, safe, 0),
+                        spv_emit_constant64(&c->emit, t64, 2));
+    const u32 at = spv_emit_iadd_u32(&c->emit, t64, base, offset);
+    const u32 value = spv_emit_load_address_readonly(&c->emit, c->u32_type, at);
+    return spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, inside, value, c->zero);
+}
+static int cbuf_by_address(const DirectCtx* c, u32 bank) { return bank < 18 && (c->cba_banks >> bank & 1); }
+/* With cb_bda: the word at byte offset off (a u32, its low 2 bits ignored) of bank, read by its address where off
+   is under the bank's guest size, else the zero word of its table entry: 0, as the console's GPU reads past a bank */
+static u32 cbb_word(DirectCtx* c, u32 bank, u32 off) {
+    if (bank >= 18 || !c->cbb_base[bank]) return c->zero;
+    const u32 u64 = c->cbb_u64;
+    off = spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, off, shader_u32(c, ~3u));
+    const u32 in = spv_emit_binary(&c->emit, SPV_OP_U_LESS_THAN, c->bool_type, off, c->cbb_size[bank]);
+    const u32 at = SPV(&c->emit, SPV_OP_I_ADD, u64, c->cbb_base[bank], SPV(&c->emit, SPV_OP_U_CONVERT, u64, off));
+    const u32 safe = spv_emit_ternary(&c->emit, SPV_OP_SELECT, u64, in, at, c->cbb_zero[bank]);
+    return spv_emit_load_aligned(&c->emit, c->u32_type, spv_emit_address_pointer(&c->emit, c->u32_type, safe), 4, 0);
 }
 /* the cache entry of instruction w's constant buffer operand, read in this block if it wasn't */
 static u32 cbuf_entry(DirectCtx* c, u64 w) {
@@ -82,17 +168,21 @@ static u32 cbuf_entry(DirectCtx* c, u64 w) {
         c->cbuf_seen[at].as_float = 0;
         return at;
     }
-    u32 member = shader_u32(c, 0);
-    u32 element = cbuf_window(c, idx, shader_u32(c, off >> 4));
-    u32 component = shader_u32(c, (off >> 2) & 3);
-    u32 word = spv_emit_uniform_component(&c->emit, c->cbuf_pointer[idx], c->cbuf[idx], member, element, component,
-                                          c->u32_type);
+    u32 word;
+    if (c->cbb_u64)
+        word = cbb_word(c, idx, shader_u32(c, off));
+    else {
+        u32 member = shader_u32(c, 0);
+        u32 element = cbuf_window(c, idx, shader_u32(c, off >> 4));
+        u32 component = shader_u32(c, (off >> 2) & 3);
+        word = cbuf_by_address(c, idx) ? cbuf_address_load(c, idx, element, component)
+                                       : spv_emit_uniform_component(&c->emit, c->cbuf_pointer[idx], c->cbuf[idx],
+                                                                    member, element, component, c->u32_type);
+    }
     if (c->dp_push && idx == 0 && (off == SH_CB0_BASE_VERTEX || off == SH_CB0_BASE_INSTANCE)) {
         /* an indirect draw's base vertex or instance: its record's, which the GPU has, where the push says so */
         int vertex = off == SH_CB0_BASE_VERTEX;
-        u32 flags = spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type,
-                                   spv_emit_push_component_f32(&c->emit, c->dp_push_pointer, c->dp_push, c->zero,
-                                                               shader_u32(c, 2), c->f32_type));
+        u32 flags = spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type, shader_push_read(c, c->dp_push, 0, 2, c->f32_type));
         u32 bit = shader_u32(c, vertex ? SH_PUSH_GPU_BASE_VERTEX : SH_PUSH_GPU_BASE_INSTANCE);
         u32 on = spv_emit_binary(&c->emit, SPV_OP_I_NOT_EQUAL, c->bool_type,
                                  spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, flags, bit), c->zero);
@@ -111,6 +201,7 @@ u32 shader_cbuf_read(DirectCtx* c, u64 w) {
     return c->cbuf_seen[at].as_float;
 }
 u32 shader_cbuf_read_dynamic(DirectCtx* c, u32 bank, u32 address) {
+    if (c->cbb_u64) return cbb_word(c, bank, address);
     u32 four = shader_u32(c, 4);
     u32 two = shader_u32(c, 2);
     u32 three = shader_u32(c, 3);
@@ -118,6 +209,7 @@ u32 shader_cbuf_read_dynamic(DirectCtx* c, u32 bank, u32 address) {
     u32 component =
         spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type,
                         spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, address, two), three);
+    if (cbuf_by_address(c, bank)) return cbuf_address_load(c, bank, element, component);
     return spv_emit_uniform_component(&c->emit, c->cbuf_pointer[bank], c->cbuf[bank], c->zero, element, component,
                                       c->u32_type);
 }

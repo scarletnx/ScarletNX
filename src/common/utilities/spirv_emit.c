@@ -101,7 +101,7 @@ static size_t table_size(size_t count, size_t least) {
 #define NONUNIFORM_LEAST    64u
 /* an element of a texture table (spv_emit_table_element): the sampled image spv_emit_load makes of it */
 struct SpvSplit {
-    uint32_t id, sampled_type, images, image_index, samplers, sampler_index;
+    uint32_t id, sampled_type, images, image_index, samplers, sampler_index, nonuniform;
 };
 typedef struct SpvSplit SpvSplit;
 
@@ -845,7 +845,7 @@ static const SpvSplit* split_find(const SpvEmitter* e, uint32_t id) {
     return s->id == id ? s : NULL;
 }
 uint32_t spv_emit_table_element(SpvEmitter* e, uint32_t sampled_type, uint32_t images, uint32_t image_index,
-                                uint32_t samplers, uint32_t sampler_index) {
+                                uint32_t samplers, uint32_t sampler_index, int nonuniform_index) {
     size_t size = e->split_count ? e->split_mask + 1 : 0;
     size_t grown = table_size(e->split_count + 1, NONUNIFORM_LEAST);
     if (grown != size) {
@@ -859,8 +859,12 @@ uint32_t spv_emit_table_element(SpvEmitter* e, uint32_t sampled_type, uint32_t i
     }
     uint32_t id = spv_emit_id(e);
     e->splits[split_slot(e->splits, grown, id)] =
-        (SpvSplit){id, sampled_type, images, image_index, samplers, sampler_index};
+        (SpvSplit){id, sampled_type, images, image_index, samplers, sampler_index, nonuniform_index != 0};
     e->split_count++;
+    if (nonuniform_index) {
+        spv_emit_capability(e, SPV_CAPABILITY_SHADER_NON_UNIFORM);
+        spv_emit_capability(e, SPV_CAPABILITY_SAMPLED_IMAGE_ARRAY_NON_UNIFORM_INDEXING);
+    }
     return id;
 }
 static uint32_t split_load(SpvEmitter* e, uint32_t result_type, const SpvSplit* s) {
@@ -875,6 +879,10 @@ static uint32_t split_load(SpvEmitter* e, uint32_t result_type, const SpvSplit* 
     EMIT(&e->functions, SPV_OP_LOAD, image_type, image, image_ptr);
     EMIT(&e->functions, SPV_OP_LOAD, sampler_type, sampler, sampler_ptr);
     EMIT(&e->functions, SPV_OP_SAMPLED_IMAGE, result_type, id, image, sampler);
+    if (x.nonuniform) { /* the indices, the descriptors they name and the sampled image of them, as Vulkan wants */
+        const uint32_t ids[7] = {x.image_index, x.sampler_index, image_ptr, sampler_ptr, image, sampler, id};
+        for (int i = 0; i < 7; i++) nonuniform(e, ids[i]);
+    }
     return id;
 }
 
@@ -894,6 +902,16 @@ uint32_t spv_emit_sampler_array_element(SpvEmitter* e, uint32_t sampled_type, ui
 
 void spv_emit_function_void(SpvEmitter* e, uint32_t void_type, uint32_t function, uint32_t function_type) {
     EMIT(&e->functions, SPV_OP_FUNCTION, void_type, function, 0, function_type); /* FunctionControlMaskNone */
+}
+
+uint32_t spv_emit_function_void_of(SpvEmitter* e, uint32_t void_type, uint32_t function, uint32_t param_type) {
+    uint32_t type = spv_emit_type_function(e, void_type, &param_type, 1), param = spv_emit_id(e);
+    EMIT(&e->functions, SPV_OP_FUNCTION, void_type, function, 0, type); /* FunctionControlMaskNone */
+    EMIT(&e->functions, SPV_OP_FUNCTION_PARAMETER, param_type, param);
+    return param;
+}
+void spv_emit_call_void_of(SpvEmitter* e, uint32_t void_type, uint32_t function, uint32_t argument) {
+    EMIT(&e->functions, SPV_OP_FUNCTION_CALL, void_type, spv_emit_id(e), function, argument);
 }
 
 void spv_emit_label(SpvEmitter* e, uint32_t label) {
@@ -1252,6 +1270,22 @@ uint32_t spv_emit_subgroup_ballot(SpvEmitter* e, uint32_t vec4_type, uint32_t u3
     return id;
 }
 
+uint32_t spv_emit_subgroup_first(SpvEmitter* e, uint32_t type, uint32_t u32_type, uint32_t value) {
+    spv_emit_capability(e, SPV_CAPABILITY_GROUP_NON_UNIFORM);
+    spv_emit_capability(e, SPV_CAPABILITY_GROUP_NON_UNIFORM_BALLOT);
+    uint32_t id = spv_emit_id(e);
+    EMIT(&e->functions, SPV_OP_GROUP_NON_UNIFORM_BROADCAST_FIRST, type, id,
+         spv_emit_constant_u32(e, u32_type, SPV_SCOPE_SUBGROUP), value);
+    return id;
+}
+uint32_t spv_emit_subgroup_all_equal(SpvEmitter* e, uint32_t bool_type, uint32_t u32_type, uint32_t value) {
+    spv_emit_capability(e, SPV_CAPABILITY_GROUP_NON_UNIFORM);
+    spv_emit_capability(e, SPV_CAPABILITY_GROUP_NON_UNIFORM_VOTE);
+    uint32_t id = spv_emit_id(e);
+    EMIT(&e->functions, SPV_OP_GROUP_NON_UNIFORM_ALL_EQUAL, bool_type, id,
+         spv_emit_constant_u32(e, u32_type, SPV_SCOPE_SUBGROUP), value);
+    return id;
+}
 /* the smallest value among the subgroup's active invocations (OpGroupNonUniformUMin, Reduce) */
 uint32_t spv_emit_subgroup_umin_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value) {
     uint32_t id = spv_emit_id(e);
@@ -1528,6 +1562,23 @@ uint32_t spv_emit_address_pointer(SpvEmitter* e, uint32_t pointee_type, uint32_t
     uint32_t id = spv_emit_id(e);
     EMIT(&e->functions, SPV_OP_CONVERT_U_TO_PTR,
          spv_emit_type_pointer(e, SPV_STORAGE_PHYSICAL_STORAGE_BUFFER, pointee_type), id, address);
+    return id;
+}
+uint32_t spv_emit_load_address_readonly(SpvEmitter* e, uint32_t word_type, uint32_t address) {
+    spv_emit_capability(e, SPV_CAPABILITY_PHYSICAL_STORAGE_BUFFER_ADDRESSES);
+    e->physical_addressing = 1;
+    assert(!e->readonly_block || e->readonly_word == word_type);
+    if (!e->readonly_block) {
+        e->readonly_block = spv_emit_type_struct_one(e, word_type);
+        e->readonly_word = word_type;
+        EMIT(&e->decorations, SPV_OP_MEMBER_DECORATE, e->readonly_block, 0, SPV_DECORATION_NON_WRITABLE);
+    }
+    uint32_t block = spv_emit_id(e), word = spv_emit_id(e), id = spv_emit_id(e);
+    EMIT(&e->functions, SPV_OP_CONVERT_U_TO_PTR,
+         spv_emit_type_pointer(e, SPV_STORAGE_PHYSICAL_STORAGE_BUFFER, e->readonly_block), block, address);
+    EMIT(&e->functions, SPV_OP_ACCESS_CHAIN, spv_emit_type_pointer(e, SPV_STORAGE_PHYSICAL_STORAGE_BUFFER, word_type),
+         word, block, spv_emit_constant_u32(e, word_type, 0));
+    EMIT(&e->functions, SPV_OP_LOAD, word_type, id, word, 0x2u, 4); /* Aligned */
     return id;
 }
 uint32_t spv_emit_pointer_address(SpvEmitter* e, uint32_t u64_type, uint32_t pointer) {

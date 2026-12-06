@@ -53,6 +53,9 @@ GpuState g_gpu;
 volatile u64 g_gpu_submits;
 void (*g_gpu_mem_changed)(u64 cpu_addr, u64 len);
 void (*g_gpu_before_write)(u64 gva, u64 size, int whole);
+int (*g_gpu_cb_write)(u32 n, const u64* gva, const u8* const* src, const u64* size, int after);
+int (*g_gpu_cb_read)(u64 gva, void* dst, u64 size);
+void (*g_gpu_cb_land)(u64 cpu, u64 size, const void* site);
 _Atomic int g_gpu_releases;
 void (*g_gpu_mapping_begin)(u64 gva, u64 size, int kind);
 void (*g_gpu_mapping_end)(void);
@@ -112,7 +115,8 @@ void gmem_need(u64 gva, u64 size) {
          atomic_load_explicit(&g_gfx_any, memory_order_relaxed) ||
          atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed) ||
          atomic_load_explicit(&g_uma_any, memory_order_relaxed) ||
-         atomic_load_explicit(&g_mir_any, memory_order_relaxed)) &&
+         atomic_load_explicit(&g_mir_any, memory_order_relaxed) ||
+         atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) &&
         !mem_pending(gva, size))
         return;
     if (!size) return;
@@ -121,7 +125,8 @@ void gmem_need(u64 gva, u64 size) {
     if ((atomic_load_explicit(&g_gfx_any, memory_order_relaxed) ||
          atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed) ||
          atomic_load_explicit(&g_uma_any, memory_order_relaxed) ||
-         atomic_load_explicit(&g_mir_any, memory_order_relaxed)) &&
+         atomic_load_explicit(&g_mir_any, memory_order_relaxed) ||
+         atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) &&
         g_renderer->gfx_mem_need)
         g_renderer->gfx_mem_need(gva, size);
     if (atomic_load_explicit(&g_gpu_releases, memory_order_acquire) && g_renderer->release_need)
@@ -135,12 +140,17 @@ void gmem_before_write(u64 gva, u64 size, int whole) {
 int gmem_read(u64 gva, void* dst, u64 size) {
     if (gq_forward(gva, dst, size)) return 0; /* the front end's own write, not yet in memory */
     gq_read_wait(gva, size); /* the front end's writes queued over it */
+    /* constant words of inline writes the renderer keeps (the texture handles of a draw, its global buffer
+       descriptors): their version, with nothing landed. Each such read landed the entries before */
+    if (atomic_load_explicit(&g_cbv_any, memory_order_relaxed) && g_gpu_cb_read && g_gpu_cb_read(gva, dst, size))
+        return 0;
     if ((atomic_load_explicit(&g_gpu_releases, memory_order_acquire) ||
          atomic_load_explicit(&g_cs_any, memory_order_relaxed) ||
          atomic_load_explicit(&g_gfx_any, memory_order_relaxed) ||
          atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed) ||
          atomic_load_explicit(&g_uma_any, memory_order_relaxed) ||
-         atomic_load_explicit(&g_mir_any, memory_order_relaxed)) &&
+         atomic_load_explicit(&g_mir_any, memory_order_relaxed) ||
+         atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) &&
         !mem_pending(gva, size))
         return copy_runs(gva, (u8*)dst, NULL, size) ? 0 : -1;
     /* a queued release's payload is known: the stream reads it without waiting for the work before it, as the console's
@@ -154,7 +164,8 @@ int gmem_read(u64 gva, void* dst, u64 size) {
         if (atomic_load_explicit(&g_gfx_any, memory_order_relaxed) ||
             atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed) ||
             atomic_load_explicit(&g_uma_any, memory_order_relaxed) ||
-            atomic_load_explicit(&g_mir_any, memory_order_relaxed))
+            atomic_load_explicit(&g_mir_any, memory_order_relaxed) ||
+            atomic_load_explicit(&g_cbv_any, memory_order_relaxed))
             g_renderer->gfx_mem_need(gva, size);
         gmem_read_raw(gva, dst, size);
         return 0;
@@ -193,12 +204,30 @@ int gmem_write_cb(u64 gva, const void* src, u64 size) {
     }
     return gmem_write_cb_now(gva, src, size);
 }
+/* A run of constant buffer uploads that the queue holds one after another, with nothing between them, over [lo, hi),
+   where each page has an upload of its own (gq_join_cb): one check before the writes and one stamp for all, and each
+   upload's bytes in their order. The stamps are by page, so one over the run stamps the pages that one for each upload
+   does. In one game, 21,000 uploads a present of 10 bytes each paid about 180 ns each of the check and the stamps
+   alone. whole: the uploads cover every byte of [lo, hi) */
+int gmem_write_cb_run(u32 n, const u64* gva, const u8* const* src, const u64* size, u64 lo, u64 hi, int whole) {
+    int all = 1;
+    /* the renderer keeps them as versions of their pages, out of guest memory until they land (G2, vk/cbver.c) */
+    if (g_gpu_cb_write && g_gpu_cb_write(n, gva, src, size, 0)) return 0;
+    gmem_before_write(lo, hi - lo, whole);
+    for (u32 i = 0; i < n; i++) all &= copy_runs(gva[i], NULL, src[i], size[i]);
+    gpu_mem_written_cb(lo, hi - lo);
+    if (g_gpu_cb_write) g_gpu_cb_write(n, gva, src, size, 1);
+    return all ? 0 : -1;
+}
 int gmem_write_cb_now(u64 gva, const void* src, u64 size) {
     int all;
     if (!size) return 0;
+    const u8* s8 = (const u8*)src;
+    if (g_gpu_cb_write && g_gpu_cb_write(1, &gva, &s8, &size, 0)) return 0;
     gmem_before_write(gva, size, 1); /* every byte of it */
-    all = copy_runs(gva, NULL, (const u8*)src, size);
+    all = copy_runs(gva, NULL, s8, size);
     gpu_mem_written_cb(gva, size);
+    if (g_gpu_cb_write) g_gpu_cb_write(1, &gva, &s8, &size, 1);
     return all ? 0 : -1;
 }
 /* the host pointer of [gva, gva + size) when contiguous, what the GPU holds of it landed (memory/own.c): the caller
@@ -237,25 +266,44 @@ u32 gmem_r32(u64 gva) {
     u64 cpu = 0, owners = 0;
     u8 b[4] = {0};
     if (gq_forward(gva, b, 4)) return snx_ld_le32(b);
+    /* a word of an inline constant buffer write the renderer holds: its version, with nothing landed */
+    if (atomic_load_explicit(&g_cbv_any, memory_order_relaxed) && g_gpu_cb_read && g_gpu_cb_read(gva, b, 4))
+        return snx_ld_le32(b);
     if (!atomic_load_explicit(&g_cs_any, memory_order_relaxed) &&
         !atomic_load_explicit(&g_gfx_any, memory_order_relaxed) &&
         !atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed) &&
         !atomic_load_explicit(&g_uma_any, memory_order_relaxed) &&
         !atomic_load_explicit(&g_mir_any, memory_order_relaxed) &&
+        !atomic_load_explicit(&g_cbv_any, memory_order_relaxed) &&
         !atomic_load_explicit(&g_gpu_releases, memory_order_acquire) && gmmu_run(gva, 4, &cpu) == 4 &&
         !own_hash(cpu, 4, &owners))
         return snx_ld_le32(GP(cpu));
     gmem_read(gva, b, 4);
     return snx_ld_le32(b);
 }
+/* gmem_cpu_bytes' copy of the bytes where the renderer holds inline constant buffer writes over them: this thread's,
+   good until its next call */
+static _Thread_local u8* t_cbv_bytes;
+static _Thread_local u64 t_cbv_cap;
 const u8* gmem_cpu_bytes(u64 gva, u64 size) {
     u64 cpu = 0, owners = 0;
+    if (atomic_load_explicit(&g_cbv_any, memory_order_relaxed) && g_gpu_cb_read && size && size <= 65536) {
+        if (t_cbv_cap < size) {
+            u8* b = (u8*)realloc(t_cbv_bytes, 65536);
+            if (b) {
+                t_cbv_bytes = b;
+                t_cbv_cap = 65536;
+            }
+        }
+        if (t_cbv_cap >= size && g_gpu_cb_read(gva, t_cbv_bytes, size)) return t_cbv_bytes;
+    }
     if ((atomic_load_explicit(&g_gpu_releases, memory_order_acquire) ||
          atomic_load_explicit(&g_cs_any, memory_order_relaxed) ||
          atomic_load_explicit(&g_gfx_any, memory_order_relaxed) ||
          atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed) ||
          atomic_load_explicit(&g_uma_any, memory_order_relaxed) ||
-         atomic_load_explicit(&g_mir_any, memory_order_relaxed)) &&
+         atomic_load_explicit(&g_mir_any, memory_order_relaxed) ||
+         atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) &&
         mem_pending(gva, size))
         return NULL;
     if (!size || gmmu_run(gva, size, &cpu) != size || own_hash(cpu, size, &owners)) return NULL;
@@ -1525,6 +1573,10 @@ void gpu_init(void) {
     pm_unlock(&g_qlk);
 }
 void gpu_cpu_signal(void) { may_have_changed(); }
+void gpu_mem_will_write_cpu(u64 cpu, u64 size) {
+    if (size && atomic_load_explicit(&g_cbv_any, memory_order_relaxed) && g_gpu_cb_land)
+        g_gpu_cb_land(cpu, size, __builtin_return_address(0));
+}
 void gpu_kick(void) {
     pm_lock(&g_qlk);
     g_qgen++;

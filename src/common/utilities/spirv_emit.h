@@ -65,6 +65,8 @@ typedef struct {
     int vulkan_memory_model;
     /* the module reads memory by device address (spv_emit_address_pointer): PhysicalStorageBuffer64 addressing */
     int physical_addressing;
+    /* spv_emit_load_address_readonly's block of one NonWritable word and the word's type, 0 until one is made */
+    uint32_t readonly_block, readonly_word;
     /* the memory semantics' storage class bit of "shared" memory, for the shared atomics and the control barrier: 0 for
        WorkgroupMemory, or UniformMemory (0x40) for a program whose shared memory a storage buffer holds (a block that
        asks for more than the device gives, vk/compute.c), so that its barriers and atomics order that buffer's words */
@@ -263,6 +265,7 @@ enum {
     SPV_OP_GROUP_NON_UNIFORM_ALL = 334,
     SPV_OP_GROUP_NON_UNIFORM_ANY = 335,
     SPV_OP_GROUP_NON_UNIFORM_ALL_EQUAL = 336,
+    SPV_OP_GROUP_NON_UNIFORM_BROADCAST_FIRST = 338,
     SPV_OP_GROUP_NON_UNIFORM_BALLOT = 339,
     SPV_OP_GROUP_NON_UNIFORM_SHUFFLE = 345,
     SPV_OP_GROUP_NON_UNIFORM_SHUFFLE_XOR = 346,
@@ -355,6 +358,7 @@ enum {
     SPV_BUILT_IN_INSTANCE_INDEX = 43,
     SPV_BUILT_IN_BASE_VERTEX = 4424,
     SPV_BUILT_IN_BASE_INSTANCE = 4425,
+    SPV_BUILT_IN_DRAW_INDEX = 4426,
     SPV_BUILT_IN_SHADING_RATE_KHR = 4444,
     SPV_BUILT_IN_FRAGMENT_SIZE_NV = 5292,
     SPV_BUILT_IN_PRIMITIVE_TRIANGLE_INDICES_EXT = 5296
@@ -667,9 +671,11 @@ uint32_t spv_emit_image_table(SpvEmitter* e, uint32_t scalar_type, uint32_t u32_
 uint32_t spv_emit_sampler_table(SpvEmitter* e, uint32_t u32_type, uint32_t set, uint32_t binding, uint32_t count);
 /* image element image_index of images and sampler element sampler_index of samplers, as an id that the sampling
    functions take in place of a texture variable: spv_emit_load makes the sampled image where it is loaded, in the
-   block that uses it, as SPIR-V wants of OpSampledImage. Both indices are dynamically uniform */
+   block that uses it, as SPIR-V wants of OpSampledImage. nonuniform_index: the indices can differ between the
+   invocations of one draw command (a run's draws, each with its own block, in one indirect draw), and each id is
+   decorated NonUniform; else both are dynamically uniform */
 uint32_t spv_emit_table_element(SpvEmitter* e, uint32_t sampled_type, uint32_t images, uint32_t image_index,
-                                uint32_t samplers, uint32_t sampler_index);
+                                uint32_t samplers, uint32_t sampler_index, int nonuniform_index);
 static inline uint32_t spv_emit_sampler2d(SpvEmitter* e, uint32_t f32_type, uint32_t set, uint32_t binding, int shadow,
                                           uint32_t* sampled_type);
 uint32_t spv_emit_sampler_image(SpvEmitter* e, uint32_t f32_type, uint32_t set, uint32_t binding, uint32_t type,
@@ -684,6 +690,10 @@ uint32_t spv_emit_image_texel_pointer(SpvEmitter* e, uint32_t scalar_type, uint3
                                       uint32_t coordinates, uint32_t sample);
 uint32_t spv_emit_vec3_construct(SpvEmitter* e, uint32_t vec3_type, uint32_t x, uint32_t y, uint32_t z);
 void spv_emit_function_void(SpvEmitter* e, uint32_t void_type, uint32_t function, uint32_t function_type);
+/* the start of a function that returns nothing and takes one value of param_type, which comes back, and a call of
+   it with argument. As spv_emit_function_void, the first block's label is the caller's to place */
+uint32_t spv_emit_function_void_of(SpvEmitter* e, uint32_t void_type, uint32_t function, uint32_t param_type);
+void spv_emit_call_void_of(SpvEmitter* e, uint32_t void_type, uint32_t function, uint32_t argument);
 void spv_emit_label(SpvEmitter* e, uint32_t label);
 uint32_t spv_emit_function_variable(SpvEmitter* e, uint32_t pointer_type);
 uint32_t spv_emit_function_variable_init(SpvEmitter* e, uint32_t pointer_type, uint32_t initial_value);
@@ -694,6 +704,11 @@ uint32_t spv_emit_load(SpvEmitter* e, uint32_t result_type, uint32_t pointer);
 uint32_t spv_emit_address_pointer(SpvEmitter* e, uint32_t pointee_type, uint32_t address);
 /* the device address (of the u64 type u64_type) of a pointer spv_emit_address_pointer made */
 uint32_t spv_emit_pointer_address(SpvEmitter* e, uint32_t u64_type, uint32_t pointer);
+/* The 32-bit word of word_type at a device address that is a multiple of 4, read through a block whose word is
+   NonWritable: the module writes nothing through such a pointer, so a compiler may take the load where it likes, and
+   load once for every invocation where the address is the same in all of them (a driver's scalar load). A module
+   reads words of one type this way */
+uint32_t spv_emit_load_address_readonly(SpvEmitter* e, uint32_t word_type, uint32_t address);
 /* volatile_access: each access reaches memory that other invocations and the host share (as Coherent does) */
 uint32_t spv_emit_load_aligned(SpvEmitter* e, uint32_t result_type, uint32_t pointer, uint32_t alignment,
                                int volatile_access);
@@ -748,6 +763,11 @@ uint32_t spv_emit_saturate(SpvEmitter* e, uint32_t f32_type, uint32_t u32_type, 
 uint32_t spv_emit_vec4_extract(SpvEmitter* e, uint32_t component_type, uint32_t vector, uint32_t component);
 uint32_t spv_emit_subgroup_ballot(SpvEmitter* e, uint32_t vec4_type, uint32_t u32_type, uint32_t predicate);
 uint32_t spv_emit_subgroup_umin_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value);
+/* value of the subgroup's first active invocation, the same in every invocation (OpGroupNonUniformBroadcastFirst),
+   and whether every active invocation's value is that one (OpGroupNonUniformAllEqual). They declare their
+   capabilities */
+uint32_t spv_emit_subgroup_first(SpvEmitter* e, uint32_t type, uint32_t u32_type, uint32_t value);
+uint32_t spv_emit_subgroup_all_equal(SpvEmitter* e, uint32_t bool_type, uint32_t u32_type, uint32_t value);
 static inline void spv_emit_subgroup_arithmetic_capability(SpvEmitter* e);
 uint32_t spv_emit_subgroup_shuffle_u32(SpvEmitter* e, uint32_t u32_type, uint32_t value, uint32_t lane);
 /* value from a lane of the invocation's quad: the lane (0-3) when swap is 0, else the neighbour across direction (0

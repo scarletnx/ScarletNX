@@ -29,6 +29,8 @@ target_link_libraries(snx_ctr_process PUBLIC scarletnx-ldn)
 target_link_libraries(snx_ctr_process PRIVATE snx_online snx_https)
 # its save states' file, the Switch's (runtime/state.c)
 target_link_libraries(snx_ctr_process PRIVATE snx_state_file)
+# the microphone mic:u records (services/mic.c, common/utilities/mic.h)
+target_link_libraries(snx_ctr_process PRIVATE snx_mic)
 # the player's input lives beside the presenter, whose window's events it reads
 add_library(snx_ctr_gpu STATIC gpu/present.c input/input.c gpu/transfer.c gpu/y2r.c gpu/vk/y2r.c gpu/vk/device.c gpu/vk/transfer.c
             gpu/vk/vsgen.c gpu/vk/fsgen.c gpu/vk/render.c gpu/pica.c gpu/shader.c gpu/draw.c "${volk_SOURCE_DIR}/volk.c")
@@ -45,7 +47,9 @@ snx_sailgen_gpu(snx_ctr_gpu pica DIR "${CMAKE_CURRENT_SOURCE_DIR}/gpu/sail")
 # archive once (GNU ld) needs it after snx_ctr_gpu
 target_link_libraries(snx_ctr_gpu PUBLIC snx_ctr_memory scarletnx-common Vulkan::Headers SDL3::SDL3 snx_settings
                                          snx_settings_runtime snx_build_info snx_window_icon snx_vk_common snx_pad_sdl
-                                         snx_vpad_sdl snx_vpad_consoles ${CMAKE_DL_LIBS})
+                                         snx_vpad_sdl snx_vpad_consoles snx_vk_renderdoc snx_menu ${CMAKE_DL_LIBS})
+# the shaders and pipelines prepared from earlier runs (gpu/vk/render.c, common/gpu/vk/prepared.h)
+target_link_libraries(snx_ctr_gpu PRIVATE snx_prepared)
 set_source_files_properties("${volk_SOURCE_DIR}/volk.c" PROPERTIES COMPILE_OPTIONS "${snx_third_party_flags}")
 # the GPU's compute shaders, compiled at build time (cmake/glsl.cmake)
 include("${PROJECT_SOURCE_DIR}/cmake/glsl.cmake")
@@ -84,7 +88,7 @@ endforeach()
 # scarletnx runs as scarletnx-3ds (src/multicall). SNX_SOURCE_DIR: its checkout, where an older version kept work/
 # (snx_checkout)
 add_library(snx_ctr_program STATIC runtime/main.c runtime/game_record.c)
-target_link_libraries(snx_ctr_program PUBLIC snx_ctr_board snx_ctr_loader)
+target_link_libraries(snx_ctr_program PUBLIC snx_ctr_board snx_ctr_loader snx_console_settings)
 set_target_properties(snx_ctr_program PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON)
 target_compile_options(snx_ctr_program PRIVATE -Wall -Wextra -Werror=missing-prototypes)
 target_compile_definitions(snx_ctr_program PRIVATE SNX_SOURCE_DIR="${PROJECT_SOURCE_DIR}"
@@ -108,3 +112,5 @@ set_target_properties(snx_ctr_native PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRE
 target_compile_options(snx_ctr_native PRIVATE -Wall -Wextra -Werror=missing-prototypes)
 target_sources(snx_ctr_program PRIVATE aot/run.c aot/jit.c)
 target_link_libraries(snx_ctr_program PUBLIC snx_ctr_native)
+# a stop noted for the error's panel, which the program shows once this driver returned (error_kind.h)
+target_link_libraries(snx_ctr_program PUBLIC snx_error)

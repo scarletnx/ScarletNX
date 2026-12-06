@@ -549,28 +549,22 @@ setting Vulkan ban ignore
     help whose bans this run goes over, to test again whether the driver still breaks them: VK_KHR_present_id2 or
     help VK_KHR_present_id2,shaderFloat16. The log says each with the ban it goes over. Empty: every ban holds. A key
     help the table has not stops the game, naming the nearest ones it has
-setting ASTC mode
+setting ASTC textures
     label ASTC textures
-    key astc_mode
-    int 0 3
+    key astc_textures
+    int 0 2
     default 0
     startup
-    words Auto|Exact|BC7|BC7 at load
+    words Approximate|Exact|BC7 at load
     perf
-    help How a GPU that samples BCn but not ASTC (most desktop ones) holds ASTC textures. Auto = it follows the GPU's
-    help memory as the game runs: the textures that load are Exact while there is room, BC7 from the moment the
-    help caches fill to where they start freeing memory (a little under the budget), and Exact again once more room
-    help comes back than the caches' own trims leave and than the textures held as BC7 would take more as RGBA8;
-    help those loaded Exact go to BC7 too at the turn, read again at their next use where their memory is unchanged.
-    help The log says each change with the memory in use, the budget and the room. Whatever the room, a texture whose
-    help blocks hold luminance alone is BC4 as it loads, luminance and alpha BC5, and opaque colour on one line a 4x4
-    help block BC1 (sRGB luminance too): an eighth to a quarter of RGBA8's memory, close to what the blocks decode to.
-    help Exact = decoded to RGBA8, exactly as the game's blocks decode, in four times the memory.
-    help BC7 = shown at once decoded to RGBA8, then encoded again as BC7 between frames, a few at a time, into a
-    help quarter of RGBA8's memory, close to what the blocks decode to but not always the same. A later run loads them
-    help from the BC7 cache. BC7 at load = encoded as BC7 as each texture loads, with no
-    help RGBA8 image before it, as feat/ounce did. Where the GPU samples ASTC it does
-    help nothing. It takes the place of astc_bc, whose 1 is Auto
+    help How a GPU that samples BCn but not ASTC (most desktop ones) holds ASTC textures, from the start of the game to
+    help its end. Approximate = shown at once decoded to RGBA8, then encoded again as BC7 between frames, a few at a time, and
+    help the RGBA8 image freed: a quarter of RGBA8's memory, close to what the blocks decode to but not always the same.
+    help A texture whose blocks hold luminance alone is BC4, luminance and alpha BC5, and opaque colour on one line a
+    help 4x4 block BC1 (sRGB luminance too): an eighth to a quarter of RGBA8's memory. Exact = decoded to RGBA8,
+    help exactly as the game's blocks decode, in four times BC7's memory. BC7 at load = encoded as BC7 as each texture
+    help loads, with no RGBA8 image before it: the frames that load textures are slower. Where the GPU samples ASTC it
+    help does nothing. It takes the place of astc_mode, whose Auto and BC7 are Approximate here
 setting Texture shed
     label Texture levels give way
     key texture_shed
@@ -603,7 +597,7 @@ setting ASTC lines BC1
     default 1
     words Auto|Never|Always
     perf
-    help Under astc_mode's Auto, an opaque colour ASTC texture whose 4x4 blocks hold more colours than BC1's line (the
+    help Under astc_textures's Approximate, an opaque colour ASTC texture whose 4x4 blocks hold more colours than BC1's line (the
     help ones held as BC7) is held as BC1 instead, half BC7's memory and coarser. Auto = once the GPU's memory has run
     help short (an image found no memory, the caches stayed past their budget, or a trim took what the last frames used),
     help for the textures loaded from then on. Never (the default) = BC7. Always = from the start. On a 2 GB GPU a
@@ -649,7 +643,7 @@ setting ASTC quick Mtexels
     words Never|#
     steps 0 1 2 4 8 16 32 64 128 256 512 1024 2048 4096
     perf
-    help With ASTC textures encoded as BC7 as they load (Auto for an Ounce game, or BC7 at load), a texture level of
+    help With ASTC textures encoded as BC7 as they load (astc_textures's BC7 at load), a texture level of
     help this many megatexels or more, all its layers counted (8 = 4096x2048, or two layers of 2048x2048), is encoded
     help quickly where the game first needs it, with softer edges, and its better version is made in the background
     help (ASTC background): it replaces the quick one as it comes and is kept in the BC7 cache, which the next run loads.
@@ -1605,37 +1599,64 @@ setting Draw state check
     help compared too. A texture the quick check finds unchanged is checked the full way too, and the log counts where
     help the full check found a change. The buffers and images of a draw past the count it has of each, which a draw
     help leaves unwritten, hold a pattern, so a read past a count shows. Slow: for checking what a draw keeps
-setting Pool map shadow
-    key pool_map_shadow
+setting Draw slots
+    key draw_slots
+    int 0 3
+    default 3
+    startup
+    words Off|Constants|Inputs|Textures
+    help 1 = the draw path of docs/dev/draw-path-rewrite.md, option A: each binding slot of a draw keeps the host
+    help object it resolved to, and events (a new submission, a barrier, a change of the GPU's mappings or of a region
+    help of guest memory) end it. A draw tests the slots and resolves only those that an event ended or whose input
+    help changed. Constant buffers are read in place by their device addresses (as vk_cb_bda), with no copy. 2 = the
+    help vertex streams, the index buffer and the read-only storage buffers in slots too. 3 = the fragment program's
+    help texture slots too, kept while no texture event moved over them. With draw_state_check, each
+    help kept slot is resolved again and compared. 0 = the draw path with its memos
+setting NVN binds
+    key nvn_binds
+    int 0 2
+    default 2
+    startup
+    words Off|Shadow|On
+    help 1 = docs/dev/draw-path-rewrite.md, option B's first step: the NVN front end translates each constant buffer,
+    help vertex stream and index buffer it binds to its guest address on the GPU thread, at the bind, from an index of
+    help the game's memory pools, and the draw record carries it. The renderer still translates each one itself, and
+    help counts every 600 presents where the two agree. 2 = the renderer's slots that read guest memory in place take
+    help the bind's translation and walk no page table. The front end also gives each vertex format an id, and a kept
+    help draw answers a format whose id it saw before with no compare (1: it compares too). 0 = the renderer translates
+    help alone
+setting Tex ix
+    key tex_ix
+    int 0 2
+    default 1
+    startup
+    words Off|On|Index
+    help 1 = with draw_slots=3, docs/dev/draw-path-rewrite.md, option B's texture step: the renderer keeps what each
+    help texture handle a bind names resolved to (the texture, its headers, its view and its sampler) by the handle's
+    help pool indices, for every slot, stage and draw that binds it. An entry holds over presents and write tracking
+    help epochs until an event moves over it: a write to its headers, a change of the GPU's mappings or a result over
+    help its memory, a surface made or freed there, or a change that the texture's own check finds. With
+    help draw_state_check, each texture taken from an entry is resolved again and compared. 2 = also an index from
+    help the entries' guest granules, which the log of the events clears, in place of a read of each entry's
+    help generations at its check (with draw_state_check, both, and compared). 0 = option A's slots
+setting Texture events
+    key tex_events
     int 0 1
-    default 0
+    default 1
     startup
     words Off|On
-    help 1 = the renderer keeps a record of what each texture and sampler header of the game's pools resolved to, which
-    help the header's writes, surface changes, draws into a cropped target, the scale, image swaps and views destroyed
-    help clear, and compares each draw's textures with the records it holds. The log counts the agreements and the
-    help differences by cause every 600 presents, and with draw_state_check=1 names the first differences. Draws still
-    help use their own textures, so nothing on the screen changes. Slow: for checking the map that bindless textures
-    help will read
-setting Texture events shadow
-    key tex_events_shadow
-    int 0 1
-    default 0
-    startup
-    words Off|On
-    help 1 = each texture a draw keeps is also judged by the generations by address of the writes over its memory (the
-    help CPU's, the GPU side's, results added, targets drawn, surfaces made or freed): unchanged generations claim its
-    help texels are current. The renderer still checks each texture as before, and the log counts every 600 presents the
-    help claims each check contradicted, and with draw_state_check=1 names the first ones. Nothing on the screen changes.
-    help Slow: for checking the events that bindless textures will take (docs/dev/draw-cost.md, item 7b)
+    help 1 = a texture that a draw kept is taken with no check while the present and the write tracking epoch are
+    help the same as at its last check, and no event moved over its headers or its memory since (the GPU side's
+    help writes, results added or landed, a change of the targets over it, surfaces made or freed, a write into the
+    help texture). 0 = each kept texture is checked at each draw (docs/dev/draw-cost.md, item 7b)
 setting Pool map
     key pool_map
     int 0 1
     default 0
     startup
     words Off|On
-    help 1 = an Ounce game's textures, where the GPU reads its global memory by address and has unified image
-    help layouts, come to each draw through a map of the game's texture and sampler pools on the GPU, which the draws
+    help 1 = a game's textures, where the GPU has unified image layouts and reads an Ounce game's global memory or a
+    help Switch game's constant banks by address, come to each draw through a map of the game's texture and sampler pools on the GPU, which the draws
     help that sampled them before taught: a draw writes no word for a texture the map holds, and leaves out the read
     help barriers that the barriers at the writer cover (writer_barriers, on with it). The log counts the textures
     help through the map, and why the others are not, every 600 presents. For measuring the step to bindless textures
@@ -1823,8 +1844,9 @@ setting Vulkan hidden commands
     startup
     help Vulkan device commands, separated by commas, that the check of each extension's commands takes as missing
     help from the driver, to test that path: an extension that requires one goes off, and the device is made again
-    help without it, as with a driver that lists the extension without the command. The log says each. Empty: none.
-    help A name that is no device command of a Vulkan extension stops the game, naming the nearest ones
+    help without it, as with a driver that lists the extension without the command. One the renderer can go without
+    help (vkGetQueueCheckpointData2NV) leaves its extension on and is taken from the renderer. The log says each.
+    help Empty: none. A name that is no device command of a Vulkan extension stops the game, naming the nearest ones
 setting Mesh task path
     key vk_mesh_path
     int 0 2
@@ -1855,6 +1877,8 @@ setting Guest memory
     help mirror can be (sparse residency of buffers): what the GPU only reads is copied there (uma_copies), and what
     help it writes stays in its own memory or in the mirror. Else 1. A 3DS game takes it too, for the
     help board's RAM: 1 = the GPU works on a copy of it in its own memory, 2 = on the RAM in place
+    help While RenderDoc is in the game (renderdoc), 0 never moves guest memory into dma-bufs, whose device addresses a
+    help capture's replay can't give back, so a capture replays
     help (docs/platforms/3ds/README.md)
 setting Guest memory in place
     key uma_memory
@@ -1881,6 +1905,15 @@ setting Guest buffers copied
     help whose reads cross the bus: there read-only storage is copied too. Read in place on a discrete GPU through
     help dma-bufs, and elsewhere. 1 = read in place. 2 = copied, and read-only storage too on a discrete GPU. What the
     help GPU writes, and a range a write in place is pending over, stay in place either way
+setting VRAM by format
+    key vram_by_format
+    int 0 1
+    default 0
+    words Off|On
+    help 1 = every 600 presents the log says what the textures and render targets take by what their images hold
+    help (ASTC decoded or encoded, BC, other conversions, uncompressed, render targets), in the GPU's memory and in
+    help system memory. 0 = that line only when an allocation finds no memory (at most every 600 presents) and when the
+    help GPU is lost
 setting Buffer copy stats
     key vk_buffer_stats
     int 0 1
@@ -1973,6 +2006,15 @@ setting Constant buffers by address
     help 1 = with descriptor heaps, a constant buffer that a shader reads only at constant offsets is mapped by its
     help address, and its draws write no descriptor for it. A read at an offset from a register keeps the
     help descriptor, whose range bounds it. 0 = a descriptor for every constant buffer
+setting Constant buffers by device address
+    key vk_cb_bda
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = with descriptor sets and constant buffer windows, a Maxwell graphics program reads its constant buffers
+    help by their device addresses, from a table of each stage's banks that a draw writes, and a draw binds no
+    help descriptor for them. It needs bufferDeviceAddress and 64-bit integers. 0 = descriptors or windows
 setting Constant buffer windows
     key vk_cb_windows
     int 0 2
@@ -1981,9 +2023,29 @@ setting Constant buffer windows
     words Off|On|Automatic
     help How the vertex and fragment programs' constant buffers are bound. 2, Automatic: as 64 KiB windows of the
     help staging ring with their offsets in push constants, where the GPU takes 224 bytes of push constants and uniform
-    help ranges of 64 KiB and its descriptors are not in heaps, but not on lavapipe, whose linear rasterizer smashes its
-    help stack with them. 1 = windows on lavapipe too, which needs Mesa's LP_PERF=no_rast_linear (a test runs it so);
-    help a GPU that can't take them binds them one by one and says why. 0 = each constant buffer bound one by one
+    help ranges of 64 KiB, with descriptor sets, buffers or heaps alike, but not on lavapipe, whose linear rasterizer
+    help smashes its stack with them. 1 = windows on lavapipe too, which needs Mesa's LP_PERF=no_rast_linear (a test
+    help runs it so); a GPU that can't take them binds them one by one and says why. 0 = each constant buffer bound
+    help one by one
+setting Draw timing
+    key draw_timing
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = the renderer thread times the steps of each draw with the processor's counter, for the log's lines of
+    help draw phases and a draw record's steps, and counts the batch probe's batches. About 30 reads of the counter
+    help a draw took 3.6% of the renderer thread in one game's busiest scene. 0 = none of it
+setting Constant buffer window epochs
+    key vk_cb_window_epochs
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help 1 = each draw thread's constant buffer windows in the staging ring share one base, which moves for all of them
+    help at once when a new copy is past its 64 KiB: a kept copy below the base is copied again. Each bank moved its
+    help own window at its own time, and the draws' dynamic offsets changed about every third draw. The texture words
+    help keep a window of their own. 0 = a window for each bank
 setting Dynamic constant buffers
     key vk_dynamic_cbufs
     int 0 1
@@ -2028,6 +2090,7 @@ setting GPU split
     help 1 = the renderer sets up draws on a thread of its own, while the GPU thread reads the game's commands ahead
     help of it (gpu/gpu_queue.c). 0 = the GPU thread does both, one after the other. 2 = each, as it measures faster:
     help the game's work a present on the two threads against on one, with the other tried for a moment now and then
+
 setting Compute dispatches
     key compute
     int 0 1
@@ -2694,6 +2757,16 @@ setting DS compile first
     words Off|On
     help Off = a game with no module is not compiled before it starts: every block compiles as the run reaches it (a
     help quick look at a game, --aot=0; a recompile does it later, from the hints)
+setting DS slot-2 device
+    label Slot-2 device
+    key nds_slot2
+    text 8
+    default none
+    startup
+    words none=None|rumble=Rumble Pak
+    help What sits in slot 2, the GBA cartridge's: none, or a Rumble Pak, which a game with rumble finds as it finds the
+    help console's and shakes the gamepads with, as strongly as gamepad_rumble says. Another word is said, and the slot
+    help stays empty
 
 table g_nds_debug_ini
 setting DS trace

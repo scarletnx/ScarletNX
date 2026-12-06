@@ -7409,6 +7409,96 @@ static void alpha_function_specialized(void) {
     }
 }
 
+/* A vertex program that fetches its own attributes (ShCaps.vertex_fetch) takes each attribute's format from the
+   pipeline, a specialization constant for each attribute it reads (shader.h's SH_SPEC_FETCH + the attribute's
+   number), and marks in ShaderInfo.spec that it declares them, so that the renderer names the formats only for
+   such a module. A program whose attributes the device's vertex input reads declares none */
+static void fetch_formats_named(void) {
+    enum { SPEC_CONSTANT = 50, DECORATE = 71, SPEC_ID = 1 };
+    /* ALD R0..3, a[0x80] and a[0xb0]: attributes 0 and 3 */
+    const u64 reads[] = {0xefd9ff800807ff00ull, 0xefd9ff800b07ff00ull};
+    const ShCaps device = g_spirv_translate;
+    for (unsigned fetch = 0; fetch < 2; fetch++) {
+        g_spirv_translate.vertex_fetch = fetch;
+        g_spirv_translate.cb_windows = fetch; /* the record is in the draw's words, which the windows' push places */
+        g_spirv_translate.draw_parameters = 1;
+        ShaderInfo info;
+        size_t words = 0;
+        u32* spv = translate(reads, 2, ST_VS, &info, &words, 1);
+        check_translated(spv, &info,
+                         fetch ? "a vertex program that fetches two attributes translates"
+                               : "a vertex program reading two attributes translates");
+        if (!spv) continue;
+        int constants = count_opcode(spv, words, SPEC_CONSTANT, 0xffffffffu);
+        u32 named = 0;
+        for (size_t i = 5; i < words; i += spv[i] >> 16) /* OpDecorate id SpecId SH_SPEC_FETCH + attribute */
+            if ((spv[i] & 0xffff) == DECORATE && spv[i] >> 16 == 4 && spv[i + 2] == SPEC_ID &&
+                spv[i + 3] >= SH_SPEC_FETCH && spv[i + 3] < SH_SPEC_FETCH + 32)
+                named |= 1u << (spv[i + 3] - SH_SPEC_FETCH);
+        const u32 want = fetch ? 9u : 0u;
+        if (constants != (fetch ? 2 : 0) || named != want || info.fetch_attrs != want ||
+            !(info.spec & SH_SPEC_FETCH_DECLARED) != !fetch)
+            fprintf(stderr,
+                    "fetch %u: %d specialization constants, attributes %#x named, %#x fetched, spec %#x, not %d, %#x, "
+                    "%#x and the mark %s\n",
+                    fetch, constants, named, info.fetch_attrs, info.spec, fetch ? 2 : 0, want, want,
+                    fetch ? "set" : "clear");
+        check(constants == (fetch ? 2 : 0) && named == want && info.fetch_attrs == want &&
+                  !(info.spec & SH_SPEC_FETCH_DECLARED) == !fetch,
+              fetch ? "a program that fetches declares a format constant for each attribute it reads, and marks it"
+                    : "a program read through the device's vertex input declares no format constant");
+        free(spv);
+    }
+    g_spirv_translate = device;
+}
+
+/* A fragment program that takes its block's place from the vertex program (draw_index) has its code in a function
+   of the place, which the entry point calls with the subgroup's one place where every invocation has that one, and
+   else with each invocation's own: the two calls, the first invocation's value and the vote. A device with no
+   subgroup operations in fragment programs, and a program that reads its own push, keep the code in the entry
+   point. A bank's word by address is read through a block whose word is NonWritable */
+static void fragment_code_by_place(void) {
+    enum { FUNCTION = 54, CALL = 57, ALL_EQUAL = 336, FIRST = 338, MEMBER_DECORATE = 72, NON_WRITABLE = 24 };
+    const u64 ops[] = {0x4c9807880e070002ull}; /* MOV R2, c[0x2][0x380] */
+    const ShCaps device = g_spirv_translate;
+    g_spirv_translate.cb_windows = g_spirv_translate.cb_address = 1;
+    for (unsigned draw_index = 0; draw_index < 2; draw_index++)
+        for (int subgroups = 0; subgroups < 2; subgroups++) {
+            g_spirv_translate.draw_index = draw_index;
+            ShaderInfo info;
+            size_t words = 0, slots;
+            u64* code = guest_program(ops, 1, NULL, &slots);
+            if (!code) return;
+            memset(&info, 0, sizeof info);
+            u32* spv = spirv_of(code, slots * sizeof *code, ST_FS, &info, &words, 0, 1, 1, subgroups);
+            free(code);
+            check_translated(spv, &info, "a fragment program reading a bank by address translates");
+            if (!spv) continue;
+            const int by_place = draw_index && subgroups;
+            int functions = count_opcode(spv, words, FUNCTION, 0xffffffffu),
+                calls = count_opcode(spv, words, CALL, 0xffffffffu);
+            int firsts = count_opcode(spv, words, FIRST, 0xffffffffu),
+                votes = count_opcode(spv, words, ALL_EQUAL, 0xffffffffu);
+            int readonly = 0;
+            for (size_t i = 5; i < words; i += spv[i] >> 16) /* OpMemberDecorate type member NonWritable */
+                if ((spv[i] & 0xffff) == MEMBER_DECORATE && spv[i] >> 16 == 4 && spv[i + 3] == NON_WRITABLE) readonly++;
+            if (functions != 1 + by_place || calls != 2 * by_place || firsts != by_place || votes != by_place ||
+                readonly != 1)
+                fprintf(
+                    stderr,
+                    "draw_index %u, subgroups %d: %d functions, %d calls, %d first values, %d votes, %d NonWritable "
+                    "words, not %d, %d, %d, %d, 1\n",
+                    draw_index, subgroups, functions, calls, firsts, votes, readonly, 1 + by_place, 2 * by_place,
+                    by_place, by_place);
+            check(functions == 1 + by_place && calls == 2 * by_place && firsts == by_place && votes == by_place,
+                  by_place ? "a program that takes the block's place has its code called with the subgroup's or its own"
+                           : "a program with no place to take, or no subgroups, keeps its code in the entry point");
+            check(readonly == 1, "a bank's word by address is read through a NonWritable block");
+            free(spv);
+        }
+    g_spirv_translate = device;
+}
+
 /* The window's origin and the point sprite's flip are the pipeline's too (SH_SPEC_LOWER_LEFT, SH_SPEC_SPRITE_FLIP):
    only a program that reads the fragment's y or the sprite's T declares one, and each reads as the state says. The
    surface clip's height stays a push constant */
@@ -7931,6 +8021,8 @@ int main(int argc, char** argv) {
     perspective_fold();
     settled_when_translated();
     alpha_function_specialized();
+    fetch_formats_named();
+    fragment_code_by_place();
     window_origin_specialized();
     inputs_loaded_once_a_block();
     constant_buffer_words_folded();

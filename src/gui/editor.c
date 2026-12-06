@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
 #include "gui/editor.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/config_file.h"
 #include "common/utilities/common.h"
 #include "gui/i18n.h"
@@ -129,7 +130,7 @@ static int zero_text(const char* s) {
     double d;
     while (*s == ' ' || *s == '\t') s++;
     if (!*s || (s[0] == '.' && !s[1])) return 1;
-    d = strtod(s, &end);
+    d = snx_strtod(s, &end);
     while (*end == ' ' || *end == '\t') end++;
     return !*end && d == 0;
 }

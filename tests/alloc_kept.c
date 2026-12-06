@@ -72,7 +72,7 @@ static void put(u32 w) {
 #define STP_FP   0xA9BF7BFDu /* stp x29, x30, [sp, #-0x10]! */
 #define LDP_FP   0xA8C17BFDu /* ldp x29, x30, [sp], #0x10 */
 static void adrp(u32 d, u64 target) {
-    i64 pages = (i64)(target >> 12) - (i64)(g_test.at >> 12);
+    u64 pages = (target >> 12) - (g_test.at >> 12); /* the bits of a negative distance, shifted unsigned */
     put(0x90000000u | (u32)(pages & 3) << 29 | (u32)(pages >> 2 & 0x7FFFF) << 5 | d);
 }
 static void add(u32 d, u32 n, u32 imm) { put(0x91000000u | imm << 10 | n << 5 | d); }
@@ -81,8 +81,9 @@ static void mov(u32 d, u32 m) { put(0xAA0003E0u | m << 16 | d); }
 static void movz(u32 d, u32 imm) { put(0x52800000u | imm << 5 | d); } /* mov wd, #imm */
 static void br(u32 n) { put(0xD61F0000u | n << 5); }
 static void blr(u32 n) { put(0xD63F0000u | n << 5); }
-static void bl(u64 to) { put(0x94000000u | (u32)(((i64)to - (i64)g_test.at) >> 2 & 0x3FFFFFF)); }
-static void cbz(u32 t, u64 to) { put(0xB4000000u | (u32)(((i64)to - (i64)g_test.at) >> 2 & 0x7FFFF) << 5 | t); }
+static void b(u64 to) { put(0x14000000u | (u32)((to - g_test.at) >> 2 & 0x3FFFFFF)); }
+static void bl(u64 to) { put(0x94000000u | (u32)((to - g_test.at) >> 2 & 0x3FFFFFF)); }
+static void cbz(u32 t, u64 to) { put(0xB4000000u | (u32)((to - g_test.at) >> 2 & 0x7FFFF) << 5 | t); }
 
 /* each case's function at its own place, its size */
 static u64 start(u32 k) { return g_test.at = (u64)k * 0x100; }
@@ -140,10 +141,23 @@ int main(int argc, char** argv) {
     at[10] = start(10);
     put(NOP), put(RET), ldr(8, 0, 0), ldr(3, 8, 0x18), br(3);
     size[10] = 8;
+    /* 11: allocator pointer loaded from a global pointer, then its vtable (Unreal's FMemory::Malloc) */
+    at[11] = start(11);
+    adrp(8, GLOBAL), ldr(8, 8, 0x40), mov(1, 0), ldr(0, 8, 0), cbz(0, g_test.at + 16), ldr(8, 0, 0);
+    ldr(3, 8, 0x30), br(3);
+    size[11] = size_of(at[11]);
+    /* 12: malloc as a tail-call wrapper around 11 (Unreal's malloc -> FMemory::Malloc) */
+    at[12] = start(12);
+    movz(1, 0), b(at[11]);
+    size[12] = size_of(at[12]);
+    /* 13: a tail-call wrapper around the SDK allocator (8): not an allocator object */
+    at[13] = start(13);
+    movz(1, 0), b(at[8]);
+    size[13] = size_of(at[13]);
 
-    static const int want[11] = {1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
+    static const int want[14] = {1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0};
     int failed = 0;
-    for (u32 k = 0; k < 11; k++) {
+    for (u32 k = 0; k < 14; k++) {
         int got = alloc_object_call(at[k], size[k]);
         if (got != want[k]) fprintf(stderr, "case %u: %d, wanted %d\n", k, got, want[k]), failed = 1;
     }

@@ -1,0 +1,48 @@
+#version 460
+/* SPDX-License-Identifier: GPL-3.0-or-later
+   Copyright 2026 the ScarletNX contributors */
+/* draw_state_check=1: a binding's words in the mirror compared with the same words of guest memory, staged at the
+   binding's setup, at the binding's place in the stream (vk/mirror.c's vk_mirror_track). The words that differ are added to a
+   total in host memory, and the first invocation of a dispatch that finds one counts the binding and names its guest
+   address. The generation of the dispatch in its slot tells that first invocation apart, so no slot is cleared.
+   CMake compiles it into SPIR-V at build time (cmake/glsl.cmake). */
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Words {
+    uint w[];
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer Counts {
+    uint words;   /* the words that differed */
+    uint ranges;  /* the bindings that had one */
+    uint last_lo; /* the guest address of the last of them */
+    uint last_hi;
+    uint flag[4096]; /* by slot: the newest generation that found a difference */
+};
+layout(push_constant) uniform Params {
+    uint64_t guest;  /* the staged copy's address of the first word */
+    uint64_t mirror; /* the mirror's address of it */
+    uint64_t counts;
+    uint words;
+    uint slot;
+    uint gen;
+    uint cpu_lo;
+    uint cpu_hi;
+} p;
+
+void main() {
+    Words a = Words(p.guest);
+    Words b = Words(p.mirror);
+    uint n = 0u;
+    for (uint i = gl_GlobalInvocationID.x; i < p.words; i += gl_NumWorkGroups.x * 64u)
+        if (a.w[i] != b.w[i]) n++;
+    if (n == 0u) return;
+    Counts c = Counts(p.counts);
+    atomicAdd(c.words, n);
+    if (atomicMax(c.flag[p.slot], p.gen) < p.gen) {
+        atomicAdd(c.ranges, 1u);
+        c.last_lo = p.cpu_lo;
+        c.last_hi = p.cpu_hi;
+    }
+}

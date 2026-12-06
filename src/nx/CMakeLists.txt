@@ -9,15 +9,9 @@
 #   shader    Maxwell shaders to SPIR-V
 #   vk        the renderer                                            platform  the OS layer and a window backend
 
-add_library(snx_tracy INTERFACE)
-if(SNX_TRACY)
-    target_compile_definitions(snx_tracy INTERFACE SNX_TRACY=1)
-    target_link_libraries(snx_tracy INTERFACE Tracy::TracyClient)
-endif()
-
 add_library(snx_nx_flags INTERFACE)
 target_link_libraries(snx_nx_flags INTERFACE scarletnx-common scarletnx-net scarletnx-ldn scarletnx-filesystem
-                                           snx_settings snx_tracy)
+                                           snx_settings snx_tracy snx_tracy_client) # cmake/tracy.cmake
 # Every function and global used across files is declared once, in the header of the file that defines it, and
 # everything else is static: a declaration that disagrees with the definition is then a compile error instead of a
 # miscompile. Third-party sources keep their own warnings off.
@@ -108,16 +102,14 @@ snx_ship_walk(gpu/shipped_pass.c)
 include("${PROJECT_SOURCE_DIR}/cmake/gui_themes.cmake")
 set(platform runtime/platform/log.c runtime/platform/plat_sdl.c runtime/platform/unattended.c
              runtime/platform/backend/sdl3.c runtime/platform/audio_downmix.c
-             runtime/platform/backend/gamepad.c runtime/platform/connect.c runtime/platform/tracy.c
+             runtime/platform/backend/gamepad.c runtime/platform/connect.c
              runtime/platform/ctrl_applet.c runtime/platform/ctrl_request.c runtime/platform/ctrl_scan.c
              runtime/platform/joycon2.c runtime/platform/joycon2_sdl.c runtime/platform/joycon2_session.c
              runtime/platform/joycon2_proto.c runtime/platform/joycon2_att.c runtime/platform/joycon2_link.c
              runtime/platform/joycon2_known.c
-             runtime/platform/help.c runtime/platform/hud.c runtime/platform/overlay.c
+             runtime/platform/hud.c runtime/platform/overlay_host.c
              runtime/platform/touch.c
-             runtime/platform/audio_denoise.c
              runtime/platform/ui.c
-             runtime/platform/fatal_screen.c
              runtime/platform/prepare_screen.c runtime/platform/wait_screen.c runtime/platform/resources.c)
 if(WIN32)
     list(APPEND platform runtime/platform/plat_win32.c runtime/platform/profiler_win32.c)
@@ -131,26 +123,22 @@ if(APPLE)
     # under ARC, as gui/apple.m is: the global that holds the activity's token keeps it
     set_source_files_properties(runtime/platform/plat_apple.m PROPERTIES COMPILE_OPTIONS -fobjc-arc)
 endif()
-if(SNX_TRACY)
-    # the C++ client's connection id, which the C layer's GPU track keys its epochs on
-    list(APPEND platform runtime/platform/tracy_conn.cpp)
-endif()
 snx_component(platform ${platform})
-# the microphone's neural noise reduction (runtime/platform/audio_denoise.c), from cmake/dependencies.cmake
-target_link_libraries(snx_platform PRIVATE snx_rnnoise)
+# the microphone a game hears, which every console's shares (src/common/utilities/mic.h, cmake/mic.cmake)
+target_link_libraries(snx_platform PUBLIC snx_mic)
 # the GPU driver a run asks for (src/common/gpu/vk/gpu_driver_load.h), which the other renderers share
 target_link_libraries(snx_platform PRIVATE snx_vk_common)
 # the on-screen controls, which the other consoles' windows share (src/common/utilities/vpad.h, vpad_sdl.h)
-target_link_libraries(snx_platform PUBLIC snx_vpad snx_vpad_sdl)
-# the tracy-capture a capture needs (tracy.c), the client's release (cmake/dependencies.cmake)
-target_compile_definitions(snx_platform PRIVATE SNX_TRACY_VERSION="${SNX_TRACY_VERSION}")
+target_link_libraries(snx_platform PUBLIC snx_vpad snx_vpad_sdl snx_menu)
+# what stops a game, its kinds and actions (src/common/utilities/error_kind.h)
+target_link_libraries(snx_platform PUBLIC snx_error snx_error_sdl)
 
 snx_component(shader gpu/shader/shader.c gpu/shader/decode.c gpu/shader/corpus.c gpu/shader/shipped.c
                      gpu/shader/spirv_translate.c gpu/shader/spirv_compute.c gpu/shader/structure.c
                      gpu/shader/shared_reach.c gpu/shader/registers.c gpu/shader/forms.c gpu/shader/dataflow.c
                      gpu/shader/direct_eval.c
                      gpu/shader/emit_int.c gpu/shader/emit_float.c gpu/shader/emit_memory.c gpu/shader/emit_texture.c
-                     gpu/shader/emit_io.c gpu/shader/emit_flow.c gpu/shader/fuse.c
+                     gpu/shader/emit_io.c gpu/shader/emit_flow.c gpu/shader/fuse.c gpu/shader/vertex_fetch.c
                      gpu/shader/warp_idioms.c gpu/shader/sm86_lone.c
                      gpu/shader/sm86_decode.c gpu/shader/sm86_translate.c gpu/shader/sm86_eval.c gpu/shader/advanced_blend_spirv.c
                      gpu/shader/coverage_spirv.c gpu/shader/capture_tiles_spirv.c gpu/shader/depth_stencil_spirv.c gpu/shader/write_log.c
@@ -169,8 +157,8 @@ include("${PROJECT_SOURCE_DIR}/cmake/sailgen.cmake")
 snx_sailgen_gpu(snx_shader sm86)
 snx_sailgen_gpu(snx_shader sm53)
 snx_component(vk gpu/vk/renderer.c gpu/vk/device.c gpu/vk/descriptors.c gpu/vk/descriptor_heaps.c gpu/vk/descriptor_objects.c gpu/vk/cmd.c gpu/vk/record.c gpu/vk/format.c gpu/vk/surface.c gpu/vk/texture.c
-                 gpu/vk/buffer.c gpu/vk/writeback.c gpu/vk/writelog.c gpu/vk/mirror.c gpu/vk/pipeline.c gpu/vk/pipeline_file.c gpu/vk/render.c gpu/vk/release.c gpu/vk/query.c gpu/vk/table.c gpu/vk/xfb.c gpu/vk/indirect_quads.c gpu/vk/display.c gpu/vk/compute.c
-                 gpu/vk/pending_pages.c gpu/vk/addr_gens.c gpu/vk/pool_map.c gpu/vk/pool_map_gpu.c gpu/vk/checkpoints.c gpu/vk/image_out.c gpu/vk/depth_pack.c gpu/vk/shading_rate.c gpu/vk/shading_rate_table.c gpu/vk/upscale.c gpu/vk/memory.c gpu/vk/ledger.c gpu/vk/pagespace.c gpu/vk/range_shape.c gpu/vk/tex_census.c gpu/vk/tex_report.c gpu/vk/resource_stats.c gpu/vk/renderdoc.c gpu/vk/astc.c gpu/vk/bc7_cache.c gpu/vk/blocklinear.c gpu/vk/texconv.c gpu/vk/owned.c gpu/vk/nvdec.c gpu/vk/dma.c gpu/vk/blit.c gpu/vk/msaa.c gpu/vk/ui.c gpu/vk/hdr_swapchain.c gpu/texture/blocklinear.c gpu/texture/depth.c gpu/vk/vic.c gpu/vk/devmem.c gpu/vk/space.c gpu/vk/gpuprof.c gpu/vk/stamp.c gpu/vk/uma.c
+                 gpu/vk/buffer.c gpu/vk/writeback.c gpu/vk/writelog.c gpu/vk/mirror.c gpu/vk/gmmu_table.c gpu/vk/pipeline.c gpu/vk/pipeline_file.c gpu/vk/render.c gpu/vk/release.c gpu/vk/query.c gpu/vk/table.c gpu/vk/xfb.c gpu/vk/indirect_quads.c gpu/vk/display.c gpu/vk/compute.c
+                 gpu/vk/pending_pages.c gpu/vk/addr_gens.c gpu/vk/pool_map_gpu.c gpu/vk/checkpoints.c gpu/vk/image_out.c gpu/vk/depth_pack.c gpu/vk/shading_rate.c gpu/vk/shading_rate_table.c gpu/vk/upscale.c gpu/vk/memory.c gpu/vk/ledger.c gpu/vk/pagespace.c gpu/vk/range_shape.c gpu/vk/tex_census.c gpu/vk/tex_report.c gpu/vk/resource_stats.c gpu/vk/renderdoc.c gpu/vk/astc.c gpu/vk/bc7_cache.c gpu/vk/bc7_choices.c gpu/vk/blocklinear.c gpu/vk/texconv.c gpu/vk/owned.c gpu/vk/nvdec.c gpu/vk/dma.c gpu/vk/blit.c gpu/vk/msaa.c gpu/vk/ui.c gpu/vk/hdr_swapchain.c gpu/texture/blocklinear.c gpu/texture/depth.c gpu/vk/vic.c gpu/vk/devmem.c gpu/vk/space.c gpu/vk/gpuprof.c gpu/vk/stamp.c gpu/vk/uma.c gpu/vk/cbver.c
                  gpu/vk/ftz_probe.c gpu/vk/hmma_pick.c gpu/vk/vertex_input.c gpu/vk/pipeline_parts.c gpu/vk/pipeline_stats.c gpu/vk/shader_objects.c gpu/vk/cb_fold.c gpu/vk/cb_dynamic.c
                  gpu/vk/draw_texture.c gpu/vk/draw_texture_shader.c gpu/vk/host_program.c gpu/vk/tess_passthrough.c gpu/vk/varying_geometry.c gpu/vk/present_quad.c gpu/vk/capture.c gpu/vk/depth_shadow.c gpu/vk/predraw.c
                  "${volk_SOURCE_DIR}/volk.c")
@@ -180,8 +168,9 @@ snx_component(vk gpu/vk/renderer.c gpu/vk/device.c gpu/vk/descriptors.c gpu/vk/d
 # (gpu/video/vic_compose.glsl)
 include("${PROJECT_SOURCE_DIR}/cmake/glsl.cmake")
 # vk_hash (gpu/vk/cmd.c); the device setup the 3DS and the Vita share (src/common/gpu/vk); the shader file's units
-# (gpu/vk/pipeline_file.c)
-target_link_libraries(snx_vk PUBLIC snx_xxhash snx_vk_common snx_fsr2 snx_upscaler PRIVATE snx_zstd)
+# and its records' framing, checks and packing, every prepared file's (gpu/vk/pipeline_file.c)
+target_link_libraries(snx_vk PUBLIC snx_xxhash snx_vk_common snx_vk_renderdoc snx_fsr2 snx_upscaler
+                      PRIVATE snx_zstd snx_prepared)
 # the vk_ext_* table (g_vk_extension_settings) its device takes (gpu/vk/device.c, common/gpu/vk/device_settings.h)
 target_link_libraries(snx_vk PUBLIC snx_settings_runtime)
 # AMD FidelityFX Super Resolution 2.2.1 (cmake/dependencies.cmake): AMD's library and Vulkan backend as they are
@@ -355,7 +344,14 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/depth_pack.comp NAME depth_pack_spv HEADER n
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/shading_rate.comp NAME shading_rate_spv HEADER nx/gpu/vk/shading_rate_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/mirror_harvest.comp NAME mirror_harvest_spv HEADER nx/gpu/vk/mirror_harvest_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/mirror_fold.comp NAME mirror_fold_spv HEADER nx/gpu/vk/mirror_fold_spv.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/gmmu_resolve.comp NAME gmmu_resolve_spv HEADER nx/gpu/vk/gmmu_resolve_spv.h
+               TARGET vulkan1.2)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/cbv_words.comp NAME cbv_words_spv HEADER nx/gpu/vk/cbv_words_spv.h
+               TARGET vulkan1.2)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/mirror_check.comp NAME mirror_check_spv HEADER nx/gpu/vk/mirror_check_spv.h
+               TARGET vulkan1.2)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/wlog_merge.comp NAME wlog_merge_spv HEADER nx/gpu/vk/wlog_merge_spv.h)
+snx_glsl_spirv(snx_vk SOURCE gpu/vk/result_merge.comp NAME result_merge_spv HEADER nx/gpu/vk/result_merge_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/query_compare.comp NAME query_compare_spv
                HEADER nx/gpu/vk/query_compare_spv.h)
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/ftz_probe.comp NAME ftz_probe_spv HEADER nx/gpu/vk/ftz_probe_spv.h)

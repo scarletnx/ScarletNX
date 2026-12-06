@@ -32,10 +32,14 @@ add_library(snx_vita_program STATIC
 # FFmpeg: the movies' demuxer and decoders (hle/mp4.c, videodec.c, audiodec.c); scarletnx-filesystem: the game
 # module's path as Windows takes it (snx_host_wpath, aot/load.c)
 target_link_libraries(snx_vita_program PUBLIC snx_vita_loader snx_vita_usse scarletnx-filesystem FFmpeg::avformat FFmpeg::avcodec
-                      snx_settings_runtime snx_build_info snx_window_icon snx_vk_common snx_pad_sdl snx_vpad_sdl
+                      snx_settings_runtime snx_build_info snx_window_icon snx_vk_common snx_pad_sdl snx_vpad_sdl snx_vk_renderdoc snx_menu
                       snx_vpad_consoles SDL3::SDL3
                       Vulkan::Headers ${CMAKE_DL_LIBS})
 target_link_libraries(snx_vita_program PUBLIC snx_state_file) # the save states (runtime/state.c), the Switch's file
+# the shaders and pipelines prepared from earlier runs (gpu/render.c, common/gpu/vk/prepared.h)
+target_link_libraries(snx_vita_program PRIVATE snx_prepared)
+# the microphone sceAudioIn records (hle/audio.c, common/utilities/mic.h)
+target_link_libraries(snx_vita_program PRIVATE snx_mic)
 target_include_directories(snx_vita_program PUBLIC "${volk_SOURCE_DIR}")
 # the imports the runtime answers, by NID: hle/*.hook, read by hookgen --vita into vita/hle/hle.hook.{h,inc}
 # (cmake/hookgen.cmake)
@@ -74,3 +78,5 @@ endforeach()
 
 # the driver's command line (runtime/main.c's snx_vita_main), which scarletnx runs as scarletnx-vita (src/multicall)
 target_sources(snx_vita_program PRIVATE runtime/main.c)
+# a stop noted for the error's panel, which the program shows once this driver returned (error_kind.h)
+target_link_libraries(snx_vita_program PUBLIC snx_error)

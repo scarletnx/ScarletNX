@@ -234,7 +234,7 @@ static inline int sgx_a32_put(SgCtx* g, size_t disp, unsigned w, SgD v) {
     int r = sgx_reg(x, &v);
     SgXIns* i = sgx_append(x, SGX_K_STORE);
     i->w = (unsigned char)w;
-    i->in[0] = r;
+    sgx_in(i, 0, r);
     i->disp = (int)disp;
     return r;
 }
@@ -398,7 +398,7 @@ static inline void sgx_a32_exit(SgCtx* g, SgB c, unsigned code, SgD s, int pc_ke
     i->imm = code;
     i->kv[1] = (SnxU32)g->pc;
     i->kv[0] = (SnxU64)(pc_kept ? 2 : 0) | (sgx_is_const(&s) ? 1 | (SnxU64)(SnxU32)s.k << 32 : 0);
-    if (!sgx_is_const(&s)) i->in[0] = s.v;
+    if (!sgx_is_const(&s)) sgx_in(i, 0, s.v);
 }
 /* x64.h's: AddWithCarry's flags, which the instruction writes to PSTATE after its result's register, made past the
    condition's skip (whose jump would end them) */
@@ -530,7 +530,7 @@ static inline void sgx_a32_call(SgCtx* g, const char* sym, SgD* args, int nargs,
     i->sym = sym;
     i->calls = 1;
     for (int k = 0; k < nargs; ++k) {
-        i->in[k] = regs[k];
+        sgx_in(i, k, regs[k]);
         i->fixed[k] = SGX_A32_ARG(x, k);
     }
     if (result) i->def = sgx_vreg(x, x->n - 1, 64);
@@ -604,8 +604,8 @@ static inline SgD sgx_a32_load(SgCtx* g, SgD address, int bytes, int disp) {
     i->fsel = s;
     i->w = (unsigned char)(bytes == 8 ? 64 : 32);
     i->mplace = s->in[0];
-    i->in[5] = m;
-    i->in[6] = r;
+    sgx_in(i, 5, m);
+    sgx_in(i, 6, r);
     i->mdisp = disp;
     i->def = sgx_vreg(x, x->n - 1, (unsigned)(8 * bytes));
     return sgx_val((unsigned)(8 * bytes), i->def);
@@ -623,9 +623,9 @@ static inline void sgx_a32_store(SgCtx* g, SgD address, int bytes, int disp, SgD
     i->fsel = s;
     i->w = (unsigned char)(bytes == 8 ? 64 : 32);
     i->mplace = s->out;
-    i->in[0] = v;
-    i->in[5] = m;
-    i->in[6] = r;
+    sgx_in(i, 0, v);
+    sgx_in(i, 5, m);
+    sgx_in(i, 6, r);
     i->mdisp = disp;
     i->side = 1;
 }
@@ -634,7 +634,7 @@ static inline void sgx_a32_monitor(SgCtx* g, SgD address, unsigned bytes) {
     SgX* x = sgx(g);
     int r = sgx_reg(x, &address);
     SgXIns* i = sgx_a32_machine(g, SGX_A32_MONITOR, 1);
-    i->in[0] = r;
+    sgx_in(i, 0, r);
     i->imm = bytes;
 }
 /* ---- checked memory (checked.h): the runtime library's calls, a transfer's bytes in the state's words ---- */
@@ -726,7 +726,7 @@ static inline SgD sgx_a32_bus(SgCtx* g, SgB out, SgD hook, SgD address, int byte
     i->kv[0] = sgx_a32_arm9(g) ? ~0u : (SnxU32)g->pc | (SnxU32)g->thumb; /* where the open bus is read from */
     i->kv[0] |= (SnxU64)(SnxU32)g->pc << 32;
     i->kv[1] = !value;
-    for (int k = 0; k < 4; ++k) i->in[k] = in[k];
+    for (int k = 0; k < 4; ++k) sgx_in(i, k, in[k]);
     i->fixed[0] = SGX_A32_ARG(x, 0), i->fixed[1] = SGX_A32_BUS_MEM(x), i->fixed[2] = SGX_A32_ARG(x, 1);
     i->fixed[3] = SGX_A32_ARG(x, 2);
     i->side = 1;

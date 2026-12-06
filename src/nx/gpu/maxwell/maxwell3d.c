@@ -29,6 +29,7 @@
 static PMutex g_wlk = PMUTEX_INIT;
 static WritePages g_wgpu, g_wcpu;
 static _Atomic u64 g_wgen;
+static _Atomic u64 g_wgen_other; /* the last generation of a write other than a constant buffer upload */
 static _Atomic int g_wcheck = -1; /* gpu_page_check, -1 until read */
 static int wcheck_on(void) {
     int c = atomic_load_explicit(&g_wcheck, memory_order_relaxed);
@@ -119,6 +120,8 @@ static _Atomic u64 g_wsurface[WKINDS];
    touched */
 static void publish(u64 gen, int kind) {
     atomic_store_explicit(&g_wkind[gen % WKINDS], (u8)kind, memory_order_relaxed);
+    /* before g_wgen: a reader that sees the generation sees it here too (gpu_mem_generation_other) */
+    if (kind != GPU_WRITE_CB) atomic_store_explicit(&g_wgen_other, gen, memory_order_release);
     atomic_store_explicit(&g_wgen, gen, memory_order_release);
     if (g_whits_over)
         atomic_store_explicit(&g_wgran_all, gen, memory_order_release);
@@ -207,16 +210,108 @@ static int stamp_run_cb(u64 cpu, u64 n, void* ctx) {
     if (wcheck_on()) write_pages_stamp(&g_wcpu, cpu, n, gen);
     return 0;
 }
+/* The GPU pages of the uploads' stamps (wpages, below): for each GPU page, its guest page and every GPU page that shows
+   that guest page, from the first walk of the GMMU and its alias index, kept while gmmu_changes() holds. An upload
+   walks both two times (its stamp, then the watch), about 70 ns of each upload's 85, for the same few hundred pages
+   each frame. A change of the table between the walk and its use moves the count, so a kept entry is never older
+   than the table. Only whole pages with at most WMEMO_AL aliases are kept, the rest take the walk. Under g_wlk.
+   draw_state_check=1 walks again on each hit, and names the first entries that the walk contradicts */
+#define WMEMO_BITS 10u
+#define WMEMO_AL   4u
+typedef struct {
+    u64 page; /* GPU page + 1, 0: empty */
+    u64 cpu;  /* its guest address */
+    u64 chg;  /* gmmu_changes() of the walk */
+    u32 n;    /* aliases */
+    u64 al[WMEMO_AL];
+} WMemo;
+static WMemo g_wmemo[1u << WMEMO_BITS];
+static u32 g_wmemo_bad;
+typedef struct {
+    u32 n, over;
+    u64 al[WMEMO_AL];
+} WAlias;
+static void wmemo_alias(void* ctx, u64 gva, u64 n) {
+    WAlias* a = ctx;
+    if (n != 0x1000 || (gva & 0xFFF) || a->n == WMEMO_AL) {
+        a->over = 1;
+        return;
+    }
+    a->al[a->n++] = gva;
+}
+/* the walk of GPU page `page`: 0 when it isn't a whole mapped page with at most WMEMO_AL aliases */
+static int wmemo_walk(u64 page, u64* cpu, WAlias* a) {
+    *a = (WAlias){0};
+    if (gmmu_run(page << 12, 0x1000, cpu) != 0x1000) return 0;
+    gmmu_aliases(*cpu, 0x1000, wmemo_alias, a);
+    return !a->over;
+}
+static int wmemo_same(const WMemo* m, u64 cpu, const WAlias* a) {
+    if (m->cpu != cpu || m->n != a->n) return 0;
+    for (u32 i = 0; i < m->n; i++) {
+        u32 j = 0;
+        while (j < a->n && a->al[j] != m->al[i]) j++;
+        if (j == a->n) return 0;
+    }
+    return 1;
+}
+static const WMemo* wmemo_get(u64 page, u64 chg) {
+    WMemo* m = &g_wmemo[(page * 0x9E3779B97F4A7C15ull) >> (64 - WMEMO_BITS)];
+    u64 cpu = 0;
+    WAlias a;
+    if (m->page == page + 1 && m->chg == chg) {
+        if (g_settings.draw_state_check && wmemo_walk(page, &cpu, &a) && !wmemo_same(m, cpu, &a) &&
+            g_wmemo_bad++ < 8)
+            LOG("gpu: stamp memo of GPU page %#llx: guest %#llx with %u aliases, the walk %#llx with %u\n",
+                (unsigned long long)(page << 12), (unsigned long long)m->cpu, m->n, (unsigned long long)cpu, a.n);
+        return m;
+    }
+    if (!wmemo_walk(page, &cpu, &a) || gmmu_changes() != chg) return NULL;
+    *m = (WMemo){.page = page + 1, .cpu = cpu, .chg = chg, .n = a.n};
+    for (u32 i = 0; i < a.n; i++) m->al[i] = a.al[i];
+    return m;
+}
+/* the walk of [gva, gva + size) for the stamp (fn NULL) or for the watch fn, page by page through the memo */
+static void wpages(u64 gva, u64 size, u64 gen, GvaWatch fn) {
+    u64 chg = gmmu_changes();
+    void (*watch)(u64, u64) = fn ? NULL : atomic_load_explicit(&g_wwatch, memory_order_acquire);
+    int check = !fn && wcheck_on();
+    u64 left = gva + size < gva ? ~(u64)0 - gva : size;
+    while (left) {
+        u64 off = gva & 0xFFF, n = 0x1000 - off < left ? 0x1000 - off : left;
+        const WMemo* m = wmemo_get(gva >> 12, chg);
+        if (!m) {
+            if (fn)
+                guest_runs(gva, n, gwatch_run, &fn);
+            else
+                guest_runs(gva, n, stamp_run_cb, &gen);
+        } else if (fn) {
+            for (u32 i = 0; i < m->n; i++) fn(m->al[i] + off, n);
+        } else {
+            if (watch) watch(m->cpu + off, n);
+            for (u32 i = 0; i < m->n; i++) {
+                stamp_gpu(m->al[i] + off, n, gen);
+                cb_box(m->al[i] + off, n);
+            }
+            if (check) write_pages_stamp(&g_wcpu, m->cpu + off, n, gen);
+        }
+        gva += n;
+        left -= n;
+    }
+}
 void gpu_mem_written_cb(u64 gva, u64 size) {
-    u64 gen;
     if (!size) return;
     pm_lock(&g_wlk);
-    gen = atomic_load_explicit(&g_wgen, memory_order_relaxed) + 1;
+    u64 gen = atomic_load_explicit(&g_wgen, memory_order_relaxed) + 1;
     stamp_gpu(gva, size, gen);
     cb_box(gva, size);
-    guest_runs(gva, size, stamp_run_cb, &gen);
+    wpages(gva, size, gen, NULL);
     publish(gen, GPU_WRITE_CB);
-    gwatch(gva, size, 0);
+    GvaWatch fn = atomic_load_explicit(&g_gwatch, memory_order_acquire);
+    if (fn) {
+        fn(gva, size);
+        wpages(gva, size, gen, fn);
+    }
     pm_unlock(&g_wlk);
 }
 static void written(u64 gva, u64 size, int kind, u32 format, u64 surface) {
@@ -266,6 +361,7 @@ void gpu_mem_written_cpu(u64 cpu, u64 size) {
     pm_unlock(&g_wlk);
 }
 u64 gpu_mem_generation(void) { return atomic_load_explicit(&g_wgen, memory_order_acquire); }
+u64 gpu_mem_generation_other(void) { return atomic_load_explicit(&g_wgen_other, memory_order_acquire); }
 int gpu_mem_watch(u64 gva, u64 size) {
     if (!size || wcheck_on()) return 0; /* gpu_page_check's answers by guest address: no quick answer past them */
     if (gva + size - 1 < gva || (gva + size - 1) >> WW_SHIFT >= WW_BITS) return 0;

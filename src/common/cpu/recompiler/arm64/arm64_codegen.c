@@ -4,8 +4,9 @@
    the glue of AAPCS64 written here, every word an encoder's of the A64 Sail (a64_enc.inc).
 
    The function's ABI is GuestFn's: the state in X0, kept in X19 (SGX_BASE_BIAS past it), the entry in X1
-   (SGX_FN_TARGET, as a call's target is), compared with the start before the frame, so that a call of a function of
-   the unit at its start comes in past that check (with nothing in X1 where the callee was made before the call);
+   (SGX_FN_TARGET, as a call's target is), compared with the start before the frame, so that a call of one of the
+   codegen's functions at its start comes in past that check, with nothing in X1: mg_entry_at's bytes past F_<address>,
+   the call's relocation's addend where the callee is another unit's;
    X29 and X30 saved, then X19 and X20, and X21 to X28 where the function pins guest registers there (the callee's: no
    call changes them), and the spill slots, whose size is patched in at the end, above them (below them on Windows),
    SP 16-aligned at the frame's bottom.
@@ -87,11 +88,12 @@ static const signed char mg_pin_hosts[9] = {20, 21, 22, 23, 24, 25, 26, 27, 28};
 #define MG_BOUND 1
 #define MG_FAR_JUMPS 1             /* past B.cond's 1 MiB: the opposite over a B */
 #define MG_POOL_REACH (512u << 10) /* LDR (literal)'s is 1 MiB */
-#define MG_DIRECT_ENTRY    (64u << 20)  /* half of BL's 128 MiB: the call's glue comes before it */
+#define MG_DIRECT_ENTRY     1            /* the check before the frame, a call of the start past it */
 #define MG_JTAB            1
 #define MG_JTAB_CLOBBER    0u /* X16 and X17 alone */
 #define MG_JTAB_LEADERS    24 /* fewer: the dispatch block (x86-64's measure; an arm64 device's is to come) */
 #define MG_POLL_INLINE     1  /* a loop's turn: LDR and CBZ of the poll back to its header, the call out of line */
+#define MG_FLAGS_AT_CALLS   1  /* NZCV stored at a call or a return only where the program reads it there */
 #define MG_VPIN(k) (31 - (k))
 #define MG_NVPINS 8
 #define MG_XRESERVED 0xFF80u /* V8-V15 (the callee's low halves), V7 (arm64_vec.c's scratch) */
@@ -266,14 +268,28 @@ static void calldyn(Unit* u, int tail) {
     }
 }
 static void set_target(Unit* u, SnxU64 target) { movi(u, 1, target); }
-/* BL F_target (CALL26), or the epilogue and B (JUMP26): the pins stored first, the state in X0, the target in X1 */
-static void call_sym(Unit* u, const char* sym, int tail) {
+/* BL sym + addend (CALL26), or the epilogue and B (JUMP26): the pins stored first, the state in X0 */
+static void call_at(Unit* u, const char* sym, int tail, size_t addend) {
     pins(u, 1);
     mov_x0_state(u);
     if (tail) epilogue(u);
-    reloc(u, u->b.n, sym, tail ? A64_JUMP26 : A64_CALL26, 0);
+    reloc(u, u->b.n, sym, tail ? A64_JUMP26 : A64_CALL26, (long long)addend);
     w32(u, tail ? sge_a64_b_uncond(0) : sge_a64_bl(0));
     if (!tail) pins(u, 0);
+}
+/* the call of a function at its symbol, the target in X1 */
+static void call_sym(Unit* u, const char* sym, int tail) { call_at(u, sym, tail, 0); }
+/* the bytes of mg_check's words for start: the constant's, CMP, B.EQ and B */
+static size_t mg_entry_at(const Unit* u, SnxU64 start) {
+    unsigned char words[16];
+    SgXBuf b = {.p = words, .cap = sizeof words};
+    if (windows(u)) return 0; /* the check is past the prologue there (mg_direct) */
+    sga_movi(&b, SGA_X16, start, 1);
+    return b.n + 12;
+}
+/* the call of the function at start past its check: nothing in X1 */
+static void call_past(Unit* u, const char* sym, SnxU64 start, int tail) {
+    call_at(u, sym, tail, mg_entry_at(u, start));
 }
 /* W16 = snx_stale[index]: ADRP X16 and LDRB of the page's offset, then CMP W16, #0. COFF's ADRP holds less than 1 MiB
    past the symbol: the rest is whole pages, an ADD */
@@ -422,11 +438,13 @@ static void mg_brk(Unit* u, SnxU64 address, unsigned imm16) {
     call_rt(u, (int)offsetof(RtAPI, brk));
 }
 static int mg_direct(const Unit* u) { return !windows(u); }
-/* MOVZ/MOVK X16, start; CMP X1, X16; B.NE label */
+/* MOVZ/MOVK X16, start; CMP X1, X16; B.EQ over a B to label, which is past B.cond's 1 MiB in a long function: the
+   same words whatever the function is, so that every caller knows where its entry is (mg_entry_at) */
 static void mg_check(Unit* u, SnxU64 start, int label) {
     movi(u, SGA_X16, start);
     w32(u, sge_a64_subs_addsub_shift(SGA_ZR, 1, 0, SGA_X16, 0, 1));
-    jcc(u, 1, label);
+    w32(u, sge_a64_b_cond(0, 2));
+    jmp(u, label);
 }
 static void mg_stale(Unit* u, size_t index, int given, SnxU64 start) {
     int live;
@@ -699,6 +717,9 @@ int snx_arm64_object(SnxCodegen* codegen, size_t first, size_t last, const SnxNa
     g_host_a64 = host_a64(host);
     return mach_object(codegen, first, last, options, made, object, size, error, error_size, host);
 }
+void snx_arm64_flag_reads(const SnxCodegen* codegen, unsigned char* reads, size_t* sites) {
+    mach_flag_reads(codegen, reads, sites);
+}
 
 #else
 int snx_arm64_available(void) { return 0; }
@@ -706,6 +727,10 @@ unsigned snx_arm64_features(void) { return 0; }
 void snx_arm64_without(unsigned features) { (void)features; }
 int snx_arm64_windows(void) { return 0; }
 void snx_arm64_set_windows(int on) { (void)on; }
+void snx_arm64_flag_reads(const SnxCodegen* codegen, unsigned char* reads, size_t* sites) {
+    memset(reads, SNX_FLAGS_IN | SNX_FLAGS_OUT, codegen->function_count + 1);
+    if (sites) sites[0] = sites[1] = sites[2] = 0;
+}
 int snx_arm64_object(SnxCodegen* codegen, size_t first, size_t last, const SnxNativeOptions* options, unsigned host,
                      unsigned char* made, unsigned char** object, size_t* size, char* error, size_t error_size) {
     (void)codegen, (void)options, (void)host, (void)error, (void)error_size;

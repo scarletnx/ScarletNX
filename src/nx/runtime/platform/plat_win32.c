@@ -288,8 +288,8 @@ void plat_vm_decommit(u8* p, u64 size) {
     (void)plat_mem_decommit(p, size);
     trap_forget(p, size);
 }
-int plat_vm_share(u8* p, int fd, u64 size) {
-    (void)p, (void)fd, (void)size;
+int plat_vm_share(u8* p, int fd, u64 off, u64 size) {
+    (void)p, (void)fd, (void)off, (void)size;
     errno = ENOSYS;
     return -1;
 }
@@ -312,6 +312,12 @@ int plat_gpu_buffer_dmabuf(int fd, u64 size) {
     return -1;
 }
 u64 plat_dmabuf_limit(void) { return 0; }
+int plat_gpu_buffer_dmabuf_parts(const PlatDmaPart* parts, u32 n) {
+    (void)parts, (void)n;
+    errno = ENOSYS;
+    return -1;
+}
+int plat_alias_fd(void) { return -1; }
 
 /* No alias pool yet: views of the same pages need the reservation made of placeholders (VirtualAlloc2 and
    MapViewOfFile3, Windows 10 1803), and whether the write watch survives that is untested. mem.c copies instead */
@@ -729,7 +735,6 @@ void plat_freeze(u8* p, u64 size) {
 void plat_thaw(void) {}
 
 /* ================================================================ environment */
-int plat_setenv(const char* name, const char* value) { return _putenv_s(name, value) ? -1 : 0; }
 
 /* ================================================================ the crash handler */
 static LONG g_crash_reporting;

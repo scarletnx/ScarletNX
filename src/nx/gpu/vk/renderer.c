@@ -24,7 +24,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "common/utilities/stats.h"
-#include "nx/runtime/platform/overlay.h"
+#include "common/utilities/overlay.h"
 #include "nx/runtime/platform/prepare_screen.h"
 #include "nx/runtime/guest_stats.h"
 #include "nx/gpu/vk/cb_dynamic.h"
@@ -65,6 +65,11 @@ static u32 g_last_transform;
    race there was after vk_unlock below, before the write, too */
 static int before_write_needed(u64 gva, u64 size) {
     if (!size || vk_uma()) return 1;
+    /* a thread holding vk_lock reads the tables as they are, as vkr_mem_pending does: every change holds vk_lock too.
+       The release thread writes each report under vk_lock, about 1,300 a frame in one game, and took the tables' lock
+       for each: when a game thread held it for a read, the release thread waited with vk_lock held, and the renderer
+       thread waited behind it, about 0.9 ms a frame */
+    if (vk_lock_held()) return pend_hit(&g_pend_any, gva, size) || vk_rt_pages_hit(gva, size);
     pend_lock();
     int hit = pend_hit(&g_pend_any, gva, size) || vk_rt_pages_hit(gva, size);
     pend_unlock();
@@ -87,6 +92,12 @@ static void vkr_before_write(u64 gva, u64 size, int whole) {
     g_vk_finish_who = "a guest write over a render target's bytes";
     vk_rt_before_write(gva, size, whole);
     g_vk_finish_who = was;
+    /* last: each word of an inline constant buffer write the renderer keeps is newer than the results above */
+    if (size) {
+        /* not the check's own write of a run the entries take after it (cbver.c's twin) */
+        if (!vk_cbv_twin()) vk_cbv_land_gva(gva, size, VK_CBV_LAND_WRITE, __builtin_return_address(0));
+    } else
+        vk_cbv_land_all(VK_CBV_LAND_SIGNAL);
     vk_unlock();
 }
 /* pending compute and graphics results, storage images and queued releases all count their pages in g_pend_any
@@ -119,6 +130,11 @@ static void vkr_gfx_mem_need(u64 gva, u64 size) {
     g_vk_finish_who = "a read of guest memory a storage image covers";
     vk_gfx_image_mem_need(gva, size);
     g_vk_finish_who = was;
+    if (atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) { /* last, as in vkr_before_write */
+        vk_lock();
+        vk_cbv_land_gva(gva, size, VK_CBV_LAND_READ, __builtin_return_address(0));
+        vk_unlock();
+    }
 }
 /* the GPU range a mapping change is changing, from its begin to its end (size 0 for a change of guest memory) */
 static u64 g_mapping_gva, g_mapping_size;
@@ -150,7 +166,7 @@ static int guest_covered(u64 a, u64 size) {
 static int mapping_lands(u64 gva, u64 size, int kind) {
     if (kind == GPU_MAPPING_GMMU) return 0;
     if (kind == GPU_MAPPING_GUEST || size == ~0ull || gva + size < gva)
-        return g_pend_any.total || own_any() || atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed);
+        return atomic_load_explicit(&g_pend_any.total, memory_order_relaxed) || own_any() || atomic_load_explicit(&g_gfx_img_any, memory_order_relaxed);
     return guest_held(gva, size);
 }
 /* The brackets of this thread that skipped vk_lock, a bit each by depth: mem.c's brackets don't nest, the GMMU's
@@ -184,6 +200,8 @@ static void vkr_mapping_begin(u64 gva, u64 size, int kind) {
     }
     g_mapping_gva = full ? 0 : gva;
     g_mapping_size = full ? 0 : size;
+    /* the inline constant buffer writes kept: their pages and their GPU addresses are those of the mappings now */
+    vk_cbv_land_all(VK_CBV_LAND_MAP);
     if (full) {
         /* A change of guest memory changes only its own guest pages, and a result pending elsewhere lands there as
            before. So the queued releases (their payloads count in g_pend_any), the buffer and compute results land,
@@ -200,7 +218,7 @@ static void vkr_mapping_begin(u64 gva, u64 size, int kind) {
            run and reach the driver first */
         vk_uma_mapping_begin(gva, size);
     } else {
-        vk_release_drain(); /* before any translation changes: a payload loses the pages it gained */
+        vk_release_drain_gpu(gva, size); /* before the range's translation changes: a payload there loses its pages */
         vk_buf_mem_need_map(gva, size);
         vk_mirror_mem_need(gva, size);
         vk_gfx_image_mem_need(gva, size);
@@ -227,6 +245,7 @@ static void vkr_mapping_end(void) {
     if (g_mapping_size) {
         vk_surf_mapping_changed(g_mapping_gva, g_mapping_size);
         vk_rt_remap_end();
+        vk_gmmu_table_changed(g_mapping_gva, g_mapping_size);
     }
     pend_remap(g_mapping_gva, g_mapping_size);
     g_mapping_size = 0;
@@ -251,6 +270,7 @@ static int vkr_start(void) {
     vk_pipeline_init();
     vk_own_init(); /* GPU engines' results stay on the GPU where guest memory can be trapped (memory/own.c) */
     g_gpu_before_write = vkr_before_write;
+    vk_cbv_init(); /* inline constant buffer writes as versions of their pages (G2) */
     g_gpu_mapping_begin = vkr_mapping_begin;
     g_gpu_mapping_end = vkr_mapping_end;
     g_gpu_mem_changed = vk_mem_changed;
@@ -265,25 +285,47 @@ static int vkr_start(void) {
 /* ------------------------------------------------------------ the front end's calls */
 /* a new epoch: the caches that trust what they checked in this one (buffers, constant buffers, shaders) check again */
 static void vkr_mem_may_have_changed(void) { vk_ww_new_epoch(); }
-static void vkr_draw_texture(const DsState* ds, const DrawTexture* t) {
-    vk_lock();
-    vk_render_draw_texture(ds, t);
+/* The draw records' hold of vk_lock, kept from one record to the next while the renderer thread runs them in a row
+   (vkr_record_end): a take and a let go of the lock for each draw were about 3% of that thread in one game's world.
+   Held: the hold the last record kept, which the next record takes as its own (rec_lock). It is let go when the next
+   record is not a draw record, when the ring has no next one, or when another thread waits for the lock
+   (vk_lock_keep) */
+static _Thread_local int t_rec_held;
+static void rec_lock(void) {
+    if (t_rec_held)
+        t_rec_held = 0;
+    else
+        vk_lock();
+}
+static void rec_unlock(void) { t_rec_held = 1; } /* vkr_record_end lets go or keeps it */
+static void vkr_record_end(int more) {
+    if (!t_rec_held) return;
+    if (more && vk_lock_keep()) return;
+    t_rec_held = 0;
     vk_unlock();
+}
+static void vkr_draw_texture(const DsState* ds, const DrawTexture* t) {
+    rec_lock();
+    vk_render_draw_texture(ds, t);
+    rec_unlock();
 }
 static void vkr_discard(const DsState* ds, u32 targets) {
-    vk_lock();
+    rec_lock();
     vk_render_discard(ds, targets);
-    vk_unlock();
+    rec_unlock();
 }
 static void vkr_clear(const DsState* ds, const DrawClear* c, const DrawOwner* o) {
-    vk_lock();
+    rec_lock();
     vk_render_clear(ds, c, o);
-    vk_unlock();
+    rec_unlock();
 }
 static void vkr_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
-    vk_lock();
+    rec_lock();
+    g_draw_marks[DM_LOCKED] = DRAW_MARK();
     vk_render_draw(ds, dc, o);
-    vk_unlock();
+    g_draw_marks[DM_UNLOCKING] = DRAW_MARK();
+    rec_unlock();
+    g_draw_marks[DM_UNLOCKED] = DRAW_MARK();
 }
 static u32 vkr_host_program(int stage, const u32* spirv, size_t words, const ShaderInfo* si) {
     vk_lock();
@@ -297,9 +339,9 @@ static void vkr_samples_reset(u32 owner) {
     vk_unlock();
 }
 static int vkr_xfb_control(u32 owner_id, u64 control, u32 what, u32 stride, DrawOwner* owner) {
-    vk_lock();
+    rec_lock();
     int result = vk_render_xfb_control(owner_id, control, what, stride, owner);
-    vk_unlock();
+    rec_unlock();
     return result;
 }
 static void vkr_samples_enable(u32 owner, int on) {
@@ -476,6 +518,9 @@ static void vkr_before_syncwait(void) {
     vk_buf_land_syncwait();
     vk_gfx_image_land();
     vk_compute_land();
+    vk_lock();
+    vk_cbv_land_all(VK_CBV_LAND_SIGNAL);
+    vk_unlock();
 }
 static void vkr_stream_incr(u32 id) { vk_release_incr(id); }
 
@@ -866,7 +911,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                 was_reads = g_vk_cs_cpu_reads;
             }
 #endif
-            SNX_PLOT("draws", (double)(g_vk_drawn - was_drawn));
+            SNX_PLOT("draws", (double)(vk_drawn() - was_drawn));
             SNX_PLOT("shaders", (double)(is[4] - was[4]));
             SNX_PLOT("pipelines", (double)(is[0] - was[0]));
             SNX_PLOT("pipeline cache hits", (double)(is[1] - was[1]));
@@ -885,7 +930,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
             for (u32 k = 0; k < VK_WAIT_N; k++)
                 SNX_PLOT(wait_plot_name(k), (double)(is[12 + k] - was[12 + k]) / 1e6);
 #endif
-            was_drawn = g_vk_drawn;
+            was_drawn = vk_drawn();
             if (d > 50000000) {
                 slow_frames++;
 #if defined(SNX_TRACY)
@@ -1061,7 +1106,6 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
         vk_bl_scratch_trim();
         vk_mem_release_run();
         vk_mem_trim(0, 0);
-        vk_astc_auto_present(); /* after the trim: Exact again for astc_mode's Auto where the room is back */
         SNX_PLOT("vk pres maintenance ms", (double)(plat_ns() - t_maint) / 1e6);
         if (g_vk_present % 600 == 0) {
             char cs_why[256];
@@ -1073,7 +1117,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                 "%llu descriptor sets written, %llu reused (%u descriptor pools, %llu sets with texture arrays taken "
                 "from them); "
                 "%llu draws kept an earlier one's shaders and pipeline (%llu checked), %llu the last one's targets\n",
-                (unsigned long long)g_vk_drawn, (unsigned long long)g_vk_skipped, (unsigned long long)g_vk_mesh_draws,
+                (unsigned long long)vk_drawn(), (unsigned long long)g_vk_skipped, (unsigned long long)g_vk_mesh_draws,
                 (unsigned long long)(g_vk_mesh_draws - g_vk_mesh_drawn), (unsigned long long)g_vk_mesh_task_compute,
                 (unsigned long long)g_vk_dispatches,
                 (unsigned long long)g_vk_cs_batches,
@@ -1089,7 +1133,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                 /* the GPU thread's cost of the work it replays, a measure that doesn't hang on how fast the scene
                    runs: its busy time a present, and that time over the draws and dispatches it set up */
                 static u64 busy_was, drawn_was, disp_was;
-                const u64 busy = gpu_thread_busy_ns() - busy_was, drawn = g_vk_drawn - drawn_was,
+                const u64 busy = gpu_thread_busy_ns() - busy_was, drawn = vk_drawn() - drawn_was,
                           disp = g_vk_dispatches - disp_was;
                 if (drawn + disp)
                     LOG("vulkan: the GPU thread over the last 600 presents: busy %.2f ms a present, %.2f us a draw "
@@ -1097,7 +1141,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                         (double)busy / 1e6 / 600, (double)busy / 1e3 / (double)(drawn + disp), (double)drawn / 600,
                         (double)disp / 600);
                 busy_was += busy;
-                drawn_was = g_vk_drawn;
+                drawn_was = vk_drawn();
                 disp_was = g_vk_dispatches;
             }
             vk_render_stats_log();
@@ -1141,6 +1185,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                     (unsigned long long)(slowest_ns / 1000000));
                 vk_tex_check_log();
                 vk_tex_take_log();
+                vk_stamp_log(600);
                 u64 folds, fold_pipes, fold_dropped;
                 vk_shader_fold_stats(&folds, &fold_pipes, &fold_dropped);
                 if (folds)
@@ -1212,6 +1257,26 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                         (unsigned long long)(vk_bc7_cache_max() >> 20), (unsigned long long)cache.stored,
                         (unsigned long long)cache.evicted, (unsigned long long)cache.refused,
                         (unsigned long long)(cache.released >> 20));
+                u64 choice_levels, choice_bytes, choice_given, choice_known;
+                vk_bc7_choices_stats(&choice_levels, &choice_bytes, &choice_given, &choice_known);
+                if (choice_levels || choice_given)
+                    LOG("vulkan: the BC7 encoder's choices: %llu of the %llu blocks of kept levels encoded since the start took a kept "
+                        "one in place of the search; %llu levels' kept (%llu KB), written at the exit\n",
+                        (unsigned long long)choice_known, (unsigned long long)choice_given,
+                        (unsigned long long)choice_levels, (unsigned long long)(choice_bytes >> 10));
+                VkBc7LaterTime lt;
+                vk_bc7_later_time(&lt);
+                if (lt.strips || lt.untimed)
+                    LOG("vulkan: the BC7 encoder between frames on the GPU since the start: %llu strips, %.1f ms for "
+                        "%llu blocks (%.0f ns a block), %llu of them given a kept choice; strips whose every block had "
+                        "one %.0f ns a block (%llu blocks), strips with none %.0f ns a block (%llu blocks); %llu strips "
+                        "found no timestamps free\n",
+                        (unsigned long long)lt.strips, (double)lt.ns / 1e6, (unsigned long long)lt.blocks,
+                        lt.blocks ? (double)lt.ns / (double)lt.blocks : 0.0, (unsigned long long)lt.known,
+                        lt.all_blocks ? (double)lt.all_ns / (double)lt.all_blocks : 0.0,
+                        (unsigned long long)lt.all_blocks,
+                        lt.none_blocks ? (double)lt.none_ns / (double)lt.none_blocks : 0.0,
+                        (unsigned long long)lt.none_blocks, (unsigned long long)lt.untimed);
                 VkLaterStats later;
                 vk_tex_later_stats(&later);
                 if (later.made || later.waiting || later.restarted || later.went_hot)
@@ -1231,7 +1296,6 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                         (unsigned long long)bg.quick, (unsigned long long)bg.made, (unsigned long long)bg.finished,
                         (unsigned long long)bg.pending, (unsigned long long)bg.stored,
                         (unsigned long long)bg.gpu_pieces, (unsigned long long)bg.loaded, (unsigned long long)bg.hits);
-                vk_astc_auto_say();
                 vk_astc_kind_say();
                 vk_astc_quick_say();
                 u64 sparse_binds, sparse_ns;
@@ -1273,6 +1337,8 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
             vk_buf_frame_done_log();
             vk_lock_log();
             vk_mirror_diff_log();
+            vk_mirror_sync_log();
+            vk_cbv_log();
             {
                 /* what the caches hold, which vk_mem_trim keeps within the budget */
                 u32 nrt, ntex, nbuf, parked, none;
@@ -1289,14 +1355,26 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
                     (unsigned long long)(bbuf >> 20), (unsigned long long)(usage >> 20),
                     (unsigned long long)(budget >> 20), (unsigned long long)(trimmed >> 20),
                     (unsigned long long)(vk_surf_ended_freed() >> 20));
+                /* the same textures and targets by what their images hold: where the GPU's memory goes by format */
+                if (g_settings.vram_by_format) vk_surf_census_log("every 600 presents, vram_by_format=1");
                 VkRtKinds k;
                 vk_rt_kinds(&k);
+                /* the copies held by the reason they were made for: a corner, a draw sampling its target... */
+                char by[512] = "";
+                int at = 0;
+                for (int w = 0; w < VK_RT_COPY_N && at >= 0 && (size_t)at < sizeof by; w++)
+                    if (k.copies_by[w])
+                        at +=
+                            snprintf(by + at, sizeof by - (size_t)at, "%s%u for %s (%llu MB)", at ? ", " : "",
+                                     k.copies_by[w], vk_rt_copy_why(w), (unsigned long long)(k.copy_bytes_by[w] >> 20));
                 LOG("vulkan: render targets by what they hold: %u that later ones drew all over (%llu MB, %u parked), "
                     "%u that memory holds or that hold nothing (%llu MB, %u parked), %u with pixels memory lacks (%llu "
-                    "MB, %u parked); %u copies of them (%llu MB); %llu MB let go that the frames in flight still hold\n",
+                    "MB, %u parked); %u copies of them (%llu MB%s%s), %llu let go so far as no bind asked for them "
+                    "(%llu MB); %llu MB let go that the frames in flight still hold\n",
                     k.n[0], (unsigned long long)(k.bytes[0] >> 20), k.parked[0], k.n[1],
                     (unsigned long long)(k.bytes[1] >> 20), k.parked[1], k.n[2], (unsigned long long)(k.bytes[2] >> 20),
-                    k.parked[2], k.copies, (unsigned long long)(k.copy_bytes >> 20),
+                    k.parked[2], k.copies, (unsigned long long)(k.copy_bytes >> 20), at ? ": " : "", by,
+                    (unsigned long long)k.copies_gone, (unsigned long long)(k.copies_gone_bytes >> 20),
                     (unsigned long long)(vk_deferred_bytes() >> 20));
             }
             vk_tex_report_log();
@@ -1944,11 +2022,13 @@ static void vkr_reset(void) {
     g_vk.shader_generation++; /* the shaders found at guest addresses: the code there is the state's */
     vk_unlock();
 }
-/* renderer.h's save: before an exit the shaders and pipelines the session made, which nothing wrote while the game ran
+/* renderer.h's save: before an exit the GPU resolve check's last report (draw_state_check=1), the shaders and pipelines the session made, which nothing wrote while the game ran
    (pipeline_file.h), then the driver's pipeline cache as at its quiet times */
 static void vk_save(int at_exit) {
+    if (at_exit) vk_gmmu_log_exit();
     if (at_exit) vk_pipeline_file_save();
     if (at_exit) vk_cb_dynamic_save(); /* the constant buffers' moves, which the next start chooses from */
+    if (at_exit) vk_bc7_choices_save(); /* the BC7 encoder's choices, which the next start skips the search with */
     vk_pipeline_save(at_exit);
 }
 const Renderer vk_renderer = {
@@ -1965,6 +2045,7 @@ const Renderer vk_renderer = {
     .host_program = vkr_host_program,
     .discard = vkr_discard,
     .draw = vkr_draw,
+    .record_end = vkr_record_end,
     .xfb_control = vkr_xfb_control,
     .method_barrier = vkr_method_barrier,
     .blit = vkr_blit,

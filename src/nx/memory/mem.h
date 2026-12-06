@@ -176,18 +176,34 @@ void mem_set_pages_replaced(void (*fn)(u64 a, u64 size));
 /* Guest memory a GPU reads in place from a buffer of its own (gpu/vk/uma.c, where the driver can't import host memory,
    as on Android): [a, a + size), in whole host pages, moves to the pages of fd, a buffer that large, with its bytes,
    pages another buffer had included; mem_unmigrate moves the parts of [a, a + size) still in one back to the
-   reservation's own pages with their bytes. Unmapping or decommitting moved pages, or moving them into the pool, puts
+   reservation's own pages with their bytes. Free pages in [a, a + size) stay as they are, inaccessible, and fd's pages
+   at their offsets unused (mem_movable_holes): each run of data moves to fd at its offset from a. Unmapping or decommitting moved pages, or moving them into the pool, puts
    other pages there; the moves themselves don't call the hook above, as the caller holds the buffer. Pool pages it
-   moves are given back to the pool. 0, MEM_BADSTATE (not all of it is what mem_movable says), or MEM_NOMEM when the
+   moves are given back to the pool. 0, MEM_BADSTATE (not all of it is what mem_movable_holes says), or MEM_NOMEM when the
    host can't share them. view is a mapping of fd's pages in the process (a memfd's), or NULL: own.c reads the CPU's
    bytes of a trapped page through it (mem_ext_read), which the buffer keeps mapped while a run of its pages is:
    a mem_unmigrate that answers MEM_NOMEM leaves some there. *moved (or NULL) is the bytes it moved all the same */
-int mem_migrate(u64 a, u64 size, int fd, u8* view);
+/* a part of a GPU buffer's pages for [a, a + size) (mem_region_parts): size bytes of the pool's memfd from pool - 1,
+   pages another address maps too that stay where they are, or (pool 0) fd's own at their offset from a. A buffer
+   made of them (a list udmabuf) has the guest's pages of [a, a + size) side by side, once mem_migrate with the same
+   parts moved the rest */
+typedef struct {
+    u64 size, pool;
+} MemRegionPart;
+int mem_migrate(u64 a, u64 size, int fd, u8* view, const MemRegionPart* parts, u32 nparts);
 int mem_unmigrate(u64 a, u64 size, u64* moved);
 /* whether [a, a + size) is all the guest's data, in whole host pages, on the reservation's own pages or on pool pages
    that no other address maps (not a view's or its source's, not shared memory's, not those a service maps outside
    the reservation), and not the renderer's placed windows below: what mem_migrate moves */
 int mem_movable(u64 a, u64 size);
+/* what mem_migrate moves: as mem_movable, with free pages allowed between the data, *holes (or NULL) set when there
+   are some. pool: pool pages that another address maps too are allowed, kept where they are (mem_region_parts). 0
+   where there is nothing to have, or a block that is neither data nor free (code, I/O, TLS) */
+int mem_movable_holes(u64 a, u64 size, int pool, int* holes);
+/* the parts of [a, a + size) as mem_movable_holes with pool takes them, in order, up to max: 0, MEM_BADSTATE when it
+   doesn't, MEM_NOMEM past max (with *n the count). The pool's parts are good while no change of the guest's mappings
+   comes between: mem_migrate checks them again */
+int mem_region_parts(u64 a, u64 size, MemRegionPart* parts, u32 max, u32* n);
 /* The renderer's GPU memory under the heap and physical memory (gpu/vk/uma.c, VK_EXT_map_memory_placed), a window of
    MEM_PLACED bytes at a time, mapped at its guest address. Each call takes a range within one window, under mem.c's
    lock and the renderer's: commit makes it readable and writable and zero, 0, or -1 when the window isn't the
@@ -265,6 +281,8 @@ int mem_ext_is(u64 a, u64 size, const u8* view);
 int mem_lock_held(void);
 /* the pool offset of guest address a: 0, or -1 when a isn't pool memory */
 int mem_pool_offset(u64 a, u64* off);
+/* the bytes from a, up to max, that are pool pages in order from *off (mem_pool_offset's): 0 when a's aren't */
+u64 mem_pool_run(u64 a, u64 max, u64* off);
 /* whether any page of [a, a + size) is pool memory, which can be written where the reservation's write tracking
    doesn't look: through the pool's file, or a service's mapping of it outside the reservation (mem_pool_host) */
 int mem_pool_any(u64 a, u64 size);

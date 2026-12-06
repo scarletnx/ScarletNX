@@ -225,8 +225,8 @@ u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) { /* nothing is the G
 }
 /* guest memory moved into a GPU's buffer and back (mem_migrate): refused, but for test_moved's, which maps nothing */
 static int share_ok;
-int plat_vm_share(u8* p, int fd, u64 size) {
-    (void)p, (void)fd, (void)size;
+int plat_vm_share(u8* p, int fd, u64 off, u64 size) {
+    (void)p, (void)fd, (void)off, (void)size;
     return share_ok ? 0 : -1;
 }
 int plat_vm_unshare(u8* p, u64 size) {
@@ -1105,7 +1105,7 @@ static void test_moved(void) {
          guest memory moved into a GPU's buffer is the runtime's own, one beside it another owner's */
         char out[64], want[64];
         share_ok = 1;
-        CHECK(mem_migrate(HEAP_BASE, 0x1000, 7, NULL) == 0);
+        CHECK(mem_migrate(HEAP_BASE, 0x1000, 7, NULL, NULL, 0) == 0);
         foreign.named[0][0] = HEAP_BASE, foreign.named[0][1] = HEAP_BASE + 0x1000;
         foreign.named[1][0] = HEAP_BASE + 0x1000, foreign.named[1][1] = HEAP_BASE + 0x2000;
         foreign.n = 2;

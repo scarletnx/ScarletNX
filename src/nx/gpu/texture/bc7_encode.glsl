@@ -28,17 +28,20 @@
    alone, for the largest. */
 
 /* BC7's partitions: two subsets (a bit a texel, the texel's subset), three subsets (two bits a texel); and the
-   anchors, the texel of each subset after the first whose weight drops its top bit (two: bits 0 to 3; three: the
-   second subset's bits 4 to 7, the third's 8 to 11). The Khronos Data Format Specification's BPTC tables */
-const uint P2[64] = {
-    0xCCCCu, 0x8888u, 0xEEEEu, 0xECC8u, 0xC880u, 0xFEECu, 0xFEC8u, 0xEC80u,
-    0xC800u, 0xFFECu, 0xFE80u, 0xE800u, 0xFFE8u, 0xFF00u, 0xFFF0u, 0xF000u,
-    0xF710u, 0x008Eu, 0x7100u, 0x08CEu, 0x008Cu, 0x7310u, 0x3100u, 0x8CCEu,
-    0x088Cu, 0x3110u, 0x6666u, 0x366Cu, 0x17E8u, 0x0FF0u, 0x718Eu, 0x399Cu,
-    0xAAAAu, 0xF0F0u, 0x5A5Au, 0x33CCu, 0x3C3Cu, 0x55AAu, 0x9696u, 0xA55Au,
-    0x73CEu, 0x13C8u, 0x324Cu, 0x3BDCu, 0x6996u, 0xC33Cu, 0x9966u, 0x0660u,
-    0x0272u, 0x04E4u, 0x4E40u, 0x2720u, 0xC936u, 0x936Cu, 0x39C6u, 0x639Cu,
-    0x9336u, 0x9CC6u, 0x817Eu, 0xE718u, 0xCCF0u, 0x0FCCu, 0x7744u, 0xEE22u};
+   anchors, the texel of each subset after the first whose weight drops its top bit. The Khronos Data Format
+   Specification's BPTC tables. P2A holds both in one word a partition, so a shape of two subsets reads one: the
+   partition of two subsets in bits 0 to 15, the anchor of its second subset in bits 16 to 19, and those of the second
+   and third subsets of the partition of three in bits 20 to 23 and 24 to 27 (the anchors fit the top half that the 16
+   bits of a partition left empty: 512 bytes for the three tables, 768 apart) */
+const uint P2A[64] = {
+    0xF3FCCCCu, 0x83F8888u, 0x8FFEEEEu, 0x3FFECC8u, 0xF8FC880u, 0xF3FFEECu, 0x3FFFEC8u, 0x8FFEC80u,
+    0xF8FC800u, 0xF8FFFECu, 0xF6FFE80u, 0xF6FE800u, 0xF6FFFE8u, 0xF5FFF00u, 0xF3FFFF0u, 0x83FF000u,
+    0xF3FF710u, 0x832008Eu, 0xF887100u, 0x3F208CEu, 0xF32008Cu, 0x8387310u, 0xF683100u, 0x8AF8CCEu,
+    0x352088Cu, 0xF883110u, 0x6826666u, 0xA62366Cu, 0xF8817E8u, 0xF580FF0u, 0xAF2718Eu, 0x8F2399Cu,
+    0xF8FAAAAu, 0x3FFF0F0u, 0xF365A5Au, 0xA5833CCu, 0xA623C3Cu, 0x8A855AAu, 0x98F9696u, 0xAFFA55Au,
+    0x6F273CEu, 0xF3813C8u, 0x8F2324Cu, 0xF523BDCu, 0x3F26996u, 0x6FFC33Cu, 0x6FF9966u, 0x8F60660u,
+    0xF360272u, 0x3F204E4u, 0xF564E40u, 0xF582720u, 0xF5FC936u, 0xF8F936Cu, 0xF5239C6u, 0xFA2639Cu,
+    0xF5F9336u, 0xFAF9CC6u, 0xF8F817Eu, 0xFDFE718u, 0x3FFCCF0u, 0xFC20FCCu, 0xF327744u, 0x83FEE22u};
 const uint P3[64] = {
     0xAA685050u, 0x6A5A5040u, 0x5A5A4200u, 0x5450A0A8u, 0xA5A50000u, 0xA0A05050u, 0x5555A0A0u, 0x5A5A5050u,
     0xAA550000u, 0xAA555500u, 0xAAAA5500u, 0x90909090u, 0x94949494u, 0xA4A4A4A4u, 0xA9A59450u, 0x2A0A4250u,
@@ -48,15 +51,6 @@ const uint P3[64] = {
     0x500AA550u, 0xAAAA4444u, 0x66660000u, 0xA5A0A5A0u, 0x50A050A0u, 0x69286928u, 0x44AAAA44u, 0x66666600u,
     0xAA444444u, 0x54A854A8u, 0x95809580u, 0x96969600u, 0xA85454A8u, 0x80959580u, 0xAA141414u, 0x96960000u,
     0xAAAA1414u, 0xA05050A0u, 0xA0A5A5A0u, 0x96000000u, 0x40804080u, 0xA9A8A9A8u, 0xAAAAAA44u, 0x2A4A5254u};
-const uint ANCHORS[64] = {
-    0xF3Fu, 0x83Fu, 0x8FFu, 0x3FFu, 0xF8Fu, 0xF3Fu, 0x3FFu, 0x8FFu,
-    0xF8Fu, 0xF8Fu, 0xF6Fu, 0xF6Fu, 0xF6Fu, 0xF5Fu, 0xF3Fu, 0x83Fu,
-    0xF3Fu, 0x832u, 0xF88u, 0x3F2u, 0xF32u, 0x838u, 0xF68u, 0x8AFu,
-    0x352u, 0xF88u, 0x682u, 0xA62u, 0xF88u, 0xF58u, 0xAF2u, 0x8F2u,
-    0xF8Fu, 0x3FFu, 0xF36u, 0xA58u, 0xA62u, 0x8A8u, 0x98Fu, 0xAFFu,
-    0x6F2u, 0xF38u, 0x8F2u, 0xF52u, 0x3F2u, 0x6FFu, 0x6FFu, 0x8F6u,
-    0xF36u, 0x3F2u, 0xF56u, 0xF58u, 0xF5Fu, 0xF8Fu, 0xF52u, 0xFA2u,
-    0xF5Fu, 0xFAFu, 0xF8Fu, 0xFDFu, 0x3FFu, 0xFC2u, 0xF32u, 0x83Fu};
 /* SNX_NO_ARRAYS 1: a build that keeps no array, for the passes most blocks of a texture take on GPUs that are slow
    with an array a shader indexes by a value (texconv.glsl's ASTC build's second pass). The texels are 16 words,
    read through PX and written by name or through PX_SET; a loop over them is then for the compiler to unroll, which
@@ -160,6 +154,13 @@ bool enc_more;
 bool hint_on;
 uint hint_part;
 uint hint_rot;
+/* The winner of an earlier encode of the same texels (vk/bc7_choices.c keeps them between runs), which Encode takes in
+   place of its whole search when choice_on: that job alone, the one the search chose, so the block is the search's,
+   bit for bit, without the other jobs nor the spreads of 128 partitions. choice is EncodeChoice's word. Whoever calls
+   Encode sets choice_on */
+bool choice_on;
+uint choice;
+bool enc_solid; /* the last block Encode made was of one colour (Solid), which needs no choice */
 /* 1: the packed dot product instruction (Dot4) */
 #ifndef SNX_BC7_DOT
 #define SNX_BC7_DOT 0
@@ -237,7 +238,8 @@ void SetShape(uint ns, uint part) {
 #if SNX_ASTC_ENC
         uint v = AS_P2(part); /* ASTC's partitions, a seed each (astc_encode.glsl) */
 #else
-        uint v = P2[part];
+        const uint pa = P2A[part];
+        uint v = pa & 0xFFFFu;
 #endif
         v = (v | (v << 8u)) & 0x00FF00FFu;
         v = (v | (v << 4u)) & 0x0F0F0F0Fu;
@@ -245,13 +247,13 @@ void SetShape(uint ns, uint part) {
         v = (v | (v << 1u)) & 0x55555555u;
         sh_pbits = v;
 #if !SNX_ASTC_ENC /* an ASTC block has no anchors */
-        sh_anchor1 = ANCHORS[part] & 15u;
+        sh_anchor1 = (pa >> 16u) & 15u;
 #endif
     } else {
         sh_pbits = P3[part];
-        const uint an = ANCHORS[part];
-        sh_anchor1 = (an >> 4u) & 15u;
-        sh_anchor2 = an >> 8u; /* ANCHORS holds 12 bits, so no mask (ucas) */
+        const uint an = P2A[part];
+        sh_anchor1 = (an >> 20u) & 15u;
+        sh_anchor2 = an >> 24u; /* P2A ends at bit 27, so no mask (ucas) */
     }
 }
 
@@ -262,10 +264,6 @@ uint SubsetOf(uint k) {
 /* the anchor texel of subset s: texel 0 for the first */
 uint AnchorOf(uint s) {
     return s == 0u ? 0u : s == 1u ? sh_anchor1 : sh_anchor2;
-}
-
-bool IsAnchor(uint k) {
-    return k == 0u || k == sh_anchor1 || k == sh_anchor2;
 }
 
 /* the weight of index i: BC7's 2, 3 and 4-bit tables (0 21 43 64; 0 9 18 27 37 46 55 64; 0 4 9 13 ... 60 64). They
@@ -888,9 +886,11 @@ uvec4 Pack() {
             Put(pos, best_s0[s] & 1u, 1u);
             pos++;
         }
-    /* the weights, texel by texel, an anchor's a bit shorter */
+    /* the weights, texel by texel, an anchor's a bit shorter: the anchors are bits of a word (texel 0 and those of
+       subsets 1 and 2; 16, no texel, lands past them), so a texel's is a shift (ucas: equal to its three compares) */
+    const uint anchors = 1u | (1u << sh_anchor1) | (1u << sh_anchor2);
     for (uint k = 0u; k < 16u; k++) {
-        const uint bits = IsAnchor(k) ? ib - 1u : ib;
+        const uint bits = ib - ((anchors >> k) & 1u);
         Put(pos, Index(lo, hi, k), bits);
         pos += bits;
     }
@@ -901,7 +901,7 @@ uvec4 Pack() {
    is set, that set's ends swap (the colour's or the alpha's alone) and its weights turn round */
 uvec4 PackDual() {
     const uint mode = best_mode;
-    const uint cb = mode == 4u ? 5u : 7u, ab = mode == 4u ? 6u : 8u;
+    const uint cb = mode + mode - 3u, ab = cb + 1u; /* 5 and 6 bits for mode 4, 7 and 8 for mode 5 */
     const uint ctop = mode == 4u && best_isb != 0u ? 7u : 3u, atop = mode == 4u && best_isb == 0u ? 7u : 3u;
     uint e0 = best_s0[0], e1 = best_s1[0], clo = best_lo, chi = best_hi, alo = best_lo2, ahi = best_hi2;
     if ((clo & 15u) > ctop / 2u) {
@@ -968,6 +968,15 @@ uvec4 Solid(uint c) {
     return PackDual();
 }
 
+/* Each mode's shape, a nibble a mode of a constant (mode m in bits 4m to 4m + 3; modes 1, 2, 3, 6 and 7 are read):
+   its subsets, colour bits, p-bits and index bits, and whether it stores alpha, a bit a mode. A read is a shift and
+   a mask where the compares and selects on the mode were two to four of each (ucas: equal on those modes) */
+#define BC7_SUBSETS 0x21222322u
+#define BC7_CB 0x57777567u
+#define BC7_PK 0x22222012u
+#define BC7_IB 0x24222232u
+#define BC7_ALPHA 0xC0u
+
 uvec4 Encode() {
     opaque = true;
     bool solid = true;
@@ -976,7 +985,8 @@ uvec4 Encode() {
         solid = solid && PX(k) == PX(0);
     }
     enc_more = false;
-    if (SNX_BC7_SOLID != 0 && solid) return Solid(PX(0));
+    enc_solid = SNX_BC7_SOLID != 0 && solid;
+    if (enc_solid) return Solid(PX(0));
     best_err = 0xFFFFFFFFu;
     /* The shapes tried, in turn, one call of TryShape and one of TryDual for all of them (see FitSubset):
        job 0, mode 6: one subset, RGBA, 7 bits and a p-bit an end, 4-bit weights. Unless it is exact, then the two
@@ -986,6 +996,13 @@ uvec4 Encode() {
        other block mode 7 (two subsets, RGBA, 5 bits and a p-bit an end, 2-bit weights) in each. Last modes 5, 4 and 4
        with the other index selection, in each rotation */
 #if SNX_BC7_PASS == 1 || SNX_BC7_FAST == 2 || SNX_BC7_FAST == 3
+#if SNX_BC7_PASS == 1
+    /* a choice of another mode goes to the second pass at once, which takes it */
+    if (choice_on && (choice & 7u) != 6u && SNX_BC7_FAST != 2 && SNX_BC7_FAST != 3) {
+        enc_more = true;
+        return uvec4(0u);
+    }
+#endif
     /* These builds try mode 6 alone, so its job is written out here without the loop of jobs: the shape is then the
        same constants wherever the fit reads it, and the compiler folds every test of the mode out of FitSubset and
        Pack. In the loop below it cannot: the shape is whatever the job before left */
@@ -1015,8 +1032,28 @@ uvec4 Encode() {
     const uint shapes = 1u + (opaque ? 5u : 2u);
     const uint jobs = shapes + (SNX_BC7_MODES_4_5 != 0 ? 12u : 0u);
     uint first = 0u, second = 1u, third = 0u;
+    /* the job a choice names, its partition first (and third); one this block cannot take (it would have another
+       opacity, which the same texels never do) leaves the whole search */
+    uint want = jobs;
+    if (choice_on) {
+        const uint m = choice & 7u, p = (choice >> 3u) & 63u, r = (choice >> 9u) & 3u, s = (choice >> 11u) & 1u;
+        /* The job of mode m, as constants read by shifting by m instead of a chain of selects (proved equal by ucas
+           over the whole choice word, opaque, shapes and jobs: 8 compares and 7 selects become 1 and 1):
+           - a bit a mode, the modes a block can take: 0x7E (1 to 6) where it is opaque, 0xF0 (4 to 7) where it is
+             not, 0xF0 less 0x72 where opaque's mask (0 - 1) is all ones; any other mode leaves want at jobs;
+           - four bits a mode, the job of the modes with one: 1 for mode 1, 5 for 2, 3 for 3, 1 for 7, 0 for 6;
+             for modes 4 and 5 the first of their jobs past shapes (1 and 0) = 0x10013510;
+           - modes 4 and 5 (0x30) add shapes + 3 a rotation, and mode 4 (0x10) its index selection bit */
+        const uint takes = ((0xF0u - ((0u - uint(opaque)) & 0x72u)) >> m) & 1u, dual = 0u - ((0x30u >> m) & 1u);
+        if (takes != 0u) want = ((0x10013510u >> (m << 2u)) & 15u) + (dual & (shapes + r * 3u + (s & (0x10u >> m))));
+        first = p;
+        third = p;
+        choice_on = want < jobs;
+        hint_on = hint_on && !choice_on;
+    }
     for (uint j = 0u; j < jobs; j++) {
         if (best_err <= uint(SNX_BC7_GOOD_ENOUGH)) break;
+        if (choice_on && j != want) continue;
         if (j == 1u) {
             if (SNX_BC7_FAST == 2 || SNX_BC7_FAST == 3 || best_err <= SNX_BC7_ENOUGH) break;
             if (SNX_BC7_PASS == 1) {
@@ -1027,9 +1064,10 @@ uvec4 Encode() {
         }
         /* with a hint: the partition it names alone, in each mode with two subsets, and the rotation it names */
         if (hint_on && j > 0u &&
-            (j < shapes ? hint_part >= 64u || ((j - 1u) & 1u) != 0u || j == 5u : (j - shapes) / 3u != hint_rot))
+            (j < shapes ? hint_part >= 64u || ((j - 1u) & 1u) != 0u || j == 5u
+                        : (((j - shapes) * 11u) >> 5u) != hint_rot))
             continue;
-        if (j == 1u && !hint_on) {
+        if (j == 1u && !hint_on && !choice_on) {
             BlockSums();
             const uint alpha = opaque ? 0u : 1u;
             uint f_cost = 0xFFFFFFFFu, s_cost = 0xFFFFFFFFu;
@@ -1061,24 +1099,27 @@ uvec4 Encode() {
         const bool dual = j >= shapes;
         uint mode, part = 0u, rot = 0u, isb = 0u, steps;
         if (!dual) {
-            /* the job's mode and partition: opaque 1, 1, 3, 3, 2; else 7, 7; the first, second, first, second,
-               third */
+            /* the job's mode, a nibble a job of the constant opaque picks (6, 1, 1, 3, 3, 2; else 6, 7, 7), and
+               partition: none, then the first, second, first, second, third */
             const uint i = j - 1u;
-            mode = j == 0u ? 6u : opaque ? (0x23311u >> (i * 4u)) & 15u : 7u;
+            mode = ((opaque ? 0x233116u : 0x777776u) >> (j << 2u)) & 15u;
             part = j == 0u ? 0u : i == 4u ? third : (i & 1u) == 0u ? first : second;
-            steps = mode == 6u ? 1u : mode == 2u ? 3u : 2u;
+            const uint ms = mode << 2u;
+            steps = (BC7_SUBSETS >> ms) & 15u;
             SetShape(steps, part);
-            sh_cb = mode == 1u ? 6u : mode == 2u || mode == 7u ? 5u : 7u;
-            sh_alpha = mode == 6u || mode == 7u ? 1u : 0u;
-            sh_pk = mode == 2u ? 0u : mode == 1u ? 1u : 2u;
-            sh_ib = mode == 6u ? 4u : mode == 1u ? 3u : 2u;
+            sh_cb = (BC7_CB >> ms) & 15u;
+            sh_alpha = (BC7_ALPHA >> mode) & 1u;
+            sh_pk = (BC7_PK >> ms) & 15u;
+            sh_ib = (BC7_IB >> ms) & 15u;
             sh_mask = 15u;
         } else {
-            /* rotation, then modes 5, 4 and 4 with the other index selection */
-            const uint d = j - shapes, m = d % 3u;
-            mode = m == 0u ? 5u : 4u;
-            rot = d / 3u;
-            isb = m == 2u ? 1u : 0u;
+            /* rotation, then modes 5, 4 and 4 with the other index selection: d = 3 rot + m is below 12, so rot = d / 3
+               is (d * 11) >> 5, and m = 0 (mode 5) and m = 2 (isb) are every third bit of a constant, from bit 0 and
+               from bit 2 (ucas: equal for every d < 12) */
+            const uint d = j - shapes;
+            mode = 4u + ((0x249u >> d) & 1u);
+            rot = (d * 11u) >> 5u;
+            isb = (0x924u >> d) & 1u;
             steps = 2u;
             Rotate(rot);
             SetShape(1u, 0u);
@@ -1088,11 +1129,14 @@ uvec4 Encode() {
         bool better = true;
         for (uint s = 0u; s < steps; s++) {
             if (dual) {
-                const bool colour = s == 0u;
-                sh_mask = colour ? 7u : 8u;
-                sh_alpha = colour ? 0u : 1u;
-                sh_cb = mode == 4u ? (colour ? 5u : 6u) : (colour ? 7u : 8u);
-                sh_ib = mode == 4u && (isb != 0u) == colour ? 3u : 2u;
+                /* s 0 the colour, 1 the alpha: channels 7 then 8, alpha s, colour bits 5 and 6 (mode 4) or 7 and 8
+                   (mode 5), mode + mode + s - 3, and 3-bit weights where mode 4's index selection gives them to this
+                   pass: isb ^ s is 1 then, and mode 4 | it less mode keeps it where mode 5 | it does not (ucas find's
+                   forms, equal on modes 4 and 5, isb and s 0 or 1) */
+                sh_mask = 7u + s;
+                sh_alpha = s;
+                sh_cb = mode + mode + s - 3u;
+                sh_ib = (mode | (isb ^ s)) - mode + 2u;
             }
             FitSubset(dual ? 0u : s);
             err += fit_err;
@@ -1137,11 +1181,21 @@ uvec4 Encode() {
     }
     if (best_mode == 4u || best_mode == 5u) return PackDual();
     /* the best's shape again, for Pack */
-    SetShape(best_mode == 6u ? 1u : best_mode == 2u ? 3u : 2u, best_part);
-    sh_cb = best_mode == 6u ? 7u : best_mode == 1u ? 6u : best_mode == 3u ? 7u : 5u;
-    sh_alpha = best_mode == 6u || best_mode == 7u ? 1u : 0u;
-    sh_pk = best_mode == 2u ? 0u : best_mode == 1u ? 1u : 2u;
-    sh_ib = best_mode == 6u ? 4u : best_mode == 1u ? 3u : 2u;
+    const uint bs = best_mode << 2u;
+    SetShape((BC7_SUBSETS >> bs) & 15u, best_part);
+    sh_cb = (BC7_CB >> bs) & 15u;
+    sh_alpha = (BC7_ALPHA >> best_mode) & 1u;
+    sh_pk = (BC7_PK >> bs) & 15u;
+    sh_ib = (BC7_IB >> bs) & 15u;
     return Pack();
 #endif
+}
+
+/* the last Encode's winner as a choice (choice_on's word): the mode in bits 0-2, 0 for a block of one colour, which
+   needs none, the partition of two or three subsets in bits 3-8, the rotation of modes 4 and 5 in bits 9-10 and mode
+   4's index selection in bit 11 */
+uint EncodeChoice() {
+    if (enc_solid || best_err == 0xFFFFFFFFu) return 0u;
+    const bool dual = best_mode == 4u || best_mode == 5u;
+    return best_mode | (dual ? (best_rot << 9u) | (best_isb << 11u) : best_part << 3u);
 }

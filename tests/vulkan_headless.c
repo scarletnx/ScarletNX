@@ -19,14 +19,17 @@
 #include "common/utilities/spirv_emit.h"
 #include "common/utilities/spirv_opt.h"
 #include "nx/gpu/vk/vk.h"
+#include "nx/gpu/vk/draw_texture_shader.h"
 #include "nx/gpu/vk/pagespace.h"
 #include "nx/gpu/vk/pending_pages.h"
+#include "nx/gpu/vk/pool_map.h"
 #include "nx/gpu/vk/descriptors.h"
 #include "nx/gpu/vk/cb_dynamic.h"
 #include "common/gpu/vk/extension_bans.h"
 #include "common/gpu/vk/extension_commands.h"
 #include "nx/gpu/vk/pipeline_parts.h"
 #include "nx/gpu/vk/present_quad.h"
+#include <SDL3/SDL_mutex.h>
 #include "nx/gpu/shader/shader.h"
 #include "nx/gpu/maxwell/kepler_compute_regs.h"
 #include "nx/gpu/maxwell/engines_int.h"
@@ -61,6 +64,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+static void gpl_record_install(void); /* SNX_TEST_GPL_RECORD (below) */
 
 #define CHECK(x)                                                                                                       \
     do {                                                                                                               \
@@ -87,11 +91,12 @@ static void kind_land(void) {
 }
 /* the BC7 encoder's frames (vk_tex_later_frame) until every ASTC texture held as BC7 is, or until a frame does nothing
    (a texture whose load failed waits for it): the images a check compares are BC7 then. No wait for the GPU: a check
-   that holds a submission at a gate drains too. A texture whose kind is still on its way waits for it (kind_land). The
-   frames it took */
+   that holds a submission at a gate drains too. The kinds of new textures land first (kind_land): under astc_textures's
+   default a new ASTC texture waits for its blocks' kind before the encoder takes it. The frames it took */
 static u32 later_drain(void) {
     VkLaterStats a, b;
     u32 frames = 0;
+    kind_land();
     for (vk_tex_later_stats(&a); a.waiting; a = b) {
         vk_lock();
         vk_tex_later_frame();
@@ -1686,24 +1691,20 @@ static int gpu_unpack(const VkFmt* f, const u32* src, u32 n, u32* depth, u8* ste
     return 0;
 }
 
-/* astc_mode: where the GPU samples BCn but not ASTC, an ASTC texture is held as BC7 by BC7 (2), as RGBA8 by Exact (1),
-   and by Auto (0, the default) as the GPU's memory has room now (gpu/texture/astc_bc.h; RGBA8 as the device starts,
-   with no trim yet: vulkan_astc_later.inc's al_auto follows it); where the GPU samples ASTC, all three keep the game's
+/* astc_textures: where the GPU samples BCn but not ASTC, an ASTC texture is held as BC7 by BC7 (0, the default, from
+   the start) and by BC7 at load (2), as RGBA8 by Exact (1); where the GPU samples ASTC, all three keep the game's
    blocks */
 static int check_astc_mode(void) {
-    u64 usage, budget;
-    vk_mem_use(&usage, &budget);
     for (int mode = 0; mode < 3; mode++) {
-        g_settings.astc_mode = mode;
-        const int bc7 = mode == 2 || (mode == 0 && g_vk.astc_auto.bc7);
+        g_settings.astc_textures = mode;
+        const int bc7 = mode != 1;
         const VkFormat want = g_vk.feat.textureCompressionASTC_LDR    ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK
                               : g_vk.feat.textureCompressionBC && bc7 ? VK_FORMAT_BC7_UNORM_BLOCK
                                                                       : VK_FORMAT_R8G8B8A8_UNORM;
         CHECK(vk_tic_format(0x40, 0).vk == want && vk_astc_bc7() == bc7);
     }
-    g_settings.astc_mode = 0;
-    printf("astc_mode: Auto holds ASTC textures as %s here (a budget of %llu MB now), Exact as RGBA8, BC7 as BC7\n",
-           g_vk.astc_auto.bc7 ? "BC7" : "RGBA8", (unsigned long long)(budget >> 20));
+    g_settings.astc_textures = 0;
+    printf("astc_textures: BC7 and BC7 at load hold ASTC textures as BC7 here, Exact as RGBA8\n");
     return 0;
 }
 
@@ -2347,6 +2348,52 @@ static int check_alias_newer_target(void) {
     return 0;
 }
 
+/* The same two addresses, with the older target published (an owner over its span) in place of a write-back: the
+   publish leaves out the bytes of the newer target at the other address, as it does those of one at its own. It went
+   over them and stamped them written, and the newer target's next use loaded the older pixels over its own: one
+   game's world showed old frames' pieces in place of its textures */
+static int check_alias_newer_publish(void) {
+    GpuChannel* ch = calloc(1, sizeof *ch);
+    CHECK(ch);
+    u32* r = ch->r3d;
+    const u64 cpu = HEAP_BASE + 0xA90000, older = 0x9880000ull, newer = 0x9980000ull;
+    CHECK(mem_map(cpu, 0x10000, MS_NORMAL, PERM_RW) == 0);
+    memset(GP(cpu), 0, 0x10000);
+    gmmu_map(older, cpu, 0x10000);
+    gmmu_map(newer, cpu, 0x10000);
+    r[0x487] = 1;
+    r[0x202] = 64; /* 16 RGBA pixels, pitch linear */
+    r[0x203] = 16;
+    r[0x204] = 0xD5; /* A8B8G8R8 */
+    r[0x205] = 0x1000;
+    r[0x206] = 1;
+    const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1};
+    r[0x201] = (u32)older;
+    memcpy(&r[0x360], red, sizeof red);
+    engine_clear(ch, 15 << 2);
+    r[0x201] = (u32)newer;
+    memcpy(&r[0x360], green, sizeof green);
+    engine_clear(ch, 15 << 2);
+    vk_render_end();
+    Surf *a = vk_rt_find(older), *b = vk_rt_find(newer);
+    CHECK(a && b && a != b && b->wseq > a->wseq);
+    vk_lock();
+    vk_surf_publish(a);
+    vk_unlock();
+    vk_rt_note_read(b); /* its next use */
+    u8 px[4];
+    CHECK(vk_rt_find(newer) == b);
+    CHECK(!read_pixel0(b, px));
+    if (px[0] != 0 || px[1] != 255) {
+        fprintf(stderr, "the newer target after an older one's publish at another address: %u %u %u %u, not green\n",
+                px[0], px[1], px[2], px[3]);
+        return 1;
+    }
+    CHECK(mem_unmap(cpu, 0x10000) == 0);
+    free(ch);
+    return 0;
+}
+
 /* A render target whose GPU address the game maps to other memory: its pixels go to the memory it showed, and it goes,
    as it describes memory that is gone. One game unmapped its scene targets, its movie player took their memory for
    VIC's output and the game mapped that at the old targets' addresses: the targets stayed, and each movie frame
@@ -2699,10 +2746,14 @@ static int check_translation_known_bits(void) {
     guest[15] = 0xe30000000007000full; /* EXIT */
     ShaderInfo info = {0}, direct_info = {0};
     size_t words = 0, direct_words = 0;
+    /* the uniform read's element and component: an LDC by device address (vk_cb_bda) has neither */
+    const unsigned cb_bda = g_spirv_translate.cb_bda;
+    g_spirv_translate.cb_bda = 0;
     u32* spirv = vk_translate_spirv((const u8*)guest, sizeof guest, ST_FS, &info, &words, NULL, NULL);
     u32* direct = shader_to_spirv((const u8*)guest, sizeof guest, ST_FS, &direct_info, &direct_words, g_vk_ftz,
                                   g_vk_preserve_infnan, g_vk_preserve_infnan64,
                                   (g_vk_subgroup_stages & VK_SHADER_STAGE_FRAGMENT_BIT) != 0);
+    g_spirv_translate.cb_bda = cb_bda;
     if (!spirv || !direct)
         fprintf(stderr, "known bits: %s; %s\n", info.first_unsupported, direct_info.first_unsupported);
     CHECK(spirv && direct);
@@ -4704,7 +4755,7 @@ static int check_sparse_pieces_batched(void) {
    mapped tiles and mip tails alone */
 #define RS_TILE 0x10000u
 /* the format such a texture is made in: NVN's, its tile's texels across and down, and its image's blocks (texels
-   across and bytes): RGBA8, or ASTC 4x4 held as BC7 (astc_mode=2), whose image is compared with the same texture made
+   across and bytes): RGBA8, or ASTC 4x4 held as BC7 (astc_textures=0), whose image is compared with the same texture made
    whole, not with memory */
 typedef struct {
     const char* name;
@@ -5096,18 +5147,18 @@ static int check_resident_texture(void) {
                             most, n));
     return 0;
 }
-/* the same for an ASTC 4x4 texture held as BC7 (astc_mode=2), whose tiles of 64x64 blocks are BC7's 256x256 texels:
+/* the same for an ASTC 4x4 texture held as BC7 (astc_textures=0), whose tiles of 64x64 blocks are BC7's 256x256 texels:
    its bound tiles are decoded where they lie, its image the same texture's made whole there and zeros elsewhere */
 static int check_resident_astc(void) {
-    const int had = g_settings.astc_mode;
+    const int had = g_settings.astc_textures;
     RsTex probe;
-    g_settings.astc_mode = 2;
+    g_settings.astc_textures = 0;
     rs_make(&probe, &RS_ASTC4, 256, 1, 0xA10000000ull);
     const VkFmt f = vk_tic_format(probe.tic[0], 0);
     if (f.conv != VKC_ASTC || f.vk != VK_FORMAT_BC7_UNORM_BLOCK) {
         printf("resident texture ASTC: the GPU %s, skipped\n",
                f.conv != VKC_ASTC ? "samples ASTC as it is" : "holds no ASTC texture as BC7");
-        g_settings.astc_mode = had;
+        g_settings.astc_textures = had;
         return 0;
     }
     /* the decoder's and the encoder's buffers made first, by a texture of its own mapped whole, made BC7 between
@@ -5133,7 +5184,7 @@ static int check_resident_astc(void) {
                                   HEAP_BASE + 0x1200000, one, 5);
     failed |= resident_texture(&RS_ASTC4, 512, 1, 0xA40000000ull, 0xA50000000ull, 0xA60000000ull, HEAP_BASE + 0x1200000,
                                most, 5);
-    g_settings.astc_mode = had;
+    g_settings.astc_textures = had;
     return failed;
 }
 
@@ -5353,26 +5404,27 @@ static int resident_astc_blocks(void) {
     return 0;
 }
 static int check_resident_astc_stacks(void) {
-    const int had = g_settings.astc_mode;
-    g_settings.astc_mode = 2;
+    const int had = g_settings.astc_textures;
+    g_settings.astc_textures = 0;
     const int failed = resident_astc_stacks() || resident_astc_blocks();
-    g_settings.astc_mode = had;
+    g_settings.astc_textures = had;
     return failed;
 }
 
 /* An ASTC array is uploaded a level at a time over all its layers (vk_astc_upload_layers): a layer and level at a time,
    each layer's encoder dispatch waited for the one before, and one game's arrays of 118 layers of 128x128 in 8 levels
-   took 667 ms of an RX 6700 XT as BC7 (docs/layers/gpu/astc.md). Held as BC7 (astc_mode 2), the encoder makes its BC7 image
-   between frames a level at a time too, all the layers in one dispatch; and each layer's image is the one its memory
-   makes as a 2D texture on its own, as BC7 and as RGBA8 (astc_mode 1) */
+   took 667 ms of an RX 6700 XT as BC7 (docs/layers/gpu/astc.md). Held as BC7 (astc_textures 0), the encoder makes its BC7 image
+   between frames in one encode, its whole levels with all their layers (texture.c later_encode); and each layer's image
+   is the one its memory makes as a 2D texture on its own, as BC7 and as RGBA8 (astc_textures 1) */
 static int astc_array_levels(int mode) {
     static const RsFmt as_rgba8 = {"ASTC 4x4 as RGBA8", NVN_FORMAT_RGBA_ASTC_4x4, 256, 1, 4, 1};
     const RsFmt* as = mode == 1 ? &as_rgba8 : &RS_ASTC4;
     const u32 layers = 8; /* 7 levels each: rs_image's 64 regions */
-    const u64 cpu = HEAP_BASE + 0x1E000000 + (u64)mode * 0x100000;
+    const u64 place = mode == 1 ? 1 : 2; /* apart from the other checks' places: one address space for all */
+    const u64 cpu = HEAP_BASE + 0x1E000000 + place * 0x100000;
     RsTex arr;
-    g_settings.astc_mode = mode;
-    rs_make(&arr, as, 64, layers, 0xA80000000ull + (u64)mode * 0x1000000);
+    g_settings.astc_textures = mode;
+    rs_make(&arr, as, 64, layers, 0xA80000000ull + place * 0x1000000);
     arr.tex.d.flags = 0; /* made whole, as a game's texture is */
     nvn_tex_layout(&arr.tex.d, &arr.lay);
     nvn_tic_encode(&arr.tex, NULL, 0, 0, arr.tic);
@@ -5395,11 +5447,9 @@ static int astc_array_levels(int mode) {
     const u32 frames = later_drain();
     const u64 dispatches = vk_astc_dispatches() - before;
     CHECK(t && t->layers == layers && t->levels == arr.levels);
-    if (dispatches != (mode == 1 ? 0 : arr.levels) || frames != (mode == 1 ? 0u : 1u)) {
-        fprintf(stderr,
-                "ASTC array of %u layers in %u levels, %s: %llu encoder dispatches in %u frames, not %u in %u\n",
-                layers, arr.levels, as->name, (unsigned long long)dispatches, frames, mode == 1 ? 0 : arr.levels,
-                mode == 1 ? 0u : 1u);
+    if (dispatches != (mode == 1 ? 0u : 1u) || frames != (mode == 1 ? 0u : 1u)) {
+        fprintf(stderr, "ASTC array of %u layers in %u levels, %s: %llu encodes in %u frames, not %u in %u\n", layers,
+                arr.levels, as->name, (unsigned long long)dispatches, frames, mode == 1 ? 0u : 1u, mode == 1 ? 0u : 1u);
         return 1;
     }
     u8* image = rs_image(t, &arr);
@@ -5433,9 +5483,9 @@ static int astc_array_levels(int mode) {
     return 0;
 }
 static int check_astc_array_levels(void) {
-    const int had = g_settings.astc_mode;
-    int failed = astc_array_levels(2) || astc_array_levels(1);
-    g_settings.astc_mode = had;
+    const int had = g_settings.astc_textures;
+    int failed = astc_array_levels(0) || astc_array_levels(1);
+    g_settings.astc_textures = had;
     return failed;
 }
 
@@ -5616,11 +5666,12 @@ static int resident_in_flight(const RsFmt* as, u64 gva, u64 ref_gva, u64 cpu) {
     return 0;
 }
 static int check_resident_texture_in_flight(void) {
-    const int had = g_settings.astc_mode;
+    const int had = g_settings.astc_textures;
     CHECK(!resident_in_flight(&RS_RGBA8, 0x960000000ull, 0, HEAP_BASE + 0x1300000));
-    g_settings.astc_mode = 2; /* held as BC7 where the GPU samples BCn and not ASTC; rs_device_can skips it elsewhere */
+    g_settings.astc_textures =
+        0; /* held as BC7 where the GPU samples BCn and not ASTC; rs_device_can skips it elsewhere */
     int failed = resident_in_flight(&RS_ASTC4, 0xA70000000ull, 0xA80000000ull, HEAP_BASE + 0x1300000);
-    g_settings.astc_mode = had;
+    g_settings.astc_textures = had;
     return failed;
 }
 /* copies of the CPU's bytes one after another with no draw between them (a game's load through the GL layer, 256 MiB
@@ -7964,6 +8015,7 @@ static int check_finish_lets_go(void) {
 #include "vulkan_varying.inc"
 #include "vulkan_perspective_fold.inc"
 #include "vulkan_vertex_restride.inc"
+#include "vulkan_vertex_formats.inc"
 #include "vulkan_msaa.inc"
 #include "vulkan_cross_stage_alias.inc"
 #include "vulkan_draw_texture.inc"
@@ -7974,6 +8026,7 @@ static int check_finish_lets_go(void) {
 #include "vulkan_descriptor_heaps.inc"
 #include "vulkan_link_presents.inc"
 #include "vulkan_cb_address.inc"
+#include "vulkan_cb_slots.inc"
 #include "vulkan_descriptor_memo.inc"
 #include "vulkan_sample_raster.inc"
 #include "vulkan_mixed_coverage.inc"
@@ -7994,6 +8047,7 @@ static int check_finish_lets_go(void) {
 #include "vulkan_tex_partial.inc"
 #include "vulkan_texture_quiet.inc"
 #include "vulkan_cube_take.inc"
+#include "vulkan_take_levels.inc"
 #include "vulkan_rt_stride.inc"
 #include "vulkan_texture_quiet_other.inc"
 #include "vulkan_memo_over_target.inc"
@@ -8182,6 +8236,7 @@ static int check_hmma_file_key(void) {
 #include "vulkan_fragment_barrier.inc"
 #include "vulkan_capture_cap.inc"
 #include "vulkan_trim.inc"
+#include "vulkan_stamp_runtime.inc"
 #include "vulkan_owned_page_reads.inc"
 #include "vulkan_owned_kept_copy.inc"
 #include "vulkan_writeback_sweep.inc"
@@ -8673,6 +8728,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_rec_queue_submissions());
     CHECK(!check_cb_grow_at_recycle());
     viw_install();
+    gpl_record_install();
     /* every check with each draw binding the pipeline linked from its parts and never the one made whole
        (SNX_TEST_GPL=linked), or with each pipeline made whole, with the dynamic state the libraries gave (whole) */
     g_mx_fixed_libraries = g_vk.has_gpl;
@@ -8899,12 +8955,16 @@ static int run_headless(int argc, char** argv) {
             result = check_texture_quiet_alias();
         else if (!strcmp(name, "cube_take"))
             result = check_cube_take();
+        else if (!strcmp(name, "take_levels"))
+            result = check_take_levels();
         else if (!strcmp(name, "rt_stride"))
             result = check_rt_stride() || check_rt_stride_apart();
         else if (!strcmp(name, "cube_take_frames"))
             result = check_cube_take_frames();
         else if (!strcmp(name, "texture_quiet"))
             result = check_texture_quiet();
+        else if (!strcmp(name, "stamp_runtime"))
+            result = check_stamp_runtime();
         else if (!strcmp(name, "draw_texture"))
             result = check_draw_texture();
         else if (!strcmp(name, "descriptor_memo"))
@@ -8929,10 +8989,14 @@ static int run_headless(int argc, char** argv) {
             result = check_mesh_draws();
         else if (!strcmp(name, "vertex_restride"))
             result = check_vertex_restride();
+        else if (!strcmp(name, "vertex_formats"))
+            result = check_vertex_formats();
         else if (!strcmp(name, "heap_shader_objects"))
             result = check_heap_shader_objects();
         else if (!strcmp(name, "cb_address"))
             result = check_cb_address();
+        else if (!strcmp(name, "cb_slots"))
+            result = check_cb_slots() || check_slot_events() || check_fold_seal();
         else if (!strcmp(name, "indirect_dispatch"))
             result = check_indirect_dispatch_once();
         else if (!strcmp(name, "compute_owned"))
@@ -9141,14 +9205,17 @@ static int run_headless(int argc, char** argv) {
         if (!strcmp(name, "runtime_write") && ++ran) CHECK(!check_uma_runtime_write());
         if (!strcmp(name, "constants") && ++ran) CHECK(!check_uma_constants());
         if (!strcmp(name, "constants_copied") && ++ran) CHECK(!check_uma_constants_copied());
+        if (!strcmp(name, "constants_windows") && ++ran) CHECK(!check_uma_constants_windows());
         if (!strcmp(name, "migrate") && ++ran) CHECK(!check_uma_migrate());
         if (!strcmp(name, "way") && ++ran) CHECK(!check_uma_way());
         if (!strcmp(name, "region_writes") && ++ran) CHECK(!check_uma_region_writes());
+        if (!strcmp(name, "region_view") && ++ran) CHECK(!check_uma_region_view());
         if (!strcmp(name, "region_merge") && ++ran) CHECK(!check_uma_region_merge());
         if (!strcmp(name, "region_trap") && ++ran) CHECK(!check_uma_region_trap());
         if (!strcmp(name, "writes") && ++ran) CHECK(!check_uma_writes());
         if (!strcmp(name, "atlas_pending") && ++ran) CHECK(!check_uma_atlas_pending());
         if (!strcmp(name, "feedback") && ++ran) CHECK(!check_uma_feedback());
+        if (!strcmp(name, "prefetch") && ++ran) CHECK(!check_uma_prefetch());
         if (!strcmp(name, "publish") && ++ran) CHECK(!check_uma_publish());
         if (!strcmp(name, "nvdec") && ++ran) CHECK(!check_uma_nvdec());
         if (!strcmp(name, "dispatch") && ++ran) CHECK(!check_uma_dispatch());
@@ -9165,6 +9232,8 @@ static int run_headless(int argc, char** argv) {
         if (!strcmp(name, "pages_producers") && ++ran) CHECK(!check_uma_pages_producers());
         if (!strcmp(name, "pages_counts") && ++ran) CHECK(!check_uma_pages_counts());
         if (!strcmp(name, "pages_partial") && ++ran) CHECK(!check_uma_pages_partial());
+        if (!strcmp(name, "pages_old") && ++ran) CHECK(!check_uma_pages_old());
+        if (!strcmp(name, "soon") && ++ran) CHECK(!check_uma_soon());
         if (!strcmp(name, "texture_region") && ++ran) CHECK(!check_uma_texture_region());
         if (!strcmp(name, "dma_region") && ++ran) CHECK(!check_uma_dma_region());
 #if !defined(_WIN32)
@@ -9188,12 +9257,14 @@ static int run_headless(int argc, char** argv) {
         if (!strcmp(name, "alias_order") && ++ran) CHECK(!check_uma_alias_order());
         if (!ran) {
             fprintf(stderr,
-                    "SNX_TEST_UMA_ONLY=%s names no check: 1, runtime_write, constants, constants_copied, migrate, way, "
+                    "SNX_TEST_UMA_ONLY=%s names no check: 1, runtime_write, constants, constants_copied, "
+                    "constants_windows, migrate, way, "
                     "region_writes, region_merge, region_trap, writes, atlas_pending, feedback, publish, dispatch, "
                     "dispatch_open, "
-                    "nvdec, texture_pending, dispatch_constants, "
+                    "nvdec, prefetch, texture_pending, dispatch_constants, "
                     "dispatch_table, header_words, placed, placed_view, logged_back, trapped_window, copies, "
-                    "pages_producers, pages_counts, pages_partial, texture_region, dma_region, region_dmabuf_trap, "
+                    "pages_producers, pages_counts, pages_partial, pages_old, soon, "
+                    "texture_region, dma_region, region_dmabuf_trap, "
                     "region_watch, region_letgo, region_dead_bind, region_watch_frames, region_watch_writes, "
                     "region_watch_engine, region_table, region_stays, "
                     "storage_region, "
@@ -9214,9 +9285,11 @@ static int run_headless(int argc, char** argv) {
         CHECK(!check_uma_runtime_write());
         CHECK(!check_uma_constants());
         CHECK(!check_uma_constants_copied());
+        CHECK(!check_uma_constants_windows());
         CHECK(!check_uma_writes());
         CHECK(!check_uma_atlas_pending());
         CHECK(!check_uma_feedback());
+        CHECK(!check_uma_prefetch());
         CHECK(!check_uma_publish());
         CHECK(!check_uma_nvdec());
         CHECK(!check_uma_dispatch());
@@ -9234,11 +9307,14 @@ static int run_headless(int argc, char** argv) {
         CHECK(!check_uma_way());
         CHECK(!check_uma_migrate());
         CHECK(!check_uma_region_writes());
+        CHECK(!check_uma_region_view());
         CHECK(!check_uma_region_merge());
         CHECK(!check_uma_region_trap());
         CHECK(!check_uma_pages_counts());
         CHECK(!check_uma_pages_producers());
         CHECK(!check_uma_pages_partial());
+        CHECK(!check_uma_pages_old());
+        CHECK(!check_uma_soon());
         CHECK(!check_uma_texture_region());
         CHECK(!check_uma_dma_region());
         CHECK(!check_uma_alias_in_place());
@@ -9307,6 +9383,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_owned_whole_identity());
     CHECK(!check_storage_suffix());
     CHECK(!check_storage_logged());
+    CHECK(!check_storage_logged_composed());
     CHECK(!check_need_unlocked());
     CHECK(!check_mirror());
     CHECK(!check_mirror_batch());
@@ -9374,6 +9451,9 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_link_optimized_after_presents());
     CHECK(!check_blend_one_pipeline());
     CHECK(!check_cb_address());
+    CHECK(!check_cb_slots());
+    CHECK(!check_slot_events());
+    CHECK(!check_fold_seal());
     CHECK(!check_descriptor_memo());
     CHECK(!check_fragment_barrier_backend());
     CHECK(!check_capture_cap());
@@ -9406,6 +9486,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_perspective_fold());
     CHECK(!check_rt_other_layout());
     CHECK(!check_vertex_restride());
+    CHECK(!check_vertex_formats());
     CHECK(!check_vertex_input_layouts());
     CHECK(!check_vertex_input_file_key());
     CHECK(!check_hmma_file_key());
@@ -9413,6 +9494,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_targetless_stores());
     CHECK(!check_deko_vertex_storage());
     CHECK(!check_storage_image_keep());
+    CHECK(!check_compute_storage_image_keep());
     CHECK(!check_storage_buffer_keep());
     CHECK(!check_storage_pages_keep());
     CHECK(!check_packed_depth());
@@ -9426,6 +9508,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_present_effects());
     CHECK(!check_clear_load_op());
     CHECK(!check_alias_newer_target());
+    CHECK(!check_alias_newer_publish());
     CHECK(!check_remapped_target());
     CHECK(!check_sparse_while_submitting());
     CHECK(!check_multisample_shader_gate());
@@ -9493,6 +9576,7 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_blit());
     CHECK(!check_blit_bands());
     CHECK(!check_take_after_writes());
+    CHECK(!check_take_levels());
     CHECK(!check_rt_drop());
     CHECK(!check_targets_kept());
     CHECK(!check_uma_in_flight());
@@ -9502,9 +9586,11 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_uma_runtime_write());
     CHECK(!check_uma_constants());
     CHECK(!check_uma_constants_copied());
+    CHECK(!check_uma_constants_windows());
     CHECK(!check_uma_writes());
     CHECK(!check_uma_atlas_pending());
     CHECK(!check_uma_feedback());
+    CHECK(!check_uma_prefetch());
     CHECK(!check_uma_publish());
     CHECK(!check_uma_nvdec());
     CHECK(!check_uma_dispatch());
@@ -9526,11 +9612,14 @@ static int run_headless(int argc, char** argv) {
     CHECK(!check_uma_way());
     CHECK(!check_uma_migrate());
     CHECK(!check_uma_region_writes());
+    CHECK(!check_uma_region_view());
     CHECK(!check_uma_region_merge());
     CHECK(!check_uma_region_trap());
     CHECK(!check_uma_pages_counts());
     CHECK(!check_uma_pages_producers());
     CHECK(!check_uma_pages_partial());
+    CHECK(!check_uma_pages_old());
+    CHECK(!check_uma_soon());
     CHECK(!check_uma_texture_region());
     CHECK(!check_uma_dma_region());
     CHECK(!check_uma_alias_in_place());
@@ -9645,6 +9734,9 @@ static int run_headless(int argc, char** argv) {
                (unsigned long long)waits, (unsigned long long)wait_ms, (unsigned long long)max_ms, opt_workers);
         CHECK(opt_workers <= 1);
     }
+    /* last: once a game reports timestamps they stay on, and lavapipe's read of one waits while a submission is held
+       behind a gate, as the checks above hold theirs until they open it themselves */
+    CHECK(!check_stamp_runtime());
     CHECK(!snx_remove_tree(root));
     CHECK(!ini_dir || !snx_remove_tree(ini_dir));
     free(ini_dir);
@@ -9657,6 +9749,48 @@ static int run_headless(int argc, char** argv) {
         "render targets over one another newest on top, "
         "16 cropped/flipped/rotated readbacks and PPMs, no WSI");
     return 0;
+}
+
+/* SNX_TEST_GPL_RECORD=FILE: each graphics pipeline the renderer asks the driver for, written to FILE as a line of
+   what it asks (its flags, stages, the parts and libraries it makes or links, its pNext chain, its states and their
+   dynamic ones), the handles left out, so that two builds' requests compare line for line once sorted */
+static PFN_vkCreateGraphicsPipelines g_gpl_record_driver;
+static FILE* g_gpl_record;
+static SDL_Mutex* g_gpl_record_lock;
+static VKAPI_ATTR VkResult VKAPI_CALL gpl_record(VkDevice device, VkPipelineCache cache, uint32_t count,
+                                                 const VkGraphicsPipelineCreateInfo* infos,
+                                                 const VkAllocationCallbacks* allocator, VkPipeline* out) {
+    SDL_LockMutex(g_gpl_record_lock);
+    for (uint32_t i = 0; i < count; ++i) {
+        const VkGraphicsPipelineCreateInfo* gi = &infos[i];
+        fprintf(g_gpl_record, "flags %x cache %d layout %d stages %u", (unsigned)gi->flags, cache != VK_NULL_HANDLE,
+                gi->layout != VK_NULL_HANDLE, gi->stageCount);
+        for (uint32_t k = 0; k < gi->stageCount; ++k) fprintf(g_gpl_record, " %x", (unsigned)gi->pStages[k].stage);
+        for (const VkBaseInStructure* b = gi->pNext; b; b = b->pNext) {
+            fprintf(g_gpl_record, " next %d", (int)b->sType);
+            if (b->sType == VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT)
+                fprintf(g_gpl_record, " part %x", (unsigned)((const VkGraphicsPipelineLibraryCreateInfoEXT*)b)->flags);
+            if (b->sType == VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR)
+                fprintf(g_gpl_record, " libraries %u", ((const VkPipelineLibraryCreateInfoKHR*)b)->libraryCount);
+        }
+        fprintf(g_gpl_record, " states %d%d%d%d%d%d%d%d%d", gi->pVertexInputState != NULL,
+                gi->pInputAssemblyState != NULL, gi->pTessellationState != NULL, gi->pViewportState != NULL,
+                gi->pRasterizationState != NULL, gi->pMultisampleState != NULL, gi->pDepthStencilState != NULL,
+                gi->pColorBlendState != NULL, gi->pDynamicState != NULL);
+        if (gi->pDynamicState)
+            for (uint32_t k = 0; k < gi->pDynamicState->dynamicStateCount; ++k)
+                fprintf(g_gpl_record, " d%d", (int)gi->pDynamicState->pDynamicStates[k]);
+        fputc('\n', g_gpl_record);
+    }
+    fflush(g_gpl_record);
+    SDL_UnlockMutex(g_gpl_record_lock);
+    return g_gpl_record_driver(device, cache, count, infos, allocator, out);
+}
+static void gpl_record_install(void) {
+    const char* path = getenv("SNX_TEST_GPL_RECORD");
+    if (!path || !(g_gpl_record = fopen(path, "w")) || !(g_gpl_record_lock = SDL_CreateMutex())) return;
+    g_gpl_record_driver = vkCreateGraphicsPipelines;
+    vkCreateGraphicsPipelines = gpl_record;
 }
 
 int main(int argc, char** argv) {

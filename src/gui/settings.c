@@ -3,11 +3,13 @@
 #include "gui/settings.h"
 #include "3ds/runtime/main.h"
 #include "common/utilities/bits.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/common.h"
 #include "common/utilities/config_file.h"
 #include "common/utilities/game_ini.h"
 #include "common/platform/file.h"
 #include "common/utilities/ini_lines.h"
+#include "common/utilities/console_settings.h"
 #include "common/utilities/vpad_consoles.h"
 #include "gui/i18n.h"
 #include "snx_settings.h"
@@ -122,6 +124,14 @@ static const char* controls_name(const SnxVpadConsole* pad, const char* key, con
         if (!strcmp(key, SHOWN[i])) return NULL;
     return name;
 }
+/* a game's console's, as the consoles' table names it (console_settings.h) */
+static SnxSystem console_of(int game) {
+    return game == GUI_GAME_3DS    ? SNX_SYSTEM_3DS
+           : game == GUI_GAME_VITA ? SNX_SYSTEM_VITA
+           : game == GUI_GAME_GBA  ? SNX_SYSTEM_GBA
+           : game == GUI_GAME_NDS  ? SNX_SYSTEM_NDS
+                                   : SNX_SYSTEM_SWITCH;
+}
 /* the on-screen controls of a game's console, NULL for the Switch's and the 3DS's */
 static const SnxVpadConsole* pad_of(int game) {
     return game == GUI_GAME_GBA    ? &snx_vpad_gba
@@ -181,7 +191,10 @@ static int read_list(GuiSettings* s, const char* runtime, int game) {
         if (f < 7) continue; /* not a setting: another line the runtime printed */
         if (game == GUI_GAME_3DS && !snx_ctr_game_setting(field[1])) continue;
         const char* name = f < 8 ? "" : field[7];
-        if (pad_of(game) && !(name = controls_name(pad_of(game), field[1], name))) continue;
+        /* a Vita, GBA or DS game's own: the Switch's settings its driver takes, a control by its console's name */
+        if (pad_of(game) && (controls_key(field[1]) ? !(name = controls_name(pad_of(game), field[1], name))
+                                                    : snx_console_why(console_of(game), field[1]) != NULL))
+            continue;
         for (; f < 12; ++f) field[f] = line + strlen(line); /* an older runtime's, with no last columns */
         if (page && strcmp(page, field[0])) page = NULL;
         if (!page && strchr(field[0], '/')) { /* a page: its row in the section, and its All first on it */
@@ -205,8 +218,8 @@ static int read_list(GuiSettings* s, const char* runtime, int game) {
         v->values = values;
         v->type_text = !strcmp(field[3], "text");
         v->number = field[3][0] == 'i' || field[3][0] == 'f' ? field[3][0] : 0;
-        v->lo = strtod(field[4], NULL);
-        v->hi = strtod(field[5], NULL);
+        v->lo = snx_strtod(field[4], NULL);
+        v->hi = snx_strtod(field[5], NULL);
         v->only = *field[9] ? field[9] : NULL;
         v->needs_build = !strcmp(field[10], "needs-build");
         if (!words && !boxes &&
@@ -214,8 +227,8 @@ static int read_list(GuiSettings* s, const char* runtime, int game) {
             GuiThemeKey* k = &s->keys[s->count - 1];
             k->numeric = 1;
             k->whole = field[3][0] == 'i';
-            k->lo = strtod(field[4], NULL);
-            k->hi = strtod(field[5], NULL);
+            k->lo = snx_strtod(field[4], NULL);
+            k->hi = snx_strtod(field[5], NULL);
         }
         v->fallback = v->def = field[2];
         s->keys[s->count - 1].def = v->def;                /* what a number's row shows when it is emptied */
@@ -314,7 +327,7 @@ static int custom_fits(const GuiSetting* v, const char* value) {
     double x;
     if (!*value || strlen(value) >= sizeof v->text || (!v->open && !v->slider)) return 0;
     if (!v->number) return !strchr(value, '|');
-    x = strtod(value, &end);
+    x = snx_strtod(value, &end);
     if (end == value || *end || x != x || x < v->lo || x > v->hi) return 0;
     return v->number == 'f' || x == (double)(long long)x;
 }
@@ -701,14 +714,14 @@ int gui_settings_step_number(GuiSettings* s, int row, int step) {
     double now, to;
     char text[64];
     if (!k || k->type != GUI_KEY_TEXT || !k->numeric || v->needs_build) return 0;
-    now = strtod(v->text[0] ? v->text : v->def ? v->def : "0", NULL);
+    now = snx_strtod(v->text[0] ? v->text : v->def ? v->def : "0", NULL);
     if (k->whole)
         to = now + (step < 0 ? -1 : 1);
     else
         to = ini_float_step(now, k->lo, k->hi, step);
     to = to < k->lo ? k->lo : to > k->hi ? k->hi : to;
     if (to == now) return 0;
-    snprintf(text, sizeof text, k->whole ? "%.0f" : "%g", to);
+    snx_snprintf_c(text, sizeof text, k->whole ? "%.0f" : "%g", to);
     snprintf(v->text, sizeof v->text, "%s", text);
     return 1;
 }
@@ -722,14 +735,14 @@ static int steps(const GuiSettings* s, int row) {
 /* the steps of a slider's row past value, a number its steps' values are in order of: how many */
 static int steps_below(const GuiSettings* s, int row, double value) {
     int n = steps(s, row), k = 0;
-    while (k < n && strtod(s->values[row].values[k], NULL) < value) ++k;
+    while (k < n && snx_strtod(s->values[row].values[k], NULL) < value) ++k;
     return k;
 }
 int gui_settings_slide(GuiSettings* s, int row, int step) {
     int n = steps(s, row), to, below;
     if (!n) return 0;
     if (s->values[row].custom && s->values[row].word == s->values[row].custom) { /* off its steps: the next one */
-        below = steps_below(s, row, strtod(s->values[row].text, NULL));
+        below = steps_below(s, row, snx_strtod(s->values[row].text, NULL));
         s->values[row].word = snx_clamp_int(step < 0 ? below - 1 : below, 0, n - 1);
         return 1;
     }
@@ -749,8 +762,9 @@ int gui_settings_slide_to(GuiSettings* s, int row, int at) {
 int gui_settings_knob(const GuiSettings* s, int row) {
     int n = steps(s, row);
     if (n > 1 && s->values[row].custom && s->values[row].word == s->values[row].custom) { /* by its value */
-        double first = strtod(s->values[row].values[0], NULL), last = strtod(s->values[row].values[n - 1], NULL);
-        double at = (strtod(s->values[row].text, NULL) - first) * 1000.0 / (last - first);
+        double first = snx_strtod(s->values[row].values[0], NULL),
+               last = snx_strtod(s->values[row].values[n - 1], NULL);
+        double at = (snx_strtod(s->values[row].text, NULL) - first) * 1000.0 / (last - first);
         return last > first ? snx_clamp_int((int)(at + 0.5), 0, 1000) : 0;
     }
     return n > 1 ? s->values[row].word * 1000 / (n - 1) : 0;
@@ -873,7 +887,7 @@ static int own_on(const GuiSettings* s, const char* key) {
 /* a and b the same value: the same number when both are one, else the same text */
 static int same_value(const char* a, const char* b) {
     char *a_end, *b_end;
-    double x = strtod(a, &a_end), y = strtod(b, &b_end);
+    double x = snx_strtod(a, &a_end), y = snx_strtod(b, &b_end);
     if (a_end != a && !*a_end && b_end != b && !*b_end) return x == y;
     return !strcmp(a, b);
 }
@@ -1003,25 +1017,21 @@ size_t gui_settings_one(GuiSettings* s, const char* key, const char** argv) {
     return 1;
 }
 /* argv's --key=value of each setting picked; with a driver's prefix, that driver's only: its tables' (keys that start
-   with ctr_ or vita_), and for the 3DS the Switch's it takes too. A Switch run's (prefix NULL), the game's .ini at
-   game_ini (NULL: none), are the launcher's picks for every game, said by --launcher-picks=1, under the game's own
-   picks, which the runtime reads; the recompile, which reads none, gets the game's own of its settings (given). So are
-   a 3DS run's, when one of them is a setting a 3DS game has of its own, which its driver reads */
+   with linux_ or android_). A Switch run's (prefix NULL), the game's .ini at game_ini (NULL: none), are the launcher's
+   picks for every game, said by --launcher-picks=1, under the game's own picks, which the runtime reads; the
+   recompile, which reads none, gets the game's own of its settings (given) */
 static size_t picked_options(GuiSettings* s, const char** argv, const char* prefix, const char* game_ini) {
     char* picks = !prefix && game_ini ? snx_game_picks(game_ini) : NULL;
-    int ctr = prefix && !strcmp(prefix, "ctr_"), over = !prefix; /* what goes over them, said: the game's own picks */
     size_t n = 0;
     int i;
     for (i = s->own; i < s->count; ++i) {
         const char* key = s->values[i].key;
         const char* value;
-        if (!key || (prefix && strncmp(key, prefix, strlen(prefix)) && !(ctr && snx_ctr_shared_setting(key)))) continue;
-        if (prefix && !strncmp(key, "nds_wfc", 7)) continue; /* the driver reads the launcher's own from settings.ini */
+        if (!key || (prefix && strncmp(key, prefix, strlen(prefix)))) continue;
         if ((value = prefix ? picked(s, i) : given(s, i, picks)) == NULL) continue;
         argv[n++] = option_of(s, i, value);
-        over = over || (ctr && snx_ctr_game_setting(key));
     }
-    if (n && over) argv[n++] = "--" SNX_LAUNCHER_PICKS "=1";
+    if (n && !prefix) argv[n++] = "--" SNX_LAUNCHER_PICKS "=1";
     free(picks);
     return n;
 }
@@ -1035,13 +1045,16 @@ size_t gui_settings_options(GuiSettings* s, int launch, const char* game_ini, co
     }
     return n;
 }
-size_t gui_settings_ctr_options(GuiSettings* s, const char** argv) { return picked_options(s, argv, "ctr_", NULL); }
-size_t gui_settings_vita_options(GuiSettings* s, const char** argv) { return picked_options(s, argv, "vita_", NULL); }
-size_t gui_settings_controls_options(GuiSettings* s, const char** argv) {
+size_t gui_settings_console_options(GuiSettings* s, int console, const char** argv) {
+    static const char* const own[SNX_SYSTEMS] = {NULL, "ctr_", "vita_", "gba_", "nds_"};
     size_t n = 0;
+    if (console <= SNX_SYSTEM_SWITCH || console >= SNX_SYSTEMS) return 0;
     for (int i = s->own; i < s->count; ++i) {
-        const char* value = s->values[i].kind || !controls_key(s->values[i].key) ? NULL : picked(s, i);
-        if (value) argv[n++] = option_of(s, i, value);
+        const char* key = s->values[i].key;
+        const char* value;
+        if (s->values[i].kind || !key || !strncmp(key, "nds_wfc", 7)) continue; /* that driver reads settings.ini's */
+        if (strncmp(key, own[console], strlen(own[console])) && snx_console_why((SnxSystem)console, key)) continue;
+        if ((value = picked(s, i)) != NULL) argv[n++] = option_of(s, i, value);
     }
     if (n) argv[n++] = "--" SNX_LAUNCHER_PICKS "=1";
     return n;
@@ -1050,4 +1063,3 @@ size_t gui_settings_linux_options(GuiSettings* s, const char** argv) { return pi
 size_t gui_settings_android_options(GuiSettings* s, const char** argv) {
     return picked_options(s, argv, "android_", NULL);
 }
-size_t gui_settings_nds_options(GuiSettings* s, const char** argv) { return picked_options(s, argv, "nds_", NULL); }

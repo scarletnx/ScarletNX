@@ -10,10 +10,16 @@
 #include "3ds/input/input.h"
 #include "3ds/board/clock.h"
 #include "3ds/services/uds.h"
+#include "common/cpu/recompiler/jit/jit_settings.h"
 #include "common/utilities/ascii.h"
 #include "common/utilities/cli.h"
 #include "common/utilities/common.h"
+#include "common/utilities/error_kind.h"
 #include "common/platform/file.h"
+#include "common/utilities/console_settings.h"
+#include "common/utilities/vpad.h"
+#include "common/utilities/vpad_consoles.h"
+#include "common/utilities/vpad_sdl.h"
 #include "common/utilities/game_ini.h"
 #include "3ds/runtime/game_record.h"
 #include "common/utilities/ini_lines.h"
@@ -33,13 +39,13 @@
 
 /* the common options scarletnx-3ds takes (common/utilities/cli.h): every one, with --frames a count of the frames
    decoded, --shot the last frame of both screens and -H a run with no window */
-static const unsigned ctr_cli = SNX_CLI_BIT(SNX_CLI_EXTRACT) | SNX_CLI_BIT(SNX_CLI_EXTRACT_CONTAINER) |
-                                SNX_CLI_BIT(SNX_CLI_RECOMPILE) | SNX_CLI_BIT(SNX_CLI_GAME) |
-                                SNX_CLI_BIT(SNX_CLI_UPDATE) | SNX_CLI_BIT(SNX_CLI_DATA) | SNX_CLI_BIT(SNX_CLI_OUTDIR) |
-                                SNX_CLI_BIT(SNX_CLI_OUTPUT) | SNX_CLI_BIT(SNX_CLI_KEYS) | SNX_CLI_BIT(SNX_CLI_SECONDS) |
-                                SNX_CLI_BIT(SNX_CLI_FRAMES) | SNX_CLI_BIT(SNX_CLI_SHOT) | SNX_CLI_BIT(SNX_CLI_SCRIPT) |
-                                SNX_CLI_BIT(SNX_CLI_FULLSCREEN) | SNX_CLI_BIT(SNX_CLI_HEADLESS) |
-                                SNX_CLI_BIT(SNX_CLI_HELP) | SNX_CLI_RECOMPILE_OPTIONS;
+static const unsigned ctr_cli =
+    SNX_CLI_BIT(SNX_CLI_EXTRACT) | SNX_CLI_BIT(SNX_CLI_EXTRACT_CONTAINER) | SNX_CLI_BIT(SNX_CLI_RECOMPILE) |
+    SNX_CLI_BIT(SNX_CLI_GAME) | SNX_CLI_BIT(SNX_CLI_UPDATE) | SNX_CLI_BIT(SNX_CLI_DATA) | SNX_CLI_BIT(SNX_CLI_OUTDIR) |
+    SNX_CLI_BIT(SNX_CLI_OUTPUT) | SNX_CLI_BIT(SNX_CLI_KEYS) | SNX_CLI_BIT(SNX_CLI_SECONDS) |
+    SNX_CLI_BIT(SNX_CLI_FRAMES) | SNX_CLI_BIT(SNX_CLI_SHOT) | SNX_CLI_BIT(SNX_CLI_SCRIPT) |
+    SNX_CLI_BIT(SNX_CLI_FULLSCREEN) | SNX_CLI_BIT(SNX_CLI_HEADLESS) | SNX_CLI_BIT(SNX_CLI_HELP) |
+    SNX_CLI_BIT(SNX_CLI_FROM_LAUNCHER) | SNX_CLI_RECOMPILE_OPTIONS;
 static void usage(FILE* out) {
     fputs(
         "Usage: scarletnx-3ds [OPTIONS] game\n"
@@ -80,7 +86,11 @@ static void usage(FILE* out) {
         "                         it means there: 0 has the GPU work on a copy of the RAM in its own memory unless\n"
         "                         it shares the system's, 1 on the copy, 2 on the RAM in place. --async-pipelines=1\n"
         "                         skips what a new pipeline draws while it is made, on --pipeline-threads=N threads\n"
-        "                         (0: all the computer's but two, two to twelve). --vk-pipeline-cache=0 neither\n"
+        "                         (0: all the computer's but two, two to twelve). --prepare-shaders=2 makes the\n"
+        "                         shaders and pipelines of earlier runs before the first draw, 1 on those threads\n"
+        "                         while the game runs, 0 neither reads nor keeps them; --compress-prepared-shaders=0\n"
+        "                         keeps the shaders unpacked. --pipeline-libraries=0 makes each pipeline whole,\n"
+        "                         not linked from parts. --vk-pipeline-cache=0 neither\n"
         "                         reads nor writes the pipelines or shaders kept between runs (shader_cache of the\n"
         "                         game's folder). --vk-ext-shader-object=off draws through pipelines where the\n"
         "                         device has shader objects, as each --vk-ext-*=off takes an extension away; a\n"
@@ -323,6 +333,13 @@ out:
     free(staging);
     return result;
 }
+/* the kind of error a run's status past 0 is (snx_ctr_aot_run) */
+static int run_kind(int status) {
+    return status == 3                      ? SNX_ERROR_NOT_YET
+           : status == SNX_CTR_RUN_NO_GPU   ? SNX_ERROR_GPU_START
+           : status == SNX_CTR_RUN_GPU_LOST ? SNX_ERROR_GPU_LOST
+                                            : SNX_ERROR_INTERNAL;
+}
 /* The default: nothing extracted. The game is mapped and checked as the extraction checks it, its ExeFS and RomFS
    read where they lie, and folder keeps the title's state alone: an extraction an earlier --extract-container left
    there is taken away, as the game has all of it */
@@ -353,7 +370,7 @@ static int play_game(const SnxCtrSource* game, const char* folder, SnxCtrModel m
     }
     status = snx_ctr_aot_run(state, game, model, max_blocks, seconds, frames, headless, shot, flags, ipc_stubs, runtime,
                              asked, error, error_size);
-    if (status) fprintf(stderr, "scarletnx-3ds: %s\n", error);
+    if (status) snx_error_note(run_kind(status), "scarletnx-3ds", "%s", error);
 done:
     free(state);
     return status;
@@ -446,7 +463,7 @@ static int play(const char* input, SnxCtrSource* source, char* extracted, SnxCtr
     int status = snx_ctr_aot_run(extracted, NULL, model, max_blocks, seconds, frames, headless, shot, flags, ipc_stubs,
                                  runtime, asked, error, sizeof error);
     free(extracted);
-    if (status) fprintf(stderr, "scarletnx-3ds: %s\n", error);
+    if (status) snx_error_note(run_kind(status), "scarletnx-3ds", "%s", error);
     return status;
 }
 /* The last part of path, a separator at its end dropped, and ".exe" with it on Windows; the caller's to free */
@@ -778,6 +795,11 @@ int snx_ctr_main(int argc, char** argv) {
     if (old_trace && !strcmp(old_trace, "1")) g_settings.ctr_uds_trace = 1;
     SnxCli cli;
     snx_cli_init(&cli, "scarletnx-3ds", ctr_cli);
+    /* the window's own settings (the runtime's keys, the on-screen controls, state_save, state_load), which the run
+       reads from this command line (snx_ctr_aot_command_line) */
+    vpad_console(&snx_vpad_3ds);
+    snx_vpad_sdl_settings(SNX_SYSTEM_3DS);
+    snx_ctr_aot_command_line(argc, argv);
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
         char error[256];
@@ -795,7 +817,7 @@ int snx_ctr_main(int argc, char** argv) {
         if (common == SNX_CLI_SCRIPT)
             ini_read(ini_find(g_ctr_run_ini, "ctr_script"), cli.value[SNX_CLI_SCRIPT]);
         else if (common == SNX_CLI_FULLSCREEN)
-            ini_read(ini_find(g_display_ini, "fullscreen"), cli.fullscreen ? "1" : "0");
+            g_settings.fullscreen = cli.fullscreen;
         else if (common == SNX_CLI_JOBS)
             g_settings.aot_threads = cli.jobs;
         if (common) continue;
@@ -846,9 +868,8 @@ int snx_ctr_main(int argc, char** argv) {
             launcher = value[0] == '1';
         } else if (!positional && !strncmp(arg, "--", 2) && strchr(arg, '=')) {
             /* a setting of the 3DS display, debug or run table (g_ctr_display_ini, g_ctr_debug_ini, g_ctr_run_ini, in
-               src/nx/runtime/settings.txt), one of the Switch's the 3DS takes too (snx_ctr_shared_setting), or a
-               Vulkan extension's (vk_ext_*, g_vk_extensions_ini), --key=value, its key's _ a - or not. gamepad_map
-               is the input's to read: its row's setter keeps the map for a Switch game's pads */
+               src/nx/runtime/settings.txt), or one of the Switch's the 3DS takes too (console_settings.h), a Vulkan
+               extension's among them, --key=value, its key's _ a - or not. gamepad_map is the input's to read */
             char key[64];
             const char* value = settings_arg(arg, key, sizeof key);
             const IniOpt* o = NULL;
@@ -866,24 +887,21 @@ int snx_ctr_main(int argc, char** argv) {
                 if (!o) o = ini_find(g_ctr_debug_ini, key);
                 if (!o) o = ini_find(g_ctr_run_ini, key);
                 if (!o) o = ini_find(g_ctr_network_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_debug_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_performance_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_gamepad_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_backend_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_graphics_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_display_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_audio_ini, key);
-                if (!o) o = ini_find(g_vk_extensions_ini, key);
                 map = !strcmp(key, "gamepad_map");
                 model_key = model_key || !strcmp(key, "ctr_model");
             }
+            int shared = map || o ? 0 : snx_console_arg(SNX_SYSTEM_3DS, arg, error, sizeof error);
+            if (!map && !o && !shared) shared = vpad_arg(arg, error, sizeof error); /* checked here, read by the run */
             if (map)
                 snx_ctr_input_map(value);
-            else if (!o) {
-                fprintf(stderr, "scarletnx-3ds: unknown setting: %s\n", arg);
+            else if (!o && shared <= 0) {
+                if (shared)
+                    fprintf(stderr, "scarletnx-3ds: %s\n", error);
+                else
+                    fprintf(stderr, "scarletnx-3ds: unknown setting: %s\n", arg);
                 snx_cli_free(&cli);
                 return 2;
-            } else
+            } else if (o)
                 ini_read(o, value);
         } else if ((!positional && arg[0] == '-') || input) {
             fprintf(stderr, "scarletnx-3ds: unexpected argument: %s\n", arg);
@@ -893,6 +911,7 @@ int snx_ctr_main(int argc, char** argv) {
         } else
             input = arg;
     }
+    snx_jit_settings("scarletnx-3ds", g_settings.perf_map, g_settings.gdb_jit_symbols);
     /* the console the Settings' ctr_model picks, under --model: auto leaves the choice to the game's own pick, its .ini
        and the rule */
     ConsoleFrom from = model_set ? CONSOLE_GIVEN : model_key && !launcher ? CONSOLE_AUTO : CONSOLE_UNSAID;
@@ -915,6 +934,10 @@ int snx_ctr_main(int argc, char** argv) {
     uint64_t frames = cli.frames >= 0 ? (uint64_t)cli.frames : UINT64_MAX; /* UINT64_MAX: no frame limit */
     bool headless = cli.flags & SNX_CLI_BIT(SNX_CLI_HEADLESS);
     const char* shot = cli.value[SNX_CLI_SHOT]; /* the last frame's PPM, NULL for none */
+    /* a stop shows its panel where someone is at the window: not a recompile, whose launcher says it, nor a run with
+       none or with a budget (of time, frames or blocks) */
+    snx_error_note_quiet(recompile || headless || seconds > 0 || cli.frames >= 0 || max_blocks);
+    snx_error_launched(cli.value[SNX_CLI_FROM_LAUNCHER] != NULL);
     const char* updates[MAX_UPDATES]; /* --update's files, an update's or a DLC's each */
     unsigned update_count = 0;
     if (seconds || cli.frames >= 0) budget_set = true;

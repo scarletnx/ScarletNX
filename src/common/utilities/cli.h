@@ -26,6 +26,7 @@ typedef enum {
     SNX_CLI_SCRIPT,            /* --script SPEC */
     SNX_CLI_FULLSCREEN,        /* -f, --fullscreen[=0|1] */
     SNX_CLI_HEADLESS,          /* -H, --headless */
+    SNX_CLI_FROM_LAUNCHER,     /* --from-launcher=1 (game_ini.h's SNX_FROM_LAUNCHER) */
     /* the recompile's, each driver's that compiles a game's code */
     SNX_CLI_OPT,       /* -O LEVEL, -OLEVEL, --opt LEVEL: LLVM's level, gone with it: said once, nothing done */
     SNX_CLI_JOBS,      /* --jobs N: the setting aot_threads */
@@ -96,6 +97,11 @@ SnxCliRecompile snx_cli_recompile(const SnxCli* cli);
 /* snx_cli_match on argv[*i], its option recorded in cli: its id, 0, SNX_CLI_ERROR or SNX_CLI_REFUSED as there */
 int snx_cli_take(SnxCli* cli, int argc, char** argv, int* i, char* error, size_t size);
 void snx_cli_free(SnxCli* cli);
+
+/* -f or --fullscreen given with no value, the last of argv's fullscreen options: 1, else 0. --fullscreen=0|1 is the
+   setting fullscreen given as the others are (a console's vpad_settings reads it with the launcher's picks under the
+   game's own), and only the flag goes over them all */
+int snx_cli_fullscreen_flag(int argc, char** argv);
 
 /* the column a driver's own options' help starts at, so its lines line up with the common ones */
 #define SNX_CLI_HELP_COLUMN 25

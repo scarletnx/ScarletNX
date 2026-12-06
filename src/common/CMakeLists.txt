@@ -31,8 +31,8 @@ add_library(scarletnx-common STATIC
     utilities/common.c utilities/process.c utilities/font.c utilities/ui_quads.c utilities/ini_lines.c utilities/config_file.c utilities/game_ini.c utilities/program_start.c utilities/pad_map.c
     utilities/pad_screen.c utilities/users.c utilities/mii_model.c utilities/mii_gltf.c utilities/mii_db.c utilities/logscan.c utilities/language_tag.c utilities/mods.c utilities/patches.c utilities/cheat_list.c utilities/state_header.c
     utilities/gpu_driver.c utilities/gpu_driver_stage.c utilities/elf_dynamic.c utilities/run_mark.c utilities/cli.c
-    utilities/old_llvm_caches.c utilities/spirv_emit.c utilities/spirv_opt.c utilities/script.c utilities/pace.c
-    memory/host.c memory/jemalloc.c
+    utilities/run_log.c utilities/game_log.c utilities/old_llvm_caches.c utilities/spirv_emit.c utilities/spirv_opt.c
+    utilities/script.c utilities/pace.c memory/host.c memory/jemalloc.c
     cpu/recompiler/variants.c runtime/linux_signal.c)
 target_compile_definitions(scarletnx-common PRIVATE _CRT_SECURE_NO_WARNINGS
     SNX_HOST_COMPILER="${CMAKE_C_COMPILER}"
@@ -48,6 +48,7 @@ target_link_libraries(scarletnx-common PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
 target_link_libraries(scarletnx-common PUBLIC scarletnx-platform) # the host's threads and files, for what links it
 # the A64 decoder, the function discovery, and the allocation, error line, files and folders of common.h
 target_link_libraries(scarletnx-common PUBLIC snx_recompiler_base)
+target_link_libraries(scarletnx-common PUBLIC snx_c_locale) # numbers in the C locale (utilities/c_locale.h)
 target_link_libraries(scarletnx-common PRIVATE snx_yyjson) # the GPU driver packages' meta.json (utilities/gpu_driver.c)
 target_link_libraries(scarletnx-common PRIVATE snx_libdeflate) # a control.nacp's titles in deflate (utilities/common.c)
 target_link_libraries(scarletnx-common PRIVATE snx_cgltf) # a glTF model's Mii parts (utilities/mii_gltf.c)
@@ -186,8 +187,18 @@ if(TARGET snx_zstd)
     add_library(snx_state_file STATIC "${PROJECT_SOURCE_DIR}/src/common/utilities/state_file.c")
     target_link_libraries(snx_state_file PUBLIC scarletnx-common PRIVATE snx_zstd)
     target_compile_options(snx_state_file PRIVATE -Wall -Wextra -Werror=missing-prototypes)
+    # A renderer's file of what it made, kept for the next run (gpu/vk/prepared.h): the Switch's shaders and pipelines,
+    # a console's prepared shaders
+    add_library(snx_prepared STATIC gpu/vk/prepared.c)
+    set_target_properties(snx_prepared PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_compile_options(snx_prepared PRIVATE -pedantic-errors -Wall -Wextra -Werror=missing-prototypes
+                                                -Werror=missing-variable-declarations)
+    target_link_libraries(snx_prepared PUBLIC scarletnx-common PRIVATE snx_zstd)
 endif()
+include("${PROJECT_SOURCE_DIR}/cmake/console_settings.cmake") # which settings each console takes
+include("${PROJECT_SOURCE_DIR}/cmake/tracy.cmake") # the profiler (snx_tracy, snx_tracy_client)
 include("${PROJECT_SOURCE_DIR}/cmake/vpad.cmake") # the on-screen controls (snx_vpad)
+include("${PROJECT_SOURCE_DIR}/cmake/error.cmake") # what stops a game, its kinds and actions (snx_error)
 # What the Vulkan frontends (src/nx/gpu/vk, src/3ds/gpu/vk, src/vita/gpu) share of a device: the instance, queries,
 # the one way a renderer makes its device (gpu/vk/device.c), the drivers known to break an extension or feature (gpu/vk/extension_bans.txt, compiled in),
 # the commands each extension requires (generated from the registry, cmake/vk_extension_commands.cmake), the submission
@@ -196,6 +207,9 @@ include("${PROJECT_SOURCE_DIR}/cmake/vpad.cmake") # the on-screen controls (snx_
 if(TARGET SDL3::SDL3)
     include("${PROJECT_SOURCE_DIR}/cmake/notice.cmake") # the windows' notices (snx_notice)
 endif()
+if(TARGET SDL3::SDL3 AND TARGET snx_rnnoise)
+    include("${PROJECT_SOURCE_DIR}/cmake/mic.cmake") # the microphone a game hears (snx_mic)
+endif()
 if(TARGET Vulkan::Headers AND TARGET SDL3::SDL3)
     include("${PROJECT_SOURCE_DIR}/cmake/vk_extension_bans.cmake")
     include("${PROJECT_SOURCE_DIR}/cmake/vk_extension_commands.cmake")
@@ -203,7 +217,8 @@ if(TARGET Vulkan::Headers AND TARGET SDL3::SDL3)
                                      "${PROJECT_BINARY_DIR}/generated/vk_extension_bans_text.c"
                                      gpu/vk/extension_commands.c "${snx_vk_extension_commands_c}" gpu/vk/ring.c
                                      gpu/vk/shader_object.c gpu/vk/swapchain.c gpu/vk/window.c gpu/vk/notice.c
-                                     gpu/vk/rects.c gpu/vk/present_fx.c gpu/vk/fx/fx_fsr.c gpu/vk/gpu_pstate.c)
+                                     gpu/vk/rects.c gpu/vk/present_fx.c gpu/vk/fx/fx_fsr.c gpu/vk/gpu_pstate.c
+                                     gpu/vk/pacing.c gpu/vk/marks.c gpu/vk/jobs.c gpu/vk/gpl.c)
     set_target_properties(snx_vk_common PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     # the GPU's clocks held while a game runs (gpu/vk/gpu_pstate.h): the kernel's interface, which the strict standard
     # of the files above hides, as it does POSIX's open and ioctl
@@ -216,6 +231,8 @@ if(TARGET Vulkan::Headers AND TARGET SDL3::SDL3)
     # snx_vulkan_driver)
     target_link_libraries(snx_vk_common PUBLIC Vulkan::Headers SDL3::SDL3 scarletnx-common)
     target_link_libraries(snx_vk_common PUBLIC snx_notice) # a window's notice copied over its picture (gpu/vk/notice.c)
+    # g_settings: the GPU driver and the validation layer a console's window takes (gpu/vk/window.c)
+    target_link_libraries(snx_vk_common PUBLIC snx_settings)
     # the spatial upscalers and the anti-aliasing (gpu/vk/present_fx.c, gpu/vk/fx/)
     include("${PROJECT_SOURCE_DIR}/cmake/glsl.cmake")
     foreach(pair IN ITEMS "fsr.vert=fx_fsr_vert" "copy.frag=fx_copy"
@@ -269,4 +286,12 @@ if(TARGET Vulkan::Headers AND TARGET SDL3::SDL3)
         install(TARGETS snx_gpu_driver_hook LIBRARY DESTINATION lib/${ANDROID_ABI})
         install(FILES gpu/vk/ADRENOTOOLS-NOTICE.txt DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/scarletnx)
     endif()
+    # RenderDoc's captures of a console's frames (gpu/vk/renderdoc.c): RenderDoc's in-application API header, the stats'
+    # box's lines about it (snx_vpad's stats.c) and the settings that name its captures
+    add_library(snx_vk_renderdoc STATIC gpu/vk/renderdoc.c gpu/vk/renderdoc_window.c)
+    set_target_properties(snx_vk_renderdoc PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON)
+    target_compile_options(snx_vk_renderdoc PRIVATE -Wall -Wextra -Werror=missing-prototypes)
+    target_compile_definitions(snx_vk_renderdoc PRIVATE VK_NO_PROTOTYPES)
+    target_include_directories(snx_vk_renderdoc PRIVATE "${renderdoc_app_SOURCE_DIR}" "${PROJECT_BINARY_DIR}/generated")
+    target_link_libraries(snx_vk_renderdoc PUBLIC snx_vk_common snx_vpad snx_vpad_sdl snx_settings_runtime)
 endif()

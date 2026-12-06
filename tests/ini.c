@@ -4,6 +4,7 @@
    menus word it and step it */
 #include "nx/runtime/ini.h"
 #include "snx_settings.h" /* the game's Debug table, g_debug_ini */
+#include "support/comma_locale.h"
 #include <assert.h>
 #include <limits.h>
 #include <stdio.h>
@@ -409,21 +410,21 @@ int main(void) {
                strstr(list, "log_max=64 (default 16)"));
         g_settings.log_size_limit = 16;
     }
-    /* the ASTC mode is a Graphics setting: astc_mode=1 (Exact) is not said at the top of the picture with the Debug
+    /* the ASTC mode is a Graphics setting: astc_textures=1 (Exact) is not said at the top of the picture with the Debug
        ones, and the Graphics settings past their default say it. astc_bc, the key before it, is deprecated */
     {
         char list[2048];
-        assert(ini_find(g_graphics_ini, "astc_mode") && !ini_find(g_debug_ini, "astc_mode"));
+        assert(ini_find(g_graphics_ini, "astc_textures") && !ini_find(g_debug_ini, "astc_textures"));
         assert(!ini_find(g_graphics_ini, "astc_bc") && ini_deprecated("astc_bc"));
         /* hmma_mode took hmma_astat's place, which is deprecated */
         assert(ini_find(g_debug_ini, "hmma_mode") && !ini_find(g_debug_ini, "hmma_astat") &&
                ini_deprecated("hmma_astat"));
-        g_settings.astc_mode = 1;
+        g_settings.astc_textures = 1;
         ini_changed(g_debug_ini, INI_CHANGED_NO_TEXT, list, sizeof list);
-        assert(!strstr(list, "astc_mode"));
+        assert(!strstr(list, "astc_textures"));
         assert(ini_changed(g_graphics_ini, INI_CHANGED_DEFAULT, list, sizeof list) >= 1 &&
-               strstr(list, "astc_mode=1 (default 0)"));
-        g_settings.astc_mode = 0;
+               strstr(list, "astc_textures=1 (default 0)"));
+        g_settings.astc_textures = 0;
     }
     /* NCE's look at its addresses is a Debug setting, its seconds: nce_foreign_scan=10, read from a line as a .ini gives
        it, is said at the top of the picture ("Debug on: ...") and in the log's header, and 0 (off) is not; a value past
@@ -513,6 +514,27 @@ int main(void) {
         assert(ini_option(option, sizeof option, "opt", "s_z") == 9 && !strcmp(option, "--opt=s_z"));
         assert(ini_option(option, 8, "aot_threads", "4") == 15 && !strcmp(option, "--aot-t"));
         assert(ini_option(NULL, 0, "state_slots", "10") == 16);
+    }
+    { /* under a process locale whose decimal point is a comma (a library's setlocale(LC_ALL, "")), a value is read and
+         written as the .ini has it, with a point: the host's strtod would read "2.5" as 2 */
+        static float scale;
+        static const IniOpt scale_opt = {"scale", "0.5", NULL, INI_FLOAT, 0, &scale, 0,   2,
+                                         NULL,    NULL,  NULL, 0,         0, 0,      NULL};
+        const char* name = test_comma_locale();
+        if (!name)
+            test_comma_locale_skip("ini");
+        else {
+            char why[96], now[32];
+            ini_read(r, "2.5");
+            assert(base_resolution_mult == 2.5f && !ini_check(r, "0.75", why, sizeof why));
+            ini_format(r, now, sizeof now);
+            assert(!strcmp(now, "2.5"));
+            assert(ini_check(r, "20", why, sizeof why) &&
+                   !strcmp(why, "resolution=20 is not a number from 0.25 to 16"));
+            scale = 0.5f;
+            assert(ini_at_default(&scale_opt));
+            setlocale(LC_ALL, "C");
+        }
     }
     puts("ini passed");
     return 0;

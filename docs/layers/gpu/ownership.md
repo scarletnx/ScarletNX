@@ -148,11 +148,14 @@ the image stored there again would keep memory's bytes on them.
 - Owned spans are not write-tracked: their consumers use the ownership map. `plat_ww_scan` skips them. A span the
   trap lets go is mapped with `UFFDIO_CONTINUE` and registered for write tracking again while no scan runs: it reads as
   written once, with what the woken thread writes.
-- Unregistering a range wakes none of the minor faults sleeping on it (measured on 6.18: Linux wakes a missing-mode
-  range's only), and arming a page again unregisters it first. A thread whose fault a landing took already, and left
-  to the let_go of the landing that cut the page's entries, sleeps there for good when a new owner arms the page
-  before that let_go, which then keeps it trapped. So `plat_trap_arm` wakes the range it arms, and such a thread
-  faults again into the new owner (`tests/memory_own.c`'s `test_rearm_sleeper`).
+- A thread whose fault a landing took already, and left to the let_go of the landing that cut the page's entries,
+  sleeps there when a new owner arms the page before that let_go, which then keeps it trapped. Kernels differ on the
+  unregister: 6.18 wakes none of the minor faults sleeping on a range (only a missing-mode range's), and 7.3 wakes
+  them. So `plat_trap_arm` never unregisters a page that is in minor mode already: it registers the range in minor
+  mode first, and only on EBUSY lets go of the write watch's runs on it (`PAGEMAP_SCAN`, `PAGE_IS_WPALLOWED`). A
+  thread woken by an unregister would map the page with the CPU's bytes before the register, with no fault for the
+  new owner. Then `plat_trap_arm` wakes the range it arms, and such a thread faults again into the new owner
+  (`tests/memory_own.c`'s `test_rearm_sleeper`).
 - `UFFD_USER_MODE_ONLY` (needed without privileges) means a system call that reads or writes an owned page from the
   kernel gets EFAULT rather than a fault. Every system call that takes a guest pointer and `pread`/`pwrite` on the
   pool first acquires the range (`own_acquire`): fs.c's IFile Read and Write and IStorage Read (the RomFS, a DLC's,
@@ -509,6 +512,17 @@ driver offers one). The guest's pages then move into the memfd with `mem_migrate
 mapping of them. A region is at most what one udmabuf holds: the module parameter `size_limit_mb`
 (`/sys/module/udmabuf/parameters/size_limit_mb`, 64 on SteamOS, which only root sets), and a list udmabuf has the same
 total limit. A range larger than that is copied.
+
+A region holds whole windows, and a window is not all the guest's data that can move. Free pages in it stay as they
+are, inaccessible, with the buffer's pages behind them unused. A change of the mappings over a region with such holes
+ends it, as a mapping there would give the guest pages the buffer does not hold. Pool pages that a view maps at a
+second address can't move either: the buffer takes them where they are. The dma-buf is then a list udmabuf of parts
+(`plat_gpu_buffer_dmabuf_parts`), the pool's memfd for those pages and the region's own memfd for the rest
+(`mem_region_parts`), at most udmabuf's `list_limit` parts (1024). The pool's memfd is sealed against shrinking for
+this. A write through the view is found at the region's address (`mem_alias_peers`), and the pool frees those pages only
+after their guest pages changed, which ends the region. In one game's town every window that the GPU read and could
+not have was refused for a view's pages alone. With them, the reads copied over 600 presents went from about 1.25
+million to 260,000.
 
 udmabuf pins the memfd's pages when it is made. Nothing may punch the memfd while the dma-buf lives: the CPU would get
 new pages there and the GPU keep the old ones, with no error. `plat_gpu_buffer_free` only closes and unmaps. Pages of a

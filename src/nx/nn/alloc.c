@@ -20,6 +20,7 @@
    the C library's names of them), else looked up at run time (dlsym, je_ names on macOS): a build without it
    (SNX_JEMALLOC=OFF, Windows) has no arena, and hook_install leaves the family's functions to the game's own code
    (alloc_ready). A 36-bit game, whose address space leaves no window, keeps its own too */
+#include "common/utilities/bits.h"
 #include "nx/nn/hook.h"
 #include "nn/hooks.hook.h"
 #include "nx/hle/kernel/kernel.h"
@@ -476,6 +477,14 @@ static int in_module(u64 a, u64 size) {
         if (a >= g_mod->mods[i].base && a - g_mod->mods[i].base + size <= g_mod->mods[i].size) return 1;
     return 0;
 }
+/* the target of branch w at a, whose offset in instructions is the signed field of bits bits from bit at */
+static u64 branch_to(u64 a, u32 w, unsigned at, unsigned bits) {
+    return a + (u64)snx_sext64(snx_bits(w, at, bits), bits) * 4;
+}
+/* the 4 KiB page adrp w at pc names */
+static u64 adrp_page(u64 pc, u32 w) {
+    return (pc & ~0xFFFull) + (u64)snx_sext64((w >> 5 & 0x7FFFF) << 2 | (w >> 29 & 3), 21) * 4096;
+}
 /* whether a call to t calls operator delete: t is its entry, or a PLT stub (adrp x16; ldr x17, [x16, #off];
    add x16, x16, #off; br x17) whose GOT entry holds it */
 static int calls_delete(u64 t) {
@@ -489,8 +498,7 @@ static int calls_delete(u64 t) {
     if (!in_module(t, 16)) return 0;
     for (int i = 0; i < 4; i++) w[i] = snx_ld_le32(GP(t + 4 * (u64)i));
     if ((w[0] & 0x9F00001Fu) != 0x90000010u || (w[1] & 0xFFC003FFu) != 0xF9400211u || w[3] != 0xD61F0220u) return 0;
-    got = (t & ~0xFFFull) + ((u64)(i64)((i32)(((w[0] >> 5 & 0x7FFFF) << 2 | (w[0] >> 29 & 3)) << 11) >> 11) << 12) +
-          ((w[1] >> 10 & 0xFFF) << 3);
+    got = adrp_page(t, w[0]) + ((w[1] >> 10 & 0xFFF) << 3);
     if (!in_module(got, 8)) return 0;
     u64 to = snx_ld_le64(GP(got));
     for (int i = 0; i < 2; i++)
@@ -509,7 +517,7 @@ int alloc_vector_shape(u64 addr) {
         u64 t;
         int ends = 0;
         if ((w & 0x7C000000u) == 0x14000000u) { /* b, bl */
-            t = a + (u64)(i64)((i32)(w << 6) >> 4);
+            t = branch_to(a, w, 0, 26);
             if (calls_delete(t))
                 deletes++;
             else if ((w >> 31) || t <= a)
@@ -518,11 +526,11 @@ int alloc_vector_shape(u64 addr) {
                 furthest = t;
             ends = !(w >> 31);
         } else if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) { /* b.cond, cbz, cbnz */
-            t = a + ((u64)(i64)((i32)(w << 8) >> 13) << 2);
+            t = branch_to(a, w, 5, 19);
             if (t <= a) return 0;
             if (t > furthest) furthest = t;
         } else if ((w & 0x7E000000u) == 0x36000000u) { /* tbz, tbnz */
-            t = a + ((u64)(i64)((i32)(w << 13) >> 18) << 2);
+            t = branch_to(a, w, 5, 14);
             if (t <= a) return 0;
             if (t > furthest) furthest = t;
         } else if ((w & 0xFFFFFC1Fu) == 0xD65F0000u) { /* ret */
@@ -618,7 +626,7 @@ typedef struct {
 static u64 made_step(Made* m, u64 pc, u32 w) {
     u32 d = w & 31, n = w >> 5 & 31;
     if ((w & 0x9F000000u) == 0x90000000u) { /* adrp */
-        m->at[d] = (pc & ~0xFFFull) + ((u64)(i64)((i32)(((w >> 5 & 0x7FFFF) << 2 | (w >> 29 & 3)) << 11) >> 11) << 12);
+        m->at[d] = adrp_page(pc, w);
         m->known |= 1u << d;
         return 0;
     }
@@ -681,7 +689,7 @@ static u32 delete_loads(u64 entry, u64 sig[COPY_LOADS], u64* end, int* lookup) {
             if (!*end) *end = pc + 4;
             if (n || followed) break;
             followed = 1;
-            pc += (u64)(i64)((i32)(w << 6) >> 4);
+            pc = branch_to(pc, w, 0, 26);
             m.known = 0;
             continue;
         }
@@ -694,9 +702,9 @@ static u32 delete_loads(u64 entry, u64 sig[COPY_LOADS], u64* end, int* lookup) {
         }
         if ((w & 0xFC000000u) == 0x94000000u) break;                              /* bl */
         if ((w & 0x7E000000u) == 0x34000000u || (w & 0xFF000010u) == 0x54000000u) /* cbz, cbnz, b.cond */
-            pending[np++] = pc + ((u64)(i64)((i32)(w << 8) >> 13) << 2);
+            pending[np++] = branch_to(pc, w, 5, 19);
         else if ((w & 0x7E000000u) == 0x36000000u) /* tbz, tbnz */
-            pending[np++] = pc + ((u64)(i64)((i32)(w << 13) >> 18) << 2);
+            pending[np++] = branch_to(pc, w, 5, 14);
         *lookup |= lookup_step(&l, w);
         a = made_step(&m, pc, w);
         for (k = 0; a && k < n && sig[k] != a; k++) {}
@@ -853,45 +861,28 @@ static int branch_reg(u32 w) {
 static int walk_ends(u32 w, u64 a, u64 end, int b, u64* furthest) {
     u64 to;
     if ((w & 0xFC000000u) == 0x14000000u) { /* b: a jump within the function, else its end (a tail call) */
-        to = a + (u64)(i64)((i32)(w << 6) >> 4);
+        to = branch_to(a, w, 0, 26);
         if (to > a && to < end) {
             if (to > *furthest) *furthest = to;
             return 0;
         }
     } else if ((w & 0xFF000010u) == 0x54000000u || (w & 0x7E000000u) == 0x34000000u) { /* b.cond, cbz, cbnz */
-        to = a + ((u64)(i64)((i32)(w << 8) >> 13) << 2);
+        to = branch_to(a, w, 5, 19);
         if (to > *furthest) *furthest = to;
         return 0;
     } else if ((w & 0x7E000000u) == 0x36000000u) { /* tbz, tbnz */
-        to = a + ((u64)(i64)((i32)(w << 13) >> 18) << 2);
+        to = branch_to(a, w, 5, 14);
         if (to > *furthest) *furthest = to;
         return 0;
     } else if ((w & 0xFFFFFC1Fu) != 0xD65F0000u && (w & 0xFFFFFBFFu) != 0xD65F0BFFu && (b < 0 || (w >> 21 & 1)))
         return 0; /* not ret, retaa, retab, br or its authenticated forms */
     return a >= *furthest;
 }
-/* whether the function at addr (size bytes, 0 when unknown) calls through an object's table */
-int alloc_object_call(u64 addr, u64 size) {
-    u32 table = 0, entry = 0, object = 0; /* registers that hold an object's table, an entry of it, the object */
-    u64 end = addr + (size && size < ALLOC_SCAN * 4 ? size : ALLOC_SCAN * 4), furthest = addr;
-    for (u64 a = addr; a < end && in_module(a, 4); a += 4) {
-        u32 w = snx_ld_le32(GP(a)), n = 0, imm = 0, gone = written(w);
-        int b = branch_reg(w), t = load64(w, &n, &imm);
-        if (b >= 0 && (entry >> b & 1) && (object & 1)) return 1;
-        u32 was_table = t >= 0 && (table >> n & 1);
-        u32 copy = (w & 0xFFE0FFE0u) == 0xAA0003E0u && (object >> (w >> 16 & 31) & 1);
-        table &= ~gone, entry &= ~gone, object &= ~gone;
-        if (copy) object |= 1u << (w & 31); /* mov xd, xm of the object */
-        if (t >= 0 && t != 31) {
-            if (was_table)
-                entry |= 1u << t;
-            else if (!imm && (u32)t != n)
-                table = 1u << t, entry = 0, object = n != 31 ? 1u << n : 0;
-        }
-        if (walk_ends(w, a, end, b, &furthest)) break;
-    }
-    return 0;
-}
+/* whether the function at addr (size bytes, 0 when unknown) calls through an object's table, directly or through a
+   tail call (up to ALLOC_TAIL_DEPTH hops) */
+#define ALLOC_TAIL_DEPTH 2u
+static int object_call(u64 addr, u64 size, int by_block, u32 depth);
+int alloc_object_call(u64 addr, u64 size) { return object_call(addr, size, 0, ALLOC_TAIL_DEPTH); }
 /* ============================================================ a heap that finds its blocks by address */
 /* A game's operator new may take its block from the current heap of a heap manager, an allocator object's virtual
    alloc, and its operator delete ask which heap contains the block, a function given the block's address whose result's
@@ -921,9 +912,10 @@ typedef struct {
     u32 made;                /* the values made, from 1 */
 } Values;
 static u16 make(Values* v) { return v->made < WALK_VALUES ? (u16)v->made++ : 0; }
-/* whether the function at addr (size bytes, 0 when unknown) makes a virtual call (above); by_block: only to an object
-   that is the result of a call given the function's first argument */
-static int object_call(u64 addr, u64 size, int by_block) {
+/* whether the function at addr (size bytes, 0 when unknown) makes a virtual call (above), directly or through a tail
+   call (up to depth hops); by_block: only to an object that is the result of a call given the function's first
+   argument */
+static int object_call(u64 addr, u64 size, int by_block, u32 depth) {
     Values v = {.made = 32}; /* x0 to x30's own at the entry are 1 to 31: the block is 1 */
     u64 end = addr + (size && size < ALLOC_SCAN * 4 ? size : ALLOC_SCAN * 4), furthest = addr;
     for (u16 k = 0; k < 31; k++) v.reg[k] = (u16)(k + 1);
@@ -933,6 +925,12 @@ static int object_call(u64 addr, u64 size, int by_block) {
         if (b >= 0 && v.table[v.reg[b]]) {
             u32 object = v.object[v.table[v.reg[b]]];
             if (object && v.reg[0] == object && (!by_block || v.asked[object])) return 1;
+        }
+        if ((w & 0xFC000000u) == 0x14000000u) { /* b: follow a tail call outside this function */
+            u64 to = branch_to(a, w, 0, 26);
+            if ((to < addr || to >= end) && depth && (!by_block || v.reg[0] == 1) && in_module(to, 4) &&
+                object_call(to, 0, by_block, depth - 1))
+                return 1;
         }
         if ((w & 0xFC000000u) == 0x94000000u || (b >= 0 && (w >> 21 & 1))) { /* bl, blr: the result is in x0 */
             u8 given = 0;
@@ -966,10 +964,10 @@ static int heap_by_block(const SnxModInfo* mi, const char** fresh, u64* fresh_at
     for (u32 i = 0; kernel_symbol(i, &a, &name) && !(*fresh && *by_block); i++) {
         if (!name || a < mi->base || a - mi->base >= mi->size) continue;
         if (!*fresh && !strncmp(name, "_Zn", 3) && listed(name, k_family, sizeof k_family / sizeof *k_family) &&
-            object_call(a, kernel_symbol_size(i), 0))
+            object_call(a, kernel_symbol_size(i), 0, ALLOC_TAIL_DEPTH))
             *fresh = name, *fresh_at = a;
         if (!*by_block && listed(name, k_deletes, sizeof k_deletes / sizeof *k_deletes) &&
-            object_call(a, kernel_symbol_size(i), 1))
+            object_call(a, kernel_symbol_size(i), 1, ALLOC_TAIL_DEPTH))
             *by_block = a;
     }
     return *fresh && *by_block;

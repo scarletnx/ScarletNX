@@ -135,6 +135,10 @@ typedef struct {
     int stuck;   /* its pages did not all move back (imp_let_go): tried again at a present alone */
     int tracked; /* a dma-buf region (imp_make_dmabuf): the driver leaves the CPU's page table alone, and scans watch it */
     u32 rid;     /* its table of pages (Rgn) while it is in the table, 0 for none */
+    /* a region with holes: free pages of guest memory among its windows, which stayed where they were (mem_migrate).
+       A mapping there would give the guest pages the buffer does not hold: any change of the mappings over it ends it
+       (vk_uma_mapping_begin), and the lookup after makes it again over what is there then */
+    int holes;
 } Imp;
 /* Spans the driver refused to import (pages it can't pin, or amdgpu's refusal of the alias pool's), whose ranges are copied
    until UMA_IDLE presents pass or their pages change. Without them every range in such a window asked the driver
@@ -148,6 +152,9 @@ typedef struct {
     u64 cpu, len, sub;
 } Seen;
 #define UMA_SOON_N 512
+/* presents a program's dispatches still go at once after a CPU reader last waited for one of its writes: the statistics'
+   window. A reader that came during a loading screen kept them going at once for the whole race after it */
+#define UMA_SOON_PRESENTS 600
 typedef struct {
     u64 gva, cpu, len, sub; /* the GPU writes guest memory [cpu, cpu + len) in place in submit sub */
     u64 prog;               /* the compute program whose dispatch writes it (vk_uma_writer), 0 for a draw's */
@@ -233,18 +240,17 @@ typedef struct {
     u64 dmabuf_max;         /* what one udmabuf holds, whole windows */
     char why[96];           /* why the last region couldn't be made, for the log */
     u64 bound;              /* the submit that last read guest memory in place (vk_submit_number) */
-    Seen seen[256];         /* the ranges hz_mark marked, with their submit */
+    Seen seen[256];         /* the ranges hz_mark marked, whole pages (page_span), with their submit */
     WritePages live;        /* the submit that last read each page in place */
     WritePages front;       /* the pages the runtime wrote (gmem_write): never read in place again */
     u64 lag_lo, lag_hi;     /* live stamps from lag_lo on may have been read up to submit lag_hi (vk_uma_settle) */
     /* in-place writes: the draw's or dispatch's being set up (prep), and those recorded, oldest first, until their
        submit is done (out, by guest page in out_pages) */
-    Out prep[UMA_PREP_N];
-    u32 nprep, nout, capout;
+    u32 nout, capout;
     Out* out;
     PendPages out_pages;
     WritePages written, read; /* the pages written and read in place since the last barrier: barrier_no + 1 */
-    Seen rmemo[256];          /* the ranges note_read stamped since that barrier */
+    Seen rmemo[VK_RC_SLOTS][256]; /* the ranges note_read stamped since that barrier, whole pages, by the draws' slot */
     u64 barrier_no;
     /* placed maps: the chunks, sorted by cpu, and those given back until their last binding's submit is done; each
        table changed under lk too, as vk_uma_import_in reads them on any thread */
@@ -260,7 +266,7 @@ typedef struct {
     u32 place_type; /* the memory type of the chunks: host-visible and coherent, cached where it can be */
     u64 chunks_made, chunks_gone;
     /* statistics */
-    u64 hits, hit_bytes, misses, imports, import_bytes, import_ns, failed, dropped, quiesces, waits;
+    u64 misses, imports, import_bytes, import_ns, failed, dropped, quiesces, waits;
     u64 written_bytes, barriers, out_waits, published;
     /* the writes in place (out_add), those of a range that a write of the same submission had (a direct-mapped
        table of the last ones, by range: a range it lost to another counts as new), and the pages they counted */
@@ -279,6 +285,8 @@ typedef struct {
     int order_asked;
     u64 refused[VK_UMA_REFUSED_N]; /* the writes in place refused, by why (vk_uma_refused) */
     u64 merges, merged;            /* regions made over others (imp_get), and the others they took over */
+    u64 holed, holed_gone;         /* regions made with holes, and those a change of the mappings over them ended */
+    u64 pooled;                    /* regions made with the pool's pages of a view in them (region_make) */
     /* an aliasing draw's storage bound in place (vk_uma_cover, buffer.c's alias_in_place): imp_get makes no wait
        while no_wait is on, and counts in would_wait the imports it did not make or let go for that. regions moves at
        each import or chunk made or gone, never set back: the group's buffers are one region's while it holds */
@@ -287,8 +295,10 @@ typedef struct {
     /* imp_let_go publishes the targets watched over a region before its pages move: meanwhile no import goes or is made
        (drop_dead, imp_get), as those would move the table under it and could let the same region go again */
     int letting;
-    /* the programs whose dispatches go to the GPU at once (vk_uma_read_soon): open addressing, 0 for a free slot */
+    /* the programs whose dispatches go to the GPU at once (vk_uma_read_soon): open addressing, 0 for a free slot, and
+       g_vk_present when a CPU reader last waited for a write of each */
     u64 soon[UMA_SOON_N];
+    u32 soon_at[UMA_SOON_N];
     u32 nsoon;
     u64 writer; /* the program whose writes vk_uma_writes_commit takes (vk_uma_writer) */
     /* the page model (above Rgn): the slots, rg[0] none, nrg used of caprg and rg_free the first free one;
@@ -300,11 +310,13 @@ typedef struct {
     _Atomic u32 ndrg;
     u32 capdrg;
     u64 clock;    /* the generations' source */
-    _Atomic int old_any[UMA_ST_N]; /* the old tables hold a stamp of that kind (a page in no region) */
-    UmaMemo memo[UMA_MEMO_N];
+    /* the newest stamp of each kind on a page in no region (the tables of before), 0 for none: a question after it is
+       answered with no walk of those tables, as Rgn.newest answers it for a region */
+    _Atomic u64 old_max[UMA_ST_N];
+    UmaMemo memo[VK_RC_SLOTS][UMA_MEMO_N]; /* by the slot of the draws that look (vk_render_slot) */
     UmaCheck* chk; /* draw_state_check=1 */
     /* statistics: the fast path's hits and misses by why (UMA_FAST_*), and the cross-checks' differences */
-    u64 fast_hits, fast_miss[UMA_FAST_N], check_diffs;
+    u64 check_diffs;
     _Atomic u32 win[UMA_WINS];
     char apart0[UMA_LINE];
     /* mem.c's hook writes these too */
@@ -314,12 +326,24 @@ typedef struct {
     char apart1[UMA_LINE];
     _Atomic u64 hazards; /* any thread's, atomic */
     _Atomic u64 hz_done; /* a submit known done when the hazard count last asked (gpu_wrote), any thread's, atomic */
+    _Atomic u64 old_walks; /* the questions the tables of before were walked for (st_since), any thread's, atomic */
     char apart2[UMA_LINE];
 } Uma;
 static_assert(offsetof(Uma, lk) - offsetof(Uma, apart0) >= UMA_LINE &&
                   offsetof(Uma, hazards) - offsetof(Uma, apart1) >= UMA_LINE,
               "two groups of Uma share a cache line");
 static Uma g_uma = {.lk = PMUTEX_INIT, .align = 4096, .out_pages = {.also = &g_pend_any}};
+/* The counts and the memo of the reads bound in place, for each slot of the draws that look (vk_render_slot), each slot
+   on lines of its own. vk_uma_frame adds them up at a present */
+typedef struct {
+    alignas(UMA_LINE) u64 hits, hit_bytes, fast_hits, fast_miss[UMA_FAST_N];
+    Seen seen[256]; /* the ranges hz_mark marked, with their submit */
+} UmaSlot;
+static UmaSlot g_uma_slot[VK_RC_SLOTS];
+#define t_us (g_uma_slot[vk_render_slot()])
+/* a stamp that the hit path writes again at each read (a submit, a present): stored only when it changes, so the line
+   stays shared between the cores that read it */
+#define STAMP(x, v)                                                                                                        do {                                                                                                                       const typeof(x) stamp_v_ = (v);                                                                                        if ((x) != stamp_v_) (x) = stamp_v_;                                                                               } while (0)
 /* the count of what write tracking's scans leave alone (vk_uma_import_in): imports that are not dma-buf regions, dropped
    ones not yet destroyed, chunks of GPU memory and their views. Counted again at each change of those lists, on the
    thread that makes it; vk_uma_import_in reads it with no lock. Where it is 0, as with every import a dma-buf region,
@@ -330,6 +354,14 @@ static void untracked_count(void) {
     for (u32 i = 0; i < g_uma.ngone; i++) n += !g_uma.gone[i].tracked;
     atomic_store_explicit(&g_uma.untracked, n, memory_order_release);
 }
+/* the in-place writes of the draw or dispatch being set up */
+/* one for each draw slot (vk_render_slot), not thread-local: each thread's storage holds every thread-local of the
+   program, at most 16 KiB (the runtime_tls test), and only the threads that set up draws use these */
+static struct {
+    Out prep[UMA_PREP_N];
+    u32 n;
+} g_uma_prep[VK_RC_SLOTS];
+#define t_uma_prep (g_uma_prep[vk_render_slot()])
 /* this thread's: vk_uma_gpu_reads, the caller copies the in-place writes pending on the GPU */
 static _Thread_local struct {
     int gpu_reads;
@@ -410,11 +442,15 @@ static void rg_stamp(Rgn* r, int k, u64 cpu, u64 len, u64 v) {
     _Atomic u64 *s = rg_st(r, k), *g = rg_grp(r, k), *w = rg_whole(r, k);
     for (u64 p = p0; p <= p1;) {
         u64 gi = p >> 6, ge = (gi << 6) + 63;
+        /* each store only where the stamp differs: draws read the same pages again and again */
         if (!(p & 63) && ge <= p1) { /* the whole group */
-            atomic_store_explicit(&w[gi], v, memory_order_relaxed);
+            if (atomic_load_explicit(&w[gi], memory_order_relaxed) != v)
+                atomic_store_explicit(&w[gi], v, memory_order_relaxed);
             p = ge + 1;
         } else
-            for (u64 e = ge < p1 ? ge : p1; p <= e; p++) atomic_store_explicit(&s[p], v, memory_order_relaxed);
+            for (u64 e = ge < p1 ? ge : p1; p <= e; p++)
+                if (atomic_load_explicit(&s[p], memory_order_relaxed) != v)
+                    atomic_store_explicit(&s[p], v, memory_order_relaxed);
         if (atomic_load_explicit(&g[gi], memory_order_relaxed) < v)
             atomic_store_explicit(&g[gi], v, memory_order_relaxed);
     }
@@ -654,8 +690,9 @@ static int st_since(int k, u64 cpu, u64 len, u64 x) {
     if (st_pieces(cpu, len, since_piece, &q)) return 1;
     for (u32 i = 0; i < atomic_load_explicit(&g_uma.ndrg, memory_order_relaxed); i++)
         if (rg_since(&g_uma.rg[g_uma.drg[i]], k, cpu, len, x)) return 1;
-    return atomic_load_explicit(&g_uma.old_any[k], memory_order_relaxed) &&
-           old_since(&g_uma.written, &g_uma.read, &g_uma.live, k, cpu, len, x);
+    if (atomic_load_explicit(&g_uma.old_max[k], memory_order_relaxed) <= x) return 0;
+    atomic_fetch_add_explicit(&g_uma.old_walks, 1, memory_order_relaxed);
+    return old_since(&g_uma.written, &g_uma.read, &g_uma.live, k, cpu, len, x);
 }
 typedef struct {
     int k;
@@ -666,7 +703,11 @@ static int stamp_piece(void* ctx, u32 rid, u64 at, u64 n) {
     if (rid)
         rg_stamp(&g_uma.rg[rid], q->k, at, n, q->v);
     else {
-        atomic_store_explicit(&g_uma.old_any[q->k], 1, memory_order_relaxed);
+        /* raised, never lowered: a smaller stamp stored over a larger one would answer a later question with no walk */
+        u64 m = atomic_load_explicit(&g_uma.old_max[q->k], memory_order_relaxed);
+        while (m < q->v && !atomic_compare_exchange_weak_explicit(&g_uma.old_max[q->k], &m, q->v,
+                                                                   memory_order_relaxed, memory_order_relaxed)) {
+        }
         old_stamp(q->k, at, n, q->v);
     }
     return 0;
@@ -715,7 +756,12 @@ static int mem_model(void) {
    (dear): a dma-buf's import costs a submission about a microsecond, where amdgpu faults in a host pointer's pages
    again at each. On a Steam Deck a submission took 20 us with 192 MB in three dma-bufs, 346 us with it in 48 host
    pointers, and one game's race held about 180 MB of imports, its recording thread 87% in the kernel */
-int vk_uma_way(int want, int how, int model, int has_import, int has_ahb, int has_dmabuf, int dear, int host_discrete) {
+/* RenderDoc in the process (capture): its replay gives each allocation the device address it had at the capture, which
+   a dma-buf the GPU imported can't take back (RADV: VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS), so auto doesn't move
+   guest memory into them and the capture replays; vk_memory=2 and uma_memory=2 still move, and vk_uma_choose says so */
+int vk_uma_way(int want, int how, int model, int has_import, int has_ahb, int has_dmabuf, int dear, int host_discrete,
+               int capture) {
+    if (capture && want == 0 && how == 0) has_dmabuf = 0;
     /* auto reads in place on a device that shares memory, and on a discrete one through dma-bufs where host imports are
        dear: there an import of a host pointer cost a game's race about 258 ms, and froze its boot for 45 s. And on a
        discrete GPU with host imports where the mirror can be (host_discrete, vk_uma_choose): what the GPU only reads
@@ -768,7 +814,16 @@ int vk_uma_choose(int has_import, int has_ahb, int has_placed, int has_dmabuf) {
     /* a region holds whole windows: a dma-buf that can't hold one is none */
     u64 dmabuf_max = has_dmabuf && (g_vk.mem_model == VK_MEM_UMA || dear) ? plat_dmabuf_limit() : 0;
     int can_dmabuf = dmabuf_max >= UMA_WINDOW && dmabuf_importable();
-    with = vk_uma_way(want, how, g_vk.mem_model, has_import, has_ahb, can_dmabuf, dear, host_discrete());
+    const int capture = vk_renderdoc_capture(0);
+    with = vk_uma_way(want, how, g_vk.mem_model, has_import, has_ahb, can_dmabuf, dear, host_discrete(), capture);
+    if (capture && with == VK_UMA_WITH_DMABUF)
+        WARN("vulkan: RenderDoc is in the process, and guest memory moves into dma-bufs the GPU imports (vk_memory=%d, "
+             "uma_memory=%d), whose device addresses its replay can't give back: a capture of this run won't replay; "
+             "vk_memory=1, or vk_memory=0 with uma_memory=0, copies it while RenderDoc is in\n",
+             want, how);
+    else if (capture && want == 0 && how == 0 && can_dmabuf && dear)
+        LOG("vulkan: RenderDoc is in the process, whose replay can't give a dma-buf the GPU imported its device "
+            "address back: guest memory is copied, not moved into dma-bufs (vk_memory=auto), so a capture replays\n");
     int ahb_held = with == VK_UMA_WITH_NONE && how == 0 && want == 0 && g_vk.mem_model == VK_MEM_UMA && has_ahb;
     g_vk.mem_path = with == VK_UMA_WITH_NONE ? VK_MEM_PATH_COPY : VK_MEM_PATH_UMA;
     if (with == VK_UMA_WITH_NONE && !ahb_held && (want == 2 || (want == 0 && g_vk.mem_model == VK_MEM_UMA))) {
@@ -1040,6 +1095,9 @@ static u32 imp_find(u64 cpu) {
     }
     return lo;
 }
+/* whether the buffers over guest memory and their memory take device addresses: descriptor buffers name them by
+   address, and SM86 programs read global memory by address (gbuf_address) */
+static int guest_addresses(void) { return g_vk.has_descriptor_buffers || g_vk.has_gbuf_address || g_vk.cb_bda; }
 /* what a buffer over guest memory is bound as: what the staging ring's buffers are (cmd.c), as callers bind either,
    written in place and published into too */
 static VkBufferUsageFlags guest_usage(void) {
@@ -1048,7 +1106,7 @@ static VkBufferUsageFlags guest_usage(void) {
                            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT |
                            VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
                            VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    if (g_vk.has_descriptor_buffers) u |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    if (guest_addresses()) u |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
     if (g_vk.has_xfb) u |= VK_BUFFER_USAGE_TRANSFORM_FEEDBACK_BUFFER_BIT_EXT;
     return u;
 }
@@ -1147,11 +1205,11 @@ static int chunk_make(Chunk* c, u64 cpu) {
     VkMemoryAllocateFlagsInfo flags = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
                                        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkExportMemoryAllocateInfo ex = {.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
-                                     .pNext = g_vk.has_descriptor_buffers ? &flags : NULL,
+                                     .pNext = guest_addresses() ? &flags : NULL,
                                      .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
                                .pNext = g_uma.can_view                ? (const void*)&ex
-                                        : g_vk.has_descriptor_buffers ? (const void*)&flags
+                                        : guest_addresses()           ? (const void*)&flags
                                                                       : NULL,
                                .allocationSize = MEM_PLACED,
                                .memoryTypeIndex = g_uma.place_type};
@@ -1422,7 +1480,7 @@ static int imp_bind(Imp* m, u64 cpu, u64 size, VkExternalMemoryHandleTypeFlagBit
                                        .pNext = import,
                                        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
     VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                               .pNext = g_vk.has_descriptor_buffers ? (const void*)&flags : import,
+                               .pNext = guest_addresses() ? (const void*)&flags : import,
                                .allocationSize = alloc,
                                .memoryTypeIndex = t};
     if (t == ~0u || req.size > alloc ||
@@ -1486,8 +1544,24 @@ static int imp_make_ahb(Imp* m, u64 cpu, u64 size, void* ahb) {
 /* a region's memfd fd as a dma-buf (udmabuf) imported as its buffer: 0 when it can't be. The memfd is never punched
    while the dma-buf lives (plat_gpu_buffer_free only closes and unmaps): its pinned pages would stay the GPU's while
    the CPU's became others */
-static int imp_make_dmabuf(Imp* m, u64 cpu, u64 size, int fd) {
-    int dmabuf = plat_gpu_buffer_dmabuf(fd, size);
+static int imp_make_dmabuf(Imp* m, u64 cpu, u64 size, int fd, const MemRegionPart* parts, u32 nparts) {
+    int dmabuf;
+    if (nparts) { /* the buffer's own pages and the pool's, side by side (region_make) */
+        PlatDmaPart* l = malloc(sizeof *l * nparts);
+        if (!l) {
+            g_uma.import_result = VK_ERROR_OUT_OF_HOST_MEMORY;
+            return 0;
+        }
+        u64 at = 0;
+        for (u32 i = 0; i < nparts; i++) {
+            l[i] = parts[i].pool ? (PlatDmaPart){plat_alias_fd(), parts[i].pool - 1, parts[i].size}
+                                 : (PlatDmaPart){fd, at, parts[i].size};
+            at += parts[i].size;
+        }
+        dmabuf = plat_gpu_buffer_dmabuf_parts(l, nparts);
+        free(l);
+    } else
+        dmabuf = plat_gpu_buffer_dmabuf(fd, size);
     if (dmabuf < 0) {
         g_uma.import_result = VK_ERROR_INVALID_EXTERNAL_HANDLE;
         return 0;
@@ -1523,19 +1597,45 @@ static int imp_make_dmabuf(Imp* m, u64 cpu, u64 size, int fd) {
 }
 /* guest memory [cpu, cpu + size) as a region (the migrate way): a buffer of its own, imported, that its pages then move
    into with their bytes, those of the regions it meets included. NULL, or why it can't be */
+/* dma-buf regions take the pool's pages that another address maps too where they are (region_make) */
+static int pool_parts(void) { return g_uma.dmabuf && plat_alias_fd() >= 0; }
+/* Its parts: in a dma-buf region the pool's pages that another address maps too (a view's, its source's) stay where
+   they are, and the dma-buf takes them from the pool's memfd, its own buffer's pages for the rest (mem_region_parts). A
+   write through the other address is found as at any address of the pages (mem_alias_peers), and the pool's pages
+   change only after their guest pages did, which ends the region. udmabuf takes at most list_limit parts, 1024 by
+   default */
+#define REGION_PARTS 1024
 static const char* region_make(Imp* m, u64 cpu, u64 size) {
     int fd, r;
     void* handle;
+    MemRegionPart* parts = NULL;
+    u32 nparts = 0;
+    if (pool_parts()) {
+        parts = malloc(sizeof *parts * REGION_PARTS);
+        if (!parts) return "no memory for its parts";
+        if ((r = mem_region_parts(cpu, size, parts, REGION_PARTS, &nparts)) != 0) {
+            free(parts);
+            snprintf(g_uma.why, sizeof g_uma.why, "its pages are not all movable or the pool's (error %d)", r);
+            return g_uma.why;
+        }
+        if (nparts == 1 && !parts[0].pool) { /* no pool's pages: the buffer's alone, as before */
+            free(parts);
+            parts = NULL;
+            nparts = 0;
+        }
+    }
     if (plat_gpu_buffer(size, &fd, &handle)) {
+        free(parts);
         snprintf(g_uma.why, sizeof g_uma.why, "no buffer of that size: %s", strerror(errno));
         return g_uma.why;
     }
 #if defined(__ANDROID__)
     r = imp_make_ahb(m, cpu, size, handle);
 #else
-    r = g_uma.dmabuf ? imp_make_dmabuf(m, cpu, size, fd) : imp_make(m, cpu, size, handle);
+    r = g_uma.dmabuf ? imp_make_dmabuf(m, cpu, size, fd, parts, nparts) : imp_make(m, cpu, size, handle);
 #endif
     if (!r) {
+        free(parts);
         plat_gpu_buffer_free(fd, handle, size);
         return snx_vk_result_str(g_uma.import_result);
     }
@@ -1546,7 +1646,10 @@ static const char* region_make(Imp* m, u64 cpu, u64 size) {
 #else
     u8* view = (u8*)handle;
 #endif
-    if ((r = mem_migrate(cpu, size, fd, view)) != 0) {
+    r = mem_migrate(cpu, size, fd, view, parts, nparts);
+    if (!r && nparts) g_uma.pooled++;
+    free(parts);
+    if (r != 0) {
         vkDestroyBuffer(g_vk.dev, m->buf, NULL);
         vkFreeMemory(g_vk.dev, m->mem, NULL);
         plat_gpu_buffer_free(fd, handle, size);
@@ -1580,12 +1683,13 @@ static void fail(u64 lo, u64 hi, const char* why) {
     pm_unlock(&g_uma.lk);
 }
 /* whether guest memory [lo, hi) can be imported: mapped, and in the migrate way the guest's data that can move (on
-   the reservation's own pages, or pool pages no other address maps: mem_movable). No page a trap holds (memory/own.c): a driver may read an import's pages on the CPU from
+   the reservation's own pages, or pool pages no other address maps: mem_movable_holes), with free pages between, and
+   with a view's pool pages in a dma-buf region (pool_parts). No page a trap holds (memory/own.c): a driver may read an import's pages on the CPU from
    this thread, which holds vk_lock and so can't have them landed (PanVK on a Mali phone read one up to its trapped
    page, #1875), and amdgpu fails a submission over one */
 static int imp_can(u64 lo, u64 hi) {
     if (own_trapped(lo, hi - lo)) return 0;
-    return g_uma.migrate ? mem_movable(lo, hi - lo) : mem_mapped_run(lo, hi - lo) == hi - lo;
+    return g_uma.migrate ? mem_movable_holes(lo, hi - lo, pool_parts(), NULL) : mem_mapped_run(lo, hi - lo) == hi - lo;
 }
 /* the import that holds guest memory [cpu, cpu + len), made if there is none: its index, or ~0 for none (the range is
    copied) */
@@ -1666,6 +1770,8 @@ static u32 imp_get(u64 cpu, u64 len) {
        whose pages the scans leave alone from then on (vk_uma_import_in) */
     const int opened = !g_uma.migrate;
     if (opened) plat_ww_open(GP(lo), hi - lo);
+    int holes = 0;
+    if (g_uma.migrate) (void)mem_movable_holes(lo, hi - lo, pool_parts(), &holes);
     const char* why = g_uma.migrate                       ? region_make(&m, lo, hi - lo)
                       : imp_make(&m, lo, hi - lo, GP(lo)) ? NULL
                                                           : snx_vk_result_str(g_uma.import_result);
@@ -1675,6 +1781,8 @@ static u32 imp_get(u64 cpu, u64 len) {
         return ~0u; /* the imports there stay */
     }
     vk_descriptor_heaps_lasting(m.buf); /* it lives past the frame: its descriptors are kept (imp_destroy forgets) */
+    m.holes = holes;
+    g_uma.holed += holes;
     g_uma.imports++;
     g_uma.import_bytes += hi - lo;
     g_uma.import_ns += plat_ns() - t0;
@@ -1742,12 +1850,12 @@ static int bind(u64 cpu, u64 len, u64 align, VkBuffer* buf, u64* off) {
             g_uma.misses++;
             return 0;
         }
-        c->sub = vk_submit_number();
+        STAMP(c->sub, vk_submit_number());
         *buf = c->buf;
         *off = cpu - c->cpu;
-        g_uma.bound = vk_submit_number();
-        g_uma.hits++;
-        g_uma.hit_bytes += len;
+        STAMP(g_uma.bound, vk_submit_number());
+        t_us.hits++;
+        t_us.hit_bytes += len;
         hz_mark(cpu, len);
         return 1;
     }
@@ -1756,13 +1864,13 @@ static int bind(u64 cpu, u64 len, u64 align, VkBuffer* buf, u64* off) {
         g_uma.misses++;
         return 0;
     }
-    g_uma.imp[i].used = g_vk_present;
-    g_uma.imp[i].sub = vk_submit_number();
+    STAMP(g_uma.imp[i].used, g_vk_present);
+    STAMP(g_uma.imp[i].sub, vk_submit_number());
     *buf = g_uma.imp[i].buf;
     *off = cpu - g_uma.imp[i].cpu;
-    g_uma.bound = vk_submit_number();
-    g_uma.hits++;
-    g_uma.hit_bytes += len;
+    STAMP(g_uma.bound, vk_submit_number());
+    t_us.hits++;
+    t_us.hit_bytes += len;
     hz_mark(cpu, len);
     return 1;
 }
@@ -1774,13 +1882,13 @@ static int rgn_bound(Rgn* r, u32 id) {
     if (r->chunk) {
         if (r->at >= g_uma.nchunk || g_uma.chunk[r->at].rid != id) r->at = chunk_find(r->cpu);
         if (r->at >= g_uma.nchunk || g_uma.chunk[r->at].rid != id) return 0;
-        g_uma.chunk[r->at].sub = vk_submit_number();
+        STAMP(g_uma.chunk[r->at].sub, vk_submit_number());
         return 1;
     }
     if (r->at >= g_uma.nimp || g_uma.imp[r->at].rid != id) r->at = imp_find(r->cpu);
     if (r->at >= g_uma.nimp || g_uma.imp[r->at].rid != id) return 0;
-    g_uma.imp[r->at].used = g_vk_present;
-    g_uma.imp[r->at].sub = vk_submit_number();
+    STAMP(g_uma.imp[r->at].used, g_vk_present);
+    STAMP(g_uma.imp[r->at].sub, vk_submit_number());
     return 1;
 }
 /* [cpu, cpu + len) of region r bound for a read: what bind, vk_uma_get and their stamps do. ordered 0 leaves out the
@@ -1788,21 +1896,41 @@ static int rgn_bound(Rgn* r, u32 id) {
 static void read_in(const Rgn* r, u64 cpu, u64 len, int ordered, VkBuffer* buf, u64* off) {
     *buf = r->buf;
     *off = cpu - r->cpu;
-    g_uma.bound = vk_submit_number();
-    g_uma.hits++;
-    g_uma.hit_bytes += len;
+    STAMP(g_uma.bound, vk_submit_number());
+    t_us.hits++;
+    t_us.hit_bytes += len;
     hz_mark(cpu, len);
     if (ordered) order(cpu, len, 0, 1);
     note_read(cpu, len);
 }
+/* [cpu, cpu + len) of region r, which holds it with no blk page, bound for a read in place, and what holds it in h */
+static int read_at_in(Rgn* r, u64 cpu, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h) {
+    const u32 rid = (u32)(r - g_uma.rg);
+    if ((cpu - r->cpu) % (align ? align : 1)) {
+        t_us.fast_miss[UMA_FAST_ALIGN]++;
+        return 0;
+    }
+    if (!rgn_bound(r, rid)) { /* no Imp or Chunk holds it: going */
+        t_us.fast_miss[UMA_FAST_DEAD]++;
+        return 0;
+    }
+    t_us.fast_hits++;
+    read_in(r, cpu, len, 1, buf, off);
+    *h = (VkUmaHold){.cpu = cpu, .gen = r->gen, .bgen = r->bgen, .rid = rid};
+    return 1;
+}
 int vk_uma_read(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
+    VkUmaHold h;
+    return vk_uma_read_at(gva, len, align, buf, off, &h);
+}
+int vk_uma_read_at(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h) {
     if (!len) return 0;
     /* a region whose pages are other pages now goes first, in the old chain's bind (drop_dead) */
     if (atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) {
-        g_uma.fast_miss[UMA_FAST_DEAD]++;
+        t_us.fast_miss[UMA_FAST_DEAD]++;
         return 0;
     }
-    UmaMemo* m = &g_uma.memo[(u32)(((gva ^ (len << 40)) * 0x9E3779B97F4A7C15ull) >> 52)];
+    UmaMemo* m = &g_uma.memo[vk_render_slot()][(u32)(((gva ^ (len << 40)) * 0x9E3779B97F4A7C15ull) >> 52)];
     const u32 mg = vk_buf_map_gen();
     u64 cpu = 0;
     Rgn* r = m->rid ? &g_uma.rg[m->rid] : NULL;
@@ -1819,25 +1947,58 @@ int vk_uma_read(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
         if (why < 0 && cpu + len > r->cpu + r->size) why = UMA_FAST_EDGE;
         if (why < 0 && rg_blk(r, cpu, len)) why = UMA_FAST_BLK;
         if (why >= 0) {
-            g_uma.fast_miss[why]++;
+            t_us.fast_miss[why]++;
             m->rid = 0;
             return 0;
         }
         *m = (UmaMemo){.gva = gva, .len = len, .cpu = cpu, .gen = r->gen, .bgen = r->bgen, .map_gen = mg, .rid = rid};
     }
-    const u32 rid = (u32)(r - g_uma.rg);
-    if ((cpu - r->cpu) % (align ? align : 1)) {
-        g_uma.fast_miss[UMA_FAST_ALIGN]++;
+    return read_at_in(r, cpu, len, align, buf, off, h);
+}
+int vk_uma_read_cpu_at(u64 cpu, u64 len, u64 align, VkBuffer* buf, u64* off, VkUmaHold* h) {
+    if (!len || !cpu) return 0;
+    if (atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) {
+        t_us.fast_miss[UMA_FAST_DEAD]++;
         return 0;
     }
-    if (!rgn_bound(r, rid)) { /* no Imp or Chunk holds it: going */
-        g_uma.fast_miss[UMA_FAST_DEAD]++;
+    const u32 rid = rid_at(cpu);
+    Rgn* r = rid ? &g_uma.rg[rid] : NULL;
+    const int why = !r                              ? UMA_FAST_NONE
+                    : cpu + len > r->cpu + r->size ? UMA_FAST_EDGE
+                    : rg_blk(r, cpu, len)          ? UMA_FAST_BLK
+                                                   : -1;
+    if (why >= 0) {
+        t_us.fast_miss[why]++;
         return 0;
     }
-    g_uma.fast_hits++;
-    read_in(r, cpu, len, 1, buf, off);
+    return read_at_in(r, cpu, len, align, buf, off, h);
+}
+int vk_uma_hold_check(VkUmaHold* h, u64 len) {
+    const Rgn* r = h->rid && h->rid <= g_uma.nrg ? &g_uma.rg[h->rid] : NULL; /* the slots in use are 1 to nrg */
+    if (!r || !r->live || r->gen != h->gen) return 0;
+    if (r->bgen != h->bgen) {
+        if (rg_blk(r, h->cpu, len)) return 0;
+        h->bgen = r->bgen;
+    }
     return 1;
 }
+u64 vk_uma_region_clock(void) { return g_uma.clock; }
+/* each part only grows, so the sum stays the same while every part does, and moves when one does */
+u64 vk_uma_slot_clock(void) {
+    if (atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) return 0;
+    return (u64)vk_buf_map_gen() + 1;
+}
+u64 vk_uma_barrier_no(void) { return g_uma.barrier_no; }
+int vk_uma_restamp(VkUmaHold* h, u64 len) {
+    if (!vk_uma_hold_check(h, len)) return 0;
+    Rgn* r = &g_uma.rg[h->rid];
+    if (!rgn_bound(r, h->rid)) return 0;
+    VkBuffer b;
+    u64 o;
+    read_in(r, h->cpu, len, 1, &b, &o);
+    return 1;
+}
+int vk_uma_written_since_barrier(u64 cpu, u64 len) { return st_since(UMA_WSEQ, cpu, len, g_uma.barrier_no); }
 int vk_uma_read_cpu(u64 cpu, u64 len, u64 align, int ordered, VkBuffer* buf, u64* off) {
     if (!len || atomic_load_explicit(&g_uma.any_dead, memory_order_acquire)) return 0;
     const u32 rid = rid_at(cpu);
@@ -1849,9 +2010,13 @@ int vk_uma_read_cpu(u64 cpu, u64 len, u64 align, int ordered, VkBuffer* buf, u64
     return 1;
 }
 void vk_uma_fast_counts(u64* hits, u64* blk) {
-    *hits = g_uma.fast_hits;
-    *blk = g_uma.fast_miss[UMA_FAST_BLK];
+    *hits = *blk = 0;
+    for (u32 k = 0; k < VK_RC_SLOTS; k++) {
+        *hits += g_uma_slot[k].fast_hits;
+        *blk += g_uma_slot[k].fast_miss[UMA_FAST_BLK];
+    }
 }
+u64 vk_uma_old_walks(void) { return atomic_load_explicit(&g_uma.old_walks, memory_order_relaxed); }
 /* draw_state_check=1: what the old chain's own checks of uma.c say of a range the fast path bound at buf, off: the
    reason it would not be that, NULL when it would */
 const char* vk_uma_read_differs(u64 gva, u64 len, VkBuffer buf, u64 off) {
@@ -1927,8 +2092,18 @@ void vk_uma_ordered(void) {
     g_uma.order_sub = vk_submit_number();
     g_uma.order_asked = 0;
 }
+/* [*cpu, *cpu + *len) out to whole pages: the tables stamp pages (rg_stamp, write_pages_stamp), so the range's stamp
+   is that of its pages. A memo by them meets the draws that read other bytes of the same pages: a third of one game's
+   stamps of reads in place */
+static void page_span(u64* cpu, u64* len) {
+    const u64 lo = *cpu & ~0xFFFull;
+    *len = ((*cpu + *len + 0xFFF) & ~0xFFFull) - lo;
+    *cpu = lo;
+}
 static void note_read(u64 cpu, u64 len) {
-    Seen* m = &g_uma.rmemo[(u32)(((cpu ^ (len << 32)) * 0x9E3779B97F4A7C15ull) >> 56)];
+    if (!len) return;
+    page_span(&cpu, &len);
+    Seen* m = &g_uma.rmemo[vk_render_slot()][(u32)(((cpu ^ (len << 32)) * 0x9E3779B97F4A7C15ull) >> 56)];
     if (m->cpu == cpu && m->len == len && m->sub == g_uma.barrier_no + 1) return;
     *m = (Seen){cpu, len, g_uma.barrier_no + 1};
     st_stamp(UMA_RSEQ, cpu, len, g_uma.barrier_no + 1);
@@ -1942,13 +2117,13 @@ int vk_uma_write(u64 gva, u64 len, u64 align, int ordered, VkBuffer* buf, u64* o
         g_uma.refused[VK_UMA_REFUSED_RUN]++;
         return 0;
     }
-    for (u32 i = 0; i < g_uma.nprep; i++) /* bound twice in one draw: the same binding */
-        if (g_uma.prep[i].gva == gva && g_uma.prep[i].len == len) {
+    for (u32 i = 0; i < t_uma_prep.n; i++) /* bound twice in one draw: the same binding */
+        if (t_uma_prep.prep[i].gva == gva && t_uma_prep.prep[i].len == len) {
             if (bind(cpu, len, align, buf, off)) return 1;
             g_uma.refused[VK_UMA_REFUSED_REGION]++;
             return 0;
         }
-    int why = g_uma.nprep == UMA_PREP_N                      ? VK_UMA_REFUSED_FULL
+    int why = t_uma_prep.n == UMA_PREP_N                      ? VK_UMA_REFUSED_FULL
               : write_pages_since(&g_uma.front, 0, cpu, len) ? VK_UMA_REFUSED_FRONT
               : !bind(cpu, len, align, buf, off)             ? VK_UMA_REFUSED_REGION
                                                              : -1;
@@ -1957,7 +2132,7 @@ int vk_uma_write(u64 gva, u64 len, u64 align, int ordered, VkBuffer* buf, u64* o
         return 0;
     }
     order(cpu, len, 1, ordered);
-    g_uma.prep[g_uma.nprep++] = (Out){gva, cpu, len, 0};
+    t_uma_prep.prep[t_uma_prep.n++] = (Out){gva, cpu, len, 0};
     return 1;
 }
 /* the GPU writes guest memory [cpu, cpu + len) in place in the submit being recorded: pending until it is done */
@@ -1987,16 +2162,16 @@ static void out_add(u64 gva, u64 cpu, u64 len) {
     atomic_store_explicit(&g_uma_any, 1, memory_order_relaxed);
 }
 void vk_uma_writes_commit(void) {
-    for (u32 i = 0; i < g_uma.nprep; i++) out_add(g_uma.prep[i].gva, g_uma.prep[i].cpu, g_uma.prep[i].len);
-    g_uma.nprep = 0;
+    for (u32 i = 0; i < t_uma_prep.n; i++) out_add(t_uma_prep.prep[i].gva, t_uma_prep.prep[i].cpu, t_uma_prep.prep[i].len);
+    t_uma_prep.n = 0;
 }
-void vk_uma_writes_abort(void) { g_uma.nprep = 0; }
+void vk_uma_writes_abort(void) { t_uma_prep.n = 0; }
 /* The writes in place of the draw being set up so far (vk_uma_prep_mark), and those after the mark undone: a group of
    bindings that went to the atlas after some of its writes were bound in place leaves none of them pending. The
    barriers order recorded for them stay, which only order more */
-u32 vk_uma_prep_mark(void) { return g_uma.nprep; }
+u32 vk_uma_prep_mark(void) { return t_uma_prep.n; }
 void vk_uma_writes_rollback(u32 mark) {
-    if (mark < g_uma.nprep) g_uma.nprep = mark;
+    if (mark < t_uma_prep.n) t_uma_prep.n = mark;
 }
 void vk_uma_no_wait(int on) { g_uma.no_wait = on; }
 u64 vk_uma_regions(void) { return g_uma.regions; }
@@ -2057,24 +2232,48 @@ int vk_uma_pending_cpu(u64 cpu, u64 len) {
 u64 vk_uma_writes(void) { return atomic_load_explicit(&g_uma.out_pages.adds, memory_order_relaxed); }
 u64 vk_uma_out_waits(void) { return g_uma.out_waits; }
 void vk_uma_writer(u64 prog) { g_uma.writer = prog; }
+/* prog's slot in the table, UMA_SOON_N for none */
+static u32 soon_slot(u64 prog) {
+    for (u32 i = (u32)(prog % UMA_SOON_N), k = 0; k < UMA_SOON_N; k++, i = (i + 1) % UMA_SOON_N) {
+        if (g_uma.soon[i] == prog) return i;
+        if (!g_uma.soon[i]) return UMA_SOON_N;
+    }
+    return UMA_SOON_N;
+}
+static int soon_lives(u32 i) { return g_vk_present - g_uma.soon_at[i] <= UMA_SOON_PRESENTS; }
 /* whether a dispatch of prog goes to the GPU at once: a CPU reader waited for one of its writes while it was still in
-   the submission being recorded. A full table answers yes for every program, as before there was one */
+   the submission being recorded, and one waited for a write of it in the last UMA_SOON_PRESENTS presents. A full
+   table answers yes for every program, as before there was one */
 int vk_uma_read_soon(u64 prog) {
     if (g_uma.nsoon == UMA_SOON_N) return 1;
-    for (u32 i = (u32)(prog % UMA_SOON_N), k = 0; k < UMA_SOON_N; k++, i = (i + 1) % UMA_SOON_N) {
-        if (g_uma.soon[i] == prog) return 1;
-        if (!g_uma.soon[i]) return 0;
-    }
-    return 1;
+    const u32 i = soon_slot(prog);
+    return i < UMA_SOON_N && soon_lives(i);
 }
-static void read_soon_add(u64 prog) {
-    if (!prog || vk_uma_read_soon(prog)) return;
-    for (u32 i = (u32)(prog % UMA_SOON_N);; i = (i + 1) % UMA_SOON_N)
-        if (!g_uma.soon[i]) {
-            g_uma.soon[i] = prog;
-            g_uma.nsoon++;
-            return;
-        }
+/* a CPU reader waited for a write of prog. open (the write was still in the submission being recorded): its dispatches
+   go at once from now on, in the first slot of its chain that is free or holds a program no reader waited for in that
+   time. Else (submitted, as they go at once) only while they do */
+static void read_soon_note(u64 prog, int open) {
+    if (!prog) return;
+    u32 i = soon_slot(prog);
+    if (i == UMA_SOON_N) {
+        if (!open) return;
+        for (u32 k = 0, j = (u32)(prog % UMA_SOON_N); k < UMA_SOON_N; k++, j = (j + 1) % UMA_SOON_N)
+            if (!g_uma.soon[j] || !soon_lives(j)) {
+                i = j;
+                break;
+            }
+        if (i == UMA_SOON_N) return;
+        if (!g_uma.soon[i]) g_uma.nsoon++;
+        g_uma.soon[i] = prog;
+    } else if (!open && !soon_lives(i))
+        return;
+    g_uma.soon_at[i] = g_vk_present;
+}
+/* the programs whose dispatches go at once now, for the statistics */
+static u32 soon_live_count(void) {
+    u32 n = 0;
+    for (u32 i = 0; i < UMA_SOON_N; i++) n += g_uma.soon[i] && soon_lives(i);
+    return n;
 }
 /* the newest in-place write over guest memory [cpu, cpu + n), NULL for none */
 static const Out* newest_out(u64 cpu, u64 n) {
@@ -2096,12 +2295,13 @@ static void wait_out_why(const Out* o, int why) {
     if (sub > vk_last_submit()) {
         g_uma.open_waits++;
         g_uma.wait_open[why]++;
-        read_soon_add(o->prog);
+        read_soon_note(o->prog, 1);
         if (let_go)
             vk_finish_letting_go();
         else
             vk_finish();
     } else {
+        read_soon_note(o->prog, 0); /* its dispatches went at once, and a reader still waits for them */
         const int paused = let_go && vk_lock_pause();
         vk_wait_submit(sub);
         vk_lock_resume(paused);
@@ -2245,11 +2445,12 @@ void vk_uma_gpu_wrote(u64 cpu, u64 len) {
 /* the pages of [cpu, cpu + len) as read in place by the submit being recorded: once a submit for each range, as draws
    bind the same ranges again and again */
 static void hz_mark(u64 cpu, u64 len) {
+    if (!len) return;
+    page_span(&cpu, &len);
     u32 h = (u32)(((cpu ^ (len << 32)) * 0x9E3779B97F4A7C15ull) >> 56);
-    if (g_uma.seen[h].cpu == cpu && g_uma.seen[h].len == len && g_uma.seen[h].sub == g_uma.bound) return;
-    g_uma.seen[h].cpu = cpu;
-    g_uma.seen[h].len = len;
-    g_uma.seen[h].sub = g_uma.bound;
+    Seen* const m = &t_us.seen[h];
+    if (m->cpu == cpu && m->len == len && m->sub == g_uma.bound) return;
+    *m = (Seen){cpu, len, g_uma.bound};
     st_stamp(UMA_LIVE, cpu, len, g_uma.bound);
     if (g_uma.chk) write_pages_stamp(&g_uma.chk->live, cpu, len, g_uma.bound);
 }
@@ -2263,6 +2464,7 @@ static void hz_old(u64 cpu, u64 len) { write_pages_stamp(&g_uma.live, cpu, len, 
 static void gpu_wrote(u64 cpu, u64 n) {
     u64 done = atomic_load_explicit(&g_uma.hz_done, memory_order_relaxed), dummy;
     if (!n) return;
+    vk_mirror_runtime_wrote(cpu, n); /* its pages go with the mirror's next sync */
     /* the LIVE stamps of the regions there, under lk (their tables go only under it), when a region holds a window
        of it or one that went may still. A stamp stored as this reads it may be missed: its submit is one the write
        did not need to wait for */
@@ -2277,7 +2479,7 @@ static void gpu_wrote(u64 cpu, u64 n) {
         if (hit) atomic_fetch_add_explicit(&g_uma.hazards, 1, memory_order_relaxed);
         return;
     }
-    if (!atomic_load_explicit(&g_uma.old_any[UMA_LIVE], memory_order_relaxed) ||
+    if (atomic_load_explicit(&g_uma.old_max[UMA_LIVE], memory_order_relaxed) <= done ||
         !write_pages_since(&g_uma.live, done, cpu, n))
         return;
     vk_submit_progress(&dummy, &done);
@@ -2358,6 +2560,14 @@ void vk_uma_frame(void) {
     if (g_vk_present % 600) return;
     u64 bytes = 0;
     for (u32 i = 0; i < g_uma.nimp; i++) bytes += g_uma.imp[i].size;
+    UmaSlot sum = {0}; /* the slots' counts, added up */
+    for (u32 k = 0; k < VK_RC_SLOTS; k++) {
+        const UmaSlot* const sl = &g_uma_slot[k];
+        sum.hits += sl->hits;
+        sum.hit_bytes += sl->hit_bytes;
+        sum.fast_hits += sl->fast_hits;
+        for (u32 w = 0; w < UMA_FAST_N; w++) sum.fast_miss[w] += sl->fast_miss[w];
+    }
     LOG("vulkan: in place over 600 presents: %llu ranges (%llu MB bound) read in guest memory, %llu copied; %llu "
         "imports made (%llu MB, %llu ms), %llu spans refused, %llu dropped; %u imports hold %llu MB; %llu hazards (a "
         "GPU-side write on a page that unfinished work reads in place); %llu waits for that work before a trap or a "
@@ -2365,7 +2575,7 @@ void vk_uma_frame(void) {
         "%llu barriers for it, %llu waits for it; %u chunks GPU memory where they are (%llu made, %llu given back); "
         "%llu writes, %llu the same range as one of the same submission, %llu pages counted\n"
         "vulkan:   those waits by who asked: %llu region, %llu mem-need, %llu mem-need-cpu, %llu front-write\n",
-        (unsigned long long)g_uma.hits, (unsigned long long)(g_uma.hit_bytes >> 20), (unsigned long long)g_uma.misses,
+        (unsigned long long)sum.hits, (unsigned long long)(sum.hit_bytes >> 20), (unsigned long long)g_uma.misses,
         (unsigned long long)g_uma.imports, (unsigned long long)(g_uma.import_bytes >> 20),
         (unsigned long long)(g_uma.import_ns / 1000000), (unsigned long long)g_uma.failed,
         (unsigned long long)g_uma.dropped, g_uma.nimp, (unsigned long long)(bytes >> 20),
@@ -2380,14 +2590,18 @@ void vk_uma_frame(void) {
         (unsigned long long)atomic_load_explicit(&g_uma.wait_by[2], memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_uma.wait_by[3], memory_order_relaxed));
     LOG("vulkan:   imports declined: %llu chunked, %llu unmade over imports, %llu unmapped, %llu over the cap, %llu "
-        "refused before, %llu table full\n",
+        "refused before, %llu table full; %llu regions made with holes of free pages, %llu of them ended by a change of "
+        "the mappings over them, %llu with a view's pool pages in them\n",
         (unsigned long long)g_uma.imp_why[0], (unsigned long long)g_uma.imp_why[1],
         (unsigned long long)g_uma.imp_why[2], (unsigned long long)g_uma.imp_why[3],
-        (unsigned long long)g_uma.imp_why[4], (unsigned long long)g_uma.imp_why[5]);
+        (unsigned long long)g_uma.imp_why[4], (unsigned long long)g_uma.imp_why[5], (unsigned long long)g_uma.holed,
+        (unsigned long long)g_uma.holed_gone, (unsigned long long)g_uma.pooled);
     memset(g_uma.imp_why, 0, sizeof g_uma.imp_why);
+    g_uma.holed = g_uma.holed_gone = g_uma.pooled = 0;
     LOG("vulkan: dispatches left for the stream's end over 600 presents: %llu; waits for writes in place still "
-        "unsubmitted: %llu; programs whose dispatches go at once: %u\n",
-        (unsigned long long)g_vk_cs_left, (unsigned long long)g_uma.open_waits, g_uma.nsoon);
+        "unsubmitted: %llu; programs whose dispatches go at once: %u (%u of them for a reader of the last %u presents)\n",
+        (unsigned long long)g_vk_cs_left, (unsigned long long)g_uma.open_waits, g_uma.nsoon, soon_live_count(),
+        UMA_SOON_PRESENTS);
     /* what tells why reading in place costs more than copying (uma_copies): the barriers order records, before a read
        of a page written in place in the submission being recorded or in an earlier one, or before a write; those that
        ended a rendering pass; the writes in place refused, by why; the regions merged and the waits for their writes
@@ -2432,17 +2646,21 @@ void vk_uma_frame(void) {
     LOG("vulkan:   page model over 600 presents: %llu reads bound in place with no other check, %llu took the "
         "old chain (%llu a region going, %llu not one run, %llu in no region, %llu across a region's edge, %llu "
         "blk, %llu off the alignment); %u regions with tables, %u that went kept, %llu KB of tables; %llu "
-        "differences of the cross-check since the start\n",
-        (unsigned long long)g_uma.fast_hits,
-        (unsigned long long)(g_uma.fast_miss[UMA_FAST_DEAD] + g_uma.fast_miss[UMA_FAST_RUN] +
-                             g_uma.fast_miss[UMA_FAST_NONE] + g_uma.fast_miss[UMA_FAST_EDGE] +
-                             g_uma.fast_miss[UMA_FAST_BLK] + g_uma.fast_miss[UMA_FAST_ALIGN]),
-        (unsigned long long)g_uma.fast_miss[UMA_FAST_DEAD], (unsigned long long)g_uma.fast_miss[UMA_FAST_RUN],
-        (unsigned long long)g_uma.fast_miss[UMA_FAST_NONE], (unsigned long long)g_uma.fast_miss[UMA_FAST_EDGE],
-        (unsigned long long)g_uma.fast_miss[UMA_FAST_BLK], (unsigned long long)g_uma.fast_miss[UMA_FAST_ALIGN], live,
-        kept, (unsigned long long)(words * 8 >> 10), (unsigned long long)g_uma.check_diffs);
-    g_uma.fast_hits = 0;
-    memset(g_uma.fast_miss, 0, sizeof g_uma.fast_miss);
+        "questions walked the tables of the pages in no region; %llu differences of the cross-check since the start\n",
+        (unsigned long long)sum.fast_hits,
+        (unsigned long long)(sum.fast_miss[UMA_FAST_DEAD] + sum.fast_miss[UMA_FAST_RUN] +
+                             sum.fast_miss[UMA_FAST_NONE] + sum.fast_miss[UMA_FAST_EDGE] +
+                             sum.fast_miss[UMA_FAST_BLK] + sum.fast_miss[UMA_FAST_ALIGN]),
+        (unsigned long long)sum.fast_miss[UMA_FAST_DEAD], (unsigned long long)sum.fast_miss[UMA_FAST_RUN],
+        (unsigned long long)sum.fast_miss[UMA_FAST_NONE], (unsigned long long)sum.fast_miss[UMA_FAST_EDGE],
+        (unsigned long long)sum.fast_miss[UMA_FAST_BLK], (unsigned long long)sum.fast_miss[UMA_FAST_ALIGN], live,
+        kept, (unsigned long long)(words * 8 >> 10),
+        (unsigned long long)atomic_exchange_explicit(&g_uma.old_walks, 0, memory_order_relaxed),
+        (unsigned long long)g_uma.check_diffs);
+    for (u32 k = 0; k < VK_RC_SLOTS; k++) {
+        g_uma_slot[k].fast_hits = 0;
+        memset(g_uma_slot[k].fast_miss, 0, sizeof g_uma_slot[k].fast_miss);
+    }
     memset(g_uma.order_n, 0, sizeof g_uma.order_n);
     memset(g_uma.order_pass, 0, sizeof g_uma.order_pass);
     g_uma.order_left = 0;
@@ -2451,7 +2669,8 @@ void vk_uma_frame(void) {
     memset(g_uma.wait_open, 0, sizeof g_uma.wait_open);
     g_uma.merges = g_uma.merged = 0;
     g_vk_cs_left = g_uma.open_waits = 0;
-    g_uma.hits = g_uma.hit_bytes = g_uma.misses = g_uma.imports = g_uma.import_bytes = g_uma.import_ns = g_uma.failed =
+    for (u32 k = 0; k < VK_RC_SLOTS; k++) g_uma_slot[k].hits = g_uma_slot[k].hit_bytes = 0;
+    g_uma.misses = g_uma.imports = g_uma.import_bytes = g_uma.import_ns = g_uma.failed =
         g_uma.dropped = g_uma.quiesces = g_uma.waits = g_uma.written_bytes = g_uma.barriers = g_uma.out_waits =
             g_uma.published = g_uma.chunks_made = g_uma.chunks_gone = g_uma.out_n = g_uma.out_same =
                 g_uma.out_npages = 0;
@@ -2502,6 +2721,24 @@ void vk_uma_owning(u64 cpu, u64 size) {
 void vk_uma_mapping_begin(u64 cpu, u64 size) {
     u64 end = size == ~0ull || cpu + size < cpu ? ~0ull : cpu + size;
     if (!vk_uma()) return;
+    /* a region with holes: a change over it may map a hole, whose new pages it doesn't hold. It goes, as one whose
+       pages changed (pages_replaced). Its own pages are still its buffer's, and a dead one moves them back with no
+       landing first (imp_let_go): the writes in place pending in all of it land now, before it is marked */
+    for (u32 i = 0; i < g_uma.nimp; i++)
+        if (g_uma.imp[i].holes && !g_uma.imp[i].dead && g_uma.imp[i].cpu < end &&
+            cpu < g_uma.imp[i].cpu + g_uma.imp[i].size) {
+            const u64 lo = g_uma.imp[i].cpu, hi = lo + g_uma.imp[i].size, n = g_uma.nimp;
+            region_writes_land(lo, hi);
+            if (g_uma.nimp != n) { /* the landing moved the table: from the start */
+                i = (u32)-1;
+                continue;
+            }
+            pm_lock(&g_uma.lk);
+            g_uma.imp[i].dead = 1;
+            atomic_store_explicit(&g_uma.any_dead, 1, memory_order_release);
+            pm_unlock(&g_uma.lk);
+            g_uma.holed_gone++;
+        }
     gone_kill(cpu, end);
     region_writes_land(cpu, end);
     if (quiesce(cpu, size)) vk_rec_sync();
@@ -2589,11 +2826,43 @@ static int front_piece(void* ctx, u32 rid, u64 at, u64 n) { /* front_write's, in
     if (rid) rg_front_run(&g_uma.rg[rid], at, n);
     return 0;
 }
+/* A run of the runtime's writes under one hold of vk_lock (vk_uma_front_batch: release.c's reports, about 1,300 a
+   frame in one game): the pages whose reads in place front_write found needing no wait. Nothing records a draw or a
+   dispatch while the lock is held, so no read in place is stamped meanwhile, and the submit done only grows: the answer
+   holds for the rest of the run while no submit is made. Three lookups for each report's write were 0.7 ms a frame of
+   the release thread's hold of the lock, which the renderer thread waited behind */
+#define FW_PAGES 8
+static _Thread_local struct {
+    int on;
+    u32 n;
+    u64 submit;          /* vk_submit_number() when the pages were found */
+    u64 page[FW_PAGES]; /* page + 1 */
+} t_fw;
+void vk_uma_front_batch(int on) {
+    t_fw.on = on;
+    t_fw.n = 0;
+}
+static int fw_known(u64 pg) {
+    if (!t_fw.on || t_fw.submit != vk_submit_number()) return 0;
+    for (u32 i = 0; i < t_fw.n && i < FW_PAGES; i++)
+        if (t_fw.page[i] == pg + 1) return 1;
+    return 0;
+}
+static void fw_note(u64 pg) {
+    if (!t_fw.on) return;
+    if (t_fw.submit != vk_submit_number()) {
+        t_fw.submit = vk_submit_number();
+        t_fw.n = 0;
+    }
+    t_fw.page[t_fw.n++ % FW_PAGES] = pg + 1;
+}
 static void front_write(u64 cpu, u64 n) {
     u64 submitted, done, wait = 0;
     write_pages_stamp(&g_uma.front, cpu, n, 1);
     st_pieces(cpu, n, front_piece, NULL); /* blk in the regions there: the fast path takes it no more */
     if (vk_uma_pending_cpu(cpu, n)) wait_out_why(newest_out(cpu, n), 3); /* the GPU's bytes first, then the runtime's */
+    const u64 pg = cpu >> 12, one = pg == (cpu + n - 1) >> 12; /* a write within one page */
+    if (one && fw_known(pg)) return;
     vk_submit_progress(&submitted, &done);
     if (live_since(cpu, n, g_uma.seg ? g_uma.seg - 1 : 0))
         wait = vk_submit_number(); /* looked up since the draw being set up began */
@@ -2601,7 +2870,14 @@ static void front_write(u64 cpu, u64 n) {
         wait = g_uma.lag_hi;
     else if (live_since(cpu, n, done))
         wait = vk_last_submit();
-    if (!wait) return;
+    if (!wait) {
+        /* the whole page: the next write in it asks about the page's other bytes, which these lookups didn't */
+        if (one && !live_since(pg << 12, 0x1000, g_uma.seg ? g_uma.seg - 1 : 0) &&
+            !(g_uma.lag_hi > done && live_since(pg << 12, 0x1000, g_uma.lag_lo ? g_uma.lag_lo - 1 : 0)) &&
+            !live_since(pg << 12, 0x1000, done))
+            fw_note(pg);
+        return;
+    }
     g_uma.waits++;
     read_done(wait);
 }

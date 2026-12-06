@@ -76,6 +76,13 @@ enum {
     NVN_COUNT_INLINE_MOVED,
     NVN_COUNT_BASE_ONLY,
     NVN_COUNT_BLOCKS,
+    /* nvn_binds: the binds translated at the bind by the pools' index, by a walk of the GMMU, not one run of guest
+       memory; and those whose translation was kept (the same address and size, and the same mappings) */
+    NVN_COUNT_XL_POOL,
+    NVN_COUNT_XL_GMMU,
+    NVN_COUNT_XL_NONE,
+    NVN_COUNT_XL_KEPT,
+    NVN_COUNT_VF_IDS, /* the vertex format ids given (a format not in the table) */
     NVN_COUNTS
 };
 /* the file's state, g_nvn.draw (gpu/nvn/nvn_state.h): the device's window origin and depth mode, for every queue (set

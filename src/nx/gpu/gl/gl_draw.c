@@ -162,6 +162,7 @@ static u64 ring_take(u64 size) {
    runtime writes into guest memory the GPU reads: the ring's addresses come round again with new bytes */
 static u64 ring_put(const void* src, u64 size) {
     u64 at = ring_take(size);
+    gpu_mem_will_write_cpu(at, size);
     memcpy(GP(at), src, size);
     gpu_mem_written_cpu(at, size);
     return at;
@@ -172,6 +173,7 @@ static u64 ring_put(const void* src, u64 size) {
 static void descriptor_put(u64 slot, const u32 words[8]) {
     if (!memcmp(GP(slot), words, 32)) return;
     gl_draw_wait(0, g_gl_draw.issued);
+    gpu_mem_will_write_cpu(slot, 32);
     memcpy(GP(slot), words, 32);
     gpu_mem_written_cpu(slot, 32);
 }

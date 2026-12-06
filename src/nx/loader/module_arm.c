@@ -33,11 +33,26 @@
 #define BLOCK_LIMIT 65536
 /* the most blocks one block goes on to: a32_next and thumb_next queue its branch's target and what follows it */
 #define SUCCESSORS  2
+/* A unit's object is at most half of what the machine's calls reach (B and BL: 128 MiB on arm64, 32 on ppc64),
+   where the island of veneers the linker puts after the unit's code is in reach of all of it (object/link_elf.c,
+   snx_elf_layout). A unit's size is cut by what its instructions are expected to make in the host's code: measured at
+   about 110 bytes of a 32-bit instruction on arm64 (one game's 4.4 M instructions came to 461 MiB) and about 296 on
+   ppc64 (a census program's 65,536 instructions came to 18.5 MiB). The estimate is not a promise, so a unit over the
+   half is kept, and only one over the whole reach, which cannot link, is said */
+#define UNIT_BYTES_AN_INSTRUCTION 256
 
 typedef struct {
     SnxU32 key; /* the address, with bit 0 set for Thumb */
     SnxU32 units;
 } Block;
+/* one run of blocks the native back end made, as one object that the module is linked from: a code unit. Blocks of a
+   unit branch to each other directly; a branch to another unit's block goes through a veneer. The whole game's code in
+   one object made every branch of it too far to reach once the text passed 128 MiB (one 32-bit game: 553,972 blocks,
+   461 MiB) */
+typedef struct {
+    unsigned char* data;
+    size_t size, blocks;
+} Unit;
 typedef struct {
     const SnxProgram* program;
     Block* blocks;
@@ -47,9 +62,11 @@ typedef struct {
     SnxU32* work;
     size_t work_count, work_capacity;
     int collect; /* queue only lists the keys in work, for one block's successors (block_next) */
-    /* the native back end, which makes each block as it is found (the first thread's, whose object takes the others'
-       blocks) */
+    /* the native back end, which makes each block as it is found */
     SnxNativeArm* x64;
+    /* the objects the module is linked from, one for each code unit, in the order the units were completed */
+    Unit* units;
+    size_t unit_count, unit_capacity;
 } Discovery;
 
 /* the code from address to the end of its module's text, and how many bytes of it */
@@ -247,10 +264,18 @@ static size_t block_next(const SnxProgram* p, SnxU32 key, size_t units, size_t c
 static size_t x64_next(void* user, uint32_t key, size_t units, size_t count, uint32_t keys[2]) {
     return block_next((const SnxProgram*)user, key, units, count, keys);
 }
-/* one thread of discovery's: its native back end, whose blocks go into the module's object */
+/* one thread of discovery's: its native back end, whose blocks go into the module's units, a new object for each unit
+   the thread finishes */
 typedef struct {
     SnxNativeArm* x64;
     char error[256];
+    /* the unit under way: the blocks this thread's back end has made since its last object, and the instructions they
+       cover (words of A32 code, halfwords of Thumb) */
+    size_t pending_blocks, pending_instr;
+    /* what one unit's code may come to, half of what the machine's calls reach */
+    size_t ceiling;
+    Unit* units;
+    size_t unit_count, unit_capacity;
 } Finder;
 /* a key of a round: the words its block covers, and the words the block compiler was given (Thumb's successors read
    them as it walked them) */
@@ -272,6 +297,34 @@ typedef struct {
     Finder* finder;
 } Round;
 
+/* the blocks this thread's back end has made since its last object, as one object of the module; the back end is
+   empty again. 0, or -1 with the reason in f->error */
+static int flush_unit(Finder* f) {
+    unsigned char* object = NULL;
+    size_t size = 0, blocks = 0;
+    if (!f->pending_blocks) return 0;
+    if (snx_native_arm_object(f->x64, &object, &size, &blocks)) {
+        snprintf(f->error, sizeof f->error, "%s back end: out of memory for the object of %zu blocks",
+                 snx_native_name(), f->pending_blocks);
+        return -1;
+    }
+    if (f->unit_count == f->unit_capacity) {
+        f->unit_capacity = f->unit_capacity ? f->unit_capacity * 2 : 16;
+        f->units = (Unit*)snx_realloc(f->units, f->unit_capacity * sizeof(*f->units));
+    }
+    f->units[f->unit_count++] = (Unit){object, size, blocks};
+    f->pending_blocks = 0;
+    f->pending_instr = 0;
+    /* over half of the reach is only a unit larger than the estimate aimed for, which still links: the island of
+       veneers after it is inside the branch reach. Over the whole reach it cannot, and the linker would say so of
+       some relocation rather than of the block that made the object this large */
+    if (size > 2 * f->ceiling)
+        snx_error("a code unit of %zu blocks came to %.1f MiB, more than the %.1f MiB a branch reaches: the block "
+                  "that came out this large is the one to look at",
+                  blocks, (double)size / 1048576.0, (double)(2 * f->ceiling) / 1048576.0);
+    return 0;
+}
+
 /* one key: its block made by the native back end into f's blocks, k->units the words or halfwords it covers of the
    k->count it was given. It reads the guest's code in place, as far as the block goes. 0, or -1 with the reason in
    f->error */
@@ -289,6 +342,9 @@ static int find(Finder* f, const SnxProgram* p, Found* k) {
         return -1;
     }
     k->units = consumed;
+    f->pending_blocks += 1;
+    f->pending_instr += consumed;
+    if ((SnxU64)f->pending_instr * UNIT_BYTES_AN_INSTRUCTION >= (SnxU64)f->ceiling && flush_unit(f)) return -1;
     return 0;
 }
 static void round_lock(Round* r) {
@@ -386,6 +442,7 @@ static int discover(Discovery* d, const SnxCodegenOptions* options, unsigned thr
     int rc = 0;
     for (size_t i = 0; i < threads; ++i) {
         finders[i].x64 = i ? snx_native_arm_new() : d->x64;
+        finders[i].ceiling = (size_t)(snx_native_reach(NULL) / 2);
         if (!finders[i].x64) {
             snprintf(error, error_size, "out of memory");
             rc = -1;
@@ -439,14 +496,22 @@ static int discover(Discovery* d, const SnxCodegenOptions* options, unsigned thr
 done:
     free(r.found);
     for (unsigned i = 0; i < threads; ++i) {
-        /* each thread's blocks into the first's object */
-        if (i && finders[i].x64) {
-            if (!rc && snx_native_arm_absorb(d->x64, finders[i].x64)) {
-                snprintf(error, error_size, "out of memory");
-                rc = -1;
-            }
-            snx_native_arm_free(finders[i].x64);
+        if (!finders[i].x64) continue;
+        /* this thread's last unit, and every unit it made, into the module's objects */
+        if (!rc && flush_unit(&finders[i])) {
+            snprintf(error, error_size, "%s", finders[i].error);
+            rc = -1;
         }
+        for (size_t u = 0; u < finders[i].unit_count; ++u) {
+            if (d->unit_count == d->unit_capacity) {
+                d->unit_capacity = d->unit_capacity ? d->unit_capacity * 2 : 16;
+                d->units = (Unit*)snx_realloc(d->units, d->unit_capacity * sizeof(*d->units));
+            }
+            d->units[d->unit_count++] = finders[i].units[u];
+        }
+        free(finders[i].units);
+        snx_native_arm_free(finders[i].x64);
+        if (finders[i].x64 == d->x64) d->x64 = NULL;
     }
     free(finders);
     return rc;
@@ -482,11 +547,12 @@ static const char* base_name(const char* path) {
 
 int snx_build_module_arm(SnxProgram* loaded, const SnxCodegenOptions* options, const SnxModuleBuild* build) {
     Discovery d;
-    SnxLinkInput inputs[3];
+    SnxLinkInput* inputs = NULL;
     SnxLinkOutput linked;
-    unsigned char *module_object = NULL, *x64_object = NULL;
-    size_t module_size = 0, x64_size = 0, i, n = 0;
+    unsigned char* module_object = NULL;
+    size_t module_size = 0, i, n = 0;
     SnxU32* keys = NULL;
+    char** unit_names = NULL;
     const char* exports[1];
     char error[1024], *tmp = NULL;
     double start;
@@ -515,11 +581,17 @@ int snx_build_module_arm(SnxProgram* loaded, const SnxCodegenOptions* options, c
     }
     qsort(d.blocks, d.count, sizeof(*d.blocks), compare_block);
     if (!options->quiet) printf("AArch32: %lu blocks found (%.1f s)\n", (unsigned long)d.count, snx_seconds() - start);
-    if (snx_native_arm_object(d.x64, &x64_object, &x64_size, NULL)) {
-        snx_error("%s back end: out of memory", snx_native_name());
-        goto done;
-    }
+    /* this line is parsed by tests/recompile_census.c:503-510, whose kind is the run of letters, digits and spaces
+       after the count: nothing may follow the kind on it, so the units are a line of their own */
     if (!options->quiet) printf("%s back end: %zu of %zu AArch32 blocks\n", snx_native_name(), d.count, d.count);
+    if (!options->quiet) {
+        size_t largest = 0;
+        for (i = 0; i < d.unit_count; ++i)
+            if (d.units[i].size > largest) largest = d.units[i].size;
+        /* each unit is one object, whose branches reach from the island of veneers after it */
+        printf("%s back end: %zu code units, the largest %.1f MB\n", snx_native_name(), d.unit_count,
+               (double)largest / 1000000.0);
+    }
     start = snx_seconds();
     keys = (SnxU32*)snx_alloc((d.count + 1) * sizeof(*keys));
     for (i = 0; i < d.count; ++i) keys[i] = d.blocks[i].key;
@@ -533,17 +605,21 @@ int snx_build_module_arm(SnxProgram* loaded, const SnxCodegenOptions* options, c
         snx_report_unit(1, 1, "module", label, 0, snx_seconds() - start);
         free(label);
     }
-    /* the one the recompiler's build compiled (rtlib_object.h) */
+    /* a unit's object each, named for the linker's messages, after the one the recompiler's build compiled
+       (rtlib_object.h) and the descriptor of the blocks */
+    inputs = (SnxLinkInput*)snx_alloc((d.unit_count + 2) * sizeof(*inputs));
+    unit_names = (char**)snx_alloc((d.unit_count + 1) * sizeof(*unit_names));
     inputs[n].data = (unsigned char*)snx_armlib_object;
     inputs[n].size = (size_t)snx_armlib_object_size;
     inputs[n++].name = "armlib";
     inputs[n].data = module_object;
     inputs[n].size = module_size;
     inputs[n++].name = "module";
-    if (x64_object) {
-        inputs[n].data = x64_object;
-        inputs[n].size = x64_size;
-        inputs[n++].name = "native blocks";
+    for (i = 0; i < d.unit_count; ++i) {
+        unit_names[i] = snx_format("native blocks %zu", i + 1);
+        inputs[n].data = d.units[i].data;
+        inputs[n].size = d.units[i].size;
+        inputs[n++].name = unit_names[i];
     }
     exports[0] = "snx_module_arm";
     if (snx_link(inputs, n, exports, 1, base_name(build->output), &linked, error, sizeof(error))) {
@@ -562,9 +638,15 @@ int snx_build_module_arm(SnxProgram* loaded, const SnxCodegenOptions* options, c
     rc = 0;
 done:
     free(module_object);
-    free(x64_object);
     free(keys);
-    snx_native_arm_free(d.x64);
+    if (d.x64) snx_native_arm_free(d.x64);
+    if (unit_names) {
+        for (i = 0; i < d.unit_count; ++i) free(unit_names[i]);
+        free(unit_names);
+    }
+    free(inputs);
+    for (i = 0; i < d.unit_count; ++i) free(d.units[i].data);
+    free(d.units);
     free(linked.data);
     free(tmp);
     free(d.blocks);

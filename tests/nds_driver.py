@@ -81,7 +81,35 @@ def main():
             if 'unexpected argument' in out:
                 failures.append(f'{given} refused:\n{out}')
         run(['-r', '--touch=3', *missing], 2, 'scarletnx-nds: touch=3 ')
+        # the Switch's settings a DS game takes (common/utilities/console_settings.c): taken, the run goes to the image
+        for given in (
+            ['--vsync=0', '--volume=40'],
+            ['--gamepad-swap-ab=1', '--gpu-driver=', '--vk-validation=1'],
+            ['--vk-pipeline-cache=1'],
+            ['--gpu-pstate=auto'],
+            ['--perf-map=0', '--gdb-jit=0'],
+            ['--stats=0', '--stats-corner=br', '--showcase=0', '--showcase-corner=bl'],
+            ['--gamepad-rumble=50', '--nds-slot2=rumble'],
+            ['--frame-pacing=2'],
+            ['--vk-gpu-profile=0', '--vk-checkpoints=0'],
+            ['--resolution=2'],
+            ['--async-pipelines=1', '--pipeline-threads=2'],
+            ['--renderdoc=', '--renderdoc-frames='],
+            ['--log-max=8'],
+        ):
+            out = run(['-r', *given, *missing], 1, 'scarletnx-nds: ')
+            if 'unexpected argument' in out or 'does nothing' in out:
+                failures.append(f'{given} refused:\n{out}')
         run(['-r', '--controls-scale=big', *missing], 2, 'scarletnx-nds: controls_scale=big ')
+        # one of the Switch's settings a DS game does not take: said with why (common/utilities/console_settings.c)
+        run(['-r', '--docked=1', *missing], 2, 'scarletnx-nds: --docked=1 does nothing in a DS game: it has no dock')
+        run(
+            ['-r', '--internal-resolution=2', *missing],
+            2,
+            'scarletnx-nds: --internal-resolution=2 does nothing in a DS game: its games have no upscaler of their own',
+        )
+        # slot 2: a word that is no device said with the one in effect, and the run goes on to the image
+        run(['-r', '--nds-slot2=gba', *missing], 1, 'settings: nds_slot2=gba is not none or rumble: it keeps none')
         # the WFC service: a word the list has not, refused with it and the list
         run(['-r', '--nds-wfc=official', *missing], 2, '"official" is none of off, auto, custom, kaeru, wiilink')
         run(['-r', '--nds-wfc=custom', *missing], 2, 'nds_wfc_dns=: the custom DNS server "" is not an IPv4 address')
