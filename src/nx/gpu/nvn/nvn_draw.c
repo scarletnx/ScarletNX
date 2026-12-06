@@ -23,6 +23,7 @@
 #include "nx/gpu/nvn/nvn_tex.h"
 #include "nx/gpu/nvn/nvn_tic.h"
 #include "nx/gpu/nvn/nvn_blend.h"
+#include "nx/hle/hle.h" /* g_hle.kernel.title_id: the per-title workaround below keys on it */
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/gpu/renderer.h"
@@ -668,6 +669,17 @@ static void discard_targets(NvnDraw* d, u32 mask) {
     }
     if (targets) gpu_discard(&d->ds, targets);
 }
+/* Civ6's water depth pass draws one screen quad (two triangles) per frame. The integer index it builds from screen x
+   steps once at the middle of the screen, so the depth it writes has a 1-2px ledge there, and the water shading that
+   tests against that depth splits along the screen's centre into two tones. Dropping that quad's depth write costs
+   0.6/255 of the frame and the water is then lit as one surface. Per title, because the shape alone is any game's
+   fullscreen pass. SNX_NO_NODW=1 turns it off. */
+static int g_nodw_quad;
+static int nodw_wanted(void) {
+    static int on = -1;
+    if (on < 0) on = g_hle.kernel.title_id == 0x010044500C182000ull && !getenv("SNX_NO_NODW");
+    return on;
+}
 static void make_dynamic(NvnDraw* d, u32 base_instance) {
     u64 s = d->dss;
     u32 alpha = (u32)nvn_field(d->color, NVN_COLOR_ALPHA_FUNC);
@@ -679,6 +691,7 @@ static void make_dynamic(NvnDraw* d, u32 base_instance) {
     y.bias_on = (u8)nvn_field(d->poly, NVN_POLY_OFFSET_EN); /* point 1, line 2, fill 4: the same bits */
     y.depth_test = (u8)nvn_field(s, NVN_DS_TEST);
     y.depth_write = (u8)nvn_field(s, NVN_DS_WRITE);
+    if (y.depth_write && g_nodw_quad) y.depth_write = 0; /* see nodw_wanted */
     y.depth_cmp = from1(nvn_field(s, NVN_DS_FUNC), DS_CMP_ALWAYS, DS_CMP_LESS);
     y.stencil_test = (u8)nvn_field(s, NVN_DS_STENCIL);
     y.alpha_test = alpha != NVN_ALPHA_FUNC_ALWAYS;
@@ -1037,6 +1050,7 @@ static void draw_arrays(NvnDraw* d, u64 payload, u32 size) {
         why = DR_RENDER_OFF;
         goto done;
     }
+    g_nodw_quad = nodw_wanted() && dc.topology == 4 && dc.count == 6; /* NVN_PRIMITIVE_TRIANGLES, two of them */
     draw_fixed_state(d, &dc);
     dirty = d->dirty; /* the groups this draw rebuilds, before sync clears them */
     sync(d, 0, dc.base_instance);
@@ -1076,6 +1090,7 @@ static void draw_mesh(NvnDraw* d, u64 payload, u32 size) {
         why = DR_RENDER_OFF;
         goto done;
     }
+    g_nodw_quad = nodw_wanted() && dc.topology == 4 && dc.count == 6; /* NVN_PRIMITIVE_TRIANGLES, two of them */
     draw_fixed_state(d, &dc);
     dirty = d->dirty; /* the groups this draw rebuilds, before sync clears them */
     sync(d, 0, 0);
@@ -1141,6 +1156,7 @@ static void draw_elements(NvnDraw* d, u64 payload, u32 size) {
         why = DR_RENDER_OFF;
         goto done;
     }
+    g_nodw_quad = nodw_wanted() && dc.topology == 4 && dc.count == 6; /* NVN_PRIMITIVE_TRIANGLES, two of them */
     draw_fixed_state(d, &dc);
     dirty = d->dirty; /* the groups this draw rebuilds, before sync clears them */
     sync(d, (i32)dc.base_vertex, dc.base_instance);
@@ -1915,7 +1931,8 @@ int nvn_draw_record(NvnDraw* d, u32 op, u64 payload, u32 size) {
             if (what == 4) {
                 if (!r->control || d->render_off) return 1;
                 DrawCall dc = {.topology = (u32)r->prim, .count = 1, .instances = 1, .xfb_control = r->control};
-                draw_fixed_state(d, &dc);
+                g_nodw_quad = nodw_wanted() && dc.topology == 4 && dc.count == 6; /* NVN_PRIMITIVE_TRIANGLES, two of them */
+    draw_fixed_state(d, &dc);
                 sync(d, 0, 0);
                 gpu_draw(&d->ds, &dc, &d->own);
                 return 1;
