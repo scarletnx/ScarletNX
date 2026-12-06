@@ -1854,6 +1854,14 @@ static bool choose_device(SnxVkChoice* c, void* user) {
             g_vk.descriptor_props.resourceDescriptorBufferAddressSpaceSize >= (VK_FRAMES * (64ull << 20)) &&
             g_vk.descriptor_props.descriptorBufferAddressSpaceSize >= (VK_FRAMES * (64ull << 20));
     }
+    /* The folds of constant buffer words, by the device's kind, with no setting: they give the GPU shorter shaders, and
+       each draw checks that the folded words still hold. On one scene those checks cost the renderer thread 1.6 ms a
+       present on a discrete GPU that was never the frame's limit */
+    const int discrete = g_vk.props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    vk_cb_fold_switch(!discrete);
+    LOG("vulkan: constant buffer words are %s on this GPU, %s\n",
+        discrete ? "left loads" : "folded into fragment shaders",
+        discrete ? "a discrete one" : "which is not a discrete one");
     /* Automatic by where the device's memory is (vk_descriptors_auto) */
     int descriptors = vk_descriptors_auto(g_settings.descriptor_buffers, g_vk.mem_model == VK_MEM_UMA);
     if (descriptors != g_settings.descriptor_buffers)

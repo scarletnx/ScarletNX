@@ -216,7 +216,9 @@ static struct {
     VkCbReads* rec;
     int rec_failed;
     const VkCbFold* fold; /* how the translation running folds its constant buffer words (fold_read) */
-    _Atomic int fold_off; /* vk_cb_fold_switch: no translation folds (atomic: the workers translate too) */
+    /* vk_cb_fold_switch: no translation folds, and none that does is given to a draw (atomic: the workers translate
+       too) */
+    _Atomic int fold_off;
     _Atomic u32 fold_gen; /* counts the shaders put in shh, for ShA.fold_top */
     /* the translations that fold a program's draws' words, by slot (VkSh.fold_job - 1): the GPU thread takes and frees
        a slot under pj_lock, where the workers look for one queued (ShFold.state), fold_queued of them */
@@ -1373,8 +1375,11 @@ static u32* sh_spirv(VkSh* s, const u8* code, u64 h, int stage, const u32 mask[S
     sh_mesh_sph(&s->si, stage, code, mask);
     *nw = 0;
     SNX_ZONE(z_translate, "shader translate");
-    u32* spv = vk_translate_spirv_fold(code, SH_CODE, stage, &s->si, nw, read, &s->cbr,
-                                       atomic_load_explicit(&g_pipeline.fold_off, memory_order_relaxed) ? NULL : fold);
+    /* with the folds off, the loads are still recorded: the file of the run then serves a run with them on */
+    const VkCbFold loads = {.mode = VK_CB_FOLD_LOADS};
+    u32* spv = vk_translate_spirv_fold(
+        code, SH_CODE, stage, &s->si, nw, read, &s->cbr,
+        fold && atomic_load_explicit(&g_pipeline.fold_off, memory_order_relaxed) ? &loads : fold);
     s->nfold = vk_cb_fold_count(&s->cbr);
     SNX_ZONE_VALUE(z_translate, *nw);
     SNX_ZONE_TEXT(z_translate, "%s %08x, %u spv words, %s",
@@ -1487,14 +1492,18 @@ static int sh_same_program(const VkSh* q, u64 h, int stage, const u32 mask[SH_KE
 }
 static VkSh* sh_holder(u64 h, int stage, const u32 mask[SH_KEY_WORDS], u32 len, u64 qh, u32 len_a, u64 qh_a) {
     VkSh* best = NULL;
+    /* with the folds off, a translation that folds (an earlier run's, the shipped pass's) is given to no draw */
+    const int off = atomic_load_explicit(&g_pipeline.fold_off, memory_order_relaxed);
     for (VkSh* q = atomic_load_explicit(&g_pipeline.shh[h & 1023], memory_order_relaxed); q; q = q->next)
         if (sh_same_program(q, h, stage, mask, len, qh, len_a, qh_a) && (!best || q->nfold > best->nfold) &&
+            !(off && q->nfold) &&
             vk_cb_folds_hold(&q->cbr, sh_cb_read, sh_cb_bytes))
             best = q;
     return best;
 }
 static int sh_fold_top(const VkSh* s) {
     /* with no lock (vk_shader_fold_top): the head with acquire order, then fields set before the shader went in */
+    if (atomic_load_explicit(&g_pipeline.fold_off, memory_order_relaxed)) return 1; /* sh_holder gives no other */
     for (const VkSh* q = atomic_load_explicit(&g_pipeline.shh[s->hash & 1023], memory_order_acquire); q; q = q->next)
         if (q->nfold > s->nfold && sh_same_program(q, s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a))
             return 0;
@@ -3547,6 +3556,7 @@ static void sh_fold_warm(VkSh* from, const PipeKey* k) {
         sh_fold_end(f, 0, 1);
 }
 void vk_shader_fold_draw(const DsState* ds, VkSh* s, u64 gva, const PipeKey* k) {
+    if (atomic_load_explicit(&g_pipeline.fold_off, memory_order_relaxed)) return;
     if (!atomic_load_explicit(&s->fold_job, memory_order_relaxed) && (atomic_load_explicit(&s->fold_asked, memory_order_relaxed) || s->failed || s->stage != ST_FS)) return;
     g_pipeline.sh_ds = ds;
     g_pipeline.sh_bind = sh_bind_stage(ST_FS);
@@ -3557,7 +3567,7 @@ void vk_shader_fold_draw(const DsState* ds, VkSh* s, u64 gva, const PipeKey* k) 
     u64 submit = vk_submit_number();
     /* this submit's first draw was counted: no word read for the others */
     if (s->fold_stable.same && s->fold_stable.submit == submit) return;
-    if (atomic_load_explicit(&g_pipeline.fold_off, memory_order_relaxed) || sh_fold_pending(s)) return;
+    if (sh_fold_pending(s)) return;
     VkCbFold fold;
     const VkCbReads* others[SH_CB_FOLD_VARIANTS];
     sh_fold_plan(s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a, &fold, others);
@@ -4191,7 +4201,8 @@ static VkSh* pf_ship_take(u64 h, int stage, const u32 mask[SH_KEY_WORDS], u32 le
             : sh_from_record(&r, cbr, spv);
     free(owned); /* sh_from_record copied the reads */
     if (!s) return NULL;
-    if (!vk_cb_folds_hold(&s->cbr, sh_cb_read, sh_cb_bytes)) {
+    if ((s->nfold && atomic_load_explicit(&g_pipeline.fold_off, memory_order_relaxed)) ||
+        !vk_cb_folds_hold(&s->cbr, sh_cb_read, sh_cb_bytes)) {
         vk_so_forget_spirv(s->mod); /* a later module may get its handle */
         SNX_MEM_FREE_D((const void*)(uintptr_t)s->mod, "shader modules");
         vkDestroyShaderModule(g_vk.dev, s->mod, NULL);
