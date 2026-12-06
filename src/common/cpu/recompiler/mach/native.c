@@ -26,6 +26,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
 
 int snx_native_available(void) {
     return snx_x64_available() || snx_arm64_available() || snx_rv64_available() || snx_ppc64_available() ||
@@ -109,9 +112,14 @@ int snx_native_object(SnxCodegen* codegen, size_t first, size_t last, const SnxN
                       unsigned char* made, unsigned char** object, size_t* size, char* error, size_t error_size) {
     if (snx_x64_available())
         return snx_x64_object(codegen, first, last, options, made, object, size, error, error_size);
-    if (snx_arm64_available())
-        return snx_arm64_object(codegen, first, last, options, snx_arm64_features(), made, object, size, error,
+    if (snx_arm64_available()) {
+        SnxNativeOptions opt = options ? *options : (SnxNativeOptions){0};
+#if defined(__APPLE__) && TARGET_OS_IOS
+        opt.mem_seg = 1;
+#endif
+        return snx_arm64_object(codegen, first, last, &opt, snx_arm64_features(), made, object, size, error,
                                 error_size);
+    }
     if (snx_rv64_available())
         return snx_rv64_object(codegen, first, last, options, made, object, size, error, error_size);
     if (snx_ppc64_available())
@@ -151,10 +159,6 @@ int snx_native_flag_reads(const char* triple, const SnxCodegen* codegen, unsigne
     snx_arm64_flag_reads(codegen, reads, NULL);
     return 1;
 }
-
-#ifdef __APPLE__
-#include <TargetConditionals.h>
-#endif
 int snx_native_target(const char* triple) {
 #if !defined(_WIN32) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
     size_t n = strlen(triple);
@@ -169,14 +173,16 @@ int snx_native_target_object(const char* triple, SnxCodegen* codegen, size_t fir
                              const SnxNativeOptions* options, unsigned char* made, unsigned char** object, size_t* size,
                              char* error, size_t error_size) {
     unsigned features = 0; /* the architecture's baseline: the device's CPU is not known here */
+    SnxNativeOptions opt = options ? *options : (SnxNativeOptions){0};
     if (!snx_native_target(triple)) {
         snprintf(error, error_size, "no native back end of this build makes the target %s", triple);
         return -1;
     }
+    if (triple && strstr(triple, "-ios")) opt.mem_seg = 1;
 #if defined(__APPLE__) && TARGET_OS_IOS && defined(__aarch64__)
     features = snx_arm64_features(); /* the pack is made where it runs */
 #endif
-    return snx_arm64_object(codegen, first, last, options, features, made, object, size, error, error_size);
+    return snx_arm64_object(codegen, first, last, &opt, features, made, object, size, error, error_size);
 }
 
 /* the AArch32 blocks' compiler: the host's (x86-64's, arm64's or riscv64's) */

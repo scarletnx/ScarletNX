@@ -17,7 +17,8 @@
 
 #define ERRNO_AT 0x100u /* where the test's __errno_location says errno is */
 #define CMP_FN   0x40u  /* the guest's comparison function's address, as the test answers it */
-static u8 g_mem[0x10000];
+static u8 test_mem[0x10000];
+u8* g_mem = test_mem;
 static CPU g_cpu;
 
 u64 kernel_find_symbol_exact(const char* name) { return !strcmp(name, "__errno_location") ? 0x80 : 0; }

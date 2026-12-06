@@ -105,7 +105,7 @@ void gl_loader_init(void) {
         if (!name || addr - driver->base >= driver->size || (strncmp(name, "egl", 3) && strncmp(name, "_gl", 3)))
             continue;
         g_gl_loader.exports[g_gl_loader.count].addr = addr;
-        g_gl_loader.exports[g_gl_loader.count].name = (u64)((const u8*)name - g_mem);
+        g_gl_loader.exports[g_gl_loader.count].name = GA(name);
         g_gl_loader.count++;
         k = hook_select(&gl_table, name, versions, &first);
         take(addr, k >= 0 ? gl_fn[k] : unimplemented);

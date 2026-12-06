@@ -91,18 +91,18 @@ static u64 plane_stage(const VicPlane* pl, u8* host, u64 at, u64 done, Copies* c
     memset(host + done, 0, at - done);
     /* written in place on the GPU (uma.c: an NVDEC picture, the last job's output), not done yet: copied from guest
        memory on the GPU, after the write */
-    if (cp->n < sizeof cp->c / sizeof *cp->c && vk_uma_copy_pending((u64)(pl->p - g_mem), pl->lim, &ib, &io)) {
+    if (cp->n < sizeof cp->c / sizeof *cp->c && vk_uma_copy_pending(GA(pl->p), pl->lim, &ib, &io)) {
         cp->src[cp->n] = ib;
         cp->c[cp->n] = (VkBufferCopy){io, at, pl->lim};
         cp->n++;
         return at + pl->lim;
     }
-    vk_uma_mem_need_cpu((u64)(pl->p - g_mem), pl->lim); /* or waited for */
+    vk_uma_mem_need_cpu(GA(pl->p), pl->lim); /* or waited for */
     host += at;
-    n = own_stage((u64)(pl->p - g_mem), pl->lim, host, o, sizeof o / sizeof *o);
+    n = own_stage(GA(pl->p), pl->lim, host, o, sizeof o / sizeof *o);
     if (n > sizeof o / sizeof *o || cp->n + n > sizeof cp->c / sizeof *cp->c) {
         /* more owners than noted: what the GPU holds of the plane lands, and it is read as it is then */
-        own_acquire((u64)(pl->p - g_mem), pl->lim);
+        own_acquire(GA(pl->p), pl->lim);
         memcpy(host, pl->p, pl->lim);
         return at + pl->lim;
     }
@@ -110,7 +110,7 @@ static u64 plane_stage(const VicPlane* pl, u8* host, u64 at, u64 done, Copies* c
         const VkOwnRes* r = (const VkOwnRes*)o[i].res;
         cp->src[cp->n] = r->buf;
         cp->c[cp->n].srcOffset = o[i].res_off;
-        cp->c[cp->n].dstOffset = at + (o[i].addr - (u64)(pl->p - g_mem));
+        cp->c[cp->n].dstOffset = at + (o[i].addr - GA(pl->p));
         cp->c[cp->n].size = o[i].size;
         cp->n++;
     }
@@ -286,8 +286,8 @@ static int compose(const VicJob* j, u32 r0, u32 r1, const VicBand* v) {
     job_barrier(cb, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                 VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_READ_BIT);
     /* the windows are the guest's output planes from now on */
-    if (oy.lim) vk_own_publish((u64)(oy.p - g_mem), oy.lim, w, v->at[16]);
-    if (oc.p && oc.lim) vk_own_publish((u64)(oc.p - g_mem), oc.lim, w, v->at[17]);
+    if (oy.lim) vk_own_publish(GA(oy.p), oy.lim, w, v->at[16]);
+    if (oc.p && oc.lim) vk_own_publish(GA(oc.p), oc.lim, w, v->at[17]);
     vk_own_res_unref(w); /* the owned ranges hold it */
     return 1;
 }
@@ -326,7 +326,7 @@ int vk_vic_compose(const VicJob* j) {
     vk_unlock();
     /* with unified memory the planes are copied in on the GPU and no trap lands them: host1x increments the job's
        syncpoint once this returns, and the guest reads them then */
-    if (r) vk_uma_mem_need_cpu((u64)(j->oy.p - g_mem), j->oy.lim);
-    if (r && j->oc.p && j->oc.lim) vk_uma_mem_need_cpu((u64)(j->oc.p - g_mem), j->oc.lim);
+    if (r) vk_uma_mem_need_cpu(GA(j->oy.p), j->oy.lim);
+    if (r && j->oc.p && j->oc.lim) vk_uma_mem_need_cpu(GA(j->oc.p), j->oc.lim);
     return r;
 }

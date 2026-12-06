@@ -137,12 +137,18 @@ static void dump_map(SnxDump* dump, PFileMap* base_map, PFileMap* addon_map, con
     solid_said(dump, &dump->program, "The game's Program NCA");
     solid_said(dump, &dump->patch, "The update's Program NCA");
     solid_said(dump, &dump->aoc, "The DLC's Data NCA");
-    if (base && (plat_file_map_sized(base_map, base, snx_file_size(base)) ||
-                 snx_hac_map(dump->hac, dump->base, base_map->data, base_map->size)))
-        fatal_as(SNX_ERROR_DUMP_MISSING, "Could not map the game's dump %s", base);
-    if (addon && (plat_file_map_sized(addon_map, addon, snx_file_size(addon)) ||
-                  snx_hac_map(dump->hac, dump->update, addon_map->data, addon_map->size)))
-        fatal("Could not map the add-on's dump %s", addon);
+    if (base) {
+        if (plat_file_map_sized(base_map, base, snx_file_size(base)))
+            LOG("fs: could not map %s in place: reading from file\n", base);
+        else if (snx_hac_map(dump->hac, dump->base, base_map->data, base_map->size))
+            fatal_as(SNX_ERROR_DUMP_MISSING, "Could not map the game's dump %s", base);
+    }
+    if (addon) {
+        if (plat_file_map_sized(addon_map, addon, snx_file_size(addon)))
+            LOG("fs: could not map %s in place: reading from file\n", addon);
+        else if (snx_hac_map(dump->hac, dump->update, addon_map->data, addon_map->size))
+            fatal("Could not map the add-on's dump %s", addon);
+    }
     snx_hac_on_exit(NULL, NULL);
 }
 
