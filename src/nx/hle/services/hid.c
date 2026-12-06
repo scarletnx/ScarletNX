@@ -10,6 +10,7 @@
    controller is that the game supports; the handheld Npad mirrors player 1 while undocked. A host's combined Joy-Cons
    can be split into two Npads, and two single Joy-Cons merged into one, as the game asks */
 #include "nx/hle/hle.h"
+#include "snx_settings.h"
 #include "nx/hle/services/services_int.h"
 #include "nx/hle/services/hid.h"
 #include "nx/hle/services/hid_layout.h"
@@ -410,6 +411,60 @@ static void hid_six_axis(int e, u32 lifo, const HidSource* s, int dev, u64 dt) {
 /* ============================================================ the update */
 /* the frontend's players, taken at 60 Hz: a replaced controller ends the splits and merges it was in, and starts
    its sensors over */
+/* ---- a scripted pad for unattended runs: gamepad_script="<ms>:<Button>[+<Button>][:<hold ms>];..."
+   (the buttons spelling nn::hid's A, B, X, Y, L, R, ZL, ZR, Plus, Minus, StickL, StickR, Left, Up, Right, Down) */
+static struct {
+    int parsed, n;
+    struct { u64 at, until, bits; } ev[16];
+} g_padscript;
+static u64 pad_button_bit(const char* s, int len) {
+    static const struct { const char* name; u64 bit; } names[] = {
+        {"A", 1ull << 0}, {"B", 1ull << 1}, {"X", 1ull << 2}, {"Y", 1ull << 3},
+        {"StickL", 1ull << 4}, {"StickR", 1ull << 5}, {"L", 1ull << 6}, {"R", 1ull << 7},
+        {"ZL", 1ull << 8}, {"ZR", 1ull << 9}, {"Plus", 1ull << 10}, {"Minus", 1ull << 11},
+        {"Left", 1ull << 12}, {"Up", 1ull << 13}, {"Right", 1ull << 14}, {"Down", 1ull << 15},
+    };
+    int i;
+    for (i = 0; i < (int)(sizeof names / sizeof *names); i++)
+        if ((int)strlen(names[i].name) == len && !strncmp(names[i].name, s, (size_t)len)) return names[i].bit;
+    return 0;
+}
+static void pad_script_apply(PadState* pad) {
+    const char* s = g_settings.scripted_pad;
+    u64 ms = guest_ns() / 1000000ull;
+    int i;
+    if (!g_padscript.parsed) {
+        g_padscript.parsed = 1;
+        while (s && *s && g_padscript.n < 16) {
+            const char* c;
+            char* end;
+            u64 at = strtoull(s, &end, 10), hold = 150;
+            if (end == s || *end != ':') break;
+            s = end + 1;
+            g_padscript.ev[g_padscript.n].at = at;
+            while (*s && *s != ':' && *s != ';') {
+                int len = 0;
+                c = s;
+                while (*s && *s != '+' && *s != ':' && *s != ';') { s++; len++; }
+                g_padscript.ev[g_padscript.n].bits |= pad_button_bit(c, len);
+                if (*s == '+') s++;
+            }
+            if (*s == ':') {
+                s++;
+                hold = strtoull(s, &end, 10);
+                s = end;
+            }
+            g_padscript.ev[g_padscript.n].until = at + hold;
+            g_padscript.n++;
+            while (*s && *s != ';') s++;
+            if (*s == ';') s++;
+        }
+        if (g_padscript.n) LOG("hid: the settings press %d scripted pad events\n", g_padscript.n);
+    }
+    for (i = 0; i < g_padscript.n; i++)
+        if (ms >= g_padscript.ev[i].at && ms < g_padscript.ev[i].until) pad->buttons |= g_padscript.ev[i].bits;
+}
+
 static void hid_take_input(TouchState* touch) {
     PadState now[HID_PADS];
     int p, q;
@@ -431,6 +486,7 @@ static void hid_take_input(TouchState* touch) {
         }
         g_hle.hid.pad[p] = now[p];
     }
+    pad_script_apply(&g_hle.hid.pad[0]);
 }
 
 static void hid_mouse_update(u64 now);
