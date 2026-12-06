@@ -1024,7 +1024,7 @@ int main(int argc, char** argv) {
     cache = snx_temp_dir(NULL);
     check(cache != NULL, "a folder for the caches");
     r = snx_recompiler_new(SNX_RECOMPILER_FLAG_NATIVE);
-    check(r != NULL, "snx_recompiler_new(LLVM)");
+    check(r != NULL, "snx_recompiler_new(native)");
     if (r) {
         snx_recompiler_set_verbose(r, verbose);
         check(snx_recompiler_set_optimization(r, 'x') == -1 && snx_recompiler_error(r)[0], "a bad -O level is refused");

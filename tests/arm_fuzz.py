@@ -171,7 +171,8 @@ def monitor_sequences(rng, count):
 
 def implementation_defined(name, item):
     """A monitor sequence whose STREX may pass or fail: a size other than the last LDREX's (CONSTRAINED
-    UNPREDICTABLE), or an ordinary store between them, which the backend lets clear the monitor (writemem in llvm.c)."""
+    UNPREDICTABLE), or an ordinary store between them, which the native back end lets clear the monitor where it
+    overlaps the reservation (src/common/cpu/arm/README.md)."""
     if name != 'a32-monitor':
         return False
     last = [w for w in item[:-1] if w & 0x0F900FFF == 0x01900F9F][-1]
