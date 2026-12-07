@@ -197,6 +197,10 @@ The skills in `.claude/skills/`:
 - `snx-labels`: the labels of an issue or a pull request. It tells which labels the workflows add from the title, and
   how to choose the kind, the priority and the preview effort.
 
+When the owner asks to review the uncommitted work of a session, look for what the session learned that a later
+session would need again. Make it a skill, or add it to a skill that already covers the area. A lesson that stays in
+the conversation does not survive the next compact.
+
 The agents in `.claude/agents/` keep disassembly and logs out of the main context:
 
 - `crash-triage` (read-only): symbolizes and disassembles a crash, and reports the mechanism with its evidence.
@@ -239,6 +243,10 @@ flourishes. This rule does not apply to code comments. The Claude files follow A
 
 ## Lessons that cost a session
 
+- `--compute=0` and a gate at the dispatch site are not the same experiment. The setting returns from `vkr_dispatch`
+  before `vk_dispatch` runs, so no setup happens. A gate inside the dispatch runs after the setup touches the arena, the mirror and the
+  descriptor set. A bisect that removed every dispatch still lost the device, while the setting did not.
+  Gate at the entry first, then move the gate inward step by step.
 - A driver that crashes on a call of the runtime reports no frame of the runtime, only its own. Run the game with
   `vk_validation=1`, and the validation layer names the call and the rule it breaks. It found a pipeline library part
   made on a device without `VK_EXT_graphics_pipeline_library`, which no log line named.
