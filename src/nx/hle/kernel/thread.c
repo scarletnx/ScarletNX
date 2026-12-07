@@ -794,10 +794,16 @@ static void thread_run(KThread* t, u64 pc) {
         while ((pc = t->cpu.pc) != 0);
     svc_exit_thread(t); /* its entry function returned: there is nothing to return to */
 }
+/* The game's generation this host thread runs: a load raises g_host.thread.gen, so every host thread of the game it
+   replaces ends at its next kthread_retire_check, however late that is, and the threads the load starts stamp the new
+   generation and go on. One flag would do neither: kept raised, it kills the threads the load starts; cleared, it lets
+   the old ones run on into the loaded game */
+static _Thread_local u32 t_gen;
 /* every kt_ix has a slot of counters */
 typedef char snx_check_guest_stats_slots[KTHREAD_MAX < GSTAT_SLOTS ? 1 : -1];
 static void thread_main(void* p) {
     KThread* t = (KThread*)p;
+    t_gen = atomic_load_explicit(&g_host.thread.gen, memory_order_seq_cst);
     t_hle.thread.cur = t;
     atomic_store_explicit(&g_host.thread.host_tid[kt_ix(t) - 1], plat_tid(), memory_order_relaxed);
 #if defined(SNX_TRACY)
@@ -966,10 +972,10 @@ int kthread_wait(PCond* c, PMutex* m, i64 timeout_ns) {
 
 /* ============================================================ a save state's load */
 /* The old guest threads end where they stopped, each on its own host thread (they are detached, so nothing joins
-   them): the load raises retire, wakes every one, and counts them gone (nhost). What a thread held of g_hle (references,
+   them): the load raises the generation, wakes every one, and counts them gone (nhost). What a thread held of g_hle (references,
    a pool slot) goes with the g_hle the load writes over, so a thread only lets go of the host lock it holds */
 void kthread_retire_check(PMutex* held) {
-    if (!atomic_load_explicit(&g_host.thread.retire, memory_order_acquire)) return;
+    if (t_gen == atomic_load_explicit(&g_host.thread.gen, memory_order_acquire)) return;
     if (held) pm_unlock(held);
     guest_stats_thread_end(kt_ix(kthread_cur()));
     gvk_scratch_free();
@@ -981,7 +987,7 @@ int kernel_retire(int timeout_ms) {
     u64 t0 = plat_ns();
     u32 i;
     pm_lock(&g_host.kernel.klock);
-    atomic_store_explicit(&g_host.thread.retire, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_host.thread.gen, 1u, memory_order_acq_rel); /* every host thread of the old game now retires */
     for (i = 0; i < KTHREAD_MAX; i++) kt_notify(&g_hle.thread.threads[i]);
     klock_unlock();
     for (i = 0; i < KTHREAD_MAX; i++) {
@@ -1000,7 +1006,6 @@ int kernel_retire(int timeout_ms) {
         }
         plat_sleep_ns(1000000);
     }
-    atomic_store_explicit(&g_host.thread.retire, 0, memory_order_release);
     memset(g_host.thread.waiting_on, 0, sizeof g_host.thread.waiting_on);
     return 0;
 }
@@ -1011,6 +1016,7 @@ int kernel_retire(int timeout_ms) {
 static void thread_resume_main(void* p) {
     KThread* t = (KThread*)p;
     int park = t->park;
+    t_gen = atomic_load_explicit(&g_host.thread.gen, memory_order_seq_cst);
     (void)plat_thread_exact_timers();
     {
         char hint[16];

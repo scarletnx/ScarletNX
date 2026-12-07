@@ -2318,6 +2318,9 @@ u32 mem_spans(MemSpan* out, u32 max) {
 }
 int mem_pool_read(u64 off, void* dst, u64 size) { return g_pool_on ? plat_alias_read(off, dst, size) : -1; }
 
+/* A load that puts the state's pages in place by copying them into guest memory: every host without an alias pool takes
+   this path, and there the spans keep their guest addresses instead of taking pool offsets */
+static int g_restore_copy;
 int mem_restore_begin(void) {
     u32 i, n;
     MemSpan* s;
@@ -2329,7 +2332,8 @@ int mem_restore_begin(void) {
         for (i = 0; i < n && i < 64; i++) own_drop(own[i].addr, own[i].size);
     own_unwatch(AS_BASE, AS_END - AS_BASE); /* own_lookup skips the watches */
     mem_lock();
-    if (!g_pool_on) return -1;
+    g_restore_copy = !g_pool_on;
+    if (!g_restore_copy) {
     /* everything mapped goes but the modules' code, from the top so the indices below stay put */
     for (i = g_nblk; i-- > 0;)
         if (g_blk[i].state != MS_FREE && g_blk[i].state != MS_CODE) unmap_nl(g_blk[i].addr, g_blk[i].size);
@@ -2341,13 +2345,21 @@ int mem_restore_begin(void) {
     for (i = 0; i < n; i++)
         if (!s[i].host) pool_free_nl(s[i].off, s[i].size);
     free(s);
+    }
     return 0;
 }
-u64 mem_restore_alloc(u64 size) {
+u64 mem_restore_alloc(u64 size, u64 guest) {
     u64 off;
+    if (g_restore_copy) return guest; /* the span stays where the game expects it */
     return pool_alloc_nl(size, &off) ? ~0ull : off;
 }
-int mem_restore_write(u64 off, const void* p, u64 size) { return plat_alias_write(off, p, size) ? -1 : 0; }
+int mem_restore_write(u64 off, const void* p, u64 size) {
+    if (g_restore_copy) {
+        memcpy(GP(off), p, (size_t)size); /* off is a guest address in this mode */
+        return 0;
+    }
+    return plat_alias_write(off, p, size) ? -1 : 0;
+}
 /* the state's list covers the address space in order, and its code is the code mapped now: 0, or -1. Under the lock */
 static int restore_check_nl(const MemBlock* blk, u32 n) {
     u32 i, k;

@@ -1612,6 +1612,20 @@ void gpu_call(void (*fn)(void*), void* arg, const u32* chans, u32 nchans) { call
 void gpu_call_renderer(void (*fn)(void*), void* arg, const u32* chans, u32 nchans) {
     call_queue(fn, arg, chans, nchans, 1);
 }
+/* The runtime's own cooperative calls take an argument that is an address in this process (the NVN jobs), which a
+   state cannot name, so the save leaves such an entry out. gpu_set_coop_range names the range. The addresses are
+   compared as integers, because ISO C defines < only inside one array object */
+static uintptr_t g_coop_lo;
+static uintptr_t g_coop_hi;
+void gpu_set_coop_range(const void* lo, const void* hi) {
+    g_coop_lo = (uintptr_t)lo;
+    g_coop_hi = (uintptr_t)hi;
+}
+static int coop_range_has(const void* p) {
+    uintptr_t a = (uintptr_t)p;
+    return g_coop_lo && a >= g_coop_lo && a < g_coop_hi;
+}
+
 void gpu_call_poll(int (*fn)(void*), void* arg, u32 lane) {
     if (lane >= 64 || !fn) fatal("gpu: invalid cooperative call lane %u\n", lane);
     GpuItem* it = calloc(1, sizeof *it);
@@ -1905,10 +1919,15 @@ int gpu_state_save(StateIo* io) {
         if (ch->inline_indices) r |= io_put(io, ch->inline_indices, (u64)ch->inline_n * 4);
     }
     r |= io_put32(io, 0);
-    for (it = g_qhead; it; it = it->next) n++;
+    for (it = g_qhead; it; it = it->next) /* only the entries this state carries: the runtime's own are left out */
+        if (!(it->poll && coop_range_has(it->arg))) n++;
     r |= io_put32(io, n);
     for (it = g_qhead; it && !r; it = it->next) {
         if (it->poll) {
+            if (coop_range_has(it->arg)) { /* the argument names this process, and a load would not hold it */
+                WARN("gpu: a state leaves out the runtime's own queued cooperative call\n");
+                continue;
+            }
             WARN("gpu: a cooperative call is still pending and cannot be saved\n");
             r = -1;
             break;
