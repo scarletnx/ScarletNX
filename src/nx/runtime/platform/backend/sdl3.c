@@ -643,7 +643,7 @@ void video_init(const char* title, const char* addons) {
                                 SDL_WINDOW_RESIZABLE;
 #endif
     g_sdl3.win = SDL_CreateWindow(header, w, h, win_flags);
-    if (!g_sdl3.win) fatal_as(SNX_ERROR_GPU_START, "SDL could not open a Vulkan window: %s", SDL_GetError());
+    if (!g_sdl3.win) fatal("SDL could not open a Vulkan window: %s", SDL_GetError());
     snx_window_icon(g_sdl3.win);
     overlay_set_display_scale(SDL_GetWindowDisplayScale(g_sdl3.win));
 #if defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
