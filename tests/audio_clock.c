@@ -112,6 +112,10 @@ void pm_init(PMutex* m) { (void)m; }
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }
 void pm_lock_announce(PMutex* m, const char* name) { (void)m, (void)name; }
+int plat_thread_set_qos(int qos) {
+    (void)qos;
+    return 0;
+}
 void pc_init(PCond* c) { (void)c; }
 void pc_broadcast(PCond* c) { (void)c; }
 int pc_wait(PCond* c, PMutex* m, i64 timeout_ns) {
