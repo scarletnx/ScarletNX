@@ -10,6 +10,10 @@ rules that sessions get wrong, and it points to the skills that hold the procedu
 
 ## Rules
 
+- **Standardize where possible.** One copy of a helper, one path for a case, one behaviour for a platform.
+  A second copy, a special case, or a platform branch is a debt that the next change pays. Platform neutrality
+  follows from this rule. A platform difference is the last resort. It lives in the platform layer, with a
+  budget in `tests/platform_scope.txt`.
 - **Claude files and agent messages use ASD-STE100.** CLAUDE.md, the Markdown files in `.claude/` and the memory
   files use Simplified Technical English. The prompts to subagents and the final reports of subagents also use it.
   The `ste100` skill gives the rules. Its checker runs in hooks on each edit, prompt and report, and in the ctest
