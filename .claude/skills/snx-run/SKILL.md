@@ -1,6 +1,6 @@
 ---
 name: snx-run
-description: "Run a recompiled game unattended and judge the result. It covers scripted button input, a timed exit, screenshots, the log, and repeat runs for intermittent crashes. Use it when you verify a runtime change or reproduce a bug. Use it also to check that a scene renders or to measure a crash rate. Use it when the user asks to run or test the game."
+description: "Run a recompiled game unattended and judge the result. It covers scripted button input, a timed exit, screenshots, the log, and repeat runs for intermittent crashes. Use it when you verify a runtime change or reproduce a bug. Use it also to check that a scene renders or to measure a crash rate. Use it when the user asks to run or test the game, and before any test that repeats. A save state reaches gameplay in seconds where a cold run takes minutes."
 ---
 
 # Run the game
@@ -34,10 +34,6 @@ For each run, the script prints one line with these items:
 
 The script gives the options that it does not know (`--fps_limit=0`, `-v`...) to the runtime. Look at the picture
 with the Read tool. A frame that "rendered" can still be black or garbage, and only the picture shows it.
-
-For a program of a collection in a test copy, copy the base and update `.ini` files from the config folder.
-The `.ini` files give the paths of the dumps.
-Give `--keys` when the test copy cannot find the keys in the installed data folder.
 
 For CPU time per frame, read process-wide CPU counters at each frame report.
 Use the same reported-frame delta for the denominator.
@@ -133,6 +129,178 @@ For crash reports, use the `snx-crash` skill.
   `recompiled/`). Never delete it before you ask the user.
 - Do not build or run a heavy job while you measure. Any change in speed changes the rate.
 - Do the runs one after the other. Two games at the same time share the GPU and the saves.
+
+## Save states for a fast loop
+
+Use a state for every test that repeats: a load reaches gameplay in seconds where a cold run takes minutes. The
+table above lists the flags. These rules add the workflow that the table does not carry.
+
+**Look for a state that already exists before you save one.** The folder usually holds states from earlier work, and a
+state is 2.3 GB and a minute to write.
+
+`scripts/state-info.sh <game folder>` reads the 512-byte header of each state, with no load and no write. It prints the
+guest time of the save, the title, the layout, the ABI, the runtime that wrote it, and the thumbnail size. It ends with
+a verdict. The verdict compares the header with the game folder's `<id>.abi` and with this source tree's layout. So you
+learn before a run, not after one, that this build cannot load the state.
+
+Treat a player's states as read-only. A load changes nothing on disk, so a state that holds the scene you need is free
+to use. A save is different: see "Slots, and the player's states" for the slot that has no file, and for the count to
+put back.
+
+- The clock counts from the run's start, not from the guest's time.
+- A refusal names its cause: a movie that a state cannot hold, local play with other people, or an NVN queue that still
+  has work. Choose another moment.
+- A socket never blocks a save. A state holds no connection, and the game opens another after the load.
+- On a host with 16 KiB pages the load copies pages into guest memory. It works and it takes seconds. The alias pool
+  cannot exist there, so the copy path is the one that runs.
+- A loaded state can still abort with `nn::diag 2010-0212` while the NVN restore is incomplete. That is a defect of the
+  restore, not of the state. Name it as such in the report.
+
+### What a state holds, and when a replay tells the truth
+
+A state holds the guest, in seven sections: `HLE HEAP GPU VIDEO NVN SURF TEMP`, plus guest memory and the files it had
+open. The GPU section goes as the guest wrote it: channel bytes, the queue's items in order, each job's entries, the words
+fetched at submission. It also holds the submission scans and the copy snapshots. What the renderer derives from that work stays out.
+
+So a replay is exact for what the guest asks the GPU to do, and for the frame rate of that work.
+
+A replay is not exact for anything that grows across a session. That includes heap fragmentation, residency, queue depth, and a shader
+or pipeline cache that a real run fills. A replay can therefore run faster than the session it came from, because the
+cache stays warm. That is a false negative for startup cost, never proof that a stall ended.
+
+### Bug investigation: the loop a session should use
+
+A bug investigation is the case where the boot costs the most, because every question needs the same scene again.
+
+1. `scripts/state-info.sh <game folder>` and pick a state at or before the scene of interest.
+2. `scripts/state-run.sh <game folder> load <ms>:<slot> --seconds=<n> --log=<level>` once, and confirm `state: loaded`.
+3. Every later question is the same command with one setting or one build changed.
+
+**A fault that repeats at a moment becomes a state.** When the log shows the failure at a repeatable time, that time is a
+save point, not a destination:
+
+1. Take the time from the run that failed: the `perf:` lines, the frame count in `shown in all`, or the guest clock.
+2. `scripts/state-run.sh <game folder> save <ms>:<slot> --seconds=<a little more than ms>`, with `<ms>` a few seconds
+   **before** the failure and a slot that holds no file, above the player's `state_slots`.
+3. Load it for every later test: `scripts/state-run.sh <game folder> load <ms>:<slot>`. The fault is then seconds away, not a
+   boot and a route away, and one run per question becomes several a minute.
+4. Delete the state when the work ends, and put `state_slots` back.
+
+**If a pre-fault state does not reproduce the fault, that is a result about the fault, and it narrows it.** A state
+holds the guest and the GPU work as the guest wrote it, plus the memory it had. It does not hold the host's shader and
+pipeline caches, the device's own state, the session's history or the host's load.
+
+**Randomness is the exception to that result.** A state fixes the guest's memory, not the game's next random number if
+the game draws it from the host. The seed can come from the host: the host clock, host entropy, an uninitialised word,
+or a generator the runtime feeds from the host.
+
+A fault can depend on where the wind blows, which way an AI turns, or which of two branches a random draw takes. A whole
+sequence of replays that start from the same state can then miss it, even though the cause is inside the guest. So a
+state that misses such a fault proves **nothing** about the guest side.
+
+What to do about it:
+- Find out what the runtime gives the game for randomness: `svcGetSystemTick`, `svcGetRandomBytes`, `nn::csrng`'s
+  `GenerateRandomBytes`, `randomGet`. `rg -n "RandomBytes|randomGet|csrng" src/` names them, and the implementation says
+  whether the seed comes from the host or from the guest's own clock. **On this runtime `nn::spl`'s `GenerateRandomBytes` is
+  OpenSSL's `RAND_bytes`**, so it is host entropy and a state does not hold it.
+- This base has no seed setting for that service (`grep -rn random_seed src/` finds none), so a state replay and a cold
+  run draw different numbers. When a fault could depend on a random draw, say so in the report.
+- A guest-clock seed is inside the state and replays identically. A host seed is not, and a replay's draws differ.
+- With a host seed, a missed fault is not evidence. Measure cold runs and give a rate.
+
+So a state that does not reproduce the fault **eliminates everything the state does hold**, when the fault does not also depend
+on randomness. The steps below assume that you made that check.
+
+So a state that does not reproduce the fault **eliminates everything the state does hold**. That covers the guest's code
+and data, its memory, its command buffers, its scene, and the driver work through them. What remains is the short list
+above.
+
+Say which class the fault is in. Then test the host side directly: clear or warm the caches, change the driver, or
+measure a cold run's rate over several. (MoltenVK is the other implementation of the same API.) For that issue a state is
+not a valid instrument, so measure with cold runs and give the rate. Do not tune the state until it fails, and do not
+conclude that the fault ended.
+
+
+Two things make a load look broken when it is not. First, the runtime schedules the load on the run's clock
+(`--state_load=500:1` means 500 ms after the run starts). Second, a runtime structure that changed size since the last
+save makes the state refusable. The first is a number to change. The second is a reason to save a fresh state, not to go
+back to cold boots.
+
+A run that hangs before its scheduled load is the separate guest-park fault. Stop it with `pgrep -x <id>` and a `kill`.
+
+### What a state does not hold
+
+A state holds guest memory and the GPU work as the guest wrote it. These stay on the host, and each one can mislead a
+measurement:
+
+- **Host caches.** Shader and pipeline caches, compiled binaries, residency and descriptor state are not in the state. A load
+  finds them warm, so its first frames are cheaper than a cold start's. Do not measure startup or pipeline cost from a
+  replay.
+- **Host handles and sockets.** A state stores no connection and no file that the runtime holds open on the host. The game
+  opens another after the load, and the runtime keeps the live sockets and shared-memory views it already had.
+- **Renderer-derived state.** Surfaces, render passes, argument tables and owned buffers are rebuilt on demand. The frames
+  right after a load are not representative. Drop them from a rate.
+- **Time and rhythm.** The load itself takes seconds (about 8.5 s for 2.3 GB on a host with 16 KiB pages). The frame
+  rhythm of the host is not part of the state.
+- **The build's layout.** A runtime structure that changes size or order makes every older state refusable
+  (`another layout, or is damaged`). That is a warning about the build, not about the state. Save again after such a change.
+- **Host threads.** Thread wakes, core placement and races resume from the guest's state, not the host's. A replay can
+  still win a race that a cold run loses, and the reverse.
+
+Say which kind of run produced a number. A replay answers "which work, in what order, and at what rate for the guest". A
+cold run answers "does it survive a session".
+
+**A replay that does not hit the bug does not clear the bug.** Some faults need what a state does not hold. They include
+a stall that needs many frames of accumulated work. They also include a device lost that depends on the session's
+history, and a fault under a full GPU queue or a loaded host.
+
+A load can run the same code and never see them. That is a result about the state, not about the fix:
+
+- Say it in the report: which symptom a replay reproduced, and which one it did not.
+- For a symptom that needs the session's history or the host's load, go back to cold runs. Measure the rate over several
+  of them (the "Intermittent bugs" rules above).
+- Do not close an issue because a replay is clean.
+
+Rules:
+- Use a replay to bisect guest work: which pass, which draw, which shader.
+- A cold run judges a cold start, a memory fault, or a device lost that depends on session history. Skip it when a replay
+  shows the same symptom at the same point.
+- Say which kind of run produced a number, in the report and in a commit message.
+
+### Slots, and the player's states
+
+A state lives in the game folder as `states/<id>.<slot>.snxstate`, about 2.3 GB each. `state_slots` in the game's `.ini`
+(`config/recompiled/<id>/<id>.ini`) is how many slots the player has: 1 to 32, ten by default.
+
+**The states and the `.ini` belong to the player.** These steps keep them intact:
+
+1. **Look before you choose.** `ls "<game folder>/states"` and write down the slots that already have a file. A slot in use
+   is never yours, even when it is one that sounds spare.
+2. **Take a slot that has no file.** Prefer a number above the player's `state_slots`, so the two sets cannot meet.
+3. **Let the helper raise the count.** `scripts/state-run.sh <folder> save AT:SLOT` (and `load`, `check`) records
+   `state_slots`, raises it to `SLOT` for that run only, and puts the exact value back afterwards. It prints
+   `state_slots N -> M for this run` and `state_slots back to N`.
+   - If you must edit the `.ini` yourself, copy it aside first and `diff` it after the run, so the number ends where it
+     started.
+   - The helper also writes the player's number beside the `.ini` as `<id>.ini.state-run`. A run that a kill ends before
+     its trap heals at the next start: `state-run: the last run did not finish, state_slots back to N`. A test with a
+     stub program, a kill -9 and a second run checked that, not a read of the code.
+4. **Delete only what you made.** At the end of the work, remove the `states/<id>.<slot>.snxstate` files that this session
+   wrote, and no others. Check that `state_slots` reads the number you recorded at step 3.
+5. **Say the numbers.** The report names the slot you used, the `state_slots` value before and after, and which files you
+   deleted. The player reads that to trust the folder.
+
+Disk space is the reason this section is exact. A state is about 2.3 GB, and `scripts/state-info.sh <game folder>` ends
+with the count and the total the folder holds. Before you save one, look at that total and at the free space
+(`df -h` on the folder). Delete a state the moment another test does not need it, and at the latest when the work ends:
+
+- Delete only the files this session wrote, and only the slots you recorded before you wrote them. That recorded list is
+  the whole test. A slot that already held a file when you started belongs to the player, whatever its age or name says.
+  If you did not write the list down before you saved, you cannot tell which files are yours, so delete nothing and say so.
+- Keep every state the player made, even after this session no longer needs it. A player's state is not garbage because you
+  did not create it.
+- The report names what remains: the slot you used, the files you deleted, the total before and after, and `state_slots`
+  as you found it.
 
 ## Stop a game
 
