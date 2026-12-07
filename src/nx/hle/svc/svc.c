@@ -153,7 +153,11 @@ void svc_service_retry(KThread* t) {
 static u32 create_thread(u64 entry, u64 arg, u64 stack_top, i32 prio, i32 core, u32* out) {
     KThread* t;
     if (core == -2) core = g_hle.thread.default_core;
-    R_UNLESS(core >= 0 && core < NCORES && ((g_hle.svcmem.core_mask >> core) & 1), SNX_RC_SVC_INVALID_CORE_ID);
+    if (!(core >= 0 && core < NCORES && ((g_hle.svcmem.core_mask >> core) & 1))) {
+        WARN_LIMIT(20, "svcCreateThread: core %d is not in the process core mask %#x, the game gets InvalidCoreId\n",
+                   core, g_hle.svcmem.core_mask);
+        return SNX_RC_SVC_INVALID_CORE_ID;
+    }
     R_UNLESS(valid_prio(prio), SNX_RC_SVC_INVALID_PRIORITY);
     u32 rc = kthread_create(entry, arg, stack_top, prio, core, &t);
     if (rc == SNX_RC_SVC_LIMIT_REACHED)
@@ -169,6 +173,9 @@ static u32 create_thread(u64 entry, u64 arg, u64 stack_top, i32 prio, i32 core, 
     R_TRY(rc);
     rc = give_handle(&t->o, out);
     if (!rc) kthread_set_own_handle(t, *out);
+    /* a handle of 0 makes a null holder in the game's ThreadManager, so name the creation that produced one */
+    if (!rc && !*out)
+        WARN("svcCreateThread: entry %#llx prio %d core %d got handle 0\n", entry, prio, core);
     return rc;
 }
 static u32 start_thread(u32 h) {
@@ -370,8 +377,12 @@ static u32 cancel_sync(u32 h) {
     pm_lock(&g_host.kernel.klock);
     if (t->wait_kind == 1 && !t->woken)
         wake(t, SNX_RC_SVC_CANCELLED);
-    else
+    else {
+        /* the thread is not in the wait this cancel names: the cancel latches on the wait it makes next */
+        WARN_LIMIT(20, "kernel: svcCancelSynchronization on thread %u, from caller %p\n", t->id,
+                   __builtin_return_address(0));
         t->cancel = 1;
+    }
     klock_unlock();
     thread_put(t);
     R_SUCCEED();
@@ -568,9 +579,39 @@ static u32 svc_begin(KThread* t, SvcRec* in, u32 imm, int flags) {
     svc_enter(t);
     return n;
 }
+/* The threads a run asked to trace (svc_threads): "A-B" or "A", parsed once, off when empty */
+static int svc_trace_range(u32* lo, u32* hi) {
+    static int parsed, on;
+    static u32 a, b;
+    if (!parsed) {
+        const char* s = g_settings.svc_thread_trace;
+        parsed = 1;
+        if (s && *s) {
+            char* end;
+            unsigned long first = strtoul(s, &end, 10), last = first;
+            if (*end == '-' && end[1]) last = strtoul(end + 1, NULL, 10);
+            if (first <= 0xFFFFFFFFul && last <= 0xFFFFFFFFul && first <= last) {
+                a = (u32)first;
+                b = (u32)last;
+                on = 1;
+            }
+        }
+    }
+    *lo = a;
+    *hi = b;
+    return on;
+}
 static u32 svc_begin64(KThread* t, SvcRec* in, u32 imm, const CPU* c, int flags) {
     in->lr = c->x[30];
     memcpy(in->a, c->x, sizeof in->a);
+    /* a traced thread's call, with the registers the handler reads: the pc a parked thread cannot show */
+    u32 lo, hi;
+    if (g_settings.log_level >= 2 && svc_trace_range(&lo, &hi) && t->id >= lo && t->id <= hi) {
+        static u32 traced;
+        if (traced++ < 2000)
+            WARN("svc[%u] %02x x0=%#llx x1=%#llx x2=%#llx lr=%#llx\n", t->id, imm, (unsigned long long)c->x[0],
+                 (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->x[30]);
+    }
     return svc_begin(t, in, imm, flags);
 }
 static u32 svc_begin32(KThread* t, SvcRec* in, u32 imm, const SnxArmCPU* a, int flags) {
@@ -741,6 +782,9 @@ static u32 svc_CloseHandle(u32 handle) { return (u32)h_close(handle); }
 static u32 svc_ResetSignal(u32 handle) { return clear_event(handle, 1); }
 static u32 svc_WaitSynchronization(i32* out_index, u64 handles, i32 num_handles, i64 timeout_ns) {
     u32 idx = ~0u, r = svc_wait_sync(kthread_cur(), handles, (u32)num_handles, timeout_ns, &idx);
+    if (num_handles == 1 && g_settings.log_level >= 2)
+        WARN_LIMIT(40, "kernel: svc 18 n=%d rc=%#x idx=%#x timeout=%lld thread %u\n",
+                   num_handles, r, idx, (long long)timeout_ns, kthread_cur()->id);
     *out_index = (i32)idx;
     return r;
 }
@@ -814,14 +858,39 @@ static u32 svc_SetThreadActivity(u32 thread_handle, u32 thread_activity) {
 static u32 svc_GetThreadContext3(u64 out_context, u32 thread_handle) {
     return get_thread_context(kthread_cur(), out_context, thread_handle);
 }
+/* The address a run asked to watch (svc_watch), parsed once: ~0 when none, which no guest address equals. The sentinel
+   matters: with no watch set, an answer of 0 would log every WaitForAddress on address 0 */
+static u64 svc_watch_addr(void) {
+    static u64 a;
+    static int parsed;
+    if (!parsed) {
+        a = g_settings.svc_address_watch[0] ? strtoull(g_settings.svc_address_watch, NULL, 16) : ~0ull;
+        parsed = 1;
+    }
+    return a;
+}
+
 /* The console's kernel takes value as 64 bits: WaitIfEqual64 (type 3) compares all of X2. The declaration the dispatch
    follows (Eden's) has 32, so a 64-bit game's value comes from X2 itself; a 32-bit game's is R2 */
 static u32 svc_WaitForAddress(u64 address, u32 arb_type, i32 value, i64 timeout_ns) {
     KThread* t = kthread_cur();
     i64 v = g_arm_mod ? (i64)value : (i64)t->cpu.x[2];
-    return svc_wait_addr(t, address, arb_type, v, timeout_ns);
+    u32 r;
+    if (address == svc_watch_addr())
+        LOG("svc: WaitForAddress %#llx type %u value %lld thread %llu '%s' lr=%#llx\n", (unsigned long long)address,
+            arb_type, (long long)v, (unsigned long long)t->id, t->name, (unsigned long long)t->cpu.x[30]);
+    r = svc_wait_addr(t, address, arb_type, v, timeout_ns);
+    return r;
 }
 static u32 svc_SignalToAddress(u64 address, u32 signal_type, i32 value, i32 count) {
+    /* Who changes an address a thread waits on: the signal, with the thread that sent it and the pc it came from. A log of
+       these names the writer of any wait, which a dump of parked threads cannot */
+    if (address == svc_watch_addr()) {
+        KThread* t = kthread_cur();
+        LOG("svc: SignalToAddress %#llx type %u value %d count %d from thread %llu '%s' lr=%#llx\n",
+            (unsigned long long)address, signal_type, value, count, (unsigned long long)t->id, t->name,
+            (unsigned long long)t->cpu.x[30]);
+    }
     return svc_signal_addr(address, signal_type, value, count);
 }
 static void svc_SynchronizePreemptionState(void) { core_synchronize(kthread_cur()); }
