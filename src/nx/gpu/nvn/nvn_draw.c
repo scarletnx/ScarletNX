@@ -23,7 +23,6 @@
 #include "nx/gpu/nvn/nvn_tex.h"
 #include "nx/gpu/nvn/nvn_tic.h"
 #include "nx/gpu/nvn/nvn_blend.h"
-#include "nx/hle/hle.h" /* g_hle.kernel.title_id: the per-title workaround below keys on it */
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/gpu/renderer.h"
@@ -32,6 +31,7 @@
 #include "nx/runtime/platform/log.h"
 #include "common/platform/time.h"
 #include "nx/runtime/platform/tracy.h"
+#include "snx_settings.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -673,13 +673,15 @@ static void discard_targets(NvnDraw* d, u32 mask) {
    steps once at the middle of the screen, so the depth it writes has a 1-2px ledge there, and the water shading that
    tests against that depth splits along the screen's centre into two tones. Dropping that quad's depth write costs
    0.6/255 of the frame and the water is then lit as one surface. Per title, because the shape alone is any game's
-   fullscreen pass. SNX_NO_NODW=1 turns it off. */
-static int g_nodw_quad;
-static int nodw_wanted(void) {
-    static int on = -1;
-    if (on < 0) on = g_hle.kernel.title_id == 0x010044500C182000ull && !getenv("SNX_NO_NODW");
-    return on;
-}
+    fullscreen pass. The depth_rule setting turns it off. */
+ static int g_nodw_quad;
+ static u64 g_nodw_title;
+ static int g_nodw_state = -1;
+ void nvn_draw_title(u64 title_id) { g_nodw_title = title_id; g_nodw_state = -1; }
+ static int nodw_wanted(void) {
+     if (g_nodw_state < 0) g_nodw_state = g_nodw_title == 0x010044500C182000ull && g_settings.depth_rule;
+     return g_nodw_state;
+ }
 static void make_dynamic(NvnDraw* d, u32 base_instance) {
     u64 s = d->dss;
     u32 alpha = (u32)nvn_field(d->color, NVN_COLOR_ALPHA_FUNC);

@@ -97,6 +97,8 @@ typedef struct {
 /* a queue's state d, all zero: NVN's defaults, its draws owner as renderer.h numbers it, and the window origin's flip
    of the device's origin now (the queue's initialization) */
 void nvn_draw_init(NvnDraw* d, u32 owner);
+/* the title the per-title draw rules key on, set once the program is known */
+void nvn_draw_title(u64 title_id);
 /* the draws' counts (NvnDrawState) since the last call, as a line a present over the presents since then */
 void nvn_draw_stats_log(u64 presents);
 /* Release renderer predicate and counter state on the GPU thread after the queue's last replay. */
