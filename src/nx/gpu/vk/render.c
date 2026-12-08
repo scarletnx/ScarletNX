@@ -12126,9 +12126,9 @@ retry:
         (void)vk_pipeline_now(ke->pipe, &pending);
         if (pending) {
             g_vk_draw_kept++;
-            ke->used = ++g_draw.use;
-            g_draw.last = found;
-            g_draw.fs = fs;
+            ke->used = ++g_draw[t_rc].use;
+            g_draw[t_rc].last = found;
+            g_draw[t_rc].fs = fs;
             g_vk_skipped++;
             if (g_vk_async_early++ % 1000 == 0)
                 LOG("vulkan: %llu draws skipped before their setup while their pipelines were made (async_pipelines)\n",
