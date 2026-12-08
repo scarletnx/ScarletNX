@@ -35,7 +35,7 @@ int plat_cpus(int* ids, int max) {
 /* the test's file and the temporary one a rewrite makes, for a failing check to leave neither */
 static void cleanup(void) {
     char tmp[64];
-    snprintf(tmp, sizeof tmp, "%s.%u.tmp", PATH, pf_pid());
+    snprintf(tmp, sizeof tmp, "%s.%u.tmp", PATH, snx_prep_pid());
     remove(PATH);
     remove(tmp);
 }
@@ -255,7 +255,7 @@ static void mapped(void) {
     {
         char name[64];
         FILE* tmp;
-        snprintf(name, sizeof name, "%s.%u.tmp", PATH, pf_pid());
+        snprintf(name, sizeof name, "%s.%u.tmp", PATH, snx_prep_pid());
         tmp = fopen(name, "rb");
         CHECK(!tmp); /* removed */
     }
@@ -780,7 +780,7 @@ static int unit_list(const u8* d, size_t n, size_t at, u64* unit, int* tail) {
 }
 /* the record at at given another check, for its payload as it now is */
 static void recheck(u8* d, size_t at) {
-    u64 h = pf_end(pf_mix(pf_start(pf_get32(d + at), pf_get32(d + at + 4)), d + at + PF_REC, pf_get32(d + at + 4)));
+    u64 h = snx_prep_check(pf_get32(d + at), d + at + PF_REC, pf_get32(d + at + 4));
     memcpy(d + at + 8, &h, 8);
 }
 /* a file of UNIT_N shaders, packed: its bytes, its header's size, its units and the shader and pipeline records each
@@ -1183,7 +1183,7 @@ static void zipped(void) {
         CHECK(each_got.n == 3 && !pf_payload(&pf, at[0], &len, &check, &owned) && !owned);
         if (way == 0) snprintf(want, sizeof want, "says %u bytes packed to %u,", raw + 8, packed);
         if (way == 1) snprintf(want, sizeof want, "says %u bytes packed to %u,", raw, packed - 8);
-        if (way == 2) snprintf(want, sizeof want, "unpacks to 0 bytes, not %u (", raw);
+        if (way == 2) snprintf(want, sizeof want, "does not unpack to its %u bytes: zstd: ", raw);
         CHECK(way == 3 ? !logged[0] : strstr(logged, want) != NULL);
         CHECK(pf_payload(&pf, at[2], &len, &check, &owned));
         plat_file_unmap(&pf.view);
@@ -1514,11 +1514,11 @@ static void driver_files(void) {
                          "file, bbbb now; driver 100 in the file, 200 now)"));
     close_file(&pf);
     /* a key's build has spaces, and the guest part and the rest both name sizes: each is compared with its own */
-    CHECK(pf_key_diff(why, sizeof why, key_a, strlen(key_a), key_a) == 0 && !why[0]);
-    CHECK(pf_key_diff(why, sizeof why, key_a, strlen(key_a),
-                      "guest=5 gpu=5143:44050001 features=aaaa caps=11; ScarletNX two driver=100 sizes=1") == 1 &&
+    CHECK(snx_prep_key_diff(why, sizeof why, key_a, strlen(key_a), key_a) == 0 && !why[0]);
+    CHECK(snx_prep_key_diff(why, sizeof why, key_a, strlen(key_a),
+                            "guest=5 gpu=5143:44050001 features=aaaa caps=11; ScarletNX two driver=100 sizes=1") == 1 &&
           !strcmp(why, "build ScarletNX one in the file, ScarletNX two now"));
-    CHECK(pf_key_diff(why, sizeof why, "a=1 b=2", 7, "a=1 c=3") == 2 &&
+    CHECK(snx_prep_key_diff(why, sizeof why, "a=1 b=2", 7, "a=1 c=3") == 2 &&
           !strcmp(why, "b 2 in the file, none now; c none in the file, 3 now"));
     /* the shared file of before, made by the system's driver: copied once to a driver's file, left as it was */
     open_path(&pf, legacy, key_a, loaded);
@@ -1579,12 +1579,103 @@ static void check_build_words(void) {
     }
 }
 
+/* bytes_stable's records: twelve shaders of the shipped file named (PF_SHIPREF), each with a compute pipeline of a
+   64 KiB program, and a pipeline of each but the first with the one before it. Each is a record another build reads
+   (pf_retake); none holds ShaderInfo. A program is 8-byte instructions of 64 kinds in an order an LCG picks, as code
+   repeats its instructions: zstd packs it apart at each level up to 19, past which a unit of PF_UNIT_BYTES packs the
+   same */
+#define BYTES_CODE (64u << 10)
+static void bytes_records(PFile* pf) {
+    static u8 code[BYTES_CODE + 32];
+    for (u32 k = 0; k < 12; k++) {
+        const PfCsPipe c = {0x1122334455667788ull + k, 64, 2, 1, 4096, 0x1230, k % 3, 24 + k, BYTES_CODE + k % 5 * 8};
+        u32 cbr[8] = {0};
+        u8 key[KEYB];
+        pf_shipref(pf, 0x100000 + (u64)k, 0x10000 * (u64)(k + 1), 0x9E3779B97F4A7C15ull * (u64)(k + 1));
+        for (u32 i = 0; i < c.ncbr * 4; i++) cbr[i] = k * 1000 + i;
+        u64 x = 0x9E3779B97F4A7C15ull * (k + 1);
+        for (u32 i = 0; i < c.ncode; i += 8) {
+            x = x * 6364136223846793005ull + 1442695040888963407ull;
+            const u64 insn = 0xD6E8FEB86659FD93ull * ((x >> 58) + 1);
+            memcpy(code + i, &insn, sizeof insn);
+        }
+        make_key((int)k, key);
+        pf_cspipe(pf, &c, cbr, key, code);
+        if (k) {
+            const u64 m[5] = {0x100000 + (u64)k - 1, 0, 0, 0, 0x100000 + (u64)k};
+            unit_key((int)k, key);
+            pf_pipe(pf, m, key, KEYB);
+        }
+    }
+}
+static u64 fnv1a(u64 h, const void* p, size_t n) {
+    for (size_t i = 0; i < n; i++) h = (h ^ ((const u8*)p)[i]) * 0x100000001B3ull;
+    return h;
+}
+/* The bytes the format makes, byte for byte: bytes_records written as they come (pack 0) and held and saved as zstd
+   units (PF_PACK_UNITS), and the units tests' first twelve shaders' reads and words packed alone as PF_PACK_SHADERS
+   packs them (pf_zip: its PfZip and frame), every one the same bytes from one version of the code to the next: the
+   FNV-1a of each as the format last changed. No PF_SHADER record is among them: its PfShader holds ShaderInfo whole,
+   which is the build's own (the key's build part holds its size, pf_key), and a file of another build is rebuilt from
+   its sources, its shader records never read (pf_retake), so a field the translator adds to ShaderInfo changes no
+   format */
+static void bytes_stable(void) {
+    static const char* const what[3] = {"the file written as its records come", "the file saved as units",
+                                        "the shaders packed alone"};
+    static const u64 pinned[3] = {0x2CB455B8DF2DA97Eull, 0xB1EFC62541A24008ull, 0x27F122F36BB4F3FDull};
+    u64 hash[3];
+    size_t bytes[3] = {0}, hsize = 0;
+    int same = 1;
+    u8* head = pf_header("units key", &hsize);
+    CHECK(head);
+    free(head);
+    for (int f = 0; f < 2; ++f) {
+        PFile pf;
+        u32 loaded[2];
+        remove(PATH);
+        unit_open_as(&pf, 0x200000, loaded, f ? PF_PACK_UNITS : 0);
+        bytes_records(&pf);
+        close_file(&pf);
+        u8* d = file_bytes(&bytes[f]);
+        /* each record whole and of bytes_records' kinds, or a unit of them */
+        for (size_t at = hsize; at < bytes[f];) {
+            u32 type, len;
+            CHECK(snx_prep_record(d, at, bytes[f], &type, &len));
+            CHECK(type == PF_SHIPREF || type == PF_CSPIPE || type == PF_PIPE || (f && type == PF_UNIT));
+            at += PF_REC + len;
+        }
+        hash[f] = fnv1a(0xCBF29CE484222325ull, d, bytes[f]);
+        free(d);
+    }
+    hash[2] = 0xCBF29CE484222325ull;
+    for (int n = 0; n < 12; n++) {
+        PfShader s;
+        PfZip z;
+        big_shader(n, &s, ug.cbr, ug.spv);
+        u8* frame = pf_zip(&s, ug.cbr, ug.spv, &z);
+        CHECK(frame);
+        const size_t padded = ((size_t)z.packed + 7) & ~(size_t)7;
+        hash[2] = fnv1a(fnv1a(hash[2], &z, sizeof z), frame, padded);
+        bytes[2] += sizeof z + padded;
+        free(frame);
+    }
+    for (int i = 0; i < 3; ++i)
+        if (hash[i] != pinned[i]) {
+            fprintf(stderr, "pipeline_file: %s: %zu bytes of FNV-1a 0x%016llX, not the pinned 0x%016llX\n", what[i],
+                    bytes[i], (unsigned long long)hash[i], (unsigned long long)pinned[i]);
+            same = 0;
+        }
+    CHECK(same);
+    remove(PATH);
+}
+
 int main(void) {
     PFile pf;
     u32 loaded[2];
     long whole, header;
     remove(PATH);
     check_build_words();
+    bytes_stable();
 
     /* a first run: no file, records written as shaders and pipelines are made */
     open_file(&pf, "key one", 0xA0, 0, loaded);

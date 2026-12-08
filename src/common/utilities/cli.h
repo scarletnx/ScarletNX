@@ -26,13 +26,14 @@ typedef enum {
     SNX_CLI_SCRIPT,            /* --script SPEC */
     SNX_CLI_FULLSCREEN,        /* -f, --fullscreen[=0|1] */
     SNX_CLI_HEADLESS,          /* -H, --headless */
+    SNX_CLI_FROM_LAUNCHER,     /* --from-launcher=1 (game_ini.h's SNX_FROM_LAUNCHER) */
     /* the recompile's, each driver's that compiles a game's code */
-    SNX_CLI_OPT,       /* -O LEVEL, -OLEVEL, --opt LEVEL: LLVM's level, the setting opt */
+    SNX_CLI_OPT,       /* -O LEVEL, -OLEVEL, --opt LEVEL: LLVM's level, gone with it: said once, nothing done */
     SNX_CLI_JOBS,      /* --jobs N: the setting aot_threads */
     SNX_CLI_CHUNK,     /* --chunk N: the instructions of a unit */
     SNX_CLI_JIT_CACHE, /* --jit-cache PATH: the run-time compiler's record of the game's code */
     SNX_CLI_JIT_ONLY,  /* --jit-only (--interp-only) */
-    SNX_CLI_KEEP_IR,   /* --keep-ir (--keep-c) */
+    SNX_CLI_KEEP_IR,   /* --keep-ir (--keep-c): LLVM's IR, gone with it: said once, nothing done */
     SNX_CLI_QUIET,     /* -q, --quiet */
     SNX_CLI_HELP,      /* -h, --help */
     SNX_CLI_COUNT
@@ -89,13 +90,18 @@ void snx_cli_init(SnxCli* cli, const char* program, unsigned accepted);
 typedef struct {
     int chunk;             /* --chunk's instructions, 0 for the driver's own unit */
     const char* jit_cache; /* --jit-cache, NULL for the game's own record */
-    int jit_only, keep_ir, quiet;
+    int jit_only, quiet;
     const char* given; /* the name of the first of them the run was given, -O and --jobs too; NULL for none */
 } SnxCliRecompile;
 SnxCliRecompile snx_cli_recompile(const SnxCli* cli);
 /* snx_cli_match on argv[*i], its option recorded in cli: its id, 0, SNX_CLI_ERROR or SNX_CLI_REFUSED as there */
 int snx_cli_take(SnxCli* cli, int argc, char** argv, int* i, char* error, size_t size);
 void snx_cli_free(SnxCli* cli);
+
+/* -f or --fullscreen given with no value, the last of argv's fullscreen options: 1, else 0. --fullscreen=0|1 is the
+   setting fullscreen given as the others are (a console's vpad_settings reads it with the launcher's picks under the
+   game's own), and only the flag goes over them all */
+int snx_cli_fullscreen_flag(int argc, char** argv);
 
 /* the column a driver's own options' help starts at, so its lines line up with the common ones */
 #define SNX_CLI_HELP_COLUMN 25

@@ -6,6 +6,13 @@
    SceAudioIn: a microphone that hears silence, each grain taking its time as the console's does */
 #include "vita/hle/hle.h"
 #include "vita/hle/hle.hook.h"
+#include "common/utilities/audio_volume.h"
+#include "common/utilities/bits.h"
+#include "common/utilities/endian.h"
+#include "common/utilities/mic.h"
+#include "common/utilities/state_header.h"
+#include "common/utilities/state_io.h"
+#include "snx_settings.h"
 #include <SDL3/SDL.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,6 +41,7 @@ typedef struct {
 struct VitaAudio {
     Port ports[PORTS];
     Port input; /* type, grain (len) and freq; never a stream */
+    SnxMic* mic; /* the input port's recording while it is open; a state keeps the port, never this */
     bool sdl;
 };
 
@@ -51,6 +59,9 @@ static void stream_open(struct VitaAudio* a, Port* port) {
     SDL_AudioSpec spec = {SDL_AUDIO_S16LE, port->mode ? 2 : 1, (int)port->freq};
     port->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
     if (port->stream) SDL_ResumeAudioStreamDevice(port->stream);
+    char why[256];
+    if (port->stream && !snx_audio_volume_open(port->stream, g_settings.volume, why, sizeof why)) /* the player's */
+        printf("vita: %s\n", why);
 }
 static Port* port_of(VitaProcess* p, uint32_t id) {
     struct VitaAudio* a = p->audio;
@@ -163,12 +174,19 @@ void vita_audio_free(VitaProcess* p) {
     if (!p->audio) return;
     for (unsigned i = 0; i < PORTS; ++i)
         if (p->audio->ports[i].stream) SDL_DestroyAudioStream(p->audio->ports[i].stream);
+    snx_mic_free(p->audio->mic);
     if (p->audio->sdl) SDL_QuitSubSystem(SDL_INIT_AUDIO);
     free(p->audio);
     p->audio = NULL;
 }
 
-/* sceAudioInOpenPort(type, grain, freq, param): one port, mono */
+/* the microphone's lines, on the terminal */
+static void mic_say(bool warn, const char* line) {
+    (void)warn;
+    fprintf(stderr, "scarletnx-vita: %s", line);
+}
+/* sceAudioInOpenPort(type, grain, freq, param): one port, mono, recording the host's microphone (the microphone and
+   mic_noise_reduction settings; off, or no device, gives silence) */
 uint32_t vita_audio_in_open_port(VitaProcess* p, VitaThread* t, uint32_t type, uint32_t grain, uint32_t freq,
                                  uint32_t param) {
     (void)t, (void)param;
@@ -177,6 +195,7 @@ uint32_t vita_audio_in_open_port(VitaProcess* p, VitaThread* t, uint32_t type, u
     if (a->input.open) return SCE_AUDIO_IN_ERROR_PORT_FULL;
     if (!grain || grain > 4096 || (freq != 16000 && freq != 48000)) return SCE_AUDIO_IN_ERROR_INVALID_PORT_PARAM;
     a->input = (Port){.open = true, .type = type, .len = grain, .freq = freq};
+    a->mic = snx_mic_open(freq, g_settings.microphone, &g_settings.microphone_noise_reduction, mic_say);
     return AUDIO_IN_PORT;
 }
 static Port* in_port(VitaProcess* p, uint32_t id) {
@@ -187,15 +206,20 @@ uint32_t vita_audio_in_release_port(VitaProcess* p, VitaThread* t, uint32_t port
     Port* port = in_port(p, port_id);
     if (!port) return SCE_AUDIO_IN_ERROR_NOT_OPENED;
     *port = (Port){0};
+    snx_mic_free(p->audio->mic);
+    p->audio->mic = NULL;
     return 0;
 }
-/* sceAudioInInput(port, dest): a grain of silence, once a grain's time after the last */
+/* sceAudioInInput(port, dest): a grain of the recording, once a grain's time after the last */
 uint32_t vita_audio_in_input(VitaProcess* p, VitaThread* t, uint32_t port_id, uint32_t dest) {
     (void)t;
     Port* port = in_port(p, port_id);
     if (!port) return SCE_AUDIO_IN_ERROR_NOT_OPENED;
     if (!dest || !vita_mapped(p, dest, port->len * 2)) return SCE_AUDIO_IN_ERROR_INVALID_PORT_PARAM;
-    memset(vita_ptr(p, dest), 0, port->len * 2);
+    int16_t grain[4096];
+    snx_mic_take(p->audio->mic, grain, port->len);
+    uint8_t* out = vita_ptr(p, dest);
+    for (uint32_t i = 0; i < port->len; ++i) snx_st_le16(out + i * 2, (uint16_t)grain[i]);
     uint64_t now = plat_ns(), start = port->busy_until > now ? port->busy_until : now;
     port->busy_until = start + (uint64_t)port->len * 1000000000u / port->freq;
     vita_wait(p, (VitaWait){.kind = VITA_WAIT_AUDIO, .deadline = port->busy_until});
@@ -212,4 +236,66 @@ uint32_t vita_audio_get_adopt(VitaProcess* p, VitaThread* t, uint32_t type) {
     (void)type;
     (void)p, (void)t;
     return 1;
+}
+
+/* ---- save states (vita/runtime/state.c): the ports as the game opened them, each one's stream opened again; the
+   time a port's queued sound plays until is the state's TIME section's (vita_audio_state_time) ---- */
+typedef struct {
+    uint8_t present;
+    Port ports[PORTS], input;
+} AudioStaged;
+
+uint64_t vita_audio_state_schema(void) {
+    static const AudioStaged s; /* only walked */
+    uint64_t h = SNX_FNV_BASIS ^ sizeof s;
+    __builtin_dump_struct(&s, snx_state_schema_out, &h);
+    __builtin_dump_struct(&s.ports[0], snx_state_schema_out, &h);
+    return h;
+}
+int vita_audio_state_save(VitaProcess* p, StateIo* io) {
+    AudioStaged s;
+    memset(&s, 0, sizeof s); /* its padding is the file's */
+    if (p->audio) {
+        s.present = 1;
+        memcpy(s.ports, p->audio->ports, sizeof s.ports);
+        s.input = p->audio->input;
+        for (unsigned i = 0; i < PORTS; ++i) s.ports[i].stream = NULL, s.ports[i].busy_until = 0;
+        s.input.stream = NULL, s.input.busy_until = 0;
+    }
+    return io_put(io, &s, sizeof s);
+}
+void* vita_audio_state_parse(StateIo* io, char* why, size_t whysize) {
+    AudioStaged* s = malloc(sizeof *s);
+    if (!s)
+        snprintf(why, whysize, "out of memory for the state's sound ports (%zu bytes)", sizeof *s);
+    else if (io_get(io, s, sizeof *s))
+        snprintf(why, whysize, "its sound ports' section is damaged or cut short");
+    else
+        return s;
+    free(s);
+    return NULL;
+}
+void vita_audio_state_install(VitaProcess* p, void* staged) {
+    AudioStaged* s = staged;
+    if (p->audio)
+        for (unsigned i = 0; i < PORTS; ++i) {
+            if (p->audio->ports[i].stream) SDL_DestroyAudioStream(p->audio->ports[i].stream);
+            p->audio->ports[i] = (Port){0};
+        }
+    struct VitaAudio* a = s->present ? audio(p) : p->audio;
+    if (a && s->present) {
+        memcpy(a->ports, s->ports, sizeof a->ports);
+        a->input = s->input;
+        for (unsigned i = 0; i < PORTS; ++i)
+            if (a->ports[i].open) stream_open(a, &a->ports[i]);
+        /* the state's input port records again, from now */
+        snx_mic_free(a->mic);
+        a->mic = a->input.open ? snx_mic_open(a->input.freq, g_settings.microphone,
+                                              &g_settings.microphone_noise_reduction, mic_say)
+                               : NULL;
+    }
+    free(s);
+}
+uint64_t* vita_audio_state_time(VitaProcess* p, unsigned port) {
+    return p->audio && port < PORTS ? &p->audio->ports[port].busy_until : NULL;
 }

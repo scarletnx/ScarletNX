@@ -19,7 +19,6 @@
   * [pmcstat and DTrace (FreeBSD)](#pmcstat-and-dtrace-freebsd)
   * [Windows, macOS and Android](#windows-macos-and-android)
   * [The JIT](#the-jit)
-  * [Feeding a profile back to the recompiler](#feeding-a-profile-back-to-the-recompiler)
   * [Micro-benchmarks for CPU work](#micro-benchmarks-for-cpu-work)
 * [GPU profiling](#gpu-profiling)
   * [CPU-bound or GPU-bound](#cpu-bound-or-gpu-bound)
@@ -459,31 +458,11 @@ The recompile compiles what its analysis finds; a function it missed is compiled
 
 A profile in which `[unknown]` is large is usually JIT code: check its share before reading the rest.
 
-### Feeding a profile back to the recompiler
-
-Two settings take a profile as input. Both change how the code is laid out or optimized, not what it does:
-
-- **Function order** (`-r --layout`). `tools/layout.py` records a scene's taken branches with LBR
-  (`perf record -j any,u`; Intel LBR, AMD BRS or LBRv2), clusters each function after its most frequent caller (C3, as
-  lld's `CallGraphSort.cpp`) and writes an order the recompile puts the hot code in. ELF modules for this host only.
-
-  ```sh
-  python3 tools/layout.py record PID 30 work/prof/branches.data      # in the scene to make fast
-  python3 tools/layout.py order work/prof/branches.data "$games/<id>/<id>_code.so" work/prof/game.layout
-  build/scarletnx -r work/Game --layout work/prof/game.layout
-  ```
-
-- **Branch odds** (`ir_branch_profile`): a file of branch counts, a line each (the branch's address and instruction
-  word in hex, then taken and not taken). The recompiler gives LLVM those odds for each branch whose address and word
-  match; the next recompile and the JIT's next run take it ([Settings](../user/settings.md)).
-
-Measure either with [`tools/bench_nvn_game.py`](#comparing-two-builds-or-two-settings) against the same game without it.
-
 ### Micro-benchmarks for CPU work
 
 A change to a hot path is easier to measure outside the game, then confirmed in it:
 
-- `tests/llvm_bench.c` times the recompiler's code on assembly kernels.
+- `tests/native_bench.c` times the recompiler's code on assembly kernels.
 - `tools/cpu_plan.py` and `tools/tune_cpu_sequences.py` compare candidate instruction sequences for an emitter after
   exactness checks, with quiet serial timings ([CPU guide](../layers/cpu/guide.md); `llvm-mca` for a static estimate).
 - `tools/bench_gpu_hotpaths.py` times the renderer's CPU-side preparation on synthetic workloads, and
@@ -635,8 +614,27 @@ Running out of video memory looks like a GPU slowdown (evictions, uploads, textu
 lost device. Watch the stats box's video memory against the budget, Tracy's GPU memory and budget plots and
 `texture cache misses/s`, and the `resources:`/`memory:` lines of `--log=2`. A Vulkan out-of-memory logs each heap
 and the descriptor pools. `vk_budget_mb` and `vk_max_allocation_mb` impose a smaller budget, to reproduce a small
-GPU's behaviour on a large one ([Settings](../user/settings.md#debug)); `astc_mode` changes what ASTC textures cost
+GPU's behaviour on a large one ([Settings](../user/settings.md#debug)); `astc_textures` changes what ASTC textures cost
 on a GPU without ASTC ([Settings](../user/settings.md#graphics)).
+
+Every game log has, every 600 presents with no option, where the renderer's caches put that memory: the `vulkan:
+caches:` line (render targets, textures and buffers, in MB). A line of the same textures and render targets by what
+their images hold, each with its count, its MB of the GPU's memory and its MB in system memory (an image moved there
+for want of room), comes when an allocation finds no memory (at most every 600 presents) and when the GPU is lost, and
+every 600 presents with `vram_by_format=1` ([Settings](../user/settings.md#debug)). A racing game's race on a GPU
+without ASTC, 157 s in, with 6175 MB of textures:
+
+```
+vulkan: the caches' textures and render targets by what their images hold (every 600 presents, vram_by_format=1):
+ASTC decoded 1629, 3648 MB (0 MB in system memory); ASTC as BC7 2, 859 MB (0 MB in system memory); ASTC as
+BC1/BC4/BC5 795, 435 MB (0 MB in system memory); BC1 to BC7 as they are 670, 582 MB (0 MB in system memory);
+uncompressed 324, 649 MB (0 MB in system memory); render targets 1013, 893 MB (0 MB in system memory)
+```
+
+`ASTC decoded` is ASTC held as RGBA8 where the GPU samples no ASTC, 4 to 36 times its blocks' size (4x4 to 12x12); `ASTC as BC7`
+and `ASTC as BC1/BC4/BC5` what the encoder made of it; `ASTC as it is` and `BC1 to BC7 as they are` what the GPU
+samples itself; `other formats converted` ETC2, EAC and the BC or 16-bit packings a GPU lacks; `uncompressed` the
+rest. A target's copies are in the targets' line after it, not here.
 
 ### Memory view: which allocations have a pool
 

@@ -327,11 +327,12 @@ static u32 span_between(const u8* sa, const u8* sb, i64* span) {
 /* ============================================================ the hooks */
 /* the SDK stops the game on these */
 [[noreturn]] static void precondition(const char* function, const char* what) {
-    fatal("nn::time::%s: %s, which the SDK stops the game on", function, what);
+    fatal_as(SNX_ERROR_GAME_STOPPED, "nn::time::%s: %s, which the SDK stops the game on", function, what);
 }
 [[noreturn]] static void result_abort(const char* function, u32 r) {
-    fatal("nn::time::%s failed with result 0x%x (error %04u-%04u), which the SDK stops the game on", function, r,
-          2000 + (r & 0x1ff), (r >> 9) & 0x1fff);
+    fatal_as(SNX_ERROR_GAME_STOPPED,
+             "nn::time::%s failed with result 0x%x (error %04u-%04u), which the SDK stops the game on", function, r,
+             2000 + (r & 0x1ff), (r >> 9) & 0x1fff);
 }
 static int initialized(void) { return atomic_load_explicit(&g_hle.time.count, memory_order_acquire) != 0; }
 static void need_initialized(const char* function) {
@@ -346,8 +347,9 @@ static u32 initialize(u32 mode) {
     if (atomic_load_explicit(&g_hle.time.count, memory_order_relaxed)) {
         if (g_hle.time.mode != mode) {
             pm_unlock(&g_nntime.lock);
-            fatal("nn::time::Initialize* of mode %u after one of mode %u, which the SDK stops the game on", mode,
-                  g_hle.time.mode);
+            fatal_as(SNX_ERROR_GAME_STOPPED,
+                     "nn::time::Initialize* of mode %u after one of mode %u, which the SDK stops the game on", mode,
+                     g_hle.time.mode);
         }
         atomic_store_explicit(&g_hle.time.count, atomic_load_explicit(&g_hle.time.count, memory_order_relaxed) + 1,
                               memory_order_relaxed);
@@ -507,6 +509,10 @@ i64 nntime_user_difference(CPU* c, u64 a, u64 b) {
     need_initialized("CalculateStandardUserSystemClockDifferenceByUser");
     return user_difference(hook_host(c, a), hook_host(c, b));
 }
+/* a 32-bit game's: the TimeSpan through the pointer in r0, where AAPCS32 returns a class of 8 bytes */
+void nntime_user_difference_out(CPU* c, u64 out, u64 a, u64 b) {
+    snx_st_le64(hook_host(c, out), (u64)nntime_user_difference(c, a, b));
+}
 int nntime_span_between(CPU* c, u64 out, u64 a, u64 b) {
     need_initialized("CalculateSpanBetween");
     i64 span;
@@ -592,6 +598,13 @@ i64 nntime_adjustable_network_now(CPU* c) {
     need_initialized("AdjustableNetworkSystemClock::now");
     TimeContext ctx = adjustable_network();
     return adjusted_now(&ctx);
+}
+/* a 32-bit game's now() of the adjustable clocks: the time point through the pointer in r0 */
+void nntime_adjustable_user_now_out(CPU* c, u64 out) {
+    snx_st_le64(hook_host(c, out), (u64)nntime_adjustable_user_now(c));
+}
+void nntime_adjustable_network_now_out(CPU* c, u64 out) {
+    snx_st_le64(hook_host(c, out), (u64)nntime_adjustable_network_now(c));
 }
 
 /* ---- the ephemeral network clock, and the clocks an application may not set (time:u has no write permission) */

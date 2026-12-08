@@ -32,10 +32,18 @@ if(BUILD_TESTING)
     add_executable(snx-test-gui-jdk "${PROJECT_SOURCE_DIR}/tests/gui_jdk.c")
     target_link_libraries(snx-test-gui-jdk PRIVATE snx_gui_support scarletnx-common)
     add_test(NAME gui_jdk COMMAND snx-test-gui-jdk)
+    # Settings' search: a text folded whatever its case and accents, and how a search's words rank a row
+    add_executable(snx-test-gui-find "${PROJECT_SOURCE_DIR}/tests/gui_find.c")
+    target_link_libraries(snx-test-gui-find PRIVATE snx_gui_support)
+    add_test(NAME gui_find COMMAND snx-test-gui-find)
     # Download Driver's lists: GitHub's releases of Eden's repositories, the marks, the recommendation by model
     add_executable(snx-test-gui-gpu-driver-fetch "${PROJECT_SOURCE_DIR}/tests/gui_gpu_driver_fetch.c")
     target_link_libraries(snx-test-gui-gpu-driver-fetch PRIVATE snx_gui_support scarletnx-common)
     add_test(NAME gui_gpu_driver_fetch COMMAND snx-test-gui-gpu-driver-fetch)
+    # Check for updates: the newest nightly from GitHub's answer, its changes as a notice says them, newer or not
+    add_executable(snx-test-gui-nightly-check "${PROJECT_SOURCE_DIR}/tests/gui_nightly_check.c")
+    target_link_libraries(snx-test-gui-nightly-check PRIVATE snx_gui_support scarletnx-common)
+    add_test(NAME gui_nightly_check COMMAND snx-test-gui-nightly-check)
     # Settings > GBA > Covers: a ROM's CRC-32, its name in a No-Intro list, the link of its box in libretro-thumbnails
     add_executable(snx-test-gui-covers "${PROJECT_SOURCE_DIR}/tests/gui_covers.c")
     target_link_libraries(snx-test-gui-covers PRIVATE snx_gui_support)
@@ -157,6 +165,11 @@ if(BUILD_TESTING)
         # sanitizers in CI, where 30 stopped it (#1638), and more on a busy runner; the timeout is a hang guard, not a
         # pace
         set_tests_properties(gui_sdl_events PROPERTIES TIMEOUT 120 ENVIRONMENT "${gui_screen_env}")
+        # each run's arguments given to the real driver too, which takes every one (gui_sdl.c's driver_takes): it is
+        # run by a link of its driver's name, which Windows' CI does not make
+        if(TARGET scarletnx AND NOT WIN32)
+            set_property(TEST gui_sdl_events APPEND PROPERTY ENVIRONMENT "SNX_TEST_SCARLETNX=$<TARGET_FILE:scarletnx>")
+        endif()
     endif()
     # Saves (gui_saves_screen.c): its boxes and the picker's answers as gui_sdl's, with no picker of the desktop's
     add_executable(snx-test-gui-saves-screen "${PROJECT_SOURCE_DIR}/tests/gui_saves_screen.c"
@@ -209,6 +222,23 @@ if(BUILD_TESTING)
     if(NOT IOS)
         add_test(NAME gui_pixel_order COMMAND snx-test-gui-pixel-order)
         set_tests_properties(gui_pixel_order PROPERTIES TIMEOUT 60 ENVIRONMENT "${gui_screen_env}")
+    endif()
+    # the launcher's settings files through tests/config_files.h's situations (config_files_gui.c)
+    add_executable(snx-test-config-files-gui "${PROJECT_SOURCE_DIR}/tests/config_files_gui.c"
+                   "${PROJECT_SOURCE_DIR}/tests/support/ble_fake_system.c")
+    target_link_libraries(snx-test-config-files-gui PRIVATE snx_gui_support snx_gui_ui scarletnx-common SDL3::SDL3
+                          snx_window_icon snx_build_info snx_pad_sdl snx_gui_pad snx_splash snx_gui_languages_test snx_demangle)
+    if(APPLE)
+        target_sources(snx-test-config-files-gui PRIVATE apple.m)
+        target_link_libraries(snx-test-config-files-gui PRIVATE snx_apple_frontend "-framework Foundation")
+        if(IOS)
+            target_link_libraries(snx-test-config-files-gui PRIVATE "-framework UIKit")
+        endif()
+        set_target_properties(snx-test-config-files-gui PROPERTIES LINKER_LANGUAGE CXX)
+    endif()
+    if(NOT IOS)
+        add_test(NAME config_files_gui COMMAND snx-test-config-files-gui)
+        set_tests_properties(config_files_gui PROPERTIES TIMEOUT 60 ENVIRONMENT "${gui_screen_env}")
     endif()
     # every test here, as snx_test_target does: warnings are errors, the asserts stay in any build type, and the
     # sanitizers come with SNX_TEST_SANITIZERS

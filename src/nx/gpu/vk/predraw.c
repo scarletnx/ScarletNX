@@ -146,6 +146,10 @@ VkImageView vk_predraw_view(u32 k) {
     return k ? g_predraw.side[k - 1].att : g_predraw.stamp.att;
 }
 void vk_predraw_drawn(void) { g_predraw.written = 1; }
+int vk_predraw_holds(u32 draw) {
+    return draw && draw != ~0u && draw == g_predraw.draw &&
+           atomic_load_explicit(&g_vk_texture_epoch, memory_order_relaxed) == g_predraw.epoch;
+}
 void vk_predraw_pass_begin(VkCommandBuffer cb) {
     if (!g_predraw.written) return;
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,

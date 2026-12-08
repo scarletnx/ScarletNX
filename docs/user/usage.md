@@ -19,6 +19,7 @@
 * [Users](#users)
 * [Setup](#setup)
 * [Playing](#playing)
+  * [When a game stops](#when-a-game-stops)
   * [On-screen controls](#on-screen-controls)
 
 Setup: [Build](../dev/build.md). Checkout CWD; own dumps/keys.
@@ -39,9 +40,8 @@ up to the computer's cores with a quarter left free. Each also takes `--aot-thre
 (`scarletnx`'s open one at a time, as the memory holds them: [Extract → AOT → run](#extract--aot--run)), which the
 launcher's Gentle queue gives every driver. A GBA ROM's code is one
 module and compiles on one thread whatever N, which its recompile says. A value that is not a whole number from 0
-to 1024 stops the run. `--jobs N` is the same setting for the Switch, 3DS, Vita and GBA drivers, and `-O` the
-setting [`opt`](settings.md), 2 unless the launcher's Optimization level says another, which
-the launcher gives every one of them. The recompile's options take effect when the game is made: a game made already
+to 1024 stops the run. `--jobs N` is the same setting for the Switch, 3DS, Vita and GBA drivers, which the launcher
+gives every one of them. The recompile's options take effect when the game is made: a game made already
 keeps its code until `-r`.
 
 The recompile's options mean on each system:
@@ -51,10 +51,9 @@ The recompile's options mean on each system:
 | `--chunk N` | the instructions of a code unit, whole functions (default: the setting `unit_instructions`) | the instructions of a chunk, whole blocks (default: 512 blocks a chunk) | the same as the 3DS's | one module compiled whole, said |
 | `--jit-cache PATH` | a profile run's `.jitcache`, linked into the module ([AOT packs](aot-packs.md)) | the list of the blocks a run compiled at run time that discovery starts from, another game folder's `<title ID>.hints` (default: the game's own) | the same as the 3DS's | the map of the blocks runs reached, another game folder's `<name>_code.map` (default: the game's own) |
 | `--jit-only` | a module with no code: the JIT compiles all of it | a module of no blocks: the run-time compiler compiles every one | the same as the 3DS's | no module: every block compiled as the run reaches it |
-| `--keep-ir` | each unit's IR in `<name>/<name>_build` | each chunk's IR and the index's in `<title ID>_build` of the game's folder | the same as the 3DS's | the module's IR in `<name>_build` of the game's folder |
 
-On GNU ABI and Android the code compiles as it runs: `-O` is their JIT's level (their `--jit-opt`), GNU ABI's
-`--jit-cache DIR` the folder its JIT keeps code in between runs, and `--jit-only` what both do anyway.
+On GNU ABI and Android the code compiles as it runs: GNU ABI's `--jit-cache DIR` is the folder its JIT keeps code in
+between runs, and `--jit-only` what both do anyway.
 
 | Option | Meaning | Switch | 3DS | Vita | AGB | NDS | Android | GNU ABI |
 |---|---|---|---|---|---|---|---|---|
@@ -73,12 +72,10 @@ On GNU ABI and Android the code compiles as it runs: `-O` is their JIT's level (
 | `--script SPEC` | Press buttons at times of the run, `MS:BUTTONS,...` (each platform's page names the buttons) | yes | yes | yes | yes | yes | | |
 | `-f`, `--fullscreen[=0\|1]` | Start fullscreen for this run, or windowed with `=0` | yes | yes | | yes | yes | | |
 | `-H`, `--headless` | Run without a window | yes | yes | | | yes | yes | |
-| `-O LEVEL`, `--opt LEVEL` | LLVM's optimization of the code it compiles: 0, 1, 2, 3, s or z (default: the setting `opt`, 2); `-O2` too | yes | yes | yes | yes | | yes | yes |
 | `--jobs N` | The threads compiling the game's code, the setting `aot_threads`: 1 to 1024, or 0 (the default), Auto | yes | yes | yes | yes | | | |
 | `--chunk N` | The instructions of a unit of code compiled at once (below) | yes | yes | yes | yes | | | |
 | `--jit-cache PATH` | The run-time compiler's record of the game's code, which the recompile starts from (below) | yes | yes | yes | yes | | | yes |
 | `--jit-only` (`--interp-only`) | Compile no code ahead of time: the run-time compiler compiles all of it | yes | yes | yes | yes | | yes | yes |
-| `--keep-ir` (`--keep-c`) | Save the code the recompile generates, LLVM IR (below) | yes | yes | yes | yes | | | |
 | `-q`, `--quiet` | Say no progress of the recompile | yes | yes | yes | yes | | | |
 | `-h`, `--help` | Show the help | yes | yes | yes | yes | yes | yes | yes |
 
@@ -172,8 +169,8 @@ The argument boundary is retained when launching the deployed game, so game argu
 cannot trigger launcher actions or overwrite runtime settings. This does not add a
 homebrew-loader guest argv block.
 `-f` (or `--fullscreen`, `--fullscreen=1`) can also precede or follow the dump and is forwarded to the game,
-which then starts fullscreen (not in timed test runs). `--fullscreen=0` starts it windowed. Without either, the
-game's `.ini` decides (`fullscreen=1` starts fullscreen).
+which then starts fullscreen (a timed test run too: the `.ini`'s `fullscreen=1` alone leaves one windowed).
+`--fullscreen=0` starts it windowed. Without either, the game's `.ini` decides (`fullscreen=1` starts fullscreen).
 `--touch=0|1|2` is forwarded to the game too: its touch screen takes nothing, the fingers, or the fingers and the
 mouse's left button (the default). The game's menu sets it too; the game's `.ini` keeps its own `touch`.
 `--controls=0|1|2` likewise hides or shows the [on-screen controls](#on-screen-controls), or shows them on a touch
@@ -184,8 +181,8 @@ screen while no gamepad is connected (`2`, the default); the game's `.ini` keeps
 still read and said once a run, and goes on to the game and the recompile with `-`. A name with some `_` left
 (`--aot-threads_most=2`) is no setting.
 The game's own executable also takes `-v`, the same as `--log=2`.
-LLVM is the only backend. `--backend=llvm`, which older scripts give, is accepted and changes nothing, and any
-other `--backend` stops with an error.
+The host's native back end makes the code. `--backend=llvm`, which older scripts give, is said and changes nothing,
+and any other `--backend` stops with an error ([Deprecations](deprecations.md)).
 Use the separate commands for other compiler options.
 
 DXCI and DNSP with decrypted content need no keys. Containers are identified by their headers,
@@ -378,12 +375,12 @@ Run the same command again to retry after a failure or interruption:
   and its `recompiled/<id>/<id>` is replaced by this build's runtime when the two differ, so a newer build's fixes reach
   it. Failed builds never publish a valid ABI checkpoint. A change to the recompiler that keeps `SNX_ABI` isn't
   seen: there `-r` recompiles. The stamp's last line says how the code was made, which no check reads: `made opt=2
-  aot=1 found=812345 code=1003210`, the `-O`, `aot=0` for `--jit-only` (the JIT compiles it all), and of the
+  aot=1 found=812345 code=1003210`, the level every code is made at now (2, a phone's 0), `aot=0` for `--jit-only` (the JIT compiles it all), and of the
   instructions in the modules' code (`code`) those the analysis found and compiled ahead of time (`found`; both 0 for a
   32-bit game). The launcher's side panel shows them. A version from before it reads a stamp with it as another
-  build's, and recompiles the game once. After them, ` off=llvm_batch,unit_instructions` names the recompile's
-  settings that change the code it makes and were off their default (`perf` in `settings.txt`: `llvm_batch`,
-  `unit_instructions` and LLVM Internals), which the game names over its picture as it starts
+  build's, and recompiles the game once. After them, ` off=unit_instructions` names the recompile's settings that
+  change the code it makes and were off their default (`perf` in `settings.txt`), which the game names over its
+  picture as it starts
   ([Settings](settings.md)); a line without it, an older version's too, names none.
 - Changing directory and running the game happen on every launch. A game failure never invalidates the build.
 
@@ -464,13 +461,13 @@ Remaining examples: POSIX.
   header. Each file is read once: the hashes before the data are written as zeros, and written over once the data
   behind them is read. `--plan` says what it would make, reading only `main.npdm` and the files' sizes. The
   `.listing` files that wget leaves in a mirror of an FTP folder are left out.
-- **Recompile:** AOT → module (LLVM) →
+- **Recompile:** AOT → module (the host's native back end) →
   final runtime deployment, for this machine's CPU. Shaders compile directly to SPIR-V at runtime.
-  `-O 0..3,s,z` (`--opt=`) sets the optimization level (2 by default), and `--jobs N` (`--aot-threads=N`) the threads
+  `-O`, LLVM's level, went with it: said once, and nothing done ([Deprecations](deprecations.md)). `--jobs N` (`--aot-threads=N`) sets the threads
   compiling (0 or none: the machine's cores with a quarter left free, the physical cores where it says them,
   else the logical ones, at most 75%, so a recompile does not make the computer stutter). The quarter is
   deliberate: a large game's recompile runs for minutes, a pass that took every core would keep the machine
-  unusable that long and heat a phone, while an LLVM pass gains little from a hyperthread. At most 75%, rounded
+  unusable that long and heat a phone, while a compile thread gains little from a hyperthread. At most 75%, rounded
   down, leaves one whole core free on a machine of 4, and a quarter of the largest ones. Left at 0 (Auto) that count
   is the most, and the memory decides how many of them compile: every thread compiles a code unit at once, and what
   a unit takes follows the game, so the recompile starts on 1 thread, measures what its own units take while they
@@ -482,21 +479,15 @@ Remaining examples: POSIX.
   memory pressure level; Android lets an app read none, so the measure alone decides there, and where the system
   says neither what the process takes nor what it can still give, the cores alone do. A unit under way is never
   ended: the recompile only stops opening. Its log says each thread it opens and each reason it opens none, with
-  the numbers. Threads given (`--jobs N`) are all open from the start, whatever the memory. Every pass of LLVM's
-  pipelines can be turned off for the game's code,
-  `--llvm-pass-<pass>=0` (`--llvm-pass-instcombine=0`), and each option LLVM's C API sets on the pass builder and the
-  target machine set, `--llvm-<option>=N` (`--llvm-inliner-threshold=50`). `scarletnx --settings=recompile` lists
-  them, as the launcher's LLVM Internals page shows them: the passes are those of the pipelines the build's LLVM prints
-  for each level, and a build without an `opt` of that LLVM has none. A dump played with these is recompiled with them
-  when it has to be, and a game made already keeps its code until `-r` recompiles it. A value a setting does not take
+  the numbers. Threads given (`--jobs N`) are all open from the start, whatever the memory. `scarletnx
+  --settings=recompile` lists the recompile's settings. A dump played with them is recompiled with them when it has to
+  be, and a game made already keeps its code until `-r` recompiles it. A value a setting does not take
   (`--aot-threads=abc`) stops the recompile.
-  The code the runtime compiles while the game runs keeps LLVM's own, but for the SLP vectorizer, which
-  `slp_vectorizer` turns on or off for both.
   `--target auto|linux|win64` takes only this host's own system: modules are built for the machine that builds
   them. `--target ios` writes `<id>_code.snxobj` instead, a pack of the code's objects for the iOS app to load into JIT
   memory (64-bit games only, [macOS and iOS](../hosts/apple.md)); it makes no runtime copy. `--runtime FILE` deploys that runtime instead of the running one, or of the one a tools-only build builds in
   its checkout's `build/native-recomp` (`build/win64-recomp` on Windows). `-q` (`--quiet`) prints no progress.
-  `--keep-c` is the older name of `--keep-ir`. These and the other recompile options are the
+  These and the other recompile options are the
   [common options](#common-options), which the 3DS, Vita and GBA drivers take too.
 - **Codegen:** `--no-build` stages data/INI only; `--jit-only` omits AOT functions.
   `--chunk N` (`--unit-instructions=N`) sets the instructions per code unit: 90000 by default, 20000 on Android and
@@ -506,7 +497,6 @@ Remaining examples: POSIX.
   `--unit-cache-ceil-mb=N` (512 by default, 0 for none), the units used longest ago going first. A unit line ends in
   `(cached)` for one taken from memory. Nothing is kept on the disk: `units/` of the cache folder, where an older
   version kept them, is said with its size at each recompile while it is there, and deleting it frees that room.
-  `--keep-ir` saves the generated code (LLVM IR) in `<outdir>/<NAME>/<NAME>_build/`.
   `--hook-direct-calls` sends calls and branches between guest functions through the dispatch table too, so the
   runtime's NVN handlers also take calls made by direct branch.
 - **Data updates:** ExeFS refreshes; `<id>_data/romfs` is reused.
@@ -519,7 +509,6 @@ With `--out work/Game` and `--outdir games` as above (without them, see [Folders
 | `work/Game/{exefs,romfs}` | Extracted input |
 | `recompiled/<id>/<id>[.exe]`, `<id>_code.so/.dll` | Runtime + AOT module |
 | `recompiled/<id>/<id>_data/`, `<id>.ini` | Data/saves (and `control.nacp`) + settings |
-| `recompiled/<id>/<id>_build/` | Generated code, only with `--keep-ir` |
 | `recompiled/<id>/shader_cache/vk_pipelines.<driver>.bin` | Vulkan pipeline cache, one per driver (`<driver>`: `d<driver ID>-<GPU vendor>-<GPU device>`, and `-<package>` for a `gpu_driver` package's), so going back to a driver finds its own |
 | `recompiled/<id>/shader_cache/<id>.<driver>.vkshaders` | One per driver: translated shaders and the pipelines made, made again at the next start, compute pipelines too (before the game starts, from their programs, so a new build or driver compiles them there); held in memory while the game runs and written when it closes, packed with zstd at its highest level: a run that crashes keeps none of what it made |
 | `recompiled/<id>/shader_cache/<id>.<driver>.vkshipped` | One per driver: the shaders found in the game's own files and executables, prepared ahead of time (`prepare_shaders`), each read when the game first draws with it, each packed with zstd on its own (`compress_prepared_shaders`). Unpacked it can be large: one game's 2,700 shaders took 245 MB, another's 18,500 took 2 GB; packed, about a quarter of that |
@@ -735,8 +724,9 @@ nickname=Xuji
 ```
 
 `uid`, `nickname`, `user_data`, `mii` and `picture` are the keys: `user_data` is the profile's UserData a program stored
-(its icon, colour and Mii), 256 hex digits, empty or left out for zeros; any other key, a section out of order or twice,
-or a line that is no key stops the game and says why. `mii` is the user's Mii, one of the Mii database's by its name:
+(its icon, colour and Mii), 256 hex digits, empty or left out for zeros; a `[userN]` out of order or twice, or a uid or
+nickname the account service would not keep, stops the game and says why; another key, section or line stays and is
+named ([Settings](settings.md#how-a-settings-file-is-read)). `mii` is the user's Mii, one of the Mii database's by its name:
 `Baguette` (the default), `Leek Girl`, `Phone Girl`, `Alex`, `Sam`, `Kai`, `Robin`, `Jamie`, `Taylor`, `Morgan` or
 `Riley`, as written. A game that takes the database's first Mii as the player's takes it. `picture` is `mii`, the
 user's picture drawn from that Mii, or `file`, `users/<uid>.jpg`; without the key it is `file`, so a user with no
@@ -819,7 +809,8 @@ written, so a data folder with no users.ini plays as `Player`, uid `0123456789ab
 
 ## Playing
 
-Every setting of the game's `.ini`, with its default and what it does: [Settings](settings.md).
+Every setting of the game's `.ini`, with its default and what it does: [Settings](settings.md). The launcher's Settings
+find one by its words: Ctrl+F, a pad's Y, or the Search row over its groups ([GUI](gui.md)).
 
 A gamepad's motion sensors, a Joy-Con's among them, go to the game when SDL exposes them. No setting turns them off.
 
@@ -902,8 +893,10 @@ pad.
 | Q / E / 1 / 3 | L / R / ZL / ZR |
 | Enter / Backspace | Plus / Minus |
 
-F1 a page of the game's menu with these keys and the buttons above, a row each (Up/Down go over it, any other key goes
-back to the game); F2 the game's menu; F3 screenshot; F4 FPS limit off and on; F5 thread dump; F6 showcase on and off;
+F1 a page of the game's menu with these keys and the buttons above, a row each in focus as the menu's rows are, where
+the focus is among them under them (`2 / 27`): Enter on a key of the runtime's waits for its new key on the
+**Shortcuts** page, on its row; the game's buttons, in the soft colour, take nothing; ESC, F1 again, or a key or a
+button of no use there goes back to the game; F2 the game's menu; F3 screenshot; F4 FPS limit off and on; F5 thread dump; F6 showcase on and off;
 F7 save state; F8 load state; F9 next save state slot; F10 Tracy capture for `tracy_capture_seconds` (60 s by
 default, SNX_TRACY builds); F11/Alt+Enter fullscreen; F12 stats on and off; Ctrl+Shift+F12 a RenderDoc capture of the
 next frame, with RenderDoc in the game (`renderdoc`, or a game RenderDoc's program started), as the game's menu's
@@ -926,9 +919,11 @@ the selected slot and F8 loads it, and F9 selects the next slot and says what it
 page lists the slots with the date, the play time and a picture of each, and saves, loads and deletes them. A load,
 a delete and a save over a state ask first (F7 does not: it saves at once, saying `Saved over slot 2` when the
 slot held one); Delete and that Save are in the failure colour, Load in the warning colour, and the menu's Exit,
-which ends the game, in the failure colour and asked first. The game waits while the page is open. Before a load the game is saved to the auto slot,
+which ends the game, in the failure colour and asked first. The game waits while the page is open. Its last rows,
+**Record input** and **Play input**, record player 1's buttons into a slot and play them back: Left and Right choose
+the slot, shown as a list's value (`< Slot 3 >`), and Enter takes it, a recording over another asked first. Before a load the game is saved to the auto slot,
 listed first, so a load can be undone (`state_auto_backup`). The game's own save files are never part of a state,
-and loading one leaves them as they are. A state loads only into the game, update and mods it was saved with. A newer
+and loading one leaves them as they are: a GBA cartridge's or a DS card's save memory too, the game's `<name>.sav`. A state loads only into the game, update and mods it was saved with. A newer
 ScarletNX loads it too, unless it changed the recompiled code (`SNX_ABI`) or the layout of what a state holds, and
 then it says so. A save is refused, saying why, while the game holds what a state can't keep yet: a network
 connection, local play with others, code modules it loaded, or NVN work waiting on the GPU.
@@ -939,7 +934,9 @@ can't load is shown in the failure colour, and Enter on it says why. `--state-lo
 state FILE the same way.
 
 In the game's menu the arrows, Enter and Escape move, select and go back; a gamepad's D-pad or left stick, A and B
-do the same, and a direction held goes on after a moment. The on-screen controls hide while the menu is open, so the
+do the same, and a direction held goes on after a moment. The mouse over a row puts it in focus. Each page's keys are
+in its foot, a band under its rows (*Enter select  Esc back*, a pad's A and B by their names, a finger's Tap and
+Back), each a tap that does what its key does. The on-screen controls hide while the menu is open, so the
 two never lie over each other: a finger taps its rows, and the controls come back as it closes. **TV mode** steps On, Off and
 Auto, Left and Right either way, once a press: each step docks or undocks the console under the game. **Volume** is the
 game's sound on a slider ([`volume`](settings.md#audio)), 100% at first: Left and Right step it 5% either way, held
@@ -954,8 +951,8 @@ the launcher's Settings say it, kept in the game's own picks as Volume is. A row
 *(next start)* and shows the value it starts with next; a number with no words steps a quarter (a twentieth within a
 range of 2), a word round its words, and a text with no words (a folder, a name) is only shown here: the launcher's
 Settings type it. **Clean Old Settings** shows while the game's `.ini` keeps keys
-under `[Deprecated]` or its own picks keys no setting takes ([Deprecations](deprecations.md)): asked first, with how
-many, Cancel in focus, it takes them out of both files at once, the log naming each with its value.
+under `[Deprecated]` or its own picks keys an older version wrote ([Deprecations](deprecations.md)): asked first, with
+how many, Cancel in focus, it takes them out of both files at once, the log naming each with its value.
 
 A game that asks for text (a name, a password, a search) shows a box over the game, in the menu's look and the same
 on every platform: the game's own words for it, the line with the text the game started it with, and how many
@@ -968,12 +965,43 @@ key that cancels it. Short of the game's least, Enter says how many more it need
 box, and `swkbd_text` answers in its place. With no window to show it in (`-H`), the game's text is the answer, or
 the nickname of the user playing when the game gives none, and the log says which.
 
-A game that stops on an error shows a panel with **Share Log**, **Copy path** and **Close**. Share Log saves
-`scarletnx.log` (the build, the error and the game's log) beside the game's log, as the menu's does, and on Android
-sends it to the app you pick; Copy path copies that file's path once it is saved, else the game's log's. The panel says
-what each did. Up and Down move between the items, Enter or A does the one in focus, and any other key or button
-closes it. On a desktop the game's log path is
-underlined once the log exists: a click opens it in the system's viewer, the panel staying open.
+### When a game stops
+
+A game that stops on an error shows one panel, the same for every console (Switch, 3DS, Vita, GBA, DS): the game's
+name, a line that says what stopped it, a line that says what to do, and the actions that fix it, the first one in
+focus. Each kind of error has its own (`src/common/utilities/error_kind.c`):
+
+| what stopped it | its first action |
+|---|---|
+| a setting games need is off (`hooks=0`, `hooks_off`), or a setting's value it cannot take | **Open Settings**, at that setting's row |
+| the GPU has no Vulkan 1.3, or its driver did not start | **GPU Drivers** |
+| the GPU stopped answering, not enough memory, the system stopped the game | **Try Again** |
+| a 32-bit game of an SDK not read yet | **Updates and DLCs** |
+| recompiled code of another version or copy, or none | **Recompile** |
+| the game's dump is not there | **Locate...** |
+| keys for the game are missing | **Install Keys** |
+| the disk is full, a save that cannot be read | **Open Folder** |
+| what ScarletNX does not do yet, the game's own stop, a crash, an error of its own | **Share Log** |
+
+Then **Details**, with the error as the log says it (scrolled with PgUp and PgDn, the wheel or a finger), **Open
+Log** on a desktop and **Copy Text** (the error, the build and the log's place), and **Close**, which reads **Back to
+Menu** when the launcher started the game. **Share Log** saves `scarletnx.log` (the build, the error and the game's
+log) beside the game's log and on Android and iOS sends it to the app you pick; the panel says what each did. Up and
+Down move, Enter or a pad's A does the one in focus, a tap on an item does it; Esc, a pad's B and Android's Back close
+it (on Details, back to the first page). No other key does anything, and nothing counts in the first half second, so a
+press meant for the game takes no action. Its foot names the keys of the input used last.
+
+The panel needs no GPU: it is drawn on the system's own pixels where it has them (X11, Windows) and by SDL's
+renderer elsewhere. Where the game's window cannot take it (the error came before the window, the game's renderer
+holds the window, a crash), the game shows it in a window of its own, `scarletnx --error-screen`, and waits. SDL's
+message box, its lines broken, is what is left where neither can show.
+
+A game the launcher started tells it the action taken (`--from-launcher=1`, which the launcher adds): the launcher
+opens the page or starts the game again, and does not say the error again. Where the game could not show it (a crash
+its own process could not show, a game of the phone's), the launcher shows the same panel over the run's screen, with
+the stop's message from the game's log. The DS, 3DS and Vita stop the same way when a window they play in has no
+Vulkan device or the GPU stops answering. A game started on its own (a shortcut,
+Steam, a terminal) starts the launcher at that page, `scarletnx --open=settings:hooks`.
 
 ### On-screen controls
 
@@ -991,6 +1019,29 @@ game's own picks keep them: `controls`, `controls_scale`,
 `controls_snap`, `controls_rel_center`, `controls_dpad_slide`, `controls_haptics`, and whether a control is shown once
 that changed (`controls_a_shown=0`); its `.ini` keeps a control's place once it was moved (`controls_a=0.930 0.470 100`:
 its middle across the screen and its size in percent). The launcher's Settings have the same, but the layout.
+
+A GBA, DS or Vita game has the controls of its console over its picture, by its names for them: Start where Plus is and
+Select where Minus is, the Vita's Circle, Cross, Triangle and Square where A, B, X and Y are, and sticks on the Vita
+alone. They start where the window leaves them room, wider than tall or taller than wide, and each stays whole in it. A
+finger off them is the DS's pen on the lower screen, one at a time, or touches the Vita's front panel, six at most, and
+so does the mouse's left button, as `touch` lets each; the GBA has no touch screen. These windows have no menu: F2, or
+Back on Android, edits the layout (drag a control; tap one and size it with the bar on top; *Done*, Esc, F2 or Back ends
+it), and Back twice within 3 seconds closes the game. The settings are the Switch's keys: `controls`, `controls_scale`
+and the others of the game's own Settings (M on it in Games) or the launcher's, in the game's `.ini` (`[On-screen
+controls]`, where a moved control's place is kept) or on the command line (`--controls=0`). A key the console has nothing
+for changes nothing, and the run says it with its value: `touch=1` for a GBA game, `controls_zl_shown=0` for any of the
+three, `controls_rel_center=0` for a GBA or a DS game.
+
+Their windows take the runtime's keys too, the Shortcuts' settings of a Switch game (`hotkey_quit`, `hotkey_fullscreen`
+and the others, in the game's `.ini`, its own picks or on the command line, as `--hotkey-quit=Q`): Esc twice within 3
+seconds closes the game, F11 or Alt+Return switches fullscreen, F2 edits the layout, Pause holds the game and lets it
+go (*Pause: on*, the picture and the keys going on), F4 turns the FPS limit off and back (`fps_limit`, read as a
+Switch game reads it: `game`, `0` or 10 to 1000 frames a second; SDL's renderer then draws without vsync), F3 saves the picture as it shows in `captures/` of the game's
+folder, as a Switch game's (`screenshot_YYYYMMDD_HHMMSS.ppm`, both screens of a DS game), F12 the stats and F6 the
+showcase over the game for the run (*Stats: on*; the GPU's numbers show as `?`, the showcase draws the console's own
+buttons as the game gets them). A key the console has nothing
+for says so over the picture with why: `Ctrl+D (TV mode) does nothing in a GBA game: the TV mode is the Switch's console
+docked`.
 Beside the executable: `Game.log`, `threads.txt` (15 s refresh), `captures/` (screenshots); an installed copy on Linux
 keeps the first two in its state folder ([Folders](#folders)). `Game.log` is this run's: the 4 runs before keep theirs
 in `logs/` beside it, named by when each was last written (`2026-10-28_14-05-33.log`). Past `log_max` (MiB, 1 to

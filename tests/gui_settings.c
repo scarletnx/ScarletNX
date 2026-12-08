@@ -3,10 +3,13 @@
 /* The menu's Settings (src/gui/settings.c): the runtime's list read into the form's rows, a setting's pick and the
    options a run gets. With a runtime's path, its own --settings list too */
 #include "common/utilities/common.h"
+#include "common/utilities/config_file.h"
+#include "common/utilities/console_settings.h"
 #include "common/utilities/game_ini.h"
 #include "gui/editor.h"
 #include "gui/settings.h"
 #include "snx_settings.h"
+#include "support/comma_locale.h"
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,10 +38,10 @@ static const char list[] =
     "Controllers\tgamepad_rumble\t100\tint\t0\t100\tHow strongly\tVibration\t0=Off|50=50%|100=100%\n"
     "Debug\ttracy_capture\t0\tint\t0\t1\tA capture of the run\tTracy capture\t0=Off|1=On\n"
     "Debug\ttracy_port\t\ttext\t0\t0\tThe client's port\tTracy port\t\t\tneeds-build\n"
-    "Debug\tslp_vectorizer\t0\tint\t0\t1\tLLVM's SLP vectorizer\tSLP vectorizer\t0=Off|1=On\n"
+    "Debug\tcpu_extensions\t0\tint\t0\t1\tNewer CPU extensions\tCPU extensions\t0=Off|1=On\n"
     "Debug\tlog\t1\tint\t0\t2\tLog detail\t\t0=0|1=1|2=2";
 
-/* a row by its key or name: the runtime's first, then the launcher's (both have an All, the LLVM Internals page's) */
+/* a row by its key or name: the runtime's first, then the launcher's */
 /* the row of a kind, -1 for none */
 static int find_kind(const GuiSettings* s, int kind) {
     int i;
@@ -91,7 +94,7 @@ int main(int argc, char** argv) {
     /* the launcher's own and the recompiler's (settings.txt's launcher sections), then a row a setting in the list's
        order, the other line left out; a page's row and its All before its settings */
     int tracy = at(&s, "tracy_capture") >= 0; /* the row a runtime without SNX_TRACY does not list */
-    int opt = 4;                              /* the optimization level's row, after the launcher's own four */
+    int aot = 4;                              /* the AOT threads' row, after the launcher's own four */
     assert(s.own > 5 && s.count == s.own + 18 && !strcmp(s.keys[0].key, "GDB stub"));
     assert(!strcmp(s.keys[0].section, "Launch") && !strcmp(s.keys[0].about, "Enables gdbstub on port 1234") &&
            words(&s.keys[0]) == 2 && !strcmp(s.values[0].key, "gdbstub"));
@@ -109,58 +112,42 @@ int main(int argc, char** argv) {
            gui_settings_set(&s, "java_home", "") && !gui_settings_java_home(&s, options));
     assert(!tracy || !strcmp(s.keys[at(&s, "tracy_capture")].section, "Debug")); /* with the profiler's other rows */
     assert(!gui_settings_extract(&s)); /* off: a dump read in place */
-    /* the recompiler's: none passed at its default, then --key=value; the optimization level takes 0 to 3 and z, the
-       LLVM batch full or ipo, the AOT threads a number (0 Auto) and the most Auto opens (0 the cores'), the unit size a
-       number of instructions, the unit cache limit a number of GB (0 none), and LLVM Internals is a page of its own */
-    assert(!strcmp(s.keys[opt].section, "Launch") && !strcmp(s.keys[opt].key, "Optimization level") &&
-           !strcmp(s.values[opt].key, "opt") && words(&s.keys[opt]) == 6 &&
+    /* the recompiler's: none passed at its default, then --key=value; the AOT threads a number (0 Auto) and the most
+       Auto opens (0 the cores'), the unit size a number of instructions, the unit cache limit a number of MB (0 none) */
+    assert(!strcmp(s.keys[aot].section, "Launch") && !strcmp(s.keys[aot].key, "AOT threads") &&
+           !strcmp(s.values[aot].key, "aot_threads") && !strcmp(s.values[aot].def, "0") &&
            !gui_settings_recompile(&s, 0, NULL, options));
-    assert(gui_settings_set(&s, "opt", "2") &&
-           !gui_settings_recompile(&s, 0, NULL, options)); /* the default: no pick */
-    assert(gui_settings_set(&s, "opt", "z") && gui_settings_recompile(&s, 0, NULL, options) == 1 &&
-           !strcmp(options[0], "--opt=z"));
-    assert(!gui_settings_set(&s, "opt", "q") && gui_settings_set(&s, "opt", "s") &&
-           gui_settings_set(&s, "aot_threads", "4"));
-    assert(gui_settings_recompile(&s, 0, NULL, options) == 2 && !strcmp(options[0], "--opt=s") &&
-           !strcmp(options[1], "--aot-threads=4"));
-    /* the 3DS, Vita and GBA drivers' recompiles take the level and the threads, never LLVM Internals' */
-    assert(gui_settings_set(&s, "llvm_batch", "ipo") && gui_settings_recompile_shared(&s, options) == 2 &&
-           !strcmp(options[0], "--opt=s") && !strcmp(options[1], "--aot-threads=4") &&
-           gui_settings_set(&s, "llvm_batch", "full"));
-    assert(!strcmp(s.keys[opt + 1].section, "Launch") && !strcmp(s.keys[opt + 1].key, "LLVM batch") &&
-           !strcmp(s.values[opt + 1].key, "llvm_batch") && !strcmp(s.values[opt + 1].def, "full") &&
-           words(&s.keys[opt + 1]) == 2); /* full, the default, which is not passed, and ipo */
-    assert(!gui_settings_set(&s, "llvm_batch", "fast") && gui_settings_set(&s, "llvm_batch", "ipo") &&
-           gui_settings_recompile(&s, 0, NULL, options) == 3 && !strcmp(options[1], "--llvm-batch=ipo") &&
-           !strcmp(options[2], "--aot-threads=4") && !gui_settings_set(&s, "llvm_batch", ".ini") &&
-           gui_settings_set(&s, "llvm_batch", "full") && gui_settings_recompile(&s, 0, NULL, options) == 2);
-    assert(!strcmp(s.keys[opt + 3].section, "Launch") && !strcmp(s.keys[opt + 3].key, "AOT threads at most") &&
-           !strcmp(s.values[opt + 3].key, "aot_threads_most") &&
-           !strcmp(s.values[opt + 3].def, "0")); /* Auto, the default, which is not passed */
-    assert(gui_settings_set(&s, "aot_threads_most", "3") && gui_settings_recompile(&s, 0, NULL, options) == 3 &&
-           !strcmp(options[2], "--aot-threads-most=3") && gui_settings_set(&s, "aot_threads_most", "0") &&
+    assert(!gui_settings_set(&s, "aot_threads", "q") && gui_settings_set(&s, "aot_threads", "4") &&
+           gui_settings_recompile(&s, 0, NULL, options) == 1 && !strcmp(options[0], "--aot-threads=4"));
+    /* the 3DS, Vita and GBA drivers' recompiles take the threads */
+    assert(gui_settings_recompile_shared(&s, options) == 1 && !strcmp(options[0], "--aot-threads=4"));
+    assert(!strcmp(s.keys[aot + 1].section, "Launch") && !strcmp(s.keys[aot + 1].key, "AOT threads at most") &&
+           !strcmp(s.values[aot + 1].key, "aot_threads_most") &&
+           !strcmp(s.values[aot + 1].def, "0")); /* Auto, the default, which is not passed */
+    assert(gui_settings_set(&s, "aot_threads_most", "3") && gui_settings_recompile(&s, 0, NULL, options) == 2 &&
+           !strcmp(options[1], "--aot-threads-most=3") && gui_settings_recompile_shared(&s, options) == 2 &&
+           gui_settings_set(&s, "aot_threads_most", "0") &&
            !gui_settings_value(&s, "aot_threads_most")); /* back to Auto, a step of its list */
-    assert(!strcmp(s.keys[opt + 4].section, "Launch") && !strcmp(s.keys[opt + 4].key, "Unit size") &&
-           !strcmp(s.values[opt + 4].key, "unit_instructions") && !strcmp(s.values[opt + 4].def, "90000"));
-    assert(gui_settings_set(&s, "unit_instructions", "20000") && gui_settings_recompile(&s, 0, NULL, options) == 3 &&
-           !strcmp(options[2], "--unit-instructions=20000") && gui_settings_set(&s, "unit_instructions", "90000") &&
+    assert(!strcmp(s.keys[aot + 2].section, "Launch") && !strcmp(s.keys[aot + 2].key, "Unit size") &&
+           !strcmp(s.values[aot + 2].key, "unit_instructions") && !strcmp(s.values[aot + 2].def, "90000"));
+    assert(gui_settings_set(&s, "unit_instructions", "20000") && gui_settings_recompile(&s, 0, NULL, options) == 2 &&
+           !strcmp(options[1], "--unit-instructions=20000") && gui_settings_set(&s, "unit_instructions", "90000") &&
            !gui_settings_value(&s, "unit_instructions"));
-    assert(!strcmp(s.keys[opt + 5].section, "Launch") && !strcmp(s.keys[opt + 5].key, "Unit cache ceiling") &&
-           !strcmp(s.values[opt + 5].key, "unit_cache_ceil_mb") && strstr(s.keys[opt + 5].about, "0 = none held"));
-    assert(!strcmp(s.values[opt + 5].def, "512") &&
-           strstr(s.keys[opt + 5].about, "a hundredth of the machine's memory at most")); /* 512 MB */
-    assert(gui_settings_set(&s, "unit_cache_ceil_mb", "64") && gui_settings_recompile(&s, 0, NULL, options) == 3 &&
-           !strcmp(options[2], "--unit-cache-ceil-mb=64") && gui_settings_set(&s, "unit_cache_ceil_mb", "512") &&
+    assert(!strcmp(s.keys[aot + 3].section, "Launch") && !strcmp(s.keys[aot + 3].key, "Unit cache ceiling") &&
+           !strcmp(s.values[aot + 3].key, "unit_cache_ceil_mb") && strstr(s.keys[aot + 3].about, "0 = none held"));
+    assert(!strcmp(s.values[aot + 3].def, "512") &&
+           strstr(s.keys[aot + 3].about, "a hundredth of the machine's memory at most")); /* 512 MB */
+    assert(gui_settings_set(&s, "unit_cache_ceil_mb", "64") && gui_settings_recompile(&s, 0, NULL, options) == 2 &&
+           !strcmp(options[1], "--unit-cache-ceil-mb=64") && gui_settings_set(&s, "unit_cache_ceil_mb", "512") &&
            !gui_settings_value(&s, "unit_cache_ceil_mb"));
-    assert(!strcmp(s.keys[opt + 6].section, "Launch") && s.values[opt + 6].kind == GUI_SETTING_PAGE &&
-           !strcmp(s.keys[opt + 6].key, "LLVM Internals"));
-    assert(gui_settings_set(&s, "opt", "2") && gui_settings_set(&s, "aot_threads", "0") &&
-           !gui_settings_recompile(&s, 0, NULL, options));
+    /* the level and LLVM's own rows went with LLVM: Launch ends at the unit cache */
+    assert(at(&s, "opt") < 0 && at(&s, "llvm_batch") < 0 && strcmp(s.keys[aot + 4].section, "Launch"));
+    assert(gui_settings_set(&s, "aot_threads", "0") && !gui_settings_recompile(&s, 0, NULL, options));
     /* Settings > GBA's Covers, the launcher's own after Launch's: None by default, Box art (libretro-thumbnails) when
        picked, an unknown value refused, and never a recompile's option nor a run's */
     {
         int covers = at(&s, "gba_covers");
-        assert(covers > opt + 6 && covers < s.own && !strcmp(s.keys[covers].section, "GBA") &&
+        assert(covers > aot + 3 && covers < s.own && !strcmp(s.keys[covers].section, "GBA") &&
                !strcmp(s.keys[covers].key, "Covers") && words(&s.keys[covers]) == 2 &&
                strstr(s.keys[covers].about, "libretro-thumbnails") &&
                !strcmp(on_screen(&s, "gba_covers"), "None [default]") && !gui_settings_value(&s, "gba_covers"));
@@ -184,19 +171,19 @@ int main(int argc, char** argv) {
         assert(gui_settings_set(&s, "gba_color", "gba") && !gui_settings_gba(&s, options));
     }
     /* a game's setting alone, as a GBA run takes fullscreen: once picked, and never a launcher's own */
-    assert(!gui_settings_one(&s, "slp_vectorizer", options) && gui_settings_set(&s, "slp_vectorizer", "1"));
-    assert(gui_settings_one(&s, "slp_vectorizer", options) == 1 && !strcmp(options[0], "--slp-vectorizer=1"));
-    assert(gui_settings_set(&s, "opt", "z") && !gui_settings_one(&s, "opt", options) &&
-           gui_settings_set(&s, "opt", "2"));
-    /* a run that makes the game (-r) takes the game's settings the recompile takes too, after the recompiler's: Debug's
-       SLP vectorizer, not a setting of the game alone (docked); a run gets them with the game's options, never twice */
-    assert(gui_settings_set(&s, "opt", "z") && gui_settings_set(&s, "docked", "0"));
-    assert(gui_settings_recompile(&s, 1, NULL, options) == 2 && !strcmp(options[0], "--opt=z") &&
-           !strcmp(options[1], "--slp-vectorizer=1"));
-    assert(gui_settings_recompile(&s, 0, NULL, options) == 1 && !strcmp(options[0], "--opt=z"));
-    assert(gui_settings_set(&s, "opt", "2") && gui_settings_set(&s, "docked", "1") &&
-           gui_settings_recompile(&s, 1, NULL, options) == 1 && !strcmp(options[0], "--slp-vectorizer=1"));
-    assert(gui_settings_set(&s, "slp_vectorizer", "0") && !gui_settings_one(&s, "slp_vectorizer", options) &&
+    assert(!gui_settings_one(&s, "cpu_extensions", options) && gui_settings_set(&s, "cpu_extensions", "1"));
+    assert(gui_settings_one(&s, "cpu_extensions", options) == 1 && !strcmp(options[0], "--cpu-extensions=1"));
+    assert(gui_settings_set(&s, "aot_threads", "4") && !gui_settings_one(&s, "aot_threads", options) &&
+           gui_settings_set(&s, "aot_threads", "0"));
+    /* a run that makes the game (-r) takes the game's settings the recompile takes too, after the recompiler's: CPU
+       extensions, not a setting of the game alone (docked); a run gets them with the game's options, never twice */
+    assert(gui_settings_set(&s, "aot_threads", "4") && gui_settings_set(&s, "docked", "0"));
+    assert(gui_settings_recompile(&s, 1, NULL, options) == 2 && !strcmp(options[0], "--aot-threads=4") &&
+           !strcmp(options[1], "--cpu-extensions=1"));
+    assert(gui_settings_recompile(&s, 0, NULL, options) == 1 && !strcmp(options[0], "--aot-threads=4"));
+    assert(gui_settings_set(&s, "aot_threads", "0") && gui_settings_set(&s, "docked", "1") &&
+           gui_settings_recompile(&s, 1, NULL, options) == 1 && !strcmp(options[0], "--cpu-extensions=1"));
+    assert(gui_settings_set(&s, "cpu_extensions", "0") && !gui_settings_one(&s, "cpu_extensions", options) &&
            !gui_settings_recompile(&s, 1, NULL, options));
     assert(!strcmp(s.keys[s.own].section, "Display") && !strcmp(s.keys[s.own].key, "docked"));
     assert(!strcmp(s.keys[s.own].about, "1 = TV mode") && !strcmp(key(&s, "fullscreen")->about, "1 = start in fullscreen"));
@@ -404,6 +391,15 @@ int main(int argc, char** argv) {
             assert(!strcmp(gui_settings_value(&s, "resolution"), "1") && !form.note[0]);
         }
     }
+    if (test_comma_locale()) { /* under a decimal comma a library set, "0.0" typed is nought too */
+        gui_editor_key(&form, GUI_SELECT);
+        while (form.text[0]) gui_editor_erase(&form);
+        gui_editor_type(&form, "0.0");
+        gui_editor_key(&form, GUI_SELECT);
+        assert(!strcmp(gui_settings_value(&s, "resolution"), "1") && !form.note[0]);
+        setlocale(LC_ALL, "C");
+    } else
+        test_comma_locale_skip("gui_settings's editor");
     gui_editor_key(&form, GUI_SELECT); /* three digits at most, the point not counted */
     while (form.text[0]) gui_editor_erase(&form);
     gui_editor_type(&form, "123456789");
@@ -519,10 +515,10 @@ int main(int argc, char** argv) {
         gui_settings_load(&s, path, NULL, 0);                        /* and the file's picks again */
         gui_settings_load(&s, "/nonexistent/settings.ini", NULL, 0); /* none: nothing changes */
         assert(!strcmp(gui_settings_value(&s, "language"), "3"));
-        /* what the file holds that no row takes, a key gone from the runtime or a value its row does not have, named
-           without changing the rows; the next save leaves it out */
+        /* what the file holds that no row takes: an older version's key, which Clean Old Settings takes out and a save
+           keeps; a value its row does not have, said with the row's own; a key given twice, said with both lines */
         {
-            char unread[256];
+            char unread[256], old[1024];
             assert(!gui_settings_unread(&s, path, unread, sizeof unread) && !unread[0]);
             assert(!gui_settings_unread(&s, NULL, unread, sizeof unread) && !unread[0]);
             text = (char*)snx_read_file(path, &size);
@@ -533,11 +529,17 @@ int main(int argc, char** argv) {
                 free(more);
             }
             free(text);
-            assert(gui_settings_unread(&s, path, unread, sizeof unread) == 2);
-            assert(!strcmp(unread, "renderer=opengl, touch=9"));
+            assert(gui_settings_unread(&s, path, unread, sizeof unread) == 1);
+            assert(!strcmp(unread, "renderer=opengl"));
             assert(!strcmp(gui_settings_value(&s, "language"), "3") && !strcmp(gui_settings_value(&s, "touch"), "1"));
-            assert(gui_settings_unread(&s, path, unread, 10) == 2 && !strcmp(unread, "renderer="));
-            assert(!gui_settings_save(&s, path) && !gui_settings_unread(&s, path, unread, sizeof unread));
+            assert(gui_settings_unread(&s, path, unread, 10) == 1 && !strcmp(unread, "renderer="));
+            snx_config_forget();
+            assert(gui_settings_load(&s, path, old, sizeof old) == 2);
+            assert(strstr(old, "touch=9 is not a value of Touch screen: touch=1 now") &&
+                   strstr(old, "language is given twice, language=3 on line ") && strstr(old, "language=4 on line ") &&
+                   !strcmp(gui_settings_value(&s, "touch"), "1") && !strcmp(gui_settings_value(&s, "language"), "4"));
+            assert(!gui_settings_save(&s, path) && gui_settings_unread(&s, path, unread, sizeof unread) == 1);
+            assert(!gui_settings_clean(&s, path) && !gui_settings_unread(&s, path, unread, sizeof unread));
         }
         {
             char *plain = snx_path_join(dir, "a file"), *under = snx_path_join(plain, "settings.ini");
@@ -718,12 +720,14 @@ int main(int argc, char** argv) {
     }
     assert(!gui_settings_read(&s, "") && s.count == s.own); /* no runtime: the launcher's alone */
     assert(gui_settings_options(&s, 1, NULL, options) == 0 && !gui_settings_set(&s, "touch", "1"));
-    /* and a pick of theirs kept then: the runtime's picks in the file, which no row has, stay as they were */
+    /* and a pick of theirs kept then: the runtime's picks in the file, which no row has, stay as they were, byte for
+       byte */
     {
         char *dir = snx_temp_dir(NULL), *path = snx_path_join(dir, "settings.ini"), *text;
         const char* picks = "; picks\n[Launch]\ngdbstub=on\n[Display]\nfullscreen = 1\nlanguage=3\n"
                             "[On-screen controls/Buttons]\ncontrols_b_shown=0\n";
-        const char* theirs = "[Display]\nfullscreen=1\nlanguage=3\n[On-screen controls/Buttons]\ncontrols_b_shown=0\n";
+        const char* theirs =
+            "[Display]\nfullscreen = 1\nlanguage=3\n[On-screen controls/Buttons]\ncontrols_b_shown=0\n";
         size_t size;
         assert(!snx_write_file(path, picks, strlen(picks)));
         gui_settings_mark(&s);
@@ -736,7 +740,7 @@ int main(int argc, char** argv) {
         /* the launcher's own again: first, by their section, the runtime's after them */
         assert(gui_settings_set(&s, "gdbstub", "on") && !gui_settings_save(&s, path));
         text = (char*)snx_read_file(path, &size);
-        assert(text && strstr(text, "\n[Launch]\ngdbstub=on\n[Display]\nfullscreen=1\n") && strstr(text, theirs));
+        assert(text && strstr(text, "\n[Launch]\ngdbstub=on\n[Display]\nfullscreen = 1\n") && strstr(text, theirs));
         free(text);
 #ifndef _WIN32
         if (geteuid()) { /* one it cannot read is not written over, which would lose them */
@@ -1117,11 +1121,13 @@ int main(int argc, char** argv) {
                !gui_settings_unread(&game, picks, out, sizeof out));
         gui_settings_reset(&game, v);
         assert(!gui_settings_value(&game, "ctr_model") && !gui_settings_changed(&game));
-        /* an old game's, with keys of its own and no ctr_model: Global; and one that is none of its rows' is said */
+        /* an old game's, with keys of its own and no ctr_model: Global; and one that is none of its rows' is named, never
+           by its value, and stays for Clean Old Settings too, as no older version's key */
         text = snx_strdup("[3DS]\nother=1\n");
-        assert(!snx_write_file(picks, text, strlen(text)) && !gui_settings_load(&game, picks, NULL, 0));
-        assert(!gui_settings_value(&game, "ctr_model") && gui_settings_unread(&game, picks, out, sizeof out) == 1 &&
-               !strcmp(out, "other=1"));
+        snx_config_forget();
+        assert(!snx_write_file(picks, text, strlen(text)) && gui_settings_load(&game, picks, out, sizeof out) == 1 &&
+               !strcmp(out, "this version does not read other, which stays as it is"));
+        assert(!gui_settings_value(&game, "ctr_model") && !gui_settings_unread(&game, picks, out, sizeof out));
         free(text);
         gui_settings_free(&game);
         gui_settings_free(&global);
@@ -1166,22 +1172,25 @@ int main(int argc, char** argv) {
                gui_settings_set(&s, "shadows", "0") && gui_settings_set(&s, "docked", "0") &&
                gui_settings_set(&s, "anisotropy", "8") && gui_settings_set(&s, "fps_limit", "120"));
         assert(gui_settings_set(&s, "volume", "50"));
-        /* a row of the 3DS group's Debug page, passed as its screens' are */
-        assert(gui_settings_ctr_options(&s, options) == 14 && gui_settings_set(&s, "ctr_hooks", "0") &&
-               gui_settings_ctr_options(&s, options) == 15 && !strcmp(options[3], "--ctr-hooks=0") &&
-               gui_settings_set(&s, "ctr_hooks", "1"));
-        assert(gui_settings_ctr_options(&s, options) == 14 && !strcmp(options[0], "--fullscreen=1") &&
-               !strcmp(options[1], "--ctr-separate-windows=1") && !strcmp(options[2], "--ctr-top-resolution=2") &&
-               !strcmp(options[3], "--vsync=0") && !strcmp(options[4], "--anisotropy=8") &&
-               !strcmp(options[5], "--async-pipelines=1") && !strcmp(options[6], "--pipeline-threads=2") &&
-               !strcmp(options[7], "--fps-limit=120") && !strcmp(options[8], "--gamepad-swap-ab=1") &&
-               !strcmp(options[9], "--gamepad-deadzone=35") && !strcmp(options[10], "--gamepad-map=south:A east:B") &&
-               !strcmp(options[11], "--touch=1") && !strcmp(options[12], "--vk-memory=1"));
-        assert(!strcmp(options[13], "--volume=50"));
+        /* a row of the 3DS group's Debug page, passed as its screens' are; the picks are the launcher's
+           (--launcher-picks=1 last); the on-screen controls' rows too, which the 3DS's window has */
+        assert(gui_settings_console_options(&s, SNX_SYSTEM_3DS, options) == 16 &&
+               gui_settings_set(&s, "ctr_hooks", "0") &&
+               gui_settings_console_options(&s, SNX_SYSTEM_3DS, options) == 17 &&
+               !strcmp(options[3], "--ctr-hooks=0") && gui_settings_set(&s, "ctr_hooks", "1"));
+        assert(gui_settings_console_options(&s, SNX_SYSTEM_3DS, options) == 16 &&
+               !strcmp(options[0], "--fullscreen=1") && !strcmp(options[1], "--ctr-separate-windows=1") &&
+               !strcmp(options[2], "--ctr-top-resolution=2") && !strcmp(options[3], "--vsync=0") &&
+               !strcmp(options[4], "--anisotropy=8") && !strcmp(options[5], "--async-pipelines=1") &&
+               !strcmp(options[6], "--pipeline-threads=2") && !strcmp(options[7], "--fps-limit=120") &&
+               !strcmp(options[8], "--gamepad-swap-ab=1") && !strcmp(options[9], "--gamepad-deadzone=35") &&
+               !strcmp(options[10], "--gamepad-map=south:A east:B") && !strcmp(options[11], "--touch=1") &&
+               !strcmp(options[12], "--controls-haptics=0") && !strcmp(options[13], "--vk-memory=1"));
+        assert(!strcmp(options[14], "--volume=50") && !strcmp(options[15], "--" SNX_LAUNCHER_PICKS "=1"));
         gui_settings_free(&s);
     }
-    /* a Vita game's run gets its Debug page's picks alone (keys that start with vita_): none of the Switch's or the
-       3DS's, which its driver refuses */
+    /* a Vita game's run gets its Debug page's picks (keys that start with vita_) and the Switch's its driver takes:
+       none of the 3DS's, which its driver refuses */
     {
         static const char vita[] = "Display\tfullscreen\t0\tint\t0\t1\tWhole screen\tFullscreen\t0=Off|1=On\n"
                                    "3DS/Debug\tctr_hooks\t1\tint\t0\t1\tStubs\tIPC hooks\t0=Off|1=On\n"
@@ -1189,11 +1198,56 @@ int main(int argc, char** argv) {
                                    "0=Off|1=Missing|2=All\n"
                                    "Vita/Debug\tvita_gxm_trace\t0\tint\t0\t1\tScenes\tGXM trace\t0=Off|1=On\n";
         assert(!gui_settings_read(&s, vita));
-        assert(!gui_settings_vita_options(&s, options) && gui_settings_set(&s, "fullscreen", "1") &&
-               gui_settings_set(&s, "ctr_hooks", "0") && !gui_settings_vita_options(&s, options));
-        assert(gui_settings_set(&s, "vita_hle_trace", "2") && gui_settings_vita_options(&s, options) == 1 &&
-               !strcmp(options[0], "--vita-hle-trace=2"));
-        assert(gui_settings_ctr_options(&s, options) == 2 && !strcmp(options[1], "--ctr-hooks=0"));
+        assert(!gui_settings_console_options(&s, SNX_SYSTEM_VITA, options) && gui_settings_set(&s, "ctr_hooks", "0") &&
+               !gui_settings_console_options(&s, SNX_SYSTEM_VITA, options));
+        assert(gui_settings_set(&s, "fullscreen", "1") && gui_settings_set(&s, "vita_hle_trace", "2") &&
+               gui_settings_console_options(&s, SNX_SYSTEM_VITA, options) == 3 &&
+               !strcmp(options[0], "--fullscreen=1") && !strcmp(options[1], "--vita-hle-trace=2") &&
+               !strcmp(options[2], "--" SNX_LAUNCHER_PICKS "=1"));
+        assert(gui_settings_console_options(&s, SNX_SYSTEM_3DS, options) == 3 && !strcmp(options[1], "--ctr-hooks=0"));
+        gui_settings_free(&s);
+    }
+    /* a GBA, a DS or a Vita game's own: the on-screen controls it has and the touch screen, each control by the
+       console's name for it, and the Switch's settings its driver takes (console_settings.h), no other; and the
+       launcher's for its run: the picks of those settings, every one (the driver says what its console has nothing
+       for), --launcher-picks=1 after them, none with nothing picked */
+    {
+        static const char list[] =
+            "Display\tfullscreen\t0\tint\t0\t1\tWhole screen\tFullscreen\t0=Off|1=On\n"
+            "On-screen controls\tcontrols\t2\tint\t0\t2\tShown\tShow controls\t0=Off|1=On|2=Auto\n"
+            "On-screen controls\tcontrols_rel_center\t1\tint\t0\t1\tMiddle\tRelative stick center\t0=Off|1=On\n"
+            "On-screen controls\ttouch\t2\tint\t0\t2\tTouch\tTouch screen\t0=Off|1=Fingers|2=Fingers and mouse\n"
+            "On-screen controls/Buttons\tcontrols_zl_shown\t1\tint\t0\t1\tDrawn\tZL\t0=Hidden|1=Shown\n"
+            "On-screen controls/Buttons\tcontrols_plus_shown\t1\tint\t0\t1\tDrawn\t+\t0=Hidden|1=Shown\n"
+            "On-screen controls/Buttons\tcontrols_stick_l_shown\t1\tint\t0\t1\tDrawn\tLeft stick\t0=Hidden|1=Shown\n"
+            "On-screen controls/Buttons\tcontrols_a_shown\t1\tint\t0\t1\tDrawn\tA\t0=Hidden|1=Shown\n"
+            "Controllers\tcontroller_applet\t0\tint\t0\t1\tAsked\tController applet\t0=Dialog|1=Quick\n";
+        static const struct {
+            int game, touch, sticks;
+            const char* a; /* its A's name */
+        } consoles[] = {{GUI_GAME_GBA, 0, 0, "A"}, {GUI_GAME_NDS, 1, 0, "A"}, {GUI_GAME_VITA, 1, 1, "Circle"}};
+        for (size_t c = 0; c < sizeof consoles / sizeof *consoles; ++c) {
+            GuiSettings game = {0};
+            assert(!gui_settings_read_console(&game, list, consoles[c].game) && game.game == consoles[c].game);
+            assert(at(&game, "controls") >= 0 && !strcmp(key(&game, "controls")->words[0], "Global"));
+            assert(at(&game, "fullscreen") >= 0 && at(&game, "controller_applet") < 0);
+            assert(at(&game, "controls_zl_shown") < 0);
+            assert((at(&game, "touch") >= 0) == consoles[c].touch);
+            assert((at(&game, "controls_rel_center") >= 0) == consoles[c].sticks);
+            assert((at(&game, "controls_stick_l_shown") >= 0) == consoles[c].sticks);
+            assert(!strcmp(key(&game, "controls_plus_shown")->key, "Start"));
+            assert(!strcmp(key(&game, "controls_a_shown")->key, consoles[c].a));
+            gui_settings_free(&game);
+        }
+        assert(!gui_settings_read(&s, list) && !gui_settings_console_options(&s, SNX_SYSTEM_GBA, options));
+        assert(gui_settings_set(&s, "controller_applet", "1") &&
+               !gui_settings_console_options(&s, SNX_SYSTEM_GBA, options));
+        assert(gui_settings_set(&s, "fullscreen", "1") && gui_settings_set(&s, "controls", "1") &&
+               gui_settings_set(&s, "touch", "0") && gui_settings_set(&s, "controls_zl_shown", "0"));
+        assert(gui_settings_console_options(&s, SNX_SYSTEM_GBA, options) == 5 &&
+               !strcmp(options[0], "--fullscreen=1") && !strcmp(options[1], "--controls=1") &&
+               !strcmp(options[2], "--touch=0") && !strcmp(options[3], "--controls-zl-shown=0") &&
+               !strcmp(options[4], "--" SNX_LAUNCHER_PICKS "=1"));
         gui_settings_free(&s);
     }
     /* the launcher's Console for a 3DS run: --launcher-picks=1 after the rest, which puts the game's own over it; with
@@ -1205,14 +1259,14 @@ int main(int argc, char** argv) {
                                   "Audio\tvolume\t100\tint\t0\t100\tLoud\tVolume\t0=Mute|50=50%|100=100%";
         assert(!gui_settings_read(&s, ctr));
         assert(gui_settings_set(&s, "fullscreen", "1") && gui_settings_set(&s, "volume", "50"));
-        assert(gui_settings_ctr_options(&s, options) == 2 && !strcmp(options[0], "--fullscreen=1") &&
-               !strcmp(options[1], "--volume=50"));
+        assert(gui_settings_console_options(&s, SNX_SYSTEM_3DS, options) == 3 &&
+               !strcmp(options[0], "--fullscreen=1") && !strcmp(options[1], "--volume=50"));
         assert(gui_settings_set(&s, "ctr_model", "auto"));
-        assert(gui_settings_ctr_options(&s, options) == 2 && !strcmp(options[1], "--volume=50"));
+        assert(gui_settings_console_options(&s, SNX_SYSTEM_3DS, options) == 3 && !strcmp(options[1], "--volume=50"));
         assert(gui_settings_set(&s, "ctr_model", "new"));
-        assert(gui_settings_ctr_options(&s, options) == 4 && !strcmp(options[0], "--fullscreen=1") &&
-               !strcmp(options[1], "--ctr-model=new") && !strcmp(options[2], "--volume=50") &&
-               !strcmp(options[3], "--" SNX_LAUNCHER_PICKS "=1"));
+        assert(gui_settings_console_options(&s, SNX_SYSTEM_3DS, options) == 4 &&
+               !strcmp(options[0], "--fullscreen=1") && !strcmp(options[1], "--ctr-model=new") &&
+               !strcmp(options[2], "--volume=50") && !strcmp(options[3], "--" SNX_LAUNCHER_PICKS "=1"));
         gui_settings_free(&s);
     }
     /* the Linux, Android and DS drivers': a run's options are its own group's, each only to its own driver; the DS's
@@ -1230,7 +1284,7 @@ int main(int argc, char** argv) {
                                       "off=Off|kaeru=Kaeru\n";
         assert(!gui_settings_read(&s, drivers));
         assert(!gui_settings_linux_options(&s, options) && !gui_settings_android_options(&s, options) &&
-               !gui_settings_nds_options(&s, options));
+               !gui_settings_console_options(&s, SNX_SYSTEM_NDS, options));
         assert(gui_settings_set(&s, "linux_isolated", "1") && gui_settings_set(&s, "linux_strace", "1") &&
                gui_settings_set(&s, "linux_root", "/a root") && gui_settings_set(&s, "android_jit_opt", "0") &&
                gui_settings_set(&s, "android_sample", "1") && gui_settings_set(&s, "nds_aot", "0") &&
@@ -1239,9 +1293,9 @@ int main(int argc, char** argv) {
                !strcmp(options[1], "--linux-root=/a root") && !strcmp(options[2], "--linux-strace=1"));
         assert(gui_settings_android_options(&s, options) == 2 && !strcmp(options[0], "--android-jit-opt=0") &&
                !strcmp(options[1], "--android-sample=1"));
-        assert(gui_settings_nds_options(&s, options) == 2 && !strcmp(options[0], "--nds-aot=0") &&
-               !strcmp(options[1], "--nds-trace=2"));
-        assert(gui_settings_vita_options(&s, options) == 0);
+        assert(gui_settings_console_options(&s, SNX_SYSTEM_NDS, options) == 3 && !strcmp(options[0], "--nds-aot=0") &&
+               !strcmp(options[1], "--nds-trace=2") && !strcmp(options[2], "--" SNX_LAUNCHER_PICKS "=1"));
+        assert(gui_settings_console_options(&s, SNX_SYSTEM_VITA, options) == 0);
         gui_settings_free(&s);
     }
     /* a slider's row (the runtime's twelfth column, settings.txt's slider): a plain word row whose steps stop at its
@@ -1340,6 +1394,16 @@ int main(int argc, char** argv) {
         assert(gui_settings_step_number(&s, c, -1) && !strcmp(gui_settings_value(&s, "count"), "4"));
         assert(gui_settings_options(&s, 0, NULL, options) == 4 && !strcmp(options[0], "--resolution=16"));
         assert(!gui_settings_step_number(&s, at(&s, "name"), 1)); /* a text is no number */
+        if (test_comma_locale()) { /* under a decimal comma a library set: the range, a value and a step, a point */
+            GuiSettings c_s = {0};
+            assert(!gui_settings_read(&c_s, numbers) && key(&c_s, "resolution")->lo == 0.25);
+            res(&c_s, "1.60", "1.6");
+            assert(gui_settings_set(&c_s, "resolution", "1.25") && gui_settings_step_number(&c_s, r, 1) &&
+                   !strcmp(gui_settings_value(&c_s, "resolution"), "1.5"));
+            gui_settings_free(&c_s);
+            setlocale(LC_ALL, "C");
+        } else
+            test_comma_locale_skip("gui_settings");
         gui_settings_free(&s);
     }
     /* an open row's words with more the launcher found itself (the recording devices): after its own, none twice, in

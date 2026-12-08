@@ -3,9 +3,9 @@
 /* The runtime's startup: which game to run, its recompiled code, its folders and settings, the console's parts in the
    order they depend on each other, the shaders made before the game draws (prepare_wait), the game's main thread;
    then the frontend's loop at the display's rate until the run ends, saving what outlives it */
+#include "nx/runtime/platform/overlay_host.h"
 #include "nx/runtime/main.h"
-#include "common/cpu/recompiler/llvm/gdb_jit.h"
-#include "common/cpu/recompiler/llvm/ir.h"
+#include "common/cpu/recompiler/loader/gdb_jit.h"
 #include "common/cpu/recompiler/x64/x64_cache.h"
 #include "common/utilities/build_info.h"
 #include "common/utilities/program_start.h"
@@ -54,7 +54,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/gpu/shader/shader.h"
 #include "nx/gpu/texture/blocklinear.h"
-#include "nx/runtime/platform/overlay.h"
+#include "common/utilities/overlay.h"
 #include "nx/runtime/platform/prepare_screen.h"
 #include "nx/runtime/platform/resources.h"
 #include "nx/runtime/platform/plat.h"
@@ -63,6 +63,7 @@
 #include "nx/runtime/platform/wait_screen.h"
 #include "nx/runtime/platform/unattended.h"
 #include <errno.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,11 +77,11 @@
    that the JIT loader places in memory a debugger made executable (load_pack) */
 #if defined(__APPLE__) && TARGET_OS_IOS
 #define MODULE_PACK 1
-#include "common/cpu/recompiler/llvm/code_loader.h"
-#include "common/cpu/recompiler/llvm/objects_pack.h"
+#include "common/cpu/recompiler/loader/code_loader.h"
+#include "common/cpu/recompiler/object/objects_pack.h"
 /* src/gui/apple.m's (gui/apple.h pulls in SDL's headers, which this part of the runtime is not built with) */
 void gui_apple_stats(char* out, size_t size);
-#include "common/cpu/recompiler/llvm/rtlib_object.h"
+#include "common/cpu/recompiler/rtlib/rtlib_object.h"
 #endif
 
 #if defined(_WIN32)
@@ -102,6 +103,7 @@ int g_ounce;
 int (*snx_menu)(const char* self);
 void (*snx_menu_run_theme)(const char* folder, SnxRunTheme* out);
 const SnxModule* g_mod;
+static const void* g_code_at; /* an address in the game's code module, for code_resident */
 const SnxVariants* g_variants;
 const SnxRoutes* g_routes;
 const SnxNros* g_nros;
@@ -147,9 +149,10 @@ static void refuse_dumps(int argc, char** argv, const char* game) {
     for (i = 1; !dump && i < argc && strcmp(argv[i], "--"); i++)
         if (argv[i][0] != '-' && is_dump(argv[i])) dump = argv[i];
     if (dump)
-        fatal("%s is a dump, and this runs games already recompiled. Open the dump without --game "
-              "(scarletnx Game.nsp) to prepare and play it, or point --game at a recompiled game's folder",
-              dump);
+        fatal_as(SNX_ERROR_BAD_FILE,
+                 "%s is a dump, and this runs games already recompiled. Open the dump without --game "
+                 "(scarletnx Game.nsp) to prepare and play it, or point --game at a recompiled game's folder",
+                 dump);
 }
 
 static void drop_suffix(char* name, const char* suffix) {
@@ -256,27 +259,28 @@ static const SnxModule* load_pack(const char* path) {
     PFileMap map;
     const unsigned char* data;
     char error[1024];
-    if (plat_file_map(&map, path) || !map.data) fatal("%s could not be read", path);
+    if (plat_file_map(&map, path) || !map.data) fatal_as(SNX_ERROR_CODE_MISSING, "%s could not be read", path);
     data = (const unsigned char*)map.data;
     inputs = snx_objects_unpack(data, (size_t)map.size, "game code", &count);
-    if (!inputs) fatal("%s is not a pack of recompiled code: recompile the game with --target ios", path);
+    if (!inputs)
+        fatal_as(SNX_ERROR_CODE_OLD, "%s is not a pack of recompiled code: recompile the game with --target ios", path);
     memset(&rtlib, 0, sizeof(rtlib));
     rtlib.data = snx_rtlib_object;
     rtlib.size = snx_rtlib_object_size;
     rtlib.name = "rtlib";
     if (snx_code_need(&rtlib, 1, rtlib_need, error, sizeof(error)) ||
         snx_code_need(inputs, count, need, error, sizeof(error)))
-        fatal("The game's code cannot be loaded: %s", error);
+        fatal_as(SNX_ERROR_CODE_OLD, "The game's code cannot be loaded: %s", error);
     for (k = 0; k < 3; ++k) need[k] += rtlib_need[k];
     LOG("game: a code arena of %.1f MiB of code, %.1f MiB of read-only data and %.1f MiB of data for its %.1f MB of "
         "objects\n",
         (double)need[0] / 1048576.0, (double)need[1] / 1048576.0, (double)need[2] / 1048576.0, (double)map.size / 1e6);
     loader = snx_code_loader_new_regions(need, error, sizeof(error));
-    if (!loader) fatal("The game's code cannot be loaded: %s", error);
+    if (!loader) fatal_as(SNX_ERROR_CODE_OLD, "The game's code cannot be loaded: %s", error);
     names[0] = "snx_module";
     if (snx_code_load(loader, &rtlib, 1, NULL, 0, NULL, error, sizeof(error)) ||
         snx_code_load(loader, inputs, count, names, 1, &address, error, sizeof(error)))
-        fatal("The game's code cannot be loaded: %s", error);
+        fatal_as(SNX_ERROR_CODE_OLD, "The game's code cannot be loaded: %s", error);
     free(inputs);
     plat_file_unmap(&map); /* the loaded code is a copy */
     {
@@ -286,7 +290,7 @@ static const SnxModule* load_pack(const char* path) {
             VariantsFn get_variants = (VariantsFn)(uintptr_t)variants;
             g_variants = get_variants();
             if (!g_variants || g_variants->version != SNX_VARIANTS_VERSION)
-                fatal("%s has a runtime variant table of another version", path);
+                fatal_as(SNX_ERROR_CODE_OLD, "%s has a runtime variant table of another version", path);
         }
         if (snx_code_lookup(loader, "snx_routes", &routes)) routes_load((RoutesFn)(uintptr_t)routes);
     }
@@ -294,6 +298,17 @@ static const SnxModule* load_pack(const char* path) {
     return get();
 }
 #endif
+
+/* The game's code module read from its file into memory while the game starts: hundreds of MB, whose pages would
+   otherwise come from the disk the first time the game runs them. A guest thread waiting in the host's kernel for
+   such a page holds its emulated core all that time, and the core's other threads wait behind it: on a busy disk,
+   250 ms and more at once, the game shows no frame (the core watch's "keeps core ... host thread D" lines) */
+static void code_resident(void* at) {
+    char said[512];
+    SNX_THREAD_NAME("code read");
+    plat_dl_resident(at, said, sizeof said);
+    LOG("game: its code module, %s\n", said);
+}
 
 static const SnxModule* load_module(const char* path) {
     void *lib, *sym;
@@ -304,16 +319,17 @@ static const SnxModule* load_module(const char* path) {
     const SnxModule* m;
     if (snx_module_static) return snx_module_static();
     if (!snx_is_file(path))
-        fatal("Cannot find the recompiled code: %s. A copy of the runtime runs the game it is named after, with "
-              "that code beside it, or --game=PATH names the game (--game=recompiled/Game)",
-              path);
+        fatal_as(SNX_ERROR_CODE_MISSING,
+                 "Cannot find the recompiled code: %s. A copy of the runtime runs the game it is named after, with "
+                 "that code beside it, or --game=PATH names the game (--game=recompiled/Game)",
+                 path);
 #ifdef MODULE_PACK
     m = load_pack(path);
-    if (!m) fatal("%s could not be loaded: it describes no game", path);
+    if (!m) fatal_as(SNX_ERROR_CODE_OLD, "%s could not be loaded: it describes no game", path);
     return m;
 #endif
     lib = plat_dl_open(path);
-    if (!lib) fatal("%s could not be loaded: %s", path, plat_dl_error());
+    if (!lib) fatal_as(SNX_ERROR_CODE_OLD, "%s could not be loaded: %s", path, plat_dl_error());
     if ((sym = plat_dl_sym(lib, "snx_module")) != NULL) {
         memcpy(&get, &sym, sizeof get); /* ISO C has no conversion from an object pointer to a function's */
         m = get();
@@ -324,20 +340,23 @@ static const SnxModule* load_module(const char* path) {
            reports are grouped by */
         if (arm && arm->abi != SNX_ARM_MODULE_ABI) {
             WARN("game: its code is %s\n", path);
-            fatal("The recompiled code is from another ScarletNX version (32-bit ABI %08x, where this one runs %08x): "
-                  "recompile the game with this one",
-                  (unsigned)arm->abi, (unsigned)SNX_ARM_MODULE_ABI);
+            fatal_as(
+                SNX_ERROR_CODE_OLD,
+                "The recompiled code is from another ScarletNX version (32-bit ABI %08x, where this one runs %08x): "
+                "recompile the game with this one",
+                (unsigned)arm->abi, (unsigned)SNX_ARM_MODULE_ABI);
         }
         m = arm_module(arm);
     } else
-        fatal("%s is not a ScarletNX game module", path);
-    if (!m) fatal("%s could not be loaded: it describes no game", path);
+        fatal_as(SNX_ERROR_CODE_OLD, "%s is not a ScarletNX game module", path);
+    if (!m) fatal_as(SNX_ERROR_CODE_OLD, "%s could not be loaded: it describes no game", path);
     plat_crash_code_module(sym); /* the module its descriptor's function is in */
+    g_code_at = sym;
     if ((sym = plat_dl_sym(lib, "snx_variants")) != NULL) {
         memcpy(&get_variants, &sym, sizeof get_variants);
         g_variants = get_variants();
         if (!g_variants || g_variants->version != SNX_VARIANTS_VERSION)
-            fatal("%s has a runtime variant table of another version", path);
+            fatal_as(SNX_ERROR_CODE_OLD, "%s has a runtime variant table of another version", path);
     }
     if ((sym = plat_dl_sym(lib, "snx_routes")) != NULL) {
         RoutesFn get_routes;
@@ -422,35 +441,22 @@ static void kind_dir(char* out, size_t cap, int kind, const char* what, const ch
    the environment the game runs in may not name (an AppImage's copy, without its portable home or config), else its
    environment's */
 static void game_dirs(void) {
-    static const char* const keys[] = {"config", "state", "cache"};
-    char path[sizeof g_exedir + sizeof g_exename + 16], why[256], *text, *key, *value, *full;
-    char* recorded[SNX_USER_CACHE + 1] = {NULL}; /* in text */
+    char path[sizeof g_exedir + sizeof g_exename + 16], said[1024], *full, *recorded[3];
     const char* record;
-    SnxIni ini;
-    size_t size;
-    int kind;
+    int read;
     snprintf(path, sizeof path, "%s%s.folders", g_exedir, g_exename);
     full = snx_absolute(path);
     record = full ? full : path;
-    text = (char*)snx_read_file(path, &size);
-    if (!text) snx_os_error(why, sizeof why);
-    if (text) snx_ini_start(&ini, text);
-    while (text && snx_ini_next(&ini, &key, &value)) {
-        for (kind = SNX_USER_CONFIG; kind <= SNX_USER_CACHE && strcmp(key, keys[kind - SNX_USER_CONFIG]); ++kind)
-            continue;
-        if (kind <= SNX_USER_CACHE)
-            recorded[kind] = value;
-        else
-            WARN("%s: %s=%s is none of config=, state= and cache=, the folders the game reads from it\n", record, key,
-                 value);
-    }
-    kind_dir(g_confdir, sizeof g_confdir, SNX_USER_CONFIG, "settings", recorded[SNX_USER_CONFIG], record);
-    kind_dir(g_statedir, sizeof g_statedir, SNX_USER_STATE, "log and threads.txt", recorded[SNX_USER_STATE], record);
-    kind_dir(g_cachedir, sizeof g_cachedir, SNX_USER_CACHE, "caches", recorded[SNX_USER_CACHE], record);
-    if (!text && snx_path_exists(path))
-        WARN("cannot read %s (%s): the game's settings are in %s, its log in %s, its caches in %s\n", record, why,
-             g_confdir, g_statedir, g_cachedir);
-    free(text);
+    read = snx_folders_read(record, recorded, said, sizeof said);
+    kind_dir(g_confdir, sizeof g_confdir, SNX_USER_CONFIG, "settings", recorded[0], record);
+    kind_dir(g_statedir, sizeof g_statedir, SNX_USER_STATE, "log and threads.txt", recorded[1], record);
+    kind_dir(g_cachedir, sizeof g_cachedir, SNX_USER_CACHE, "caches", recorded[2], record);
+    if (read < 0)
+        WARN("%s: the game's settings are in %s, its log in %s, its caches in %s\n", said, g_confdir, g_statedir,
+             g_cachedir);
+    else if (said[0]) /* what another version's record names besides */
+        WARN("%s\n", said);
+    for (int i = 0; i < 3; ++i) free(recorded[i]);
     free(full);
 }
 
@@ -472,9 +478,10 @@ static void addon_init(char* ini, size_t ini_size, char* base, size_t base_size)
         snx_title_parse(dir + cut, &game);
         kind = snx_addon_kind(game, id);
         if (kind == SNX_ADDON_DLC)
-            fatal("%s is a DLC's program, which an older version made: a DLC plays with its game, checked in the "
-                  "game's list of updates and DLCs (addons= in its .ini). Play the DLC's dump again",
-                  g_exename);
+            fatal_as(SNX_ERROR_CODE_OLD,
+                     "%s is a DLC's program, which an older version made: a DLC plays with its game, checked in the "
+                     "game's list of updates and DLCs (addons= in its .ini). Play the DLC's dump again",
+                     g_exename);
         g_program = snx_program_index(game, id);
         if (kind == SNX_ADDON_UPDATE || id - game > SNX_PROGRAMS_MAX) { /* the update's, or its patch of a program */
             char entry[32];
@@ -572,6 +579,8 @@ static void mark_said(void* data, const SnxRunMark* mark) {
 }
 /* the game's start's mark (run_mark.h) in its log's folder, after each start of it that left its own there unended is
    said. On iOS the game runs under the launcher's, in the launcher's process */
+/* the profiler's lines (common/utilities/tracy.c) in the log: a failure's as a warning */
+static void tracy_said(int warn, const char* line) { logf_(warn ? 0 : 1, "%s", line); }
 static void mark_start(void) {
     char why[1024];
     int any = 0, made = snx_run_mark_start(g_statedir[0] ? g_statedir : ".", mark_said, &any, why, sizeof why);
@@ -1520,6 +1529,8 @@ int snx_main(int argc, char** argv) {
     }
     /* the game's errors in its log, where a fatal's "the line before" is: a game's process on Android has no stderr */
     snx_error_sink(log_error_line);
+    overlay_host_nx(); /* the game's menu's parts that are the Switch's */
+    state_profiler();
     /* the guest's address space before the game's code, which would take a share of a small one: a pack's arena with its
        write alias leaves an iOS app's 13 GiB or so no run of the 5 GiB the guest needs */
     mem_reserve();
@@ -1527,9 +1538,11 @@ int snx_main(int argc, char** argv) {
     mod = load_module(module);
     if (mod->abi != SNX_ABI) {
         WARN("game: its code is %s\n", module);
-        fatal("The recompiled code is from another ScarletNX version (ABI %u, where this one runs %u): recompile the "
-              "game with this one",
-              (unsigned)mod->abi, (unsigned)SNX_ABI);
+        fatal_as(
+            SNX_ERROR_CODE_OLD,
+            "The recompiled code is from another ScarletNX version (ABI %u, where this one runs %u): recompile the "
+            "game with this one",
+            (unsigned)mod->abi, (unsigned)SNX_ABI);
     }
     game_dirs();
     if (g_arm_mod) mem_layout32(g_arm_mod->aspace); /* before anything sizes or reads guest memory */
@@ -1553,6 +1566,8 @@ int snx_main(int argc, char** argv) {
     plat_install_crash_handler();
     clock_start();
     mod = g_mod = nce_module(mod, &entry); /* from here the log is a file, in the state folder */
+    if (g_code_at && plat_thread(code_resident, (void*)(uintptr_t)g_code_at, 0))
+        WARN("game: its code module is not read ahead: no thread for it (%s)\n", strerror(errno));
     title = game_shown(mod->title && mod->title[0] ? mod->title : g_exename, shown, sizeof shown, why, sizeof why);
     snprintf(g_closing_name, sizeof g_closing_name, "%s", title);
 #if defined(SNX_TRACY)
@@ -1584,7 +1599,9 @@ int snx_main(int argc, char** argv) {
     }
     /* after the header, so the client's own lines do not come before it and a capture that cannot start still leaves
        a log: it is asked for by a setting, and a run without it is better than no run */
-    if (snx_tracy_init(title)) WARN("tracy: no capture this run; it goes on without one\n");
+    if (snx_tracy_init(title, &(SnxTracyHost){g_exedir, g_exename, g_opt_tracy_capture, g_opt_tracy_client,
+                                              g_opt_headless, tracy_said}))
+        WARN("tracy: no capture this run; it goes on without one\n");
     say_old_layout();
     mark_start();
     /* before the JIT's first load (jit_init, arm.c's blocks, the GPU's macros), and only when asked: GDB stops the
@@ -1600,13 +1617,7 @@ int snx_main(int argc, char** argv) {
     else if (g_addon)
         LOG("game: the update of the game in %s, with its settings and saves\n", base);
     if (why[0]) LOG("game: %s\n", why);
-    snx_ir_slp_vectorizer(g_settings.slp_vectorizer); /* before the JIT's first compile too */
-    snx_ir_fpsr_flags(g_settings.fpsr_flags);
-    snx_ir_volatile_memory(g_settings.volatile_load_stores);
-    snx_ir_abi_contract(g_settings.abi_contract);
-    snx_ir_diagnostics(g_settings.ir_stats, g_settings.ir_dump_pc);
     snx_x64_cache_ceiling((SnxU64)g_settings.unit_cache_ceiling * 1000000ull);
-    snx_ir_branch_profile(g_settings.ir_branch_profile);
 
     fs_init(keys, title_keys); /* the npdm is read through it, and mem_init's layout comes before */
     npdm_layout(); /* the address space type's layout and the larger heap, before mem_init sizes its blocks in it */
@@ -1639,9 +1650,9 @@ int snx_main(int argc, char** argv) {
         SNX_SECTION_SCOPED_C(snx_game_load, "game load", 1);
         int loaded = loader_load();
         if (loaded == -2)
-            fatal_code(SNX_EXIT_REMAKE,
-                       "The game's recompiled code was made from another copy of the game: recompile it, or remove "
-                       "its folder");
+            fatal_given(SNX_EXIT_REMAKE, &(SnxError){.kind = SNX_ERROR_CODE_OLD},
+                        "The game's recompiled code was made from another copy of the game: recompile it, or remove "
+                        "its folder");
         if (loaded) fatal("Could not load the game executables. See the .log for details.");
     }
     nce_init(); /* the patches of native code, before the hooks take their functions */

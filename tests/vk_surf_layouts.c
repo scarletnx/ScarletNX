@@ -143,7 +143,6 @@ PFN_vkGetPhysicalDeviceImageFormatProperties vkGetPhysicalDeviceImageFormatPrope
 void vk_all_barrier(VkCommandBuffer cb) { STUB(); }
 void vk_stamp_runtime_begin(void) {}
 void vk_stamp_runtime_end(void) {}
-void vk_astc_auto_trimmed(u64 usage, u64 left, u64 budget, int force) { STUB(); }
 int vk_astc_bc7(void) { STUB(); }
 void vk_astc_forget(const Surf* t, u32 level) { STUB(); }
 u64 vk_astc_rgba8_bytes(void) { STUB(); }
@@ -169,6 +168,8 @@ const VkPhysicalDeviceMemoryProperties* vk_devmem_props(void) { STUB(); }
 void vk_devmem_reserve_use(int on) { STUB(); }
 void vk_finish_at(const char* file, int line) { STUB(); }
 int vk_gfx_image_holds(const Surf* s) { STUB(); }
+int vk_gfx_image_pending_besides(u64 gva, u64 size, const Surf* self) { return 0; } /* the model keeps no image */
+void vk_gfx_image_mem_need(u64 gva, u64 size) { STUB(); }
 int vk_guest_in_place(u64 gva, u64 size, u64 align, VkBuffer* buf, u64* off) { STUB(); }
 void vk_guest_read(u64 gva, u64 size, u8* host, VkBuffer buf, u64 at) { STUB(); }
 int vk_guest_read_device(u64 gva, u64 size, VkBuffer buf, u64 at) { STUB(); }
@@ -180,6 +181,7 @@ VkResult vk_image_view_create(VkDevice device, const VkImageViewCreateInfo* info
     STUB();
 }
 void vk_lock(void) { STUB(); }
+int vk_lock_held(void) { return 1; }
 int vk_mem_heap(void) { STUB(); }
 void vk_mem_use(u64* usage, u64* budget) { STUB(); }
 u64 vk_mem_heap_use(void) { STUB(); }
@@ -219,6 +221,7 @@ u64 vk_tex_demote(Surf* t) { STUB(); }
 void vk_devmem_budgets(DevMemBudget* b) { STUB(); }
 u32 vk_mem_owner_prio(u32 owner) { STUB(); }
 void vk_tex_evicted(const Surf* t) { STUB(); }
+int vk_tex_image_own(Surf* s, VkImage* img, DevMem* mem, u64* bytes) { STUB(); }
 int vk_tex_finer(Surf* t) { STUB(); }
 void vk_tex_later_forget(Surf* s) { STUB(); }
 void vk_tex_note_writeback(Surf* s) { STUB(); }
@@ -366,3 +369,5 @@ int main(void) {
     puts("vk_surf_layouts: ok");
     return 0;
 }
+_Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
+

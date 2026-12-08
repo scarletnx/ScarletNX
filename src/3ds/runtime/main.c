@@ -10,11 +10,18 @@
 #include "3ds/input/input.h"
 #include "3ds/board/clock.h"
 #include "3ds/services/uds.h"
+#include "common/cpu/recompiler/jit/jit_settings.h"
 #include "common/utilities/ascii.h"
 #include "common/utilities/cli.h"
 #include "common/utilities/common.h"
+#include "common/utilities/error_kind.h"
 #include "common/platform/file.h"
+#include "common/utilities/console_settings.h"
+#include "common/utilities/vpad.h"
+#include "common/utilities/vpad_consoles.h"
+#include "common/utilities/vpad_sdl.h"
 #include "common/utilities/game_ini.h"
+#include "3ds/runtime/game_record.h"
 #include "common/utilities/ini_lines.h"
 #include "snx_settings.h"
 #include <errno.h>
@@ -32,13 +39,13 @@
 
 /* the common options scarletnx-3ds takes (common/utilities/cli.h): every one, with --frames a count of the frames
    decoded, --shot the last frame of both screens and -H a run with no window */
-static const unsigned ctr_cli = SNX_CLI_BIT(SNX_CLI_EXTRACT) | SNX_CLI_BIT(SNX_CLI_EXTRACT_CONTAINER) |
-                                SNX_CLI_BIT(SNX_CLI_RECOMPILE) | SNX_CLI_BIT(SNX_CLI_GAME) |
-                                SNX_CLI_BIT(SNX_CLI_UPDATE) | SNX_CLI_BIT(SNX_CLI_DATA) | SNX_CLI_BIT(SNX_CLI_OUTDIR) |
-                                SNX_CLI_BIT(SNX_CLI_OUTPUT) | SNX_CLI_BIT(SNX_CLI_KEYS) | SNX_CLI_BIT(SNX_CLI_SECONDS) |
-                                SNX_CLI_BIT(SNX_CLI_FRAMES) | SNX_CLI_BIT(SNX_CLI_SHOT) | SNX_CLI_BIT(SNX_CLI_SCRIPT) |
-                                SNX_CLI_BIT(SNX_CLI_FULLSCREEN) | SNX_CLI_BIT(SNX_CLI_HEADLESS) |
-                                SNX_CLI_BIT(SNX_CLI_HELP) | SNX_CLI_RECOMPILE_OPTIONS;
+static const unsigned ctr_cli =
+    SNX_CLI_BIT(SNX_CLI_EXTRACT) | SNX_CLI_BIT(SNX_CLI_EXTRACT_CONTAINER) | SNX_CLI_BIT(SNX_CLI_RECOMPILE) |
+    SNX_CLI_BIT(SNX_CLI_GAME) | SNX_CLI_BIT(SNX_CLI_UPDATE) | SNX_CLI_BIT(SNX_CLI_DATA) | SNX_CLI_BIT(SNX_CLI_OUTDIR) |
+    SNX_CLI_BIT(SNX_CLI_OUTPUT) | SNX_CLI_BIT(SNX_CLI_KEYS) | SNX_CLI_BIT(SNX_CLI_SECONDS) |
+    SNX_CLI_BIT(SNX_CLI_FRAMES) | SNX_CLI_BIT(SNX_CLI_SHOT) | SNX_CLI_BIT(SNX_CLI_SCRIPT) |
+    SNX_CLI_BIT(SNX_CLI_FULLSCREEN) | SNX_CLI_BIT(SNX_CLI_HEADLESS) | SNX_CLI_BIT(SNX_CLI_HELP) |
+    SNX_CLI_BIT(SNX_CLI_FROM_LAUNCHER) | SNX_CLI_RECOMPILE_OPTIONS;
 static void usage(FILE* out) {
     fputs(
         "Usage: scarletnx-3ds [OPTIONS] game\n"
@@ -79,7 +86,11 @@ static void usage(FILE* out) {
         "                         it means there: 0 has the GPU work on a copy of the RAM in its own memory unless\n"
         "                         it shares the system's, 1 on the copy, 2 on the RAM in place. --async-pipelines=1\n"
         "                         skips what a new pipeline draws while it is made, on --pipeline-threads=N threads\n"
-        "                         (0: all the computer's but two, two to twelve). --vk-pipeline-cache=0 neither\n"
+        "                         (0: all the computer's but two, two to twelve). --prepare-shaders=2 makes the\n"
+        "                         shaders and pipelines of earlier runs before the first draw, 1 on those threads\n"
+        "                         while the game runs, 0 neither reads nor keeps them; --compress-prepared-shaders=0\n"
+        "                         keeps the shaders unpacked. --pipeline-libraries=0 makes each pipeline whole,\n"
+        "                         not linked from parts. --vk-pipeline-cache=0 neither\n"
         "                         reads nor writes the pipelines or shaders kept between runs (shader_cache of the\n"
         "                         game's folder). --vk-ext-shader-object=off draws through pipelines where the\n"
         "                         device has shader objects, as each --vk-ext-*=off takes an extension away; a\n"
@@ -103,12 +114,10 @@ static void usage(FILE* out) {
         "                         Switch's, the same as --jobs N. KEY is the key with a - for each _; the key as\n"
         "                         written, the older spelling, is still read, and said once\n"
         "\n"
-        "On the 3DS, -O is the level of the static blocks LLVM compiles: those this computer's native back end does\n"
-        "not make, and every one with --keep-ir. --chunk N puts N instructions in a chunk, whole blocks (default: 512\n"
-        "blocks a chunk). --jit-cache FILE is the list of the blocks a run compiled at run time that discovery starts\n"
-        "from, another game folder's <title ID>.hints (default: the game's own). --jit-only makes a module of no blocks,\n"
-        "the run-time compiler compiling every one, and --keep-ir has LLVM compile them all and keeps each chunk's IR in\n"
-        "<title ID>_build of the game's folder.\n"
+        "On the 3DS, --chunk N puts N instructions in a chunk, whole blocks (default: 512 blocks a chunk).\n"
+        "--jit-cache FILE is the list of the blocks a run compiled at run time that discovery starts from, another\n"
+        "game folder's <title ID>.hints (default: the game's own). --jit-only makes a module of no blocks, the\n"
+        "run-time compiler compiling every one. -O and --keep-ir, LLVM's, went with it: said, and nothing done.\n"
         "\n"
         "On the 3DS, --update takes an update's or a DLC's CIA (a bare NCCH for an update), given again for each.\n"
         "It is recorded beside the game in its folder and checked in its .ini's addons=, as a Switch game's are,\n"
@@ -324,6 +333,13 @@ out:
     free(staging);
     return result;
 }
+/* the kind of error a run's status past 0 is (snx_ctr_aot_run) */
+static int run_kind(int status) {
+    return status == 3                      ? SNX_ERROR_NOT_YET
+           : status == SNX_CTR_RUN_NO_GPU   ? SNX_ERROR_GPU_START
+           : status == SNX_CTR_RUN_GPU_LOST ? SNX_ERROR_GPU_LOST
+                                            : SNX_ERROR_INTERNAL;
+}
 /* The default: nothing extracted. The game is mapped and checked as the extraction checks it, its ExeFS and RomFS
    read where they lie, and folder keeps the title's state alone: an extraction an earlier --extract-container left
    there is taken away, as the game has all of it */
@@ -354,7 +370,7 @@ static int play_game(const SnxCtrSource* game, const char* folder, SnxCtrModel m
     }
     status = snx_ctr_aot_run(state, game, model, max_blocks, seconds, frames, headless, shot, flags, ipc_stubs, runtime,
                              asked, error, error_size);
-    if (status) fprintf(stderr, "scarletnx-3ds: %s\n", error);
+    if (status) snx_error_note(run_kind(status), "scarletnx-3ds", "%s", error);
 done:
     free(state);
     return status;
@@ -447,7 +463,7 @@ static int play(const char* input, SnxCtrSource* source, char* extracted, SnxCtr
     int status = snx_ctr_aot_run(extracted, NULL, model, max_blocks, seconds, frames, headless, shot, flags, ipc_stubs,
                                  runtime, asked, error, sizeof error);
     free(extracted);
-    if (status) fprintf(stderr, "scarletnx-3ds: %s\n", error);
+    if (status) snx_error_note(run_kind(status), "scarletnx-3ds", "%s", error);
     return status;
 }
 /* The last part of path, a separator at its end dropped, and ".exe" with it on Windows; the caller's to free */
@@ -474,24 +490,12 @@ bool snx_ctr_title_name(const char* path) {
    why */
 /* What the game's .ini (<folder>/<title ID>.ini) says: the game it plays (source=), *source the caller's, NULL
    without one, and the console (model=), *model kept without one, *named (when given) whether it names one. False
-   only when it cannot be read */
+   only when it cannot be read; what it does not take said */
 static bool read_game_ini_model(const char* folder, char** source, SnxCtrModel* model, bool* named) {
-    char *path = snx_ctr_game_file(folder, ".ini"), *key, *value;
-    size_t size;
-    char* text = path ? (char*)snx_read_file(path, &size) : NULL;
-    bool read = text || (path && !snx_path_exists(path));
-    *source = NULL;
-    SnxIni ini;
-    if (text) snx_ini_start(&ini, text);
-    while (text && snx_ini_next(&ini, &key, &value))
-        if (!strcmp(key, "source") && *value) {
-            free(*source);
-            *source = snx_strdup(value);
-        } else if (!strcmp(key, "model") && (!strcmp(value, "old") || !strcmp(value, "new"))) {
-            *model = !strcmp(value, "old") ? SNX_CTR_OLD : SNX_CTR_NEW;
-            if (named) *named = true;
-        }
-    free(text);
+    char *path = snx_ctr_game_file(folder, ".ini"), said[1024] = "";
+    bool read = path && snx_ctr_record_read(path, source, model, named, said, sizeof said);
+    if (!path) *source = NULL;
+    if (said[0]) fprintf(stderr, "settings: %s\n", said);
     free(path);
     return read;
 }
@@ -509,24 +513,12 @@ static bool own_console(const char* folder, ConsoleFrom from, SnxCtrModel* model
     char *full = snx_absolute(folder), *name = full ? last_part(full) : NULL;
     char *beside = name ? snx_game_ini(full, name) : NULL, *picks = beside ? snx_game_picks(beside) : NULL;
     const char* kept = from != CONSOLE_LAUNCHER ? "auto" : *model == SNX_CTR_OLD ? "old" : "new";
-    char *key, *value, *console = NULL, why[256];
-    SnxIni ini;
-    size_t size;
-    char* text = picks ? (char*)snx_read_file(picks, &size) : NULL;
-    if (!text && picks && snx_path_exists(picks))
-        fprintf(stderr, "settings: %s could not be read (%s): ctr_model keeps %s\n", picks,
-                snx_os_error(why, sizeof why), kept);
-    if (text) {
-        snx_ini_start(&ini, text);
-        while (snx_ini_next(&ini, &key, &value))
-            if (!strcmp(key, "ctr_model"))
-                console = value;
-            else
-                fprintf(stderr,
-                        "settings: %s=%s in %s is no setting a 3DS game's picks take: it is kept there and does "
-                        "nothing\n",
-                        key, value, picks);
-    }
+    char *console = NULL, said[1024] = "";
+    int read = picks ? snx_ctr_picks_console(picks, &console, said, sizeof said) : 0;
+    if (read < 0)
+        fprintf(stderr, "settings: %s: ctr_model keeps %s\n", said, kept);
+    else if (said[0]) /* what another console's or version's picks name besides */
+        fprintf(stderr, "settings: %s\n", said);
     bool own = console && (!strcmp(console, "old") || !strcmp(console, "new"));
     if (own) {
         *model = !strcmp(console, "old") ? SNX_CTR_OLD : SNX_CTR_NEW;
@@ -534,7 +526,7 @@ static bool own_console(const char* folder, ConsoleFrom from, SnxCtrModel* model
                *model == SNX_CTR_OLD ? "an Old" : "a New", console, picks);
     } else if (console && strcmp(console, "auto"))
         fprintf(stderr, "settings: ctr_model=%s in %s is not auto, old or new: it keeps %s\n", console, picks, kept);
-    free(text);
+    free(console);
     free(picks);
     free(beside);
     free(name);
@@ -554,53 +546,12 @@ static SnxCtrModel model_of(const SnxCtrSource* source, const char** why) {
         *why = "its ExHeader asks for the New 3DS's 178 MiB memory mode";
     return *why ? SNX_CTR_NEW : SNX_CTR_OLD;
 }
-/* whether a line of the game's .ini sets one of the keys this file writes, which the new values replace */
-static bool game_ini_own_line(const char* line, size_t n) {
-    static const char* const keys[] = {"source", "model", "system"};
-    size_t i;
-    while (n && (*line == ' ' || *line == '\t')) line++, n--;
-    for (i = 0; i < sizeof keys / sizeof keys[0]; ++i) {
-        size_t k = strlen(keys[i]), at;
-        if (n <= k || strncmp(line, keys[i], k)) continue;
-        for (at = k; at < n && (line[at] == ' ' || line[at] == '\t'); ++at) continue;
-        if (at < n && line[at] == '=') return true;
-    }
-    return false;
-}
 /* The keys this file writes, as they are now. The game's .ini's other lines stay, so a setting a player added by hand is
    not lost when a game is played again */
 static bool write_game_ini(const char* folder, const char* source, SnxCtrModel model) {
-    char *path = snx_ctr_game_file(folder, ".ini"), *full = snx_absolute(source);
-    size_t size = 0, n = 0, tail_n = 0;
-    char* old = path && full ? (char*)snx_read_file(path, &size) : NULL;
-    char* tail =
-        full ? snx_format("source=%s\nmodel=%s\nsystem=3ds\n", full, model == SNX_CTR_OLD ? "old" : "new") : NULL;
-    bool read = full && (!path || old || !snx_path_exists(path));
-    char* text = read && tail ? (char*)snx_alloc(size + strlen(tail) + 2) : NULL;
-    if (tail) tail_n = strlen(tail);
-    if (text) {
-        const char* at = old;
-        for (; at && at < old + size;) {
-            const char* end = (const char*)memchr(at, '\n', (size_t)(old + size - at));
-            size_t length = (size_t)((end ? end + 1 : old + size) - at);
-            if (!game_ini_own_line(at, length)) {
-                memcpy(text + n, at, length);
-                n += length;
-            }
-            at += length;
-        }
-        if (n && text[n - 1] != '\n') text[n++] = '\n';
-        memcpy(text + n, tail, tail_n + 1);
-    }
-    bool written = path && text && !snx_write_file(path, text, n + tail_n);
-    if (!written) {
-        char why[256];
-        fprintf(stderr, "scarletnx-3ds: cannot write %s: %s\n", path ? path : "the game's .ini",
-                snx_os_error(why, sizeof why));
-    }
-    free(tail);
-    free(text);
-    free(old);
+    char *path = snx_ctr_game_file(folder, ".ini"), *full = snx_absolute(source), why[1024] = "";
+    bool written = path && full && snx_ctr_record_write(path, full, model, why, sizeof why);
+    if (!written) fprintf(stderr, "scarletnx-3ds: %s\n", why[0] ? why : "the game's .ini: out of memory");
     free(full);
     free(path);
     return written;
@@ -844,6 +795,11 @@ int snx_ctr_main(int argc, char** argv) {
     if (old_trace && !strcmp(old_trace, "1")) g_settings.ctr_uds_trace = 1;
     SnxCli cli;
     snx_cli_init(&cli, "scarletnx-3ds", ctr_cli);
+    /* the window's own settings (the runtime's keys, the on-screen controls, state_save, state_load), which the run
+       reads from this command line (snx_ctr_aot_command_line) */
+    vpad_console(&snx_vpad_3ds);
+    snx_vpad_sdl_settings(SNX_SYSTEM_3DS);
+    snx_ctr_aot_command_line(argc, argv);
     for (int i = 1; i < argc; ++i) {
         const char* arg = argv[i];
         char error[256];
@@ -861,9 +817,7 @@ int snx_ctr_main(int argc, char** argv) {
         if (common == SNX_CLI_SCRIPT)
             ini_read(ini_find(g_ctr_run_ini, "ctr_script"), cli.value[SNX_CLI_SCRIPT]);
         else if (common == SNX_CLI_FULLSCREEN)
-            ini_read(ini_find(g_display_ini, "fullscreen"), cli.fullscreen ? "1" : "0");
-        else if (common == SNX_CLI_OPT) /* the Switch's settings, as --aot-threads= is: the last given counts */
-            ini_read(ini_find(g_recompile_ini, "opt"), cli.value[SNX_CLI_OPT]);
+            g_settings.fullscreen = cli.fullscreen;
         else if (common == SNX_CLI_JOBS)
             g_settings.aot_threads = cli.jobs;
         if (common) continue;
@@ -914,9 +868,8 @@ int snx_ctr_main(int argc, char** argv) {
             launcher = value[0] == '1';
         } else if (!positional && !strncmp(arg, "--", 2) && strchr(arg, '=')) {
             /* a setting of the 3DS display, debug or run table (g_ctr_display_ini, g_ctr_debug_ini, g_ctr_run_ini, in
-               src/nx/runtime/settings.txt), one of the Switch's the 3DS takes too (snx_ctr_shared_setting), or a
-               Vulkan extension's (vk_ext_*, g_vk_extensions_ini), --key=value, its key's _ a - or not. gamepad_map
-               is the input's to read: its row's setter keeps the map for a Switch game's pads */
+               src/nx/runtime/settings.txt), or one of the Switch's the 3DS takes too (console_settings.h), a Vulkan
+               extension's among them, --key=value, its key's _ a - or not. gamepad_map is the input's to read */
             char key[64];
             const char* value = settings_arg(arg, key, sizeof key);
             const IniOpt* o = NULL;
@@ -934,24 +887,21 @@ int snx_ctr_main(int argc, char** argv) {
                 if (!o) o = ini_find(g_ctr_debug_ini, key);
                 if (!o) o = ini_find(g_ctr_run_ini, key);
                 if (!o) o = ini_find(g_ctr_network_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_debug_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_performance_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_gamepad_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_backend_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_graphics_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_display_ini, key);
-                if (!o && snx_ctr_shared_setting(key)) o = ini_find(g_audio_ini, key);
-                if (!o) o = ini_find(g_vk_extensions_ini, key);
                 map = !strcmp(key, "gamepad_map");
                 model_key = model_key || !strcmp(key, "ctr_model");
             }
+            int shared = map || o ? 0 : snx_console_arg(SNX_SYSTEM_3DS, arg, error, sizeof error);
+            if (!map && !o && !shared) shared = vpad_arg(arg, error, sizeof error); /* checked here, read by the run */
             if (map)
                 snx_ctr_input_map(value);
-            else if (!o) {
-                fprintf(stderr, "scarletnx-3ds: unknown setting: %s\n", arg);
+            else if (!o && shared <= 0) {
+                if (shared)
+                    fprintf(stderr, "scarletnx-3ds: %s\n", error);
+                else
+                    fprintf(stderr, "scarletnx-3ds: unknown setting: %s\n", arg);
                 snx_cli_free(&cli);
                 return 2;
-            } else
+            } else if (o)
                 ini_read(o, value);
         } else if ((!positional && arg[0] == '-') || input) {
             fprintf(stderr, "scarletnx-3ds: unexpected argument: %s\n", arg);
@@ -961,6 +911,7 @@ int snx_ctr_main(int argc, char** argv) {
         } else
             input = arg;
     }
+    snx_jit_settings("scarletnx-3ds", g_settings.perf_map, g_settings.gdb_jit_symbols);
     /* the console the Settings' ctr_model picks, under --model: auto leaves the choice to the game's own pick, its .ini
        and the rule */
     ConsoleFrom from = model_set ? CONSOLE_GIVEN : model_key && !launcher ? CONSOLE_AUTO : CONSOLE_UNSAID;
@@ -983,6 +934,10 @@ int snx_ctr_main(int argc, char** argv) {
     uint64_t frames = cli.frames >= 0 ? (uint64_t)cli.frames : UINT64_MAX; /* UINT64_MAX: no frame limit */
     bool headless = cli.flags & SNX_CLI_BIT(SNX_CLI_HEADLESS);
     const char* shot = cli.value[SNX_CLI_SHOT]; /* the last frame's PPM, NULL for none */
+    /* a stop shows its panel where someone is at the window: not a recompile, whose launcher says it, nor a run with
+       none or with a budget (of time, frames or blocks) */
+    snx_error_note_quiet(recompile || headless || seconds > 0 || cli.frames >= 0 || max_blocks);
+    snx_error_launched(cli.value[SNX_CLI_FROM_LAUNCHER] != NULL);
     const char* updates[MAX_UPDATES]; /* --update's files, an update's or a DLC's each */
     unsigned update_count = 0;
     if (seconds || cli.frames >= 0) budget_set = true;
@@ -1038,7 +993,7 @@ int snx_ctr_main(int argc, char** argv) {
     /* the Switch's fps_limit, its text as the Switch reads it, the game's clock's pace (board/clock.h) */
     char said[192];
     int pace = snx_ctr_clock_pace();
-    (void)snx_ctr_clock_parse(g_settings.fps_limit, &pace, said, sizeof said);
+    (void)snx_pace_parse(g_settings.fps_limit, &pace, said, sizeof said);
     if (said[0]) fprintf(stderr, "settings: %s\n", said);
     snx_ctr_clock_set_pace(pace);
     if (old_trace)

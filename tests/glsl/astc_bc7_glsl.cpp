@@ -4,8 +4,8 @@
 // byte for byte, to the BC7 encoder's (bc7_cpu.cpp) over the texels the CPU's ASTC decoder (tests/support/astc.c)
 // makes of the same blocks, which is what the two shaders it took the place of wrote: every footprint in both decode
 // modes, each of the encoder's builds, random blocks through all 2048 block modes, sizes on no block of either kind,
-// and strips of several slices. Then the multiplication that stands for a coordinate's division by the footprint, for
-// every footprint and coordinate. No GPU is needed: tests/astc_vulkan.c holds the SPIR-V build of the same files to
+// and strips of several slices; and a texture's whole levels in one strip, held to each level's own. Then the
+// multiplication that stands for a coordinate's division by the footprint, for every footprint and coordinate. No GPU is needed: tests/astc_vulkan.c holds the SPIR-V build of the same files to
 // the same blocks on a Vulkan device.
 #include <algorithm>
 #include <cmath>
@@ -85,6 +85,43 @@ static void check(uint32_t build, uint32_t bw, uint32_t bh, int srgb, uint32_t w
     }
     std::printf("PASS %ux%u srgb=%d %ux%ux%u build %u, %u blocks the second pass's\n", bw, bh, srgb, w, h, depth,
                 build, listed);
+}
+
+// every level of a texture of w x h texels and depth slices (layers, or a volume's depth where deep) in one strip, as
+// vk/astc.c encodes a texture's whole levels at once: each level's blocks those of the level on its own, byte for byte
+static void check_levels(uint32_t build, uint32_t bw, uint32_t bh, int srgb, uint32_t w, uint32_t h, uint32_t depth,
+                         int deep) {
+    uint32_t levels = 0;
+    size_t in = 0, out = 0;
+    for (uint32_t lw = w, lh = h, lz = depth;;
+         lw = lw > 1 ? lw >> 1 : 1, lh = lh > 1 ? lh >> 1 : 1, lz = deep && lz > 1 ? lz >> 1 : lz) {
+        in += size_t((lw + bw - 1) / bw) * ((lh + bh - 1) / bh) * lz;
+        out += size_t((lw + 3) / 4) * ((lh + 3) / 4) * lz;
+        levels++;
+        if (lw == 1 && lh == 1 && (!deep || lz == 1)) break;
+    }
+    const std::vector<uint8_t> blocks = blocks_new(uint32_t(in));
+    std::vector<uint8_t> want(out * 16), got(out * 16, 0xA5);
+    size_t at_in = 0, at_out = 0;
+    for (uint32_t k = 0, lw = w, lh = h, lz = depth; k < levels;
+         k++, lw = lw > 1 ? lw >> 1 : 1, lh = lh > 1 ? lh >> 1 : 1, lz = deep && lz > 1 ? lz >> 1 : lz) {
+        astc_bc7_cpu(build, blocks.data() + at_in * 16, lw, lh, lz, bw, bh, srgb, want.data() + at_out * 16);
+        at_in += size_t((lw + bw - 1) / bw) * ((lh + bh - 1) / bh) * lz;
+        at_out += size_t((lw + 3) / 4) * ((lh + 3) / 4) * lz;
+    }
+    uint32_t listed = 0;
+    astc_bc7_cpu_levels(build, blocks.data(), w, h, depth, deep, levels, bw, bh, srgb, got.data(), &listed);
+    for (size_t i = 0; i < want.size(); i += 16)
+        if (std::memcmp(&got[i], &want[i], 16)) {
+            std::fprintf(stderr,
+                         "FAIL %ux%u srgb=%d %ux%ux%u%s build %u, %u levels in one strip: BC7 block %zu of %zu is not "
+                         "its level's own\n",
+                         bw, bh, srgb, w, h, depth, deep ? " deep" : "", build, levels, i / 16, want.size() / 16);
+            failures++;
+            return;
+        }
+    std::printf("PASS %ux%u srgb=%d %ux%ux%u%s build %u, %u levels in one strip, %zu blocks, %u the second pass's\n",
+                bw, bh, srgb, w, h, depth, deep ? " deep" : "", build, levels, want.size() / 16, listed);
 }
 
 // a texel's coordinate divided by a footprint's side as (v * ceil(2^18 / side)) >> 18, for every side and every
@@ -190,6 +227,14 @@ int main(int argc, char** argv) {
         check(1, f[0], f[1], 0, f[0] * 67 - 1, f[1] * 31 - 2, 1);
         check(0, f[0], f[1], 1, 17, 13, 3);
     }
+    // a texture's levels in one strip: square on whole blocks, sides on no block of either kind, layers, a volume,
+    // each build
+    check_levels(1, 4, 4, 0, 256, 256, 1, 0);
+    check_levels(1, 6, 5, 1, 100, 60, 3, 0);
+    check_levels(0, 8, 8, 0, 72, 40, 1, 0);
+    check_levels(1, 12, 12, 0, 50, 300, 2, 0);
+    check_levels(1, 5, 4, 0, 36, 20, 12, 1);
+    check_levels(2, 10, 6, 1, 90, 34, 1, 0);
     if (failures) {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;

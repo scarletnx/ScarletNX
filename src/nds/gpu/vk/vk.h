@@ -8,6 +8,7 @@
 #define SNX_NDS_VK_H
 #include "common/gpu/vk/ring.h"
 #include "common/gpu/vk/swapchain.h"
+#include "common/gpu/vk/pacing.h"
 #include "common/gpu/vk/vk_common.h"
 #include "common/gpu/vk/window.h"
 #include "nds/board/nds.h"
@@ -61,6 +62,10 @@ typedef struct {
     SnxVkRing ring;
     VkFormat depth_format;
     bool headless;
+    SnxVkPacing pacing; /* frame_pacing's (common/gpu/vk/pacing.h) */
+    uint32_t scale;     /* the 3D picture's and the frame's size in the screens' pixels, the resolution setting's */
+    bool checkpoints;   /* the device is made with vk_checkpoints' extension (common/gpu/vk/marks.h) */
+    uint64_t presents; /* the frames shown, RenderDoc's captures counting by them */
 } NdsVk;
 
 /* the device, once nds_vk_init made it; NULL before, and after nds_vk_free */
@@ -88,12 +93,20 @@ NdsVkImage* nds_vk_frame_image(void);
 /* a display capture the GPU has not given back yet, put into its VRAM bank now (the GPU is waited for): before
    anything reads the bank */
 void nds_vk_capture_land(NdsBoard* board);
+/* A save state's side of it (runtime/state.c): the capture made and not landed yet, its bytes (0 for none) with its
+   bank, offset and pixels, once the GPU has made it; and one put back as not landed yet, 0 bytes for none. pend is
+   false where no device holds one: the caller lands it itself */
+uint32_t nds_vk_capture_pending(unsigned* bank, uint32_t* offset, const unsigned char** data);
+bool nds_vk_capture_pend(unsigned bank, uint32_t offset, const unsigned char* data, uint32_t bytes);
 /* the frame's pixels read back, RGBA, 256 by 384: waits for the GPU. False when it cannot */
 bool nds_vk_frame_read(unsigned char* rgba);
 
 /* ---- render3d.c: the 3D engine's picture ---- */
 bool nds_vk_render3d_init(char* error, size_t error_size);
 void nds_vk_render3d_free(void);
+/* the 3D pipelines kept between runs in folder's shader_cache/ (the Switch's vk_pipeline_cache), before the first draw:
+   loaded where an earlier run wrote them, written as the renderer ends */
+void nds_vk_pipeline_cache_open(const char* folder);
 /* the polygons the 3D engine swapped in, drawn into the 3D picture */
 void nds_vk_render3d(NdsBoard* board);
 /* the picture the 2D engines put on BG0 (256 by 192, its alpha a pixel's own) */
@@ -102,6 +115,10 @@ NdsVkImage* nds_vk_render3d_image(void);
 /* ---- present.c ---- */
 bool nds_vk_present_init(char* error, size_t error_size);
 void nds_vk_present_free(void);
-/* the frame image to the window, both screens, and the submission sent */
+/* the frame image to the window, both screens, the notice and the on-screen controls over it, and the submission sent */
 void nds_vk_present(void);
+/* a line over the game for a few seconds, as a Switch game shows one (common/gpu/vk/notice.h); the one showing, "" for
+   none */
+void nds_vk_notice(const char* text);
+const char* nds_vk_notice_text(void);
 #endif

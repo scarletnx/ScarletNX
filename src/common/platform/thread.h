@@ -122,6 +122,9 @@ int plat_thread_cpus_widen(int* ids, int max);
    BC7 encodes of nx/gpu/vk/astc.c). Linux's and Android's SCHED_IDLE, macOS's and iOS's background QoS class, Windows'
    idle priority, nothing elsewhere: 0, or -1 with errno (GetLastError on Windows) */
 int plat_thread_idle(void);
+/* the calling thread's timed waits end as near to their time as the system can: Linux's timer slack of 1 ns, where
+   the default lets one end 50 us late. Nothing elsewhere: 0, or -1 with errno */
+int plat_thread_exact_timers(void);
 /* the calling thread's id, as the system numbers threads (Linux's gettid, kept per thread). Safe in a signal handler
    once the thread has called it one time */
 uint32_t plat_tid(void);
@@ -133,6 +136,14 @@ uint32_t plat_tid(void);
 void plat_thread_note_clear(void);
 /* the calling thread's note, "" without one */
 const char* plat_thread_note_get(void);
+/* the CPU told that this thread spins on a word another thread will change */
+static inline void plat_spin_hint(void) {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __builtin_arm_yield();
+#endif
+}
 #if defined(_WIN32)
 /* asks Windows one time for a 1 ms scheduler tick (its default is 15.6 ms), before the first timed wait */
 void plat_timer_1ms(void);

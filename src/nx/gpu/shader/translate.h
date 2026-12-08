@@ -51,6 +51,40 @@ typedef struct {
     /* with cb_windows: the push block, its pointer type to a u32 and the member of its first offsets' uvec4, and the
        banks the offsets are added to (the uniform ones). 0 when the program reads no window */
     u32 cbw_push, cbw_pointer, cbw_member, cbw_banks;
+    /* with cb_bda (ShCaps.cb_bda): each used bank's address (u64), guest size and the address of a zero word, loaded
+       in the function's first block from its stage's table, and the u64 type. cbb_u64 is 0 when the program doesn't */
+    u32 cbb_base[18], cbb_size[18], cbb_zero[18], cbb_u64;
+    /* the push block's member at SH_PUSH_TEX_WORDS: x and y the vertex and fragment stages' texture words in their
+       window (tex_table), z where the per-draw block starts in its window (SH_PUSH_BLOCK_AT, with cb_address) */
+    u32 words_member;
+    /* the push member and component of the block's place: z of words_member, or with block_heaps y of the uvec4 at
+       SH_PUSH_BLOCK_AT_HEAPS & ~15 */
+    u32 place_member, place_comp;
+    /* with draw_index (docs/dev/gpu-draw-path.md step 5), a program that reads only z and the words of its push:
+       the vertex program's DrawIndex and its output of the block's place, the fragment program's input of it. A run
+       of draws then shares one push, and each draw's block is the run's first plus its DrawIndex blocks
+       (shader_block_at). 0 for a program that reads its push */
+    u32 dx_id, dx_out, dx_in;
+    /* a fragment program with dx_in whose code is a function of the block's place (spirv_translate.c's translate):
+       the function's parameter, which shader_block_at gives. 0 for a program whose code reads its own place */
+    u32 block_place;
+    /* shader_block_lane's place and the block (emit.block) it was made in: a block's reads share one */
+    u32 lane_place, lane_place_block;
+    /* the push block's members' byte offsets, by member (shader_push_read) */
+    u32 push_off[10];
+    /* with cb_address (docs/dev/gpu-draw-path.md step 3): the banks read by device address (the uniform ones of a
+       vertex or fragment program), the per-draw block (SNX_VKB_DRAW) and its pointer type to a u32, the u64 type, and
+       1 for a fragment program (its words SH_DRAW_CB_SIZES_FS and SH_DRAW_CB_BASE_FS). 0 for none */
+    u32 cba_banks, cba_draw, cba_draw_ptr, cba_u64, cba_fs;
+    /* with tex_table: by plain slot, the image table of its kind (0 for a slot with a descriptor of its own), the
+       samplers' table, and the draw's words (SNX_VKB_TEXWORDS) and their pointer type to a u32 */
+    u32 tbl_images[SH_MAXTEX], tbl_samplers, tbl_words, tbl_words_ptr;
+    /* the word of the draw's words where the texture words start: past a fetching vertex program's record
+       (SH_RECORD_FETCH_TEX), else 0 */
+    u32 tbl_word0;
+    /* with pool_map: 1 where the plain slots read the draw's pool map by device address (shader_map_plain), as
+       sm86_translate.c's map_slots, but where the draw's own bits (SH_DRAW_MAP_WORDS_VS or _FS) give their words */
+    u32 tbl_map;
     /* the last stage before rasterization takes its position's x and y from pixels (SNX_SH_WINDOW_XY), and gives
        it a viewport swizzle (the key's SNX_SH_SWIZZLE and its fields, else 0), in shader_vertex_position_fix */
     int window_xy;
@@ -135,6 +169,11 @@ static inline u32 shader_spec(DirectCtx* c, u32 id, u32 value) {
     if (!c->spec[id]) c->spec[id] = spv_emit_spec_constant_u32(&c->emit, c->u32_type, id, value);
     return c->spec[id];
 }
+u32 shader_block_at(DirectCtx* c);
+u32 shader_block_lane(DirectCtx* c);
+u32 shader_draw_word(DirectCtx* c, u32 k);
+u32 shader_draw_address(DirectCtx* c, u32 k);
+u32 shader_push_read(DirectCtx* c, u32 push, u32 member, u32 component, u32 type);
 
 /* Fragment fetches from a scaled render target (resolution=): texel p is from pixel p * scale on (shader_scaled_fetch),
    and TXQ answers the size over the scale. The texture's bit is in the push constants' uvec4, x for slots 0-31, y for
@@ -329,6 +368,8 @@ void shader_texture_write(DirectCtx* c, u32 r, u32 sampled, u32 scalar_type, u32
 int shader_dc_color_func(const ShaderInfo* si, int slot);
 u32 shader_dc_compare(DirectCtx* c, int func, u32 reference, u32 texel);
 u32 shader_indexed_is_depth(DirectCtx* c, int slot);
+void shader_direct_table_element(DirectCtx* c, const ShTex* t, int slot);
+void shader_direct_element(DirectCtx* c, const ShTex* textures, int slot);
 u32 shader_dc_compare_indexed(DirectCtx* c, int slot, u32 reference, u32 texel);
 int shader_minmax_of(const ShaderInfo* si, int slot);
 u32 shader_minmax_direct(DirectCtx* c, u32 vec4_type, u32 sampled_type, u32 sampler, u32 coords, int array, u32 offset,
@@ -639,6 +680,7 @@ typedef struct {
     u32 vec3_i32;
     u32 zero_f;
     u32* inputs;
+    u32 input_storage; /* the inputs' storage class: Private where a vertex program fetches them (vertex_fetch) */
     u32* outputs;
     u32* input_component_type;
     u32* input_vec_type;

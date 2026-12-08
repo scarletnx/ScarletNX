@@ -42,10 +42,18 @@ keeps audits and measurements as they were taken.
 - [Profiling](dev/profiling.md): a walkthrough of the CPU and GPU profilers for a recompiled game, and how to read them
 - [Architecture](dev/architecture.md): AArch64 to a native module, the runtimes' boundaries and what each owns
 - [The recompiler as a library](dev/library.md): building, using and the limits of `libscarletnx-recompiler`
-- [Amberlith](dev/edenprobe.md) (edenprobe): the hardware probes CI runs against a baseline
-- [Coverage](dev/coverage.md): which of the runtime's code edenprobe, the tests and a game run, and the paths none of them reach
+- [Amberlith](dev/amberlith.md) (Amberlith): the hardware probes CI runs against a baseline
+- [Coverage](dev/coverage.md): which of the runtime's code Amberlith, the tests and a game run, and the paths none of them reach
 - [Status and roadmap](dev/roadmap.md): what is next
 - [The CPU cost of a draw](dev/draw-cost.md): the plan to cut the GPU thread's work for each draw
+- [Render targets as views of their textures](dev/one-image.md): one image for each guest surface, in place of the copies of drawn targets into textures
+- [A draw-level fast path](dev/draw-fast-path.md): what a draw keeps from the draw before, the phases of a draw, and part D's measured ceilings
+- [A draw path that reads guest memory on the GPU](dev/gpu-draw-path.md): the mirror synced at each submit, constant banks by address, and the per-draw block (design, built in part)
+- [Draw templates and draws that the GPU expands](dev/draw-templates.md): the kept resolve, continuation draws, and runs of draws as one indirect draw (design, built in part)
+- [Draws that the CPU only names](dev/named-draws.md): fragment programs that read their texture kinds, no stage sets for each draw, packets that the GPU expands, and state found by content ID (design)
+- [Parallel draw preparation](dev/parallel-draw-prep.md): the next draw resolved on a second thread (built behind `draw_prep`), and why it lost time
+- [Parallel draw batches](dev/parallel-draw-batches.md): a design for setting up whole batches of draws on worker threads
+- [A rewrite of the draw path](dev/draw-path-rewrite.md): what repeats from draw to draw and frame to frame, and three designs that keep each binding valid by events in place of checks at each draw
 - [Contributing](../CONTRIBUTING.md): game data, checks, commits and pull requests
 
 ## Guest platforms
@@ -83,6 +91,8 @@ keeps audits and measurements as they were taken.
 - CPU (`layers/cpu/`)
   - [CPU implementation plan](layers/cpu/plan.md): Rosetta 2's design, part by part, applied to ScarletNX
   - [Working on the plan](layers/cpu/guide.md): setup, rules, how work is handed back, and the first milestone
+  - [Sail native back end instruction density](layers/cpu/sail-native-density.md): how the x86-64 back end's host
+    instructions per guest word are counted and held
 - GPU (`layers/gpu/`)
   - [NVN](layers/gpu/nvn.md): how games draw through NVN, and how the runtime replays it
   - [Upscalers](layers/gpu/upscalers.md): the one interface a DLSS evaluation and a hook module upscale through, its

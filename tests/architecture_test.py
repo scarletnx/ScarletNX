@@ -115,6 +115,36 @@ class ArchitectureTests(unittest.TestCase):
         both = 'void o(void) { SDL_CreateWindowAndRenderer("t", 1, 1, 0, &w, &r); }\n'
         self.assertEqual(len(self.window_errors({'src/nx/a.c': both})), 1)
 
+    def record_input_errors(self, files):
+        with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
+            root = Path(temporary)
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding='ascii')
+            return architecture.check_record_inputs(root)
+
+    def test_a_record_input_written_past_sgx_in_is_rejected(self):
+        errors = self.record_input_errors(
+            {
+                'tools/sailgen/mach_a64.h': 'static void f(SgXIns* i, int r) {\n    i->in[0] = r;\n}\n',
+                'src/common/cpu/recompiler/x64/x64_vec.c': 'void g(SgX* x) { x->ins[2].in[5] = 7; }\n',
+                'src/common/cpu/recompiler/mach/mach_codegen.inc': 'void h(SgXIns* j) { j->in[1] |= 4; }\n',
+            }
+        )
+        self.assertEqual(len(errors), 3)
+        self.assertIn("tools/sailgen/mach_a64.h:2: a record's input written without sgx_in", errors[-1])
+
+    def test_sgx_in_a_zero_a_read_and_a_comment_pass(self):
+        files = {
+            'tools/sailgen/mach.h': (
+                'static inline void sgx_in(SgXIns* i, int k, int v) {\n    i->in[k] = v;\n    i->inset |= 1;\n}\n'
+                'static void z(SgXIns* s) {\n    s->in[2] = 0; /* not s->in[2] = v */\n'
+                '    if (s->in[0] == 3) sgx_in(s, 1, 4);\n}\n'
+            ),
+            'tools/sailgen/isel.c': 'void t(void) { r.in[k] = e.cell[k]; }\n',
+        }
+        self.assertEqual(self.record_input_errors(files), [])
+
     def detach_errors(self, files):
         with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
             root = Path(temporary)
@@ -174,6 +204,33 @@ class ArchitectureTests(unittest.TestCase):
             'SnxArmCPU* arm_cpu(CPU* c) {\n    (void)c;\n    return NULL;\n}\n',
         }
         self.assertEqual(self.thread_errors(files), [])
+
+    def watch_errors(self, files):
+        with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
+            root = Path(temporary)
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding='ascii')
+            return architecture.check_watch_faults(root)
+
+    def test_a_test_that_starts_the_watch_without_its_faults_is_rejected(self):
+        files = {
+            'tests/vita_a.c': '/* vita_test_take_faults() is not called */\nint main(void) {\n'
+            '    return !vita_watch_init(p);\n}\n',
+        }
+        errors = self.watch_errors(files)
+        self.assertEqual(len(errors), 1)
+        self.assertIn('tests/vita_a.c:3: vita_watch_init and no handler of its faults', errors[0])
+        self.assertIn('call vita_test_take_faults (tests/support/vita_faults.h)', errors[0])
+
+    def test_a_test_that_takes_the_watchs_faults_passes(self):
+        files = {
+            'tests/vita_b.c': 'int main(void) {\n    vita_test_take_faults();\n    return !vita_watch_init(p);\n}\n',
+            'tests/vita_c.c': 'static void on(int s, siginfo_t* i, void* c) { (void)vita_watch_fault((uintptr_t)i); }\n'
+            'int main(void) { return !vita_watch_init(p); }\n',
+            'tests/vita_d.c': 'const char* s = "vita_watch_init(p)";\n',
+        }
+        self.assertEqual(self.watch_errors(files), [])
 
     def device_errors(self, files):
         with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
@@ -610,6 +667,60 @@ class ArchitectureTests(unittest.TestCase):
                 architecture.check_graph(graph), ['snx_ctr_cpu transitively links forbidden target snx_arm_llvm']
             )
 
+    def test_the_recompilers_core_links_no_llvm(self):
+        with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
+            graph = Path(temporary) / 'targets.dot'
+            text = (
+                'digraph {\n"a" [label = "scarletnx-common"];\n'
+                '"b" [label = "snx_recompiler_core"];\n"c" [label = "adapter"];\n'
+                '"d" [label = "snx_llvm"];\n"e" [label = "-lLLVM-22"];\n"f" [label = "snx_recompiler_base"];\n'
+                '"b" -> "f";\n"c" -> "d";\n"c" -> "e";\n'
+            )
+            graph.write_text(text + '}\n', encoding='ascii')
+            self.assertEqual(architecture.check_graph(graph), [])
+            graph.write_text(text + '"b" -> "c";\n}\n', encoding='ascii')
+            self.assertEqual(
+                sorted(architecture.check_graph(graph)),
+                [
+                    'snx_recompiler_core transitively links LLVM: -lLLVM-22',
+                    'snx_recompiler_core transitively links forbidden target snx_llvm',
+                ],
+            )
+
+    def llvm_errors(self, files):
+        with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
+            root = Path(temporary)
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding='ascii')
+            return architecture.check_llvm(root)
+
+    def test_an_llvm_header_anywhere_in_src_is_rejected(self):
+        folder = 'src/common/cpu/recompiler/'
+        native = {
+            folder + 'mach/native.c': '#include "common/cpu/recompiler/mach/native.h"\n',
+            folder + 'mach/native.h': "/* #include <llvm-c/Core.h> is LLVM's */ int native(void);\n",
+        }
+        self.assertEqual(self.llvm_errors(native), [])
+        # LLVM's header itself, in the folder its back end had too, and one of ours that takes it two includes away
+        errors = self.llvm_errors(
+            {
+                **native,
+                folder + 'llvm/ir.h': '#include <llvm-c/Core.h>\n',
+                folder + 'object/link.c': '#include <llvm/Config/llvm-config.h>\n',
+                folder + 'workers.h': '#include "common/cpu/recompiler/llvm/ir.h"\n',
+                'src/nx/runtime/main.c': '#include "common/cpu/recompiler/workers.h"\n',
+            }
+        )
+        self.assertEqual(len(errors), 4, errors)
+        for name, header in (
+            (folder + 'llvm/ir.h', '<llvm-c/Core.h>'),
+            (folder + 'object/link.c', '<llvm/Config/llvm-config.h>'),
+            (folder + 'workers.h', '"common/cpu/recompiler/llvm/ir.h"'),
+            ('src/nx/runtime/main.c', '"common/cpu/recompiler/workers.h"'),
+        ):
+            self.assertTrue(any(error.startswith(f'{name}: includes {header}, ') for error in errors), (name, errors))
+
     def test_transitive_graphics_link_is_rejected(self):
         with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
             graph = Path(temporary) / 'targets.dot'
@@ -865,6 +976,65 @@ class ArchitectureTests(unittest.TestCase):
             architecture.sanitizers_of(['-fsanitize=address', '-fno-sanitize=all', '-fsanitize=undefined']),
             ({'undefined'}, {'address', 'undefined'}),
         )
+
+
+class ConfigFilesTests(unittest.TestCase):
+    """check_config_files: every reader of a settings file in src/ is in tests/config_files.json"""
+
+    REGISTRY = {
+        'files': [
+            {'id': 'a.ini', 'adapter': 'tests/config_files_x.c', 'names': ['a.ini'], 'functions': ['src/x.c:read_a']},
+            {'id': 'b.ini', 'adapter': 'tests/config_files_x.c', 'names': [], 'functions': []},
+        ],
+        'records': {'doc': ''},
+        'not_config': {'doc': '', 'threads.txt': 'a dump'},
+    }
+
+    def errors(self, sources, registry=None, adapter='{.id = "a.ini"}, {.id = "b.ini"}'):
+        with tempfile.TemporaryDirectory(prefix='snx-arch-test-') as temporary:
+            root = Path(temporary)
+            files = {
+                'tests/config_files.json': json.dumps(registry or self.REGISTRY),
+                'tests/config_files_x.c': adapter,
+                **sources,
+            }
+            for name, text in files.items():
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text(text, encoding='ascii')
+            return architecture.check_config_files(root)
+
+    READ_A = 'static int read_a(void) {\n    snx_ini_start(&ini, text);\n    return snx_ini_next(&ini, &k, &v);\n}\n'
+
+    def test_the_listed_reader_passes(self):
+        self.assertEqual(self.errors({'src/x.c': self.READ_A}), [])
+
+    def test_a_new_reader_is_named(self):
+        errors = self.errors({'src/x.c': self.READ_A + 'int read_b(void) {\n    return snx_ini_value(p, "k") != 0;\n}\n'})
+        self.assertEqual(len(errors), 1)
+        self.assertIn('src/x.c:6: snx_ini_value in read_b', errors[0])
+        self.assertIn('tests/config_files.json does not list', errors[0])
+
+    def test_a_reader_gone_is_named(self):
+        errors = self.errors({'src/x.c': 'int other(void) { return 0; }\n'})
+        self.assertEqual(errors, ['tests/config_files.json: src/x.c:read_a (a.ini) is no function in src/ any more: take it out'])
+
+    def test_a_new_file_name_is_named(self):
+        errors = self.errors({'src/x.c': self.READ_A, 'src/y.h': '#define F "newer.ini"\n#define T "threads.txt"\n'})
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith('src/y.h:1: "newer.ini" names a file'))
+
+    def test_adapters_agree(self):
+        # no adapter; an adapter's id the registry lacks
+        registry = json.loads(json.dumps(self.REGISTRY))
+        registry['files'][1]['adapter'] = None
+        errors = self.errors({'src/x.c': self.READ_A}, registry=registry, adapter='{.id = "a.ini"}, {.id = "z.ini"}')
+        self.assertIn(
+            "tests/config_files.json: b.ini has no adapter: every settings file runs through tests/config_files.h's "
+            'situations',
+            errors,
+        )
+        self.assertIn('tests/config_files_x.c: z.ini is no id of tests/config_files.json', errors)
+        self.assertEqual(len(errors), 2)
 
 
 if __name__ == '__main__':

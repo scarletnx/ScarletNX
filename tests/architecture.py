@@ -273,6 +273,32 @@ def check_detached_threads(repo):
     return errors
 
 
+RECORD_INPUT = re.compile(r'(?:->|\.)in\[[^\]]*\]\s*(?:[-+|&^]?=)(?!=)\s*([^;,]+)')
+
+
+def check_record_inputs(repo):
+    """a back end record's input (SgXIns' in[k]) is written by sgx_in, which marks it in the record's inset: the
+    passes and the assembler read the inputs inset names alone, so one written past it is none to them. A 0 (an input
+    made none) is written as it is"""
+    errors = []
+    roots = [repo / 'tools/sailgen', repo / 'src/common/cpu/recompiler']
+    for path in sorted(p for root in roots if root.is_dir() for p in root.rglob('*')):
+        if path.suffix not in {'.h', '.inc'} and not (path.suffix == '.c' and 'recompiler' in path.parts):
+            continue
+        source = without_comments(path.read_text(encoding='utf-8', errors='replace'), literals=False)
+        shown = path.relative_to(repo).as_posix()
+        for match in RECORD_INPUT.finditer(source):
+            body = source.rfind('static inline void sgx_in(', 0, match.start())
+            if match.group(1).strip() == '0' or (body >= 0 and source.find('}', body) > match.start()):
+                continue
+            line = source.count('\n', 0, match.start()) + 1
+            errors.append(
+                f"{shown}:{line}: a record's input written without sgx_in: its inset does not name it, and the passes "
+                'and the assembler read the inputs inset names alone'
+            )
+    return errors
+
+
 THREAD32_STUB = re.compile(
     r'(?<![A-Za-z0-9_])(arm_cpu|hook_a32_cpu)\s*\(\s*(?:CPU|SnxArmCPU)\s*\*\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*\{([^}]*)\}'
 )
@@ -301,6 +327,29 @@ def check_test_threads(repo):
                     'the registers from the CPU and the CPU from the registers, in one struct, as '
                     "tests/hook_install_a32.c's Thread32 (src/nx/runtime/arm.c does it in KThread)"
                 )
+    return errors
+
+
+WATCH_INIT = re.compile(r'(?<![A-Za-z0-9_])vita_watch_init\s*\(')
+WATCH_FAULTS = re.compile(r'(?<![A-Za-z0-9_])(vita_test_take_faults|vita_watch_fault)\s*\(')
+
+
+def check_watch_faults(repo):
+    """a test that starts the Vita's watch takes its faults: the watch write-protects the guest pages the renderer read,
+    and a CPU device's threads (lavapipe's, the CI's) then write them as they draw into imported memory, a SIGSEGV
+    with no handler where a GPU's writes fault nothing; the runtime installs its handler (vita/runtime/run.c)"""
+    errors = []
+    for path in sorted((repo / 'tests').rglob('*.c')):
+        source = without_comments(path.read_text(encoding='utf-8', errors='replace'), literals=False)
+        start = WATCH_INIT.search(source)
+        if not start or WATCH_FAULTS.search(source):
+            continue
+        line = source.count('\n', 0, start.start()) + 1
+        errors.append(
+            f'{path.relative_to(repo).as_posix()}:{line}: vita_watch_init and no handler of its faults: a CPU '
+            "device's threads write the pages it protects, a SIGSEGV; call vita_test_take_faults "
+            "(tests/support/vita_faults.h) first, as vita/runtime/run.c installs the runtime's"
+        )
     return errors
 
 
@@ -754,6 +803,40 @@ def check_weak_declarations(repo):
     return errors
 
 
+# LLVM's headers: no file of src/ includes one, itself or through a header of the project's, as the build has no LLVM
+LLVM_HEADER = re.compile(r'llvm(?:-c)?/')
+
+
+def check_llvm(repo):
+    """no file of src/ includes LLVM's headers, itself or through a header of the project's: the native back ends make
+    the code, and the build has no LLVM to find"""
+    src = (repo / 'src').resolve()
+    includes, by = {}, {}
+    for path in sorted(src.rglob('*')):
+        if path.suffix not in {'.c', '.h', '.cpp', '.hpp', '.inc', '.m', '.mm'}:
+            continue
+        shown = 'src/' + path.relative_to(src).as_posix()
+        includes[shown] = {}
+        for match in INCLUDE.finditer(path.read_text(encoding='utf-8', errors='replace')):
+            name = match.group(2)
+            if LLVM_HEADER.match(name):
+                by.setdefault(shown, f'<{name}>')
+            for candidate in (path.parent / name, src / name):
+                if candidate.is_file() and candidate.resolve().is_relative_to(src):
+                    includes[shown]['src/' + candidate.resolve().relative_to(src).as_posix()] = name
+    pending = list(by)
+    while pending:
+        reached = pending.pop()
+        for shown, names in includes.items():
+            if reached in names and shown not in by:
+                by[shown] = f'"{names[reached]}"'
+                pending.append(shown)
+    return [
+        f'{shown}: includes {by[shown]}, which takes LLVM: the build has none, the native back ends make the code'
+        for shown in sorted(by)
+    ]
+
+
 # A driver, a vendor or a device compared in the code: the VkDriverId's names, a comparison or a switch on an identity
 # field, a device's or driver's name matched as text, and a GPU vendor's PCI ID compared
 DRIVER_ID_NAME = re.compile(r'\bVK_DRIVER_ID_[A-Z0-9_]+\b')
@@ -943,6 +1026,8 @@ def check_graph(graph):
         ('snx_ctr_cpu', ('scarletnx-nx', 'scarletnx-gnuabi', 'snx_driver', 'snx_nx_module', 'snx_arm_llvm')),
         ('snx_ctr_process', ('scarletnx-nx', 'scarletnx-gnuabi', 'snx_driver', 'snx_nx_module', 'snx_arm_llvm')),
         ('snx_ctr_native', ('scarletnx-nx', 'scarletnx-gnuabi', 'snx_driver', 'snx_nx_module', 'snx_arm_llvm')),
+        ('snx_recompiler_core', ('snx_llvm', 'snx_arm_llvm', 'snx_recompiler_jit', 'scarletnx-common')),
+        ('snx_nx_aot', ('snx_llvm', 'snx_arm_llvm')),
     ):
         if owner not in by_name:
             if owner == 'scarletnx-common':
@@ -952,6 +1037,10 @@ def check_graph(graph):
         for target in forbidden:
             if target in dependencies:
                 errors.append(f'{owner} transitively links forbidden target {target}')
+        if owner in ('snx_recompiler_core', 'snx_nx_aot'):
+            for target in dependencies:
+                if re.search(r'(?:^|[/\\]|-l|lib)LLVM', target):
+                    errors.append(f'{owner} transitively links LLVM: {target}')
         if owner in ('scarletnx-common', 'scarletnx-gnuabi', 'scarletnx-agb'):
             for target in dependencies:
                 if re.search(
@@ -1359,6 +1448,97 @@ def check_state_fns(repo):
     return errors
 
 
+CONFIG_CALL = re.compile(
+    r'(?<![A-Za-z0-9_])(snx_ini_start|snx_ini_next|snx_ini_put|snx_ini_record|snx_ini_drop|snx_ini_value|snx_ini_has|'
+    r'snx_lines_add|snx_config_read|snx_config_write|snx_config_keys|snx_config_kept|snx_folders_read)\s*\('
+)
+CONFIG_HEAD = re.compile(r'^(?:static |const |unsigned |struct |enum |inline )*[A-Za-z_]\w*[\s*]+\**([A-Za-z_]\w*)\(', re.M)
+CONFIG_NAME = re.compile(r'"([A-Za-z0-9_.-]*\.(?:ini|picks|folders|txt))"')
+CONFIG_TEXT = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
+CONFIG_ID = re.compile(r'\.id\s*=\s*"([^"]+)"')
+CONFIG_OWN = {'src/common/utilities/ini_lines.c', 'src/common/utilities/config_file.c'}
+
+
+def config_functions(source):
+    """each function a C source defines, with where it starts"""
+    return [(m.start(), m.group(1)) for m in CONFIG_HEAD.finditer(source)]
+
+
+def check_config_files(repo):
+    """every function in src/ that reads or writes a settings file (the ini reader's and config_file.h's calls, and the
+    names of its files) is one of tests/config_files.json's, each such file has an adapter that runs it through
+    tests/config_files.h's situations, and every adapter's id is the registry's"""
+    errors = []
+    registry = json.loads((repo / 'tests/config_files.json').read_text(encoding='utf-8'))
+    listed, names, ids = {}, set(registry['not_config']) - {'doc'}, set()
+    for entry in registry['files']:
+        ids.add(entry['id'])
+        names.update(entry['names'])
+        for fn in entry['functions']:
+            listed[fn] = entry['id']
+    for name, record in registry['records'].items():
+        if name != 'doc':
+            names.add(name)
+            for fn in record['functions']:
+                listed[fn] = name
+    seen = set()
+    for path in sorted((repo / 'src').rglob('*.[ch]')):
+        shown = path.relative_to(repo).as_posix()
+        text = path.read_text(encoding='utf-8', errors='replace')
+        for match in CONFIG_NAME.finditer(text):
+            if match.group(1) not in names:
+                line = text.count('\n', 0, match.start()) + 1
+                errors.append(
+                    f'{shown}:{line}: "{match.group(1)}" names a file that is neither a settings file of '
+                    "tests/config_files.json nor one of its not_config: a settings file follows the rule of "
+                    'tests/config_files.h; list it there with its readers, or say why it is none'
+                )
+        if path.suffix != '.c':
+            continue
+        source = CONFIG_TEXT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), text)
+        heads = config_functions(source)
+        for _, fn in heads:
+            seen.add(f'{shown}:{fn}')
+        if shown in CONFIG_OWN:
+            continue
+        for match in CONFIG_CALL.finditer(source):
+            before = [fn for at, fn in heads if at < match.start()]
+            where = f'{shown}:{before[-1] if before else "?"}'
+            if where not in listed:
+                line = source.count('\n', 0, match.start()) + 1
+                errors.append(
+                    f'{shown}:{line}: {match.group(1)} in {where.split(":")[1]}, which reads or writes a settings file '
+                    'tests/config_files.json does not list: add the function to its file there, so '
+                    "tests/config_files.h's situations run what it does"
+                )
+                listed[where] = None  # once
+    for fn, owner in sorted(listed.items(), key=lambda item: item[0]):
+        if owner is not None and fn not in seen:
+            errors.append(f'tests/config_files.json: {fn} ({owner}) is no function in src/ any more: take it out')
+    adapters = {}
+    for path in sorted((repo / 'tests').glob('config_files_*.c')):
+        if path.name == 'config_files_checker.c':  # the runner's own test, of a reader made up
+            continue
+        for match in CONFIG_ID.finditer(path.read_text(encoding='utf-8', errors='replace')):
+            adapters[match.group(1)] = path.relative_to(repo).as_posix()
+    for entry in registry['files']:
+        given, has = entry['adapter'], adapters.get(entry['id'])
+        if given is None:
+            errors.append(
+                f'tests/config_files.json: {entry["id"]} has no adapter: every settings file runs through '
+                "tests/config_files.h's situations"
+            )
+        elif given != has:
+            errors.append(
+                f'tests/config_files.json: {entry["id"]}\'s adapter is {given}, and '
+                + (f'its id is in {has}' if has else 'no tests/config_files_*.c gives that id')
+            )
+    for found, where in sorted(adapters.items()):
+        if found not in ids:
+            errors.append(f'{where}: {found} is no id of tests/config_files.json')
+    return errors
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--repo', type=Path, default=Path(__file__).resolve().parents[1])
@@ -1381,14 +1561,18 @@ def main():
         + check_environment(args.repo.resolve())
         + check_driver_settings(args.repo.resolve())
         + check_test_threads(args.repo.resolve())
+        + check_watch_faults(args.repo.resolve())
         + check_window_pixels(args.repo.resolve())
         + check_detached_threads(args.repo.resolve())
+        + check_record_inputs(args.repo.resolve())
         + check_state_fns(args.repo.resolve())
         + check_dynamic_descriptors(args.repo.resolve())
         + check_packages(args.repo.resolve())
         + check_cmake_versions(args.repo.resolve())
         + check_device_makers(args.repo.resolve())
         + check_weak_declarations(args.repo.resolve())
+        + check_config_files(args.repo.resolve())
+        + check_llvm(args.repo.resolve())
     )
     if args.build:
         graph = args.build.resolve() / 'architecture-targets.dot'

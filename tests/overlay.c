@@ -1,20 +1,22 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
    Copyright 2026 the ScarletNX contributors */
-/* The game's menu (runtime/platform/overlay.c): where it goes, its pages, what a tap, a move or a step does, its look;
+/* The game's menu (common/utilities/overlay.c): where it goes, its pages, what a tap, a move or a step does, its look;
    and ui.c's atlas and text */
-#include "nx/runtime/platform/overlay.h"
+#include "common/utilities/overlay.h"
+#include "nx/runtime/platform/overlay_host.h"
+#include "support/comma_locale.h"
 #include <math.h>
 #include "nx/runtime/platform/hud.h"
-#include "nx/runtime/platform/stats.h"
+#include "common/utilities/stats.h"
 #include "nx/runtime/platform/prepare_screen.h"
 #include "nx/runtime/platform/wait_screen.h"
-#include "nx/runtime/platform/ui_colors.h"
-#include "nx/runtime/platform/fatal_screen.h"
+#include "common/utilities/ui_colors.h"
+#include "common/utilities/fatal_screen.h"
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/gamepad.h"
 #include "nx/runtime/platform/touch.h"
-#include "nx/runtime/platform/vpad.h"
-#include "nx/runtime/platform/hotkeys.h"
+#include "common/utilities/vpad_showcase.h"
+#include "common/utilities/hotkeys.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/renderer.h"
 #include "common/utilities/font.h"
@@ -47,6 +49,24 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* SNX_OVERLAY_DUMP=FILE: every list the menu draws appended to FILE, its quads' bytes as they are, so two builds of
+   the menu can be compared byte for byte over the same states */
+static void dump_draw(SnxUiList* l, int sw, int sh, u64 now_ns) {
+    static FILE* out;
+    static int opened;
+    (overlay_draw)(l, sw, sh, now_ns);
+    if (!opened) {
+        const char* path = getenv("SNX_OVERLAY_DUMP");
+        opened = 1;
+        out = path && *path ? fopen(path, "wb") : NULL;
+    }
+    if (!out) return;
+    fprintf(out, "draw %dx%d %llu: %d\n", sw, sh, (unsigned long long)now_ns, l->n);
+    fwrite(l->q, sizeof *l->q, (size_t)l->n, out);
+    fflush(out);
+}
+#define overlay_draw dump_draw
 
 /* a quad as it holds it (ui.h's ui_view): its place in pixels, its colour widened back to 8 bits */
 static SnxUiQuadView qv(const SnxUiQuad* q) { return ui_view(q); }
@@ -226,11 +246,16 @@ static void store(const char* key, const char* value) {
 
 enum { SW = 2424, SH = 1080 };
 static int px, py, s, C; /* C: the panel's columns, overlay_cols' */
+static void draw(void);
+static float first_item(void);
 /* a tap on a row of items, at a column, where the panel is for its page */
 static int tap(int row, int col) {
-    overlay_place(SW, SH, &px, &py, &s);
-    C = overlay_cols(SW, s);
-    return overlay_tap((float)(px + col * 8 * s + 2), (float)(py + (3 + row) * 16 * s + 5), SW, SH);
+    float first;
+    draw();
+    first = first_item();
+    if (first < 0) fprintf(stderr, "overlay: no item drawn to tap\n");
+    assert(first >= 0);
+    return overlay_tap((float)(px + col * 8 * s + 2), first + (float)(row * 16 * s + 5), SW, SH);
 }
 /* ui.c's warning for a picture that does not draw: the last one */
 static char warned[512];
@@ -292,6 +317,16 @@ static int text_xy(const char* text, float* x, float* y) {
         }
     }
     return 0;
+}
+/* the pixel row of the page's first item, its marker's at the panel's second column: the items start under the head,
+   its paragraphs and a blank row */
+static float first_item(void) {
+    float y = -1;
+    for (int i = 0; i < list.n; ++i)
+        if (qv(&list.q[i]).x == qv(&list.q[0]).x + (float)(8 * s) && list.q[i].u == SNX_UI_FONT_X + 0xFE % 16 * 8 &&
+            list.q[i].v == SNX_UI_FONT_Y + 0xFE / 16 * 16 && (y < 0 || qv(&list.q[i]).y < y))
+            y = qv(&list.q[i]).y;
+    return y;
 }
 /* the quads filled with rgba */
 static int quads_of(u32 rgba) {
@@ -366,10 +401,19 @@ static int draw_fades(u64 now_ns, SnxUiFade fades[SNX_UI_FADES]) {
     overlay_draw(&list, SW, SH, now_ns);
     return ui_fades(fades);
 }
+/* the row in focus on the page showing: the one whose band of ink is the panel's width, by its letters' row; -1 none */
+static int focus_row(void) {
+    for (int i = 2; i < list.n; ++i)
+        if (qv(&list.q[i]).rgba == qv(&list.q[1]).rgba && qv(&list.q[i]).w == qv(&list.q[0]).w &&
+            qv(&list.q[i]).y > qv(&list.q[1]).y)
+            return (int)((qv(&list.q[i]).y - qv(&list.q[0]).y) / (float)(16 * s));
+    return -1;
+}
 /* F1's page, from the page showing: the runtime's keys and the game's buttons, a row each with its icon and its keys
-   on a band of ink in the page's colour, none in focus; Up/Down, the D-pad and the wheel go over its rows, each of
-   which fits the narrowest panel; any other key, button or tap goes back to the game, F1 again too, and the other
-   pages keep those keys as they were */
+   on a band, in focus as the other pages' rows are, the mouse's hover too; the game's buttons in the soft colour; no
+   text over them; where the focus is under them, and the page's keys in the foot. Enter on a runtime key's row waits
+   for its new key on the Shortcuts page; ESC, F1 again, a key or a button of no use there, or a tap off the panel goes
+   back to the game. Each row fits the narrowest panel */
 /* the keys page's first screen: a build with the client holds its capture's row, which takes the last one's place */
 #if defined(SNX_TRACY)
 enum { KEYS_TRACY_ROWS = 1 };
@@ -383,15 +427,18 @@ static const char* const KEYS_UNDER = NULL;
 static void keys_page(void) {
     const u64 x_button = 1ull << 2, down = 1ull << 15;
     const i32 still[4] = {0, 0, 0, 0};
-    int was = overlay_shown(), i, n;
-    u32 light, ink;
+    const int safe[4] = {0, 0, 0, 0};
+    int was = overlay_shown(), i, n, first;
+    u32 light, ink, soft = UI_RGB(SNX_GUI_THEME_YORHA_SOFT);
+    float x, y;
     if (!was) overlay_toggle();
     assert(overlay_keys() == OVERLAY_NONE && overlay_shown());
     draw();
     light = qv(&list.q[0]).rgba; /* the panel, and its head's band */
     ink = qv(&list.q[1]).rgba;
-    assert(shows("SCARLETNX  /  KEYS") && shows("Up/Down: the rest. Any other key or button: back to the game."));
-    assert(shows_as("F2, Home", 0, light) && shows_as("the game's menu", 0, ink) && shows_as("F3", 0, light) &&
+    assert(shows("SCARLETNX  /  KEYS") && !shows("Up/Down: the rest") && !shows("US keyboard"));
+    /* the first row in focus: its keys in ink on the page's colour, its label in the page's colour */
+    assert(shows_as("F2, Home", 0, ink) && shows_as("the game's menu", 0, light) && shows_as("F3", 0, light) &&
            shows_as("a screenshot", 0, ink) && shows_as("F11, Alt+Return", 0, light) && shows(KEYS_LAST));
     assert(icon_drawn(GUI_ICON_APP_WINDOW) && icon_drawn(GUI_ICON_IMAGE) &&
            icon_drawn(GUI_ICON_LOG_OUT) == !KEYS_UNDER);
@@ -400,14 +447,19 @@ static void keys_page(void) {
              qv(&list.q[i]).w == (float)(8 * s * (int)strlen("F11, Alt+Return") + 2 * s);
     assert(n == 1);
     assert(shows("\x19") && !shows("\x18") && !shows("right stick")); /* twelve rows show, the rest under them */
-    for (i = 2; i < list.n; ++i) assert(!(qv(&list.q[i]).rgba == ui_rgba(ink) &&
-                                        qv(&list.q[i]).w == qv(&list.q[0]).w)); /* none in focus */
+    first = focus_row();
+    assert(first > 1 && text_xy("1 / ", &x, &y)); /* where the focus is, under the rows; the foot's keys */
+    assert(shows_as("Enter", 0, ink) && shows_as("change", 0, light) && shows_as("Esc", 0, ink) &&
+           shows_as("game", 0, light) && shows_as("Up/Down", 0, ink));
     overlay_move(1);
     draw();
-    assert(!shows("the game's menu") && shows("a screenshot") && shows("\x18") && shows("\x19"));
-    for (i = 0; i < 40; ++i) assert(overlay_pad(down) == OVERLAY_NONE);
+    assert(focus_row() == first + 1 && shows_as("a screenshot", 0, light) && shows_as("the game's menu", 0, ink) &&
+           text_xy("2 / ", &x, &y));
+    for (i = 0; i < 40; ++i) assert(overlay_pad(down) == OVERLAY_NONE); /* round its rows, as every page's */
+    overlay_scroll(100);
     draw();
-    assert(shows("right stick") && shows_as("I, J, K, L", 0, light) && icon_drawn(GUI_ICON_JOYSTICK));
+    assert(shows("right stick") && shows_as("I, J, K, L", 0, ink) && icon_drawn(GUI_ICON_JOYSTICK));
+    assert(shows_as("W, A, S, D", 0, light) && shows_as("left stick", 0, soft)); /* a game's button: no key to change */
     assert(shows_as("Ctrl+D", 0, light) && shows("TV on/off/auto"));
     /* the last runtime keys, after the TV mode's */
     assert(shows_as("Ctrl+U", 0, light) && shows("upscaler") && shows_as("Ctrl+Shift+A", 0, light) &&
@@ -415,7 +467,16 @@ static void keys_page(void) {
     assert(!shows("\x19") && shows("\x18") && !shows("a screenshot"));
     overlay_scroll(-100);
     draw();
-    assert(shows("the game's menu") && !shows("\x18"));
+    assert(shows("the game's menu") && !shows("\x18") && focus_row() == first);
+    /* the mouse over a row, no button held: in focus */
+    assert(text_xy("a screenshot", &x, &y));
+    overlay_pointer_move(SNX_TOUCH_MOUSE, x, y + 2, safe);
+    draw();
+    assert(focus_row() == first + 1);
+    overlay_pointer_move(SNX_TOUCH_MOUSE, 1.0f, 1.0f, safe); /* off the panel: as it was */
+    draw();
+    assert(focus_row() == first + 1);
+    overlay_move(-1);
     /* the narrowest panel, 40 columns: every row inside it, a column short of its edge, where the arrows go */
     for (n = 0; n < 3; ++n) {
         int nx, ny, ns;
@@ -434,24 +495,29 @@ static void keys_page(void) {
         overlay_move(12);
     }
     overlay_scroll(-100);
-    /* with RenderDoc in the process, the capture key's row right after F12's; a debugger, its paragraph; neither by
+    /* with RenderDoc in the process, the capture key's row right after F12's; a debugger, its row; neither by
        default */
+    draw();
     assert(!shows("capture a frame") && !shows("Debugger") && !shows("Joy-Con mouse on/off"));
     overlay_keys_mouse(1); /* the way in (game_mouse at Hotkey), or a game holds the mouse: its row, Ctrl+G */
     draw();
-    for (i = 0; i < KEYS_TRACY_ROWS; ++i) overlay_scroll(1); /* the client's row is one further down */
+    for (i = 0; i < KEYS_TRACY_ROWS; ++i) overlay_move(1); /* the client's row is one further down */
+    overlay_move(11);
     draw();
-    assert(shows_as("Ctrl+G", 0, light) && shows("Joy-Con mouse on/off"));
-    for (i = 0; i < KEYS_TRACY_ROWS; ++i) overlay_scroll(-1);
+    assert(shows_as("Ctrl+G", 0, ink) && shows_as("Joy-Con mouse on/off", 0, light)); /* in focus */
+    overlay_scroll(-100);
     overlay_keys_mouse(0);
     overlay_keys_extra(1, "gdb");
-    draw();
     for (i = 0; i < KEYS_TRACY_ROWS; ++i) overlay_move(1); /* the capture's row takes the last one's place */
+    overlay_move(11);
     draw();
-    assert(shows_as("Ctrl+Shift+F12", 0, light) && shows("capture a frame") && !shows("Debugger"));
-    for (i = 0; i < 40; ++i) overlay_move(1);
+    assert(shows_as("Ctrl+Shift+F12", 0, ink) && shows("capture a frame") && !shows("Debugger")); /* in focus */
+    overlay_scroll(100);
     draw();
-    assert(shows("right stick") && shows_as("Debugger", 0, light) && shows("gdb")); /* the last row, past the keys */
+    assert(shows("right stick") && shows_as("Debugger", 0, ink) && shows("gdb")); /* the last row, past the keys */
+    assert(overlay_select() == OVERLAY_NONE && overlay_shown());                  /* nothing to change there */
+    draw();
+    assert(shows("SCARLETNX  /  KEYS"));
     overlay_keys_extra(0, "");
     overlay_scroll(-100);
     draw();
@@ -459,11 +525,11 @@ static void keys_page(void) {
     /* the page kept from frame to frame is laid out again for RenderDoc found alone, and for a key set elsewhere (the
        .ini read again) with no call of the menu's between */
     overlay_keys_extra(1, "");
-    for (i = 0; i < KEYS_TRACY_ROWS; ++i) overlay_scroll(1); /* its row is one further down */
+    for (i = 0; i < KEYS_TRACY_ROWS; ++i) overlay_move(1); /* its row is one further down */
+    overlay_move(11);
     draw();
     assert(shows("capture a frame"));
-    for (i = 0; i < KEYS_TRACY_ROWS; ++i) overlay_scroll(-1);
-    draw();
+    overlay_scroll(-100);
     overlay_keys_extra(0, "");
     draw();
     assert(!shows("capture a frame"));
@@ -479,9 +545,9 @@ static void keys_page(void) {
            hotkeys_ini("hotkey_menu", "") && hotkeys_ini("hotkey_fullscreen", "") && hotkeys_ini("hotkey_capture", ""));
     overlay_keys_extra(1, "");
     draw();
-    assert(shows_as("Ctrl+S", 0, light) && shows("a screenshot") && !shows("F3") && shows_as("Home", 0, light));
+    assert(shows_as("Ctrl+S", 0, light) && shows("a screenshot") && !shows("F3") && shows_as("Home", 0, ink));
     assert(!shows("F2") && shows_as("Alt+Return", 0, light) && !shows("F11") && !shows("capture a frame"));
-    for (i = 0; i < 40; ++i) overlay_move(1);
+    overlay_scroll(100);
     draw();
     assert(shows("right stick") && !shows("quit the game"));
     overlay_scroll(-100);
@@ -489,16 +555,24 @@ static void keys_page(void) {
            hotkeys_ini("hotkey_menu", "F2") && hotkeys_ini("hotkey_fullscreen", "F11") &&
            hotkeys_ini("hotkey_capture", "Ctrl+Shift+F12"));
     overlay_keys_extra(0, "");
-    /* back to the game: any key, button or tap, F1 again */
-    assert(overlay_select() == OVERLAY_CLOSE && overlay_back() == OVERLAY_CLOSE && overlay_side(-1) == OVERLAY_CLOSE);
-    assert(overlay_other() == OVERLAY_CLOSE && overlay_pad(x_button) == OVERLAY_CLOSE &&
-           overlay_keys() == OVERLAY_CLOSE);
+    /* Enter on a runtime key's row: the Shortcuts page on its row, waiting for its key; then back to the menu */
+    overlay_move(1); /* a screenshot */
+    assert(overlay_select() == OVERLAY_NONE && overlay_shortcut_listening());
+    draw();
+    assert(shows("SCARLETNX  /  SHORTCUTS") && shows("Press a key"));
+    assert(overlay_back() == OVERLAY_NONE && !overlay_shortcut_listening()); /* the wait cancelled */
+    assert(overlay_back() == OVERLAY_NONE);
+    draw();
+    assert(shows("SCARLETNX  /  MENU"));
+    /* back to the game: ESC, F1 again, a key or a button of no use there, a tap off the panel; Left and Right do
+       nothing there, nor a tap on its head */
+    assert(overlay_keys() == OVERLAY_NONE && overlay_side(-1) == OVERLAY_NONE && overlay_side(1) == OVERLAY_NONE);
+    assert(overlay_back() == OVERLAY_CLOSE && overlay_other() == OVERLAY_CLOSE &&
+           overlay_pad(x_button) == OVERLAY_CLOSE && overlay_keys() == OVERLAY_CLOSE);
     draw();
     assert(overlay_tap(5.0f, 5.0f, SW, SH) == OVERLAY_CLOSE &&
-           overlay_tap(qv(&list.q[0]).x + qv(&list.q[0]).w / 2, qv(&list.q[0]).y + qv(&list.q[0]).h / 2, SW,
-               SH) == OVERLAY_CLOSE &&
-           overlay_tap(qv(&list.q[1]).x + qv(&list.q[1]).w / 2, qv(&list.q[1]).y + qv(&list.q[1]).h / 2, SW,
-               SH) == OVERLAY_CLOSE);
+           overlay_tap(qv(&list.q[1]).x + qv(&list.q[1]).w / 2, qv(&list.q[1]).y + qv(&list.q[1]).h / 2, SW, SH) ==
+               OVERLAY_NONE);
     overlay_controls(0, still, 1);
     assert(overlay_controls(x_button, still, 2) == OVERLAY_CLOSE);
     overlay_controls(0, still, 3);
@@ -509,18 +583,6 @@ static void keys_page(void) {
     draw();
     assert(shows("SCARLETNX  /  MENU"));
     if (!was) overlay_toggle();
-}
-/* a stopped panel's texts, Close in focus */
-static SnxOverlayError panel_of(const char* name, const char* msg, const char* how, const char* log, const char* said) {
-    SnxOverlayError e;
-    memset(&e, 0, sizeof e);
-    e.name = name;
-    e.msg = msg;
-    e.how = how;
-    e.log = log;
-    e.said = said;
-    e.focus = SNX_OVERLAY_ERROR_CLOSE;
-    return e;
 }
 /* The screen before the game (prepare_screen.c): hidden until told; then the page over the window, the steps, bar
    and foot within its safe part, the scrolling lines last and only as many as leave the menu room; a line cut to the
@@ -1311,6 +1373,7 @@ int main(void) {
     const u32 ink = 0xFF3A4145u;
     int x, y, sc;
     vpad_set_store(store);
+    overlay_host_nx();            /* the Switch's runtime's parts, as its main gives them */
     snx_pad_map_unset(&pads.own); /* as gamepad.c starts it: every control the button in its place */
     snx_pad_map_unset(&players[0].own);
     prepare_screen();
@@ -1352,35 +1415,35 @@ int main(void) {
     assert(qv(&list.q[0]).w == (float)(C * 16) && qv(&list.q[0]).h == 13 * 32 &&
            qv(&list.q[1]).rgba == ui_rgba(ink) && qv(&list.q[1]).h == 32);
     assert(qv(&list.q[0]).rgba >> 24 == 0xFFu);
-    assert(text_at(C - 2, 3, ">") && text_at(C - 2, 4, ">") && text_at(C - 2, 6, ">")); /* a page under each */
+    assert(text_at(C - 2, 2, ">") && text_at(C - 2, 3, ">") && text_at(C - 2, 5, ">")); /* a page under each */
     /* each item its marker, its icon in two cells and one, its name */
-    assert(text_at(1, 0, "SCARLETNX  /  MENU") && text_at(1, 3, "\xFE") && icon_at(3, 3, GUI_ICON_POINTER) &&
-           text_at(6, 3, "On-screen controls") && icon_at(3, 4, GUI_ICON_GAMEPAD_2) && text_at(6, 4, "Controllers") &&
-           icon_at(3, 5, GUI_ICON_SAVE) && text_at(6, 5, "Save states") && icon_at(3, 6, GUI_ICON_KEYBOARD) &&
-           text_at(6, 6, "Shortcuts") && icon_at(3, 7, GUI_ICON_MONITOR) && text_at(6, 7, "TV mode") &&
-           icon_at(3, 8, GUI_ICON_ACTIVITY) && text_at(6, 8, "Stats") && icon_at(3, 9, GUI_ICON_VOLUME_2) &&
-           text_at(6, 9, "Volume") && icon_at(3, 10, GUI_ICON_SLIDERS_HORIZONTAL) && text_at(6, 10, "Settings") &&
-           text_at(C - 2, 10, ">") && icon_at(3, 11, GUI_ICON_LOG_OUT) && text_at(1, 11, "\xFE") &&
-           text_at(6, 11, "Exit"));
-    assert(!icon_at(3, 3, GUI_ICON_SAVE) && !text_at(1, 3, "\xFE On-screen controls"));
+    assert(text_at(1, 0, "SCARLETNX  /  MENU") && text_at(1, 2, "\xFE") && icon_at(3, 2, GUI_ICON_POINTER) &&
+           text_at(6, 2, "On-screen controls") && icon_at(3, 3, GUI_ICON_GAMEPAD_2) && text_at(6, 3, "Controllers") &&
+           icon_at(3, 4, GUI_ICON_SAVE) && text_at(6, 4, "Save states") && icon_at(3, 5, GUI_ICON_KEYBOARD) &&
+           text_at(6, 5, "Shortcuts") && icon_at(3, 6, GUI_ICON_MONITOR) && text_at(6, 6, "TV mode") &&
+           icon_at(3, 7, GUI_ICON_ACTIVITY) && text_at(6, 7, "Stats") && icon_at(3, 8, GUI_ICON_VOLUME_2) &&
+           text_at(6, 8, "Volume") && icon_at(3, 9, GUI_ICON_SLIDERS_HORIZONTAL) && text_at(6, 9, "Settings") &&
+           text_at(C - 2, 9, ">") && icon_at(3, 10, GUI_ICON_LOG_OUT) && text_at(1, 10, "\xFE") &&
+           text_at(6, 10, "Exit"));
+    assert(!icon_at(3, 2, GUI_ICON_SAVE) && !text_at(1, 2, "\xFE On-screen controls"));
     /* Stats: a tap turns it on and keeps it in the game's .ini, as F12 does, and again off */
-    assert(text_at(C - 4, 8, "Off") && !g_settings.stats);
+    assert(text_at(C - 4, 7, "Off") && !g_settings.stats);
     assert(tap(5, 3) == OVERLAY_NONE && g_settings.stats && !strcmp(stored, "stats"));
     draw();
-    assert(text_at(C - 3, 8, "On"));
+    assert(text_at(C - 3, 7, "On"));
     assert(tap(5, 3) == OVERLAY_NONE && !g_settings.stats);
     /* TV mode: the choice in effect in docked's words, no page under it. A tap or a select steps it on and Left or
        Right either way, each press once: a direction held steps it no further, as each step docks or undocks the
        console under the game. Nothing goes to the .ini, the last key stored still Stats' */
-    assert(text_at(C - 3, 7, "On") && !text_at(C - 2, 7, ">"));
+    assert(text_at(C - 3, 6, "On") && !text_at(C - 2, 6, ">"));
     assert(tap(4, 3) == OVERLAY_NONE && tv.steps == 1 && tv.last == 1);
     draw();
-    assert(text_at(C - 5, 7, "Auto"));
+    assert(text_at(C - 5, 6, "Auto"));
     assert(overlay_side(-1) == OVERLAY_NONE && tv.steps == 2 && tv.last == -1);
     assert(overlay_side_held(-1) == OVERLAY_NONE && overlay_side_held(1) == OVERLAY_NONE && tv.steps == 2);
     assert(overlay_select() == OVERLAY_NONE && tv.steps == 3 && tv.last == 1);
     draw();
-    assert(text_at(C - 3, 7, "On") && !strcmp(stored, "stats"));
+    assert(text_at(C - 3, 6, "On") && !strcmp(stored, "stats"));
     /* Volume (settings.txt's volume, INI_SLIDER): its icon, its value at the right, a slider a column before the value
        at its widest with room for a game's own * after it, OVERLAY_SLIDER_COLS long, its knob a cell wide at the
        value, in the row's colour: the ink, the
@@ -1391,21 +1454,21 @@ int main(void) {
     {
         const int area[4] = {0, 0, SW, SH};
         const int bar = C - 8 - OVERLAY_SLIDER_COLS; /* the slider's first column */
-        float row = (float)(py + 9 * 16 * s + 5), cell = (float)(8 * s);
+        float row = (float)(py + 8 * 16 * s + 5), cell = (float)(8 * s);
         int i;
         draw();
-        assert(g_settings.volume == 100 && text_at(C - 5, 9, "100%") && knob_at(bar + 20, 9, ink));
-        assert(!knob_at(bar + 20, 8, ink) && !knob_at(bar + 20, 8, LIGHT_RGBA)); /* Stats: no slider */
+        assert(g_settings.volume == 100 && text_at(C - 5, 8, "100%") && knob_at(bar + 20, 8, ink));
+        assert(!knob_at(bar + 20, 7, ink) && !knob_at(bar + 20, 7, LIGHT_RGBA)); /* Stats: no slider */
         log_[0] = 0;
         assert(tap(6, C - 3) == OVERLAY_NONE && g_settings.volume == 100 && !strcmp(log_, "volume=100;"));
         draw();
-        assert(knob_at(bar + 20, 9, LIGHT_RGBA) && !knob_at(bar + 20, 9, ink));
+        assert(knob_at(bar + 20, 8, LIGHT_RGBA) && !knob_at(bar + 20, 8, ink));
         assert(overlay_side(1) == OVERLAY_NONE && g_settings.volume == 100);
         assert(overlay_side(-1) == OVERLAY_NONE && g_settings.volume == 95);
         assert(overlay_side_held(-1) == OVERLAY_NONE && overlay_side_held(-1) == OVERLAY_NONE &&
                g_settings.volume == 85);
         draw();
-        assert(text_at(C - 4, 9, "85%") && knob_at(bar + 17, 9, LIGHT_RGBA) && !knob_at(bar + 20, 9, LIGHT_RGBA));
+        assert(text_at(C - 4, 8, "85%") && knob_at(bar + 17, 8, LIGHT_RGBA) && !knob_at(bar + 20, 8, LIGHT_RGBA));
         assert(overlay_select() == OVERLAY_NONE && g_settings.volume == 90);
         assert(overlay_pad(1ull << 0) == OVERLAY_NONE && g_settings.volume == 95); /* A */
         assert(tap(6, bar + 10) == OVERLAY_NONE && g_settings.volume == 50);
@@ -1414,7 +1477,7 @@ int main(void) {
         for (i = 0; i < 12; ++i) assert(overlay_side(-1) == OVERLAY_NONE);
         assert(g_settings.volume == 0 && !strcmp(stored, "volume"));
         draw();
-        assert(text_at(C - 5, 9, "Mute") && knob_at(bar, 9, LIGHT_RGBA));
+        assert(text_at(C - 5, 8, "Mute") && knob_at(bar, 8, LIGHT_RGBA));
         log_[0] = 0;
         overlay_pointer_down(21, (float)px + cell * (float)(bar + 4) + cell / 2, row, area);
         assert(g_settings.volume == 20 && !strcmp(log_, "volume=20;"));
@@ -1441,7 +1504,7 @@ int main(void) {
         assert(shows("100% *") && shows("*: set for this game alone.") && shows("back to Global.") && !shows("Off *"));
         assert(overlay_pad(1ull << 3) == OVERLAY_NONE && !strcmp(picks.unpicked, "volume") && !ini_picked("volume"));
         draw();
-        assert(text_at(C - 5, 9, "100%") && !shows("100% *") && !shows("*: set for this game alone."));
+        assert(text_at(C - 5, 8, "100%") && !shows("100% *") && !shows("*: set for this game alone."));
         picks.key = "docked";
         ++picks.changes;
         picks.unpicked[0] = 0;
@@ -1459,7 +1522,7 @@ int main(void) {
         old_keys = 2;
         ++picks.changes;
         draw();
-        assert(text_at(6, 11, "Clean Old Settings") && text_at(6, 12, "Exit") && icon_drawn(GUI_ICON_ERASER));
+        assert(text_at(6, 10, "Clean Old Settings") && text_at(6, 11, "Exit") && icon_drawn(GUI_ICON_ERASER));
         overlay_move(2); /* from Volume, past Settings */
         assert(overlay_select() == OVERLAY_NONE);
         draw();
@@ -1471,7 +1534,7 @@ int main(void) {
         old_keys = 0;
         ++picks.changes;
         draw();
-        assert(text_at(6, 11, "Exit") && shows("Clean Old Settings: 2 taken out")); /* its row gone, the toast */
+        assert(text_at(6, 10, "Exit") && shows("Clean Old Settings: 2 taken out")); /* its row gone, the toast */
         assert(toast_icon("Clean Old Settings: 2 taken out") == GUI_ICON_ERASER);   /* after the row's icon */
         overlay_move(6); /* Volume, as the first page was */
     }
@@ -1501,6 +1564,12 @@ int main(void) {
         assert(overlay_side(1) == OVERLAY_NONE && !strcmp(picks.applied, "resolution=1.25"));
         draw();
         assert(shows("< 1.25 * >") && *(float*)resolution->var == 1.0f); /* the next start's; the run keeps its 1 */
+        if (test_comma_locale()) { /* a decimal comma the process took from a library: stepped from 1.25, written 1.5 */
+            assert(overlay_side(1) == OVERLAY_NONE && !strcmp(picks.applied, "resolution=1.5"));
+            setlocale(LC_ALL, "C");
+            assert(overlay_side(-1) == OVERLAY_NONE && !strcmp(picks.applied, "resolution=1.25"));
+        } else
+            test_comma_locale_skip("overlay");
         assert(overlay_back() == OVERLAY_NONE);
         draw();
         assert(text_at(1, 0, "SCARLETNX  /  SETTINGS"));
@@ -1546,20 +1615,20 @@ int main(void) {
        a setting a row shows (F12's Stats), the TV mode (its key), RenderDoc's capture */
     g_settings.stats = 1;
     draw();
-    assert(text_at(C - 3, 8, "On"));
+    assert(text_at(C - 3, 7, "On"));
     g_settings.stats = 0;
     draw();
-    assert(text_at(C - 4, 8, "Off"));
+    assert(text_at(C - 4, 7, "Off"));
     tv.choice = 2;
     draw();
-    assert(text_at(C - 5, 7, "Auto"));
+    assert(text_at(C - 5, 6, "Auto"));
     tv.choice = 1;
     can_capture = 1;
     draw();
-    assert(text_at(6, 11, "Capture frame") && text_at(C - 3, 7, "On"));
+    assert(text_at(6, 10, "Capture frame") && text_at(C - 3, 6, "On"));
     can_capture = 0;
     draw();
-    assert(text_at(6, 11, "Exit"));
+    assert(text_at(6, 10, "Exit"));
     /* Exit ends the game, no way back: the failure colour, asked first with Cancel in focus; Back to the menu on Exit,
        then its Exit exits. On the title, nothing; outside the panel, it closes */
     assert(shows_as("Exit", 0, FAILURE));
@@ -1571,7 +1640,8 @@ int main(void) {
     draw();
     assert(text_at(1, 0, "SCARLETNX  /  MENU") && overlay_select() == OVERLAY_NONE);
     overlay_move(-1);
-    assert(overlay_select() == OVERLAY_EXIT && tap(-3, 3) == OVERLAY_NONE);
+    assert(overlay_select() == OVERLAY_EXIT);
+    assert(tap(-2, 3) == OVERLAY_NONE); /* the first page's title, two rows over its first item */
     assert(overlay_tap(5.0f, 5.0f, SW, SH) == OVERLAY_CLOSE);
     /* the focus goes round, from Exit to the first item and back over the top; Back from here closes */
     overlay_move(-1);
@@ -1584,8 +1654,8 @@ int main(void) {
        under it, the panel a row taller; a tap is the caller's capture, Exit a row down */
     can_capture = 1;
     draw();
-    assert(qv(&list.q[0]).h == 14 * 32 && icon_at(3, 11, GUI_ICON_IMAGE) && text_at(6, 11, "Capture frame") &&
-           !text_at(C - 2, 11, ">") && text_at(6, 12, "Exit") && icon_at(3, 12, GUI_ICON_LOG_OUT));
+    assert(qv(&list.q[0]).h == 14 * 32 && icon_at(3, 10, GUI_ICON_IMAGE) && text_at(6, 10, "Capture frame") &&
+           !text_at(C - 2, 10, ">") && text_at(6, 11, "Exit") && icon_at(3, 11, GUI_ICON_LOG_OUT));
     assert(tap(9, 3) == OVERLAY_NONE && overlay_back() == OVERLAY_NONE); /* Exit asked; Back to it */
     assert(tap(8, 3) == OVERLAY_CAPTURE && overlay_select() == OVERLAY_CAPTURE);
     overlay_move(1);
@@ -1596,7 +1666,7 @@ int main(void) {
     /* without it, none: Exit where it was */
     can_capture = 0;
     draw();
-    assert(qv(&list.q[0]).h == 13 * 32 && text_at(6, 11, "Exit") && !shows("Capture frame"));
+    assert(qv(&list.q[0]).h == 13 * 32 && text_at(6, 10, "Exit") && !shows("Capture frame"));
     assert(overlay_select() == OVERLAY_NONE);
     overlay_move(-1);
     assert(overlay_select() == OVERLAY_EXIT);
@@ -1608,19 +1678,19 @@ int main(void) {
     log_[0] = 0;
     assert(tap(3, 3) == OVERLAY_NONE);
     draw();
-    assert(text_at(1, 0, "SCARLETNX  /  SHORTCUTS") && text_at(1, 3, "\xFE Help") && text_at(C - 3, 3, "F1"));
-    assert(text_at(1, 5, "\xFE Screenshot") && text_at(C - 3, 5, "F3") && qv(&list.q[0]).h == 16 * 32);
-    assert(shows("Enter, then a key: its new key. Backspace: its default."));
+    assert(text_at(1, 0, "SCARLETNX  /  SHORTCUTS") && text_at(1, 2, "\xFE Help") && text_at(C - 3, 2, "F1"));
+    assert(text_at(1, 4, "\xFE Screenshot") && text_at(C - 3, 4, "F3") && qv(&list.q[0]).h == 16 * 32);
+    assert(shows("Enter new key") && shows("Esc back") && shows("Backspace default")); /* its foot */
     overlay_move(2);
     assert(overlay_select() == OVERLAY_NONE && overlay_shortcut_listening());
     draw();
-    assert(text_at(C - 12, 5, "Press a key") && shows("Press the key for Screenshot. Esc cancels."));
+    assert(text_at(C - 12, 4, "Press a key") && shows("Esc cancel") && shows("Press the key for Screenshot."));
     overlay_input_pad("B", "A"); /* an Xbox pad's: its B sends the console's A */
     draw();
-    assert(shows("Press the key for Screenshot. A cancels."));
+    assert(shows("A cancel") && shows("Press the key for Screenshot."));
     overlay_input_keys();
     draw();
-    assert(shows("Press the key for Screenshot. Esc cancels."));
+    assert(shows("Esc cancel") && shows("Press the key for Screenshot."));
     overlay_shortcut_key(SDLK_LCTRL, HOTKEY_CTRL);
     assert(overlay_shortcut_listening() && !log_[0]);
     overlay_shortcut_key(SDLK_S, HOTKEY_CTRL);
@@ -1631,7 +1701,7 @@ int main(void) {
         assert(hotkey_find(SDLK_S, HOTKEY_CTRL, &also) == HOTKEY_SCREENSHOT && hotkey_find(SDLK_F3, 0, &also) == -1);
     }
     draw();
-    assert(text_at(C - 7, 5, "Ctrl+S") && shows("Enter, then a key"));
+    assert(text_at(C - 7, 4, "Ctrl+S") && shows("Enter new key"));
     /* Esc, and Android's Back: nothing set, nothing saved, nothing refused (Escape is Quit's) */
     log_[0] = 0;
     overlay_select();
@@ -1691,13 +1761,12 @@ int main(void) {
     /* the controls' page: each setting shown with its value, changed and kept */
     assert(tap(0, 3) == OVERLAY_NONE);
     draw();
-    assert(text_at(1, 0, "SCARLETNX  /  CONTROLS") && text_at(1, 3, "\xFE Show controls"));
-    assert(qv(&list.q[0]).h == 15 * 32 && text_at(C - 2, 11, ">")); /* ten items; Buttons opens a page */
+    assert(text_at(1, 0, "SCARLETNX  /  CONTROLS") && text_at(1, 2, "\xFE Show controls"));
+    assert(qv(&list.q[0]).h == 15 * 32 && text_at(C - 2, 10, ">")); /* ten items; Buttons opens a page */
     /* named as the .ini's rows name them, in the launcher's order, the game's own actions among them */
-    assert(text_at(1, 4, "\xFE Edit layout") && text_at(1, 5, "\xFE Snap to grid") &&
-           text_at(1, 7, "\xFE Relative stick center"));
-    assert(text_at(1, 10, "\xFE Touch screen") && text_at(1, 11, "\xFE Buttons") &&
-           text_at(1, 12, "\xFE Reset layout"));
+    assert(text_at(1, 3, "\xFE Edit layout") && text_at(1, 4, "\xFE Snap to grid") &&
+           text_at(1, 6, "\xFE Relative stick center"));
+    assert(text_at(1, 9, "\xFE Touch screen") && text_at(1, 10, "\xFE Buttons") && text_at(1, 11, "\xFE Reset layout"));
     { /* Reset layout wants care, asked first with Cancel in focus: Cancel keeps the controls as they are, Reset puts
          them back, each shown again */
         g_settings.control_shown[0] = 0;
@@ -1716,14 +1785,14 @@ int main(void) {
     }
     g_settings.show_controls = 0;
     draw();
-    assert(text_at(C - 4, 3, "Off"));
+    assert(text_at(C - 4, 2, "Off"));
     assert(tap(0, 3) == OVERLAY_NONE && g_settings.show_controls && !strcmp(stored, "controls"));
     draw();
-    assert(text_at(C - 3, 3, "On"));
+    assert(text_at(C - 3, 2, "On"));
     /* Scale's arrows: the left one down, the right one up, by tens, between 50% and 150% */
     assert(g_settings.controls_scale == 50);
     draw();
-    assert(text_at(C - 9, 6, "< 100% >"));
+    assert(text_at(C - 9, 5, "< 100% >"));
     tap(3, C - 2);
     assert(g_settings.controls_scale == 60 && !strcmp(stored, "controls_scale"));
     tap(3, C - 9);
@@ -1742,11 +1811,11 @@ int main(void) {
     tap(7, 3);
     assert(touch == 2);
     draw();
-    assert(text_at(C - 1 - (int)strlen("Fingers and mouse"), 10, "Fingers and mouse"));
+    assert(text_at(C - 1 - (int)strlen("Fingers and mouse"), 9, "Fingers and mouse"));
     tap(7, 3);
     assert(touch == 0);
     draw();
-    assert(text_at(C - 4, 10, "Off"));
+    assert(text_at(C - 4, 9, "Off"));
     tap(7, 3);
     /* Edit layout is the caller's to do */
     assert(tap(1, 3) == OVERLAY_EDIT);
@@ -1754,12 +1823,12 @@ int main(void) {
     /* the buttons' page: one hidden and kept, All shows them again; it scrolls to its last item */
     assert(tap(8, 3) == OVERLAY_NONE);
     draw();
-    assert(text_at(1, 0, "SCARLETNX  /  BUTTONS") && text_at(1, 4, "\xFE L"));
+    assert(text_at(1, 0, "SCARLETNX  /  BUTTONS") && text_at(1, 3, "\xFE L"));
     log_[0] = 0;
     tap(1, 3);
     assert(!g_settings.control_shown[SNX_VPAD_L] && !strcmp(log_, "controls_l_shown=0;")); /* its place stays */
     draw();
-    assert(text_at(C - 7, 4, "Hidden") && text_at(C - 12, 3, "Some hidden"));
+    assert(text_at(C - 7, 3, "Hidden") && text_at(C - 12, 2, "Some hidden"));
     tap(0, 3);
     assert(g_settings.control_shown[SNX_VPAD_L]);
     tap(0, 3); /* all shown: All hides them */
@@ -1767,11 +1836,11 @@ int main(void) {
     tap(0, 3);
     overlay_move(-1); /* round to Back, at the bottom */
     draw();
-    assert(text_at(1, 3 + 11, "\xFE Back") && text_at(C - 1, 3, "\x18") && !text_at(C - 1, 14, "\x19"));
+    assert(text_at(1, 2 + 11, "\xFE Back") && text_at(C - 1, 2, "\x18") && !text_at(C - 1, 13, "\x19"));
     /* the wheel stops at the ends: up past All, and down past Back, where Back still goes up a page */
     overlay_scroll(-20);
     draw();
-    assert(text_at(1, 3, "\xFE All") && !text_at(C - 1, 3, "\x18") && text_at(C - 1, 14, "\x19"));
+    assert(text_at(1, 2, "\xFE All") && !text_at(C - 1, 2, "\x18") && text_at(C - 1, 13, "\x19"));
     overlay_scroll(20);
     overlay_scroll(1);
     /* Back on it, and the key Back, go up a page each */
@@ -2096,15 +2165,15 @@ int main(void) {
         overlay_move(3); /* Record input */
         draw();
         assert(shows("SCARLETNX  /  SAVE STATES") && shows("\xFE Record input") && shows("\xFE Play input") &&
-               shows("Left and Right choose a slot, Enter takes it."));
+               shows("< Off >") && shows("Enter take") && shows("Left/Right slot")); /* a choice, as a list's */
         assert(text_at(3, 0, "") || 1);
         assert(tas.asked_record == -1);
         overlay_side(1); /* slot 1, free: nothing asked of the recorder yet */
         draw();
-        assert(shows("Slot 1") && tas.asked_record == -1);
+        assert(shows("< Slot 1 >") && tas.asked_record == -1);
         overlay_side(1);
         draw();
-        assert(shows("Slot 2, over its recording") && tas.asked_record == -1);
+        assert(shows("< Slot 2, over its recording >") && tas.asked_record == -1);
         assert(overlay_select() == OVERLAY_NONE); /* it has one: asked, Cancel in focus */
         draw();
         assert(shows("SCARLETNX  /  RECORD OVER SLOT 2?") && shows("Its recording, 60 frames, is replaced.") &&
@@ -2118,7 +2187,7 @@ int main(void) {
         overlay_move(-1);
         assert(overlay_select() == OVERLAY_NONE && tas.asked_record == 2 && tas.recording == 2);
         draw();
-        assert(shows("SCARLETNX  /  SAVE STATES") && shows("Slot 2, recording"));
+        assert(shows("SCARLETNX  /  SAVE STATES") && shows("< Slot 2, recording >"));
         assert(overlay_select() == OVERLAY_NONE && tas.asked_record == 0 && !tas.recording); /* Enter again ends it */
         /* a free slot is recorded at once, and one that is no recording asks */
         overlay_side(1);
@@ -2146,7 +2215,7 @@ int main(void) {
         overlay_side(-1);
         assert(overlay_select() == OVERLAY_NONE && tas.replaying == 2);
         draw();
-        assert(shows("Slot 2, playing"));
+        assert(shows("< Slot 2, playing >"));
         overlay_move(1); /* Back */
         assert(overlay_select() == OVERLAY_NONE && !overlay_states_shown());
         draw();
@@ -2611,153 +2680,6 @@ int main(void) {
         ui_atlas_done();
         assert(!ui_atlas(&w, &h, &version) && version == 1);
     }
-    /* a fatal error's panel: the menu's, centred on its own rows; the head, the game's name, the error in the
-       failure's colour, its hint, then Share Log and Close at its foot, Close in focus. UTF-8 comes out in the font's
-       bytes, and on a short picture the last paragraphs give up rows so the panel stays on it, what Share Log did last */
-    {
-        float top, row_h;
-        int total, i, close_band = -1, share_band = -1;
-        unsigned plain, focused;
-        SnxOverlayError panel = panel_of("FIXTURE TITLES", "vulkan: the GPU device was lost (driver reset or crash)",
-                                         "Share Log sends the game's log, which has what ran last.", NULL, NULL);
-        list.n = 0;
-        overlay_error_draw(&list, SW, SH, &panel);
-        overlay_place(SW, SH, &px, &py, &s);
-        row_h = 16.0f * (float)s;
-        top = qv(&list.q[0]).y;
-        total = (int)(qv(&list.q[0]).h / row_h);
-        C = overlay_cols(SW, s);
-        assert(list.n > 4 && qv(&list.q[0]).x == (float)px && qv(&list.q[0]).w == (float)(C * 8 * s) &&
-               qv(&list.q[0]).rgba >> 24 == 0xFFu);
-        assert(top >= 0 && top + qv(&list.q[0]).h <= (float)SH && qv(&list.q[1]).y == top && qv(&list.q[1]).h == row_h);
-        py = (int)top;
-        assert(text_at(1, 0, "SCARLETNX  /  STOPPED") && text_at(1, 1, "FIXTURE TITLES"));
-        assert(
-            text_at(1, 3, "vulkan: the GPU device was lost (driver reset or crash)")); /* one row, as wide as it is */
-        i = glyph_at(1, 3, 'v');
-        assert(i >= 0 && qv(&list.q[i]).rgba == ui_rgba(0xFF3C47A5u));
-        assert(text_at(1, 5, "The GPU stopped answering and its"));
-        for (i = 0; i < list.n; ++i)
-            if (qv(&list.q[i]).y == top + row_h * (float)(total - 2) && qv(&list.q[i]).h == row_h &&
-                qv(&list.q[i]).w == qv(&list.q[0]).w)
-                close_band = i;
-        assert(close_band >= 0 && text_at(1, total - 2, "\xFE Close") && text_at(1, total - 3, "\xFE Copy path") &&
-               text_at(1, total - 4, "\xFE Share Log"));
-        i = glyph_at(3, total - 4, 'S');
-        assert(i >= 0);
-        plain = qv(&list.q[i]).rgba;
-        i = glyph_at(3, total - 2, 'C');
-        assert(i >= 0 && qv(&list.q[i]).rgba != ui_rgba(plain));
-        focused = qv(&list.q[i]).rgba;
-        for (i = 0; i < SNX_OVERLAY_ERROR_ITEMS; ++i)
-            assert(panel.items[i].y == top + row_h * (float)(total - 1 - SNX_OVERLAY_ERROR_ITEMS + i) &&
-                   panel.items[i].h == row_h && panel.items[i].x == qv(&list.q[0]).x &&
-                       panel.items[i].w == qv(&list.q[0]).w);
-        assert(overlay_error_hit(&panel.items[SNX_OVERLAY_ERROR_SHARE], panel.items[0].x + 1, panel.items[0].y + 1));
-        assert(!overlay_error_hit(&panel.items[SNX_OVERLAY_ERROR_SHARE], panel.items[1].x + 1, panel.items[1].y + 1));
-        /* the band follows the focus */
-        panel.focus = SNX_OVERLAY_ERROR_SHARE;
-        list.n = 0;
-        overlay_error_draw(&list, SW, SH, &panel);
-        for (i = 0; i < list.n; ++i)
-            if (qv(&list.q[i]).y == top + row_h * (float)(total - 4) && qv(&list.q[i]).h == row_h &&
-                qv(&list.q[i]).w == qv(&list.q[0]).w)
-                share_band = i;
-        assert(share_band >= 0);
-        i = glyph_at(3, total - 2, 'C');
-        assert(i >= 0 && qv(&list.q[i]).rgba == ui_rgba(plain));
-        i = glyph_at(3, total - 4, 'S');
-        assert(i >= 0 && qv(&list.q[i]).rgba == ui_rgba(focused));
-        /* what Share Log did, over the items, and kept when the picture is short */
-        panel.said = "Log saved to /home/player/.local/state/scarletnx/games/0100ABCD12345000/scarletnx.log.";
-        list.n = 0;
-        overlay_error_draw(&list, SW, 260, &panel);
-        overlay_place(SW, 260, &px, &py, &s);
-        py = (int)qv(&list.q[0]).y;
-        assert(qv(&list.q[0]).y >= 0 && qv(&list.q[0]).y + qv(&list.q[0]).h <= 260.0f);
-        total = (int)(qv(&list.q[0]).h / (16.0f * (float)s));
-        for (i = 1, share_band = 0; i < total - 5; ++i) share_band |= text_at(1, i, "Log saved to");
-        assert(share_band);
-        list.n = 0;
-        panel = panel_of("CAF\xC3\x89", "x", "y", NULL, NULL);
-        overlay_error_draw(&list, SW, SH, &panel);
-        overlay_place(SW, SH, &px, &py, &s);
-        py = (int)qv(&list.q[0]).y;
-        assert(text_at(1, 1, "CAF\x90"));
-        list.n = 0;
-        panel =
-            panel_of("N", "message",
-                     "a b c d e f g h i j k l m n o p q r s t u v w x y z a b c d e f g h i j k l m n o p q r s t u "
-                     "v w x y z a b c d e f g h i j k l m n o p q r s t u v w x y z",
-                     NULL, NULL);
-        overlay_error_draw(&list, SW, 200, &panel);
-        assert(qv(&list.q[0]).y >= 0 && qv(&list.q[0]).y + qv(&list.q[0]).h <= 200.0f);
-    }
-    /* Only visible log rows are a link. Wrapped paths remain one target, and a
-       short screen that hides the path leaves no invisible click target. */
-    {
-        int i, underlines = 0;
-        const char* path = "/home/player/.local/state/scarletnx/A game with a long name.log";
-        SnxOverlayError panel = panel_of("GAME", "message", "The game's log:", path, NULL);
-        SnxOverlayRect link;
-        list.n = 0;
-        overlay_error_draw(&list, SW, SH, &panel);
-        link = panel.link;
-        assert(link.w > 0 && link.h >= 16.0f * (float)s);
-        /* right under its label, no blank row between */
-        overlay_place(SW, SH, &px, &py, &s);
-        py = (int)qv(&list.q[0]).y;
-        assert(text_at(1, (int)((link.y - (float)py) / (16.0f * (float)s)) - 1, "The game's log:"));
-        assert(overlay_error_hit(&link, link.x, link.y));
-        assert(overlay_error_hit(&link, link.x + link.w - 1, link.y + link.h - 1));
-        assert(!overlay_error_hit(&link, link.x - 1, link.y));
-        assert(!overlay_error_hit(&link, link.x + link.w, link.y));
-        assert(!overlay_error_hit(&link, link.x, link.y + link.h));
-        for (i = 0; i < list.n; ++i)
-            if (qv(&list.q[i]).x == link.x && qv(&list.q[i]).h == (float)s && qv(&list.q[i]).w > 0 &&
-                qv(&list.q[i]).y >= link.y &&
-                qv(&list.q[i]).y < link.y + link.h)
-                ++underlines;
-        assert(underlines == (int)(link.h / (16.0f * (float)s)));
-        list.n = 0;
-        overlay_error_draw(&list, SW, 160, &panel);
-        assert(!overlay_error_hit(&panel.link, panel.link.x, panel.link.y) && !panel.link.h);
-        list.n = 0;
-        panel = panel_of("GAME", "message", "Share Log", NULL, NULL);
-        overlay_error_draw(&list, SW, SH, &panel);
-        assert(!panel.link.w && !panel.link.h && !overlay_error_hit(NULL, 0, 0));
-        /* Share Log's line takes room from the log's label and the hint first: on a picture the panel just fills with
-           both, the whole path is still there and still a link */
-        {
-            const char* said =
-                "Log saved to /home/player/.local/state/scarletnx/games/0100ABCD12345000/scarletnx.log (path copied).";
-            int whole;
-            panel = panel_of("GAME", "Unsupported instruction ce62c820 at 801b67c",
-                             "The game's log has what ran last:", path, NULL);
-            list.n = 0;
-            overlay_error_draw(&list, 1280, 720, &panel);
-            overlay_place(1280, 720, &px, &py, &s);
-            whole = (int)(panel.link.h / (16.0f * (float)s));
-            for (int height = 720, cut = 0; height >= 200; height -= 4) {
-                int label = 0, rows;
-                panel.said = NULL; /* the log whole at this size, its columns and scale */
-                list.n = 0;
-                overlay_error_draw(&list, 1280, height, &panel);
-                overlay_place(1280, height, &px, &py, &s);
-                whole = (int)(panel.link.h / (16.0f * (float)s));
-                panel.said = said;
-                list.n = 0;
-                overlay_error_draw(&list, 1280, height, &panel);
-                py = (int)qv(&list.q[0]).y;
-                assert(qv(&list.q[0]).y >= 0 && qv(&list.q[0]).y + qv(&list.q[0]).h <= (float)height);
-                rows = (int)(panel.link.h / (16.0f * (float)s));
-                for (int r = 0; r < 64; ++r) label |= text_at(1, r, "The game's log has");
-                assert(rows == whole || !label);
-                cut |= !label;
-                if (height == 200) assert(cut); /* the sweep got to where rows are cut */
-            }
-        }
-    }
     {
         char url[256];
         assert(fatal_log_url("/tmp/a b#c%?.log", url, sizeof url));
@@ -2778,14 +2700,13 @@ int main(void) {
     /* the user playing on the head's band: Player, without users.ini, as the YoRHa theme has it (square), in the
        atlas under the font: Wimsy (no picture= and no picture file), and its Mii's (Baguette's) with
        picture=mii; on the right of the band, its frame in the page colour
-       and the nickname before it; none on a stopped game's panel */
+       and the nickname before it */
     {
         char why[256];
         const u32* a;
         int w, h, i, pictures = 0, frames = 0, white = 0;
         u32 version;
         float right, band;
-        SnxOverlayError e = panel_of("Game", "It stopped", "Look at the log", NULL, NULL);
         assert(!snx_users_load("/nonexistent/users", 1, why, sizeof why));
         assert(g_user_count == 1 && !strcmp(snx_users_selected()->nickname, "Player"));
         assert(SNX_GUI_THEME_YORHA_PICTURE == 1); /* square: the frame is the fills' */
@@ -2860,10 +2781,6 @@ int main(void) {
             }
         }
         assert(pictures == 1 && frames == 4 && shows("Player"));
-        list.n = 0;
-        overlay_error_draw(&list, SW, SH, &e);
-        for (i = 0, pictures = 0; i < list.n; ++i) pictures += list.q[i].v == SNX_UI_PICTURE_Y;
-        assert(!pictures && !shows("Player"));
     }
     /* a picture that does not draw: Wimsy shows, and the warning names the user by number, never by nickname, which
        players attach to public reports with the log */

@@ -28,7 +28,7 @@ where the device makes no 3D image of the ETC2 format. As the device starts, the
 from the formats `vk_tic_format` picks (`vk_blocks_say`), on a Mali-G52 for instance:
 
 ```
-vulkan: ASTC textures (native_astc=1, the GPU samples ASTC, astc_mode=0): sampled as the game's blocks: ASTC
+vulkan: ASTC textures (native_astc=1, the GPU samples ASTC, astc_textures=0): sampled as the game's blocks: ASTC
 vulkan: ETC2 and EAC textures (native_etc2=1, the GPU samples ETC2): sampled as the game's blocks: ETC2 RGB, ...
 vulkan: BCn textures (native_bc=1, the GPU samples no BCn, ETC2 sampled): encoded again on the GPU: BC1 as ETC2
 RGB8A1, BC2 as ETC2 RGBA8, BC3 as ETC2 RGBA8, BC4 as EAC R11, BC5 as EAC RG11, BC7 as ETC2 RGBA8; decoded on the
@@ -279,7 +279,7 @@ What Mali's search gives up, against what the BCn blocks decode to, decoded by `
 
 | Blocks | generic, dB | Mali's, dB | worst block, both (squared error, channel) | texels fitted |
 | --- | --- | --- | --- | --- |
-| Khronos's LDR sample textures (diffuse, emissive, metal and roughness, normals, occlusion) and two of edenprobe's ASTC pictures, 256x256 each, made BC7 by the CPU's encoder | 47.606 | 47.604 | 36113, 84 | 47% fewer |
+| Khronos's LDR sample textures (diffuse, emissive, metal and roughness, normals, occlusion) and two of Amberlith's ASTC pictures, 256x256 each, made BC7 by the CPU's encoder | 47.606 | 47.604 | 36113, 84 | 47% fewer |
 | 4096 random BC1 | 23.326 | 23.304 | 189406, 204 | 20% fewer |
 | 4096 random BC2, BC3 | 29.273, 32.159 | the same | 10363, 48; 15607, 54 | 21% fewer |
 | 4096 random BC7 | 24.121 | 24.121 | 135752, 183 | 34% fewer |

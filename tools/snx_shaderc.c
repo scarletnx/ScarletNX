@@ -44,7 +44,8 @@ static void shell_quote(char* out, size_t size, const char* path) {
 int main(int argc, char** argv) {
     const char *dir = NULL, *out = NULL;
     int validate = 0, verbose = 0, flush = SH_FTZ_MODE, dispatch_reconverge = 0, opt = 0;
-    int tex_table = 0, pool_map = 0, gbuf_address = 0;
+    int tex_table = 0, pool_map = 0, gbuf_address = 0, cb_address = 0, table_asked = 0, draw_index = 0, cb_bda = 0;
+    int vertex_fetch = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--out") && i + 1 < argc)
             out = argv[++i];
@@ -64,22 +65,30 @@ int main(int argc, char** argv) {
             g_shader_sm86 = 1;
         else if (!strcmp(argv[i], "--no-doubles")) /* a device without shaderFloat64, which Apple's are */
             g_spirv_translate.float64 = 0;
-        else if (!strcmp(argv[i], "--tex-table")) /* SM86 textures through the texture table, as the desktop has them */
-            tex_table = 1;
+        else if (!strcmp(argv[i], "--tex-table")) /* textures through the texture table, as the desktop has them */
+            tex_table = table_asked = 1;
         else if (!strcmp(argv[i], "--pool-map")) /* and their plain slots through the pool map (ShCaps.pool_map) */
             tex_table = pool_map = 1;
         else if (!strcmp(argv[i], "--gbuf-address")) /* with the table, global memory (and the map) by device address */
             tex_table = gbuf_address = 1;
+        else if (!strcmp(argv[i], "--cb-address")) /* and constant banks by address (ShCaps.cb_address) */
+            tex_table = gbuf_address = cb_address = 1;
+        else if (!strcmp(argv[i], "--draw-index")) /* and each block by DrawIndex (ShCaps.draw_index) */
+            tex_table = gbuf_address = cb_address = draw_index = 1;
+        else if (!strcmp(argv[i], "--vertex-fetch")) /* with the table, vertex programs fetch their own attributes */
+            tex_table = vertex_fetch = 1;
+        else if (!strcmp(argv[i], "--cb-bda")) /* Maxwell constant buffers by device address (ShCaps.cb_bda) */
+            cb_bda = 1;
         else if (!strcmp(argv[i], "--direct")) { /* accepted for older corpus commands */
         } else if (argv[i][0] != '-' && !dir)
             dir = argv[i];
         else {
-            fprintf(stderr, "usage: %s CORPUS_DIR [--out DIR] [--validate] [--verbose] [--no-flush | --native-flush] [--opt] [--sm86] [--no-doubles] [--dispatch-reconverge] [--tex-table] [--pool-map] [--gbuf-address]\n", argv[0]);
+            fprintf(stderr, "usage: %s CORPUS_DIR [--out DIR] [--validate] [--verbose] [--no-flush | --native-flush] [--opt] [--sm86] [--no-doubles] [--dispatch-reconverge] [--tex-table] [--pool-map] [--gbuf-address] [--vertex-fetch] [--cb-bda]\n", argv[0]);
             return 2;
         }
     }
     if (!dir) {
-        fprintf(stderr, "usage: %s CORPUS_DIR [--out DIR] [--validate] [--verbose] [--no-flush | --native-flush] [--opt] [--sm86] [--no-doubles] [--dispatch-reconverge] [--tex-table] [--pool-map] [--gbuf-address]\n", argv[0]);
+        fprintf(stderr, "usage: %s CORPUS_DIR [--out DIR] [--validate] [--verbose] [--no-flush | --native-flush] [--opt] [--sm86] [--no-doubles] [--dispatch-reconverge] [--tex-table] [--pool-map] [--gbuf-address] [--vertex-fetch] [--cb-bda]\n", argv[0]);
         return 2;
     }
     /* Match a renderer with non-uniform sampled image array indexing. Otherwise indexed
@@ -96,6 +105,27 @@ int main(int argc, char** argv) {
         g_spirv_translate.table_set = 5;
         g_spirv_translate.pool_map = (unsigned)pool_map;
         g_spirv_translate.gbuf_address = (unsigned)gbuf_address;
+        g_spirv_translate.cb_address = (unsigned)cb_address;
+        g_spirv_translate.draw_index = (unsigned)draw_index;
+    }
+    /* a Maxwell program has no global memory by address: its texture table only where --tex-table asks, its banks
+       by address need only the windows, and its pool map the table and the banks by address (vk/pipeline.c) */
+    if (!g_shader_sm86 && (tex_table || cb_address)) {
+        g_spirv_translate.gbuf_address = 0;
+        g_spirv_translate.tex_table = (unsigned)table_asked;
+        g_spirv_translate.pool_map = (unsigned)(pool_map && table_asked && cb_address);
+        g_spirv_translate.cb_windows = 1;
+        g_spirv_translate.cb_address = (unsigned)cb_address;
+    }
+    /* vertex programs that fetch their own attributes by device address (ShCaps.vertex_fetch), with draw parameters.
+       An SM86 program needs global memory by address for it, as vk/pipeline.c gives it */
+    if (vertex_fetch && (!g_shader_sm86 || g_spirv_translate.gbuf_address)) {
+        g_spirv_translate.vertex_fetch = 1;
+        g_spirv_translate.draw_parameters = 1;
+    }
+    if (cb_bda) {
+        g_spirv_translate.cb_windows = 1;
+        g_spirv_translate.cb_bda = 1;
     }
     DIR* directory = opendir(dir);
     if (!directory) {

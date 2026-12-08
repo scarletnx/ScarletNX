@@ -24,9 +24,10 @@
    is two of the VoiceInfoManager's methods, one a section; before SDK 1 a config has no SplitterInfoManager and an
    update no splitter section.
 
-   A 32-bit game (g_arm_mod; SDK 0.12.16 is the one read) calls the same handlers through audio_renderer.hook's a32
-   declarations. Its handle is a word of 4 bytes, its config holds its managers and buffers in 4-byte fields
-   (AudioRendererConfig32), and a manager's method leaves its result in r0 */
+   A 32-bit game (g_arm_mod; SDKs 0.12.16, 4.4.0 and 10.6.0 are the ones read) calls the same handlers through
+   audio_renderer.hook's a32 declarations. Its handle is one word of 4 bytes in 0.12.16 and two from 4.4.0, its config
+   holds its managers, buffers and render info's address in 4-byte fields (AudioRendererConfig32), and a manager's
+   method leaves its result in r0 */
 #include "nx/nn/audio.h"
 #include "nx/nn/hook.h"
 #include "nn/hooks.hook.h"
@@ -60,6 +61,14 @@ static void word_put(const CPU* c, u64 addr, u64 value) {
         snx_st_le32(hook_host(c, addr), (u32)value);
     else
         snx_st_le64(hook_host(c, addr), value);
+}
+/* the game's stack pointer: sp, a 32-bit game's r13 */
+static u64 stack_at(CPU* c) { return g_arm_mod ? arm_cpu(c)->r[13] : c->x[31]; }
+static void stack_put(CPU* c, u64 sp) {
+    if (g_arm_mod)
+        arm_cpu(c)->r[13] = (u32)sp;
+    else
+        c->x[31] = sp;
 }
 
 /* the parameters as the session takes them (AudioRendererParameterInternal), which audren_state_new reads as bytes */
@@ -209,6 +218,17 @@ u32 nnaudio_open_renderer_event(CPU* c, const HookLayout_nn_audio_AudioRendererP
 }
 u32 nnaudio_open_renderer(CPU* c, const HookLayout_nn_audio_AudioRendererParameter* L, u64 handle, u64 param, u64 work,
                           u64 size) {
+    (void)work, (void)size;
+    return open_renderer(c, L, handle, 0, param, 2);
+}
+/* a 32-bit game's of SDK 3 on, the handle two words of 4 bytes and the size a size_t */
+u32 nnaudio_open_renderer_event32(CPU* c, const HookLayout_nn_audio_AudioRendererParameter* L, u64 handle, u64 event,
+                                  u64 param, u64 work, u64 size) {
+    (void)work, (void)size;
+    return open_renderer(c, L, handle, event, param, 2);
+}
+u32 nnaudio_open_renderer32(CPU* c, const HookLayout_nn_audio_AudioRendererParameter* L, u64 handle, u64 param,
+                            u64 work, u64 size) {
     (void)work, (void)size;
     return open_renderer(c, L, handle, 0, param, 2);
 }
@@ -433,7 +453,7 @@ static u64 method(CPU* c, u64 config, int m, u64 a1, u64 a2, u64 a3) {
 static u32 request_update(CPU* c, u64 id, u64 config, u64 in, u64 in_size, u64 out, u64 out_size, u32 frames,
                           u32 differences) {
     int one = !(differences & UPDATE_VOICE_SPLIT); /* the voices' sizes come back through two words of the stack */
-    u64 at, sp = c->x[31], slots = 0;
+    u64 at, sp = stack_at(c), slots = 0;
     u8* header;
     u32 total = REN_HEADER, n, rc;
     int m;
@@ -452,8 +472,8 @@ static u32 request_update(CPU* c, u64 id, u64 config, u64 in, u64 in_size, u64 o
     /* two words of the game's stack for UpdateVoiceRelatedParameters' sizes, below the handler's caller's frame and
        above the frames of the functions run from here */
     if (one) {
-        c->x[31] = sp - 0x20;
-        slots = c->x[31];
+        stack_put(c, sp - 0x20);
+        slots = sp - 0x20;
     }
     header = hook_host(c, in);
     memset(header, 0, REN_HEADER);
@@ -471,14 +491,15 @@ static u32 request_update(CPU* c, u64 id, u64 config, u64 in, u64 in_size, u64 o
             total += n;
             at += n;
             n = (u32)method(c, config, M_VOICE_INFO_IN, at, 0, 0);
-        } else if (m == M_VOICE_IN) {
-            snx_st_le64(hook_host(c, slots), 0);
-            snx_st_le64(hook_host(c, slots + 8), 0);
-            method(c, config, m, at, slots, slots + 8);
-            n = (u32)snx_ld_le64(hook_host(c, slots));
-            snx_st_le32(header + HEADER_VOICE_RESOURCE, (u32)snx_ld_le64(hook_host(c, slots + 8)));
-            total += (u32)snx_ld_le64(hook_host(c, slots + 8));
-            at += snx_ld_le64(hook_host(c, slots + 8));
+        } else if (m == M_VOICE_IN) { /* two size_t, a word each */
+            u64 second = slots + word_size();
+            word_put(c, slots, 0);
+            word_put(c, second, 0);
+            method(c, config, m, at, slots, second);
+            n = (u32)word_at(c, slots);
+            snx_st_le32(header + HEADER_VOICE_RESOURCE, (u32)word_at(c, second));
+            total += (u32)word_at(c, second);
+            at += word_at(c, second);
         } else
             n = (u32)method(c, config, m, at, 0, 0);
         snx_st_le32(header + g_methods[m].header, n);
@@ -490,7 +511,7 @@ static u32 request_update(CPU* c, u64 id, u64 config, u64 in, u64 in_size, u64 o
 #endif
     snx_st_le32(header + HEADER_TOTAL, total);
     if (total > in_size) {
-        if (one) c->x[31] = sp;
+        if (one) stack_put(c, sp);
         SNX_ZONE_T(z_update_too_big, "audio update failed", "%u > %llu bytes", total,
                    (unsigned long long)in_size); /* a rare decision */
         WARN_LIMIT(4, "audren: an update of %u bytes in a buffer of %llu: InvalidUpdateInfo\n", total,
@@ -520,7 +541,11 @@ static u32 request_update(CPU* c, u64 id, u64 config, u64 in, u64 in_size, u64 o
         SNX_PLOT("audio update out us", (double)((plat_ns() - t_out) / 1000));
 #endif
         if (!rc && frames) {
-            snx_st_le64(hook_host(c, snx_ld_le64(hook_host(c, config + frames))), snx_ld_le64(hook_host(c, at)));
+            /* a 32-bit SDK copies the render info's 16 bytes through its 4-byte pointer */
+            if (g_arm_mod)
+                memcpy(hook_host(c, word_at(c, config + frames)), hook_host(c, at), REN_INFO);
+            else
+                snx_st_le64(hook_host(c, snx_ld_le64(hook_host(c, config + frames))), snx_ld_le64(hook_host(c, at)));
             if (snx_ld_le32(header + HEADER_INFO) != REN_INFO) rc = SNX_RC_AUDIO_INVALID_UPDATE_INFO;
         }
         if (!rc && snx_ld_le32(header + HEADER_TOTAL) != out_size) rc = SNX_RC_AUDIO_INVALID_UPDATE_INFO;
@@ -532,7 +557,7 @@ static u32 request_update(CPU* c, u64 id, u64 config, u64 in, u64 in_size, u64 o
             rc = (u32)method(c, config, M_CHECK_ERRORS, 0, 0, 0);
     } else if (rc == SNX_RC_AUDIO_INVALID_UPDATE_INFO)
         method(c, config, M_CHECK_ERRORS, 0, 0, 0); /* the SDK reads the renderer's errors, then gives the result */
-    if (one) c->x[31] = sp;
+    if (one) stack_put(c, sp);
     return rc;
 }
 /* the config's buffers, where an SDK's layout has them */
@@ -562,4 +587,19 @@ u32 nnaudio_request_update_first32(CPU* c, const HookLayout_nn_audio_AudioRender
     return request_update(c, id, config, hook_get_u32(c, L->in, config), hook_get_u32(c, L->in_size, config),
                           hook_get_u32(c, L->out, config), hook_get_u32(c, L->out_size, config), 0,
                           UPDATE_VOICE_SPLIT | UPDATE_NO_SPLITTER);
+}
+/* a 32-bit game's of SDK 9 on's update (10.6.0), its handle two words: the render info goes where the config's word at
+   0x20 points */
+u32 nnaudio_request_update_frames32(CPU* c, const HookLayout_nn_audio_AudioRendererConfig32* L, u64 id, u64 context,
+                                    u64 config) {
+    (void)context;
+    return request_update(c, id, config, hook_get_u32(c, L->in, config), hook_get_u32(c, L->in_size, config),
+                          hook_get_u32(c, L->out, config), hook_get_u32(c, L->out_size, config), 0x20, 0);
+}
+/* a 32-bit game's of SDK 3 to 5's update, its handle two words */
+u32 nnaudio_request_update32(CPU* c, const HookLayout_nn_audio_AudioRendererConfig32* L, u64 id, u64 context,
+                             u64 config) {
+    (void)context;
+    return request_update(c, id, config, hook_get_u32(c, L->in, config), hook_get_u32(c, L->in_size, config),
+                          hook_get_u32(c, L->out, config), hook_get_u32(c, L->out_size, config), 0, 0);
 }

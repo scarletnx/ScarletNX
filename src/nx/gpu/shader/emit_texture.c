@@ -104,10 +104,7 @@ u32 shader_sample_dref(DirectCtx* c, const ShaderInfo* si, int slot, u32 vec4_ty
    target has the size of the one the draw renders to as well (render.c's own_size): its bit in the uvec4 at byte 96 */
 static u32 scaled_slot(DirectCtx* c, u32 push, int slot, int own) {
     u32 one = spv_emit_constant_u32(&c->emit, c->u32_type, 1);
-    u32 bits =
-        spv_emit_push_component_f32(&c->emit, spv_emit_type_pointer(&c->emit, SPV_STORAGE_PUSH_CONSTANT, c->u32_type),
-                                    push, own ? spv_emit_constant_u32(&c->emit, c->u32_type, 3) : one,
-                                    slot >= 32 ? one : c->zero, c->u32_type); /* PushConstant */
+    u32 bits = shader_push_read(c, push, own ? 3 : 1, slot >= 32, c->u32_type);
     u32 bit = spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type,
         spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, bits, spv_emit_constant_u32(&c->emit, c->u32_type, slot & 31)),
         one);
@@ -275,6 +272,97 @@ int shader_direct_add_typed_slot(ShTex* textures, int* count, u32 off, u32 type,
     return slot;
 }
 
+/* ---- the pool map (ShCaps.pool_map, shader.h's SH_MAP_*), as sm86_translate.c reads it ---- */
+
+/* word index of the draw's map, by its device address in the per-draw block (SH_DRAW_MAP). A map holds every index
+   its directories name (map_slots clamps the others to 0), so the reads stay in it */
+static u32 map_word(DirectCtx* c, u32 index) {
+    const u32 t64 = c->cba_u64;
+    const u32 offset = spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, t64, spv_emit_int_convert(&c->emit, t64, index, 0),
+                                       spv_emit_constant64(&c->emit, t64, 2));
+    const u32 at = spv_emit_iadd_u32(&c->emit, t64, shader_draw_address(c, SH_DRAW_MAP), offset);
+    return spv_emit_load_address_readonly(&c->emit, c->u32_type, at);
+}
+/* the bits of value from bit first on, count of them */
+static u32 map_bits(DirectCtx* c, u32 value, u32 first, u32 count) {
+    const u32 v = first ? spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, value, shader_u32(c, first))
+                        : value;
+    return count >= 32 ? v : spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, v, shader_u32(c, (1u << count) - 1));
+}
+static u32 map_add(DirectCtx* c, u32 a, u32 b) { return spv_emit_iadd_u32(&c->emit, c->u32_type, a, b); }
+/* the word index of the record of index (the TIC's or the TSC's) through the directory at header word dir, of words
+   records a page */
+static u32 map_record(DirectCtx* c, u32 header, u32 dir, u32 index, u32 words) {
+    const u32 page = map_word(c, map_add(c, map_word(c, map_add(c, header, shader_u32(c, dir))),
+                                         map_bits(c, index, SH_MAP_PAGE_SHIFT, 32 - SH_MAP_PAGE_SHIFT)));
+    return map_add(c, page,
+                   spv_emit_binary(&c->emit, SPV_OP_I_MUL, c->u32_type, map_bits(c, index, 0, SH_MAP_PAGE_SHIFT),
+                                   shader_u32(c, words)));
+}
+/* slot t's word as the draw's texture words hold one (image slot | sampler slot << SNX_TABLE_SAMPLER_SHIFT), from the
+   pool map: the handle in its bank (a bound slot's in SH_MAP_BOUND_BANK, a bindless slot's in its own), its TIC index
+   (bits 0-19) and TSC index (20-31) each against its pool's limit, then each index's record through its directory
+   and page. A handle past a limit takes the null slots (SH_MAP_NULL), and reads index 0, which every map holds */
+static u32 map_slots(DirectCtx* c, const ShTex* t) {
+    const u32 bank = t->bindless ? t->bl_cbuf & 31u : SH_MAP_BOUND_BANK;
+    const u32 handle = shader_cbuf_read_dynamic(c, bank, shader_u32(c, t->cbuf_off * 4));
+    const u32 limits = shader_draw_word(c, SH_DRAW_MAP_LIMITS), header = shader_draw_word(c, SH_DRAW_MAP_HEADER);
+    u32 tic = map_bits(c, handle, 0, 20), tsc = map_bits(c, handle, 20, 12);
+    const u32 ok = SPV(&c->emit, SPV_OP_LOGICAL_AND, c->bool_type,
+                       SPV(&c->emit, SPV_OP_U_LESS_THAN_EQUAL, c->bool_type, tic, map_bits(c, limits, 0, 20)),
+                       SPV(&c->emit, SPV_OP_U_LESS_THAN_EQUAL, c->bool_type, tsc, map_bits(c, limits, 20, 12)));
+    tic = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, ok, tic, c->zero);
+    tsc = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, ok, tsc, c->zero);
+    const u32 cls = shader_map_class(t);
+    const u32 record = map_record(c, header, SH_MAP_TIC_DIR, tic, SH_MAP_TIC_WORDS);
+    u32 image = map_bits(c, map_word(c, map_add(c, record, shader_u32(c, cls / 2))), 16u * (cls & 1), 16);
+    const u32 srecord = map_record(c, header, SH_MAP_TSC_DIR, tsc, SH_MAP_TSC_WORDS);
+    u32 sampler = map_bits(c, map_word(c, srecord), t->shadow ? 16u : 0u, 16);
+    image = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, ok, image, shader_u32(c, SH_MAP_NULL));
+    sampler = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, ok, sampler, shader_u32(c, SH_MAP_NULL));
+    return spv_emit_binary(&c->emit, SPV_OP_BITWISE_OR, c->u32_type, image,
+                           spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, c->u32_type, sampler,
+                                           shader_u32(c, SNX_TABLE_SAMPLER_SHIFT)));
+}
+
+/* For this instruction, a plain slot of the texture table (ShCaps.tex_table): its sampler is the table's image and
+   sampler that its word names, word slot of the stage's words, whose window offset in 16-byte units is x (the vertex
+   stage's) or y (the fragment stage's) of the push block's member at SH_PUSH_TEX_WORDS. With the pool map (tbl_map),
+   the word comes from the map, but where the draw's own bit of the slot says the slot takes its word */
+void shader_direct_table_element(DirectCtx* c, const ShTex* t, int slot) {
+    /* with draw_index, from the block's copy of the push words: a run's draws share one push */
+    const u32 at = shader_push_read(c, c->cbw_push, c->words_member, c->cba_fs ? 1 : 0, c->u32_type);
+    u32 word =
+        spv_emit_uniform_component(&c->emit, c->tbl_words_ptr, c->tbl_words, c->zero,
+                                   spv_emit_iadd_u32(&c->emit, c->u32_type, at, shader_u32(c, (c->tbl_word0 + (u32)slot) / 4)),
+                                   shader_u32(c, (c->tbl_word0 + (u32)slot) & 3), c->u32_type);
+    if (c->tbl_map && shader_map_plain(t)) {
+        const u32 own = map_bits(c, shader_draw_word(c, (c->cba_fs ? SH_DRAW_MAP_WORDS_FS : SH_DRAW_MAP_WORDS_VS) +
+                                                            (u32)slot / 32),
+                                 (u32)slot % 32, 1);
+        word = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type,
+                                spv_emit_binary(&c->emit, SPV_OP_I_EQUAL, c->bool_type, own, c->zero), map_slots(c, t),
+                                word);
+    }
+    /* the image index within the table's array whatever the word holds, as sm86_translate.c's table_element */
+    const u32 image =
+        spv_emit_binary(&c->emit, SPV_OP_BITWISE_AND, c->u32_type, word, shader_u32(c, SNX_TABLE_IMAGES - 1));
+    const u32 sampler = spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, word,
+                                        shader_u32(c, SNX_TABLE_SAMPLER_SHIFT));
+    /* a run's draws differ in the word, as sm86_translate.c's table_element says: a program with the block's place
+       from DrawIndex or the draw varying (dx_id, dx_in) */
+    c->sampler[slot] = spv_emit_table_element(&c->emit, c->sampled_type[slot], c->tbl_images[slot], image,
+                                              c->tbl_samplers, sampler, c->dx_id || c->dx_in);
+    c->swapped = (u32)slot + 1; /* made again at the next instruction */
+}
+/* For this instruction, slot's sampler where it is not the slot's own variable: an indexed slot's array element
+   (shader_direct_swap_element), a table slot's image and sampler (shader_direct_table_element) */
+void shader_direct_element(DirectCtx* c, const ShTex* textures, int slot) {
+    if (textures[slot].flags & SNX_TEX_INDEXED)
+        shader_direct_swap_element(c, slot);
+    else if (c->tbl_images[slot])
+        shader_direct_table_element(c, &textures[slot], slot);
+}
 /* For this instruction, an indexed texture's sampler is the array element its LDC chose, clamped to the array */
 void shader_direct_swap_element(DirectCtx* c, int slot) {
     int table = c->tex_table[slot];
@@ -526,7 +614,7 @@ void shader_tex_tld(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
                      !shader_direct_bindless_matches(&textures[slot], bank, handle_count, bank2, off2, indexed, ldc))))
                 slot++;
         }
-    if (textures[slot].flags & SNX_TEX_INDEXED) shader_direct_swap_element(c, slot);
+    shader_direct_element(c, textures, slot);
     u32 x = reg_read_as(c, a + array, i32_type);
     u32 y = type == 0 ? spv_emit_constant_u32(&c->emit, i32_type, 0) : reg_read_as(c, a + array + 1, i32_type);
     /* Rb's operands, in order: TLD.B's handle, the level (bit 55), the offsets (bit 35) and the sample (bit 50) */
@@ -658,6 +746,7 @@ void shader_tex_surface(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) 
                 (textures[slot].flags & 3) != (B(w, 52, 1) ? 1 : 0) ||
                 (bindless && textures[slot].bl_cbuf != bank)))
             slot++;
+        if (slot < texture_count) shader_direct_element(c, textures, slot);
         /* a load is a fetch at a texel: of a scaled target it takes TLD's pixel (shader_scaled_fetch) */
         if (sample_type == 1 && needs_texel_scale) {
             shader_scaled_fetch(c, push, t->fragcoord, vec4, slot, i32_type, &x, &y);
@@ -699,6 +788,7 @@ void shader_tex_tlds(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
            (textures[slot].cbuf_off != off || textures[slot].type != type || textures[slot].array != array ||
             textures[slot].shadow || textures[slot].bindless || textures[slot].flags != (multisample ? 2 : 0)))
         slot++;
+    if (slot < texture_count) shader_direct_element(c, textures, slot);
     /* the 2D array form takes x and y from Rb and Rb + 1, the layer from Ra's low 16 bits */
     x = reg_read_as(c, array ? b : a, i32_type);
     y = type == 0 ? spv_emit_constant_u32(&c->emit, i32_type, 0)
@@ -778,6 +868,7 @@ void shader_tex_texs(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
            (textures[slot].cbuf_off != off || textures[slot].shadow != shadow || textures[slot].type != type ||
             textures[slot].array != array || textures[slot].bindless || textures[slot].flags))
         slot++;
+    if (slot < texture_count) shader_direct_element(c, textures, slot);
     u32 x = reg_read_as(c, array ? a + 1 : a, c->f32_type);
     u32 y = encoding == 0 ? spv_emit_constant_f32(&c->emit, c->f32_type, 0.5f)
                           : reg_read_as(c, shader_texs_y(encoding, a, b), c->f32_type);
@@ -877,7 +968,7 @@ void shader_tex_tex(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
                                                                      indexed, ldc))))
                     slot++;
         }
-        if (textures[slot].flags & SNX_TEX_INDEXED) shader_direct_swap_element(c, slot);
+        shader_direct_element(c, textures, slot);
         /* LC adds a packed word before coordinates, even for a non-array texture. Its low half is the layer and
        its high half is an unsigned minimum LOD with eight fractional bits (Mesa nak_nir_lower_tex.c). */
         u32 coord = a + (array || clamp);
@@ -1058,7 +1149,7 @@ void shader_tex_txd(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
         if (slot < 0)
             slot = shader_direct_typed_slot(textures, texture_count, off, type, array, 0, 0, bindless, bank,
                                         handle_count, bank2, off2, indexed, ldc);
-    if (textures[slot].flags & SNX_TEX_INDEXED) shader_direct_swap_element(c, slot);
+    shader_direct_element(c, textures, slot);
     u32 coord = a + (u32)bindless, packed_reg = coord + count, values[4], dx[3], dy[3], k;
     /* a 1D texture is bound as a 2D one of height 1: y 0.5, and no change along it */
     u32 dims = type == 0 ? 2 : count;
@@ -1183,7 +1274,7 @@ void shader_tex_txq(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
             qarray = textures[slot].array;
         }
     }
-    if (textures[slot].flags & SNX_TEX_INDEXED) shader_direct_swap_element(c, slot);
+    shader_direct_element(c, textures, slot);
     /* a 3D texture's depth, or an array's layers, is the third component; a 1D texture is bound as a 2D one of
        height 1, a cube's faces are no layers */
     int third = qtype == 2 || qarray;
@@ -1226,7 +1317,7 @@ void shader_tex_tmml(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
         if (slot < 0)
             slot = shader_direct_typed_slot(textures, texture_count, off, type, array, 0, 0, bindless, bank,
                                         handle_count, bank2, off2, indexed, ldc);
-    if (textures[slot].flags & SNX_TEX_INDEXED) shader_direct_swap_element(c, slot);
+    shader_direct_element(c, textures, slot);
     /* a 1D texture is bound as a 2D one of height 1 */
     u32 x = reg_read_as(c, a + array, c->f32_type);
     u32 y =
@@ -1292,7 +1383,7 @@ void shader_tex_tld4(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
                      !shader_direct_bindless_matches(&textures[slot], bank, handle_count, bank2, off2, indexed, ldc))))
                 slot++;
         }
-    if (textures[slot].flags & SNX_TEX_INDEXED) shader_direct_swap_element(c, slot);
+    shader_direct_element(c, textures, slot);
     u32 x = reg_read_as(c, a + array, c->f32_type);
     u32 y = type == 0 ? spv_emit_constant_f32(&c->emit, c->f32_type, 0.5f)
                       : reg_read_as(c, op == O_TLD4S && !shadow && !B(w, 51, 1) ? b : a + array + 1, c->f32_type);

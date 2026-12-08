@@ -7,6 +7,7 @@
    address their memory was mapped at, and a 32-bit game's through its table's adapters (pl.hook's a32) */
 #include "nx/nn/pl.c"
 #include "nn/hooks.hook.inc" /* pl.hook's table, and a 32-bit game's */
+#include "support/hook32_read.h"
 #include "nx/hle/hle.c"
 #include "kobj_ids.h" /* the kernel objects the stubs make, as ids */
 #include <setjmp.h>
@@ -266,14 +267,14 @@ static void hooks(void) {
     }
     CHECK(nnpl_get_shared_font(c, 0x10, 0x400, 0, 0) && snx_ld_le32(mem + 0x10) == 6); /* no entry, the count */
     CHECK(g_maps == 1);
-    /* a 32-bit game: the five functions its SDK has. A font's size and address in r0 alone, r1 as it was */
+    /* a 32-bit game: the five functions SDK 0.12.16 has, and GetSharedFont too in 4.4.0 and 10.6.0, each below
+       11.0.0. A font's size and address in r0 alone, r1 as it was */
     {
         static SnxArmCPU a;
         a.mem = mem, a.mem_size = sizeof mem;
-        CHECK(HOOK32_COUNT == 5);
-        /* each for the one 32-bit SDK read, 0.12.16, alone: a 32-bit game of another SDK has no hook here */
-        for (int i = 0; i < HOOK32_COUNT; i++)
-            CHECK(hook32_key[i] == HOOK_SDK && hook32_lo[i] == 0 && hook32_hi[i] == 0x10000);
+        /* each below 11.0.0, the SDKs read and the versions between them; GetSharedFont, which 0.12.16 lacks, too */
+        CHECK(HOOK32_COUNT == 6 && hook32_all_below(HOOK32_SDK_11) && hook32_count_at(HOOK32_SDK_0) == 6 &&
+              hook32_count_at(HOOK32_SDK_11) == 0);
         a.r[0] = 3, a.r[1] = 0x1234, a.r[14] = 0x800;
         a32("_ZN2nn2pl17GetSharedFontSizeENS0_14SharedFontTypeE")(&a);
         CHECK(a.r[0] == g_hle.pl.font_size[3] && a.r[1] == 0x1234 && a.r[15] == 0x800);
@@ -293,6 +294,23 @@ static void hooks(void) {
         }
         CHECK(mem[0x20 + 12] == 0xee && mem[0x100 + 12] == 0xee &&
               mem[0x200 + 12] == 0xee); /* the fourth is past max */
+        /* 4.4.0's and 10.6.0's GetSharedFont: max in r2, the language code in r3 and the stack's first word, each
+           SharedFontData 12 bytes (the type, the address, the size) */
+        for (int g = 2; g <= 3; g++) {
+            memset(mem, 0xee, sizeof mem);
+            a.r[0] = 0x10, a.r[1] = 0x400, a.r[2] = 2, a.r[3] = 0x73756e65, a.r[13] = 0xf00, a.r[14] = 0x800;
+            hook32_fn[hook32_entry_at("_ZN2nn2pl13GetSharedFontEPiPNS0_14SharedFontDataEiNS_8settings12LanguageCodeE",
+                                      g == 2 ? HOOK32_SDK_4 : HOOK32_SDK_10)](&a);
+            CHECK(a.r[0] == 1 && a.r[15] == 0x800 && snx_ld_le32(mem + 0x10) == 6);
+            for (u32 i = 0; i < 2; i++) {
+                const u8* d = mem + 0x400 + 12 * i;
+                CHECK(snx_ld_le32(d) == i && snx_ld_le32(d + 4) == FONTS_BASE + g_hle.pl.font_off[i]);
+                CHECK(snx_ld_le32(d + 8) == g_hle.pl.font_size[i]);
+            }
+            CHECK(mem[0x400 + 24] == 0xee); /* the third is past max */
+        }
+        CHECK(hook32_entry_at("_ZN2nn2pl13GetSharedFontEPiPNS0_14SharedFontDataEiNS_8settings12LanguageCodeE",
+                              HOOK32_SDK_11) == -1);
     }
 }
 

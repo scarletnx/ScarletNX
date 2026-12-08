@@ -3,12 +3,17 @@
 #include "gui/settings.h"
 #include "3ds/runtime/main.h"
 #include "common/utilities/bits.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/common.h"
+#include "common/utilities/config_file.h"
 #include "common/utilities/game_ini.h"
 #include "common/platform/file.h"
 #include "common/utilities/ini_lines.h"
+#include "common/utilities/console_settings.h"
+#include "common/utilities/vpad_consoles.h"
 #include "gui/i18n.h"
 #include "snx_settings.h"
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -97,12 +102,49 @@ static int has_mark(const char* column, const char* mark) {
         if ((c == column || c[-1] == ' ') && (!c[n] || c[n] == ' ')) return 1;
     return 0;
 }
+#define SHOWN_KEY(name, id) "controls_" id "_shown",
+static const char* const SHOWN[SNX_VPAD_COUNT] = {SNX_VPAD_IDS(SHOWN_KEY)};
+/* a setting of the on-screen controls or of the touch screen, by its key (settings.txt's g_vpad_ini, g_vpad_shown_ini
+   and g_backend_ini) */
+static int controls_key(const char* key) {
+    return !strcmp(key, "touch") || (!strncmp(key, "controls", 8) && (!key[8] || key[8] == '_'));
+}
+/* the row of key, named name, in the own Settings of a game of a console with the on-screen controls pad: its name
+   there, a control's the console's own for it, NULL for one the console has nothing for */
+static const char* controls_name(const SnxVpadConsole* pad, const char* key, const char* name) {
+    int sticks = 0;
+    if (!controls_key(key)) return NULL;
+    if (!strcmp(key, "touch")) return pad->touch ? name : NULL;
+    for (int i = 0; i < pad->count; ++i) {
+        if (!strcmp(key, SHOWN[pad->pad[i].control])) return pad->pad[i].name;
+        sticks += pad->pad[i].control == SNX_VPAD_STICK_L || pad->pad[i].control == SNX_VPAD_STICK_R;
+    }
+    if (!strcmp(key, "controls_rel_center")) return sticks ? name : NULL;
+    for (int i = 0; i < SNX_VPAD_COUNT; ++i)
+        if (!strcmp(key, SHOWN[i])) return NULL;
+    return name;
+}
+/* a game's console's, as the consoles' table names it (console_settings.h) */
+static SnxSystem console_of(int game) {
+    return game == GUI_GAME_3DS    ? SNX_SYSTEM_3DS
+           : game == GUI_GAME_VITA ? SNX_SYSTEM_VITA
+           : game == GUI_GAME_GBA  ? SNX_SYSTEM_GBA
+           : game == GUI_GAME_NDS  ? SNX_SYSTEM_NDS
+                                   : SNX_SYSTEM_SWITCH;
+}
+/* the on-screen controls of a game's console, NULL for the Switch's and the 3DS's */
+static const SnxVpadConsole* pad_of(int game) {
+    return game == GUI_GAME_GBA    ? &snx_vpad_gba
+           : game == GUI_GAME_NDS  ? &snx_vpad_nds
+           : game == GUI_GAME_VITA ? &snx_vpad_vita
+                                   : NULL;
+}
 /* the rows of the runtime's list; with game, a game's own, of that console (gui_settings_read_console) */
 static int read_list(GuiSettings* s, const char* runtime, int game) {
     /* the launcher's own rows and the recompiler's (settings.txt's launcher sections), listed as the runtime lists the
        game's, then the runtime's; a game's the runtime's alone */
-    size_t own = game ? 0 : ini_list_text(g_launch_sections, g_launch_sections_count, NULL, 0), size, n = 3, bars = 0,
-           pool;
+    size_t own = game ? 0 : ini_list_text(g_launch_sections, g_launch_sections_count, NULL, 0), size,
+           n = 3 + GUI_SETTING_LINKS, bars = 0, pool;
     const char* c;
     const char** free_words;
     char *line, *next, *text, *page = NULL, *list, *own_end;
@@ -148,6 +190,11 @@ static int read_list(GuiSettings* s, const char* runtime, int game) {
         while (f < 12 && (field[f] = strchr(field[f - 1], '\t')) != NULL) *field[f++]++ = 0;
         if (f < 7) continue; /* not a setting: another line the runtime printed */
         if (game == GUI_GAME_3DS && !snx_ctr_game_setting(field[1])) continue;
+        const char* name = f < 8 ? "" : field[7];
+        /* a Vita, GBA or DS game's own: the Switch's settings its driver takes, a control by its console's name */
+        if (pad_of(game) && (controls_key(field[1]) ? !(name = controls_name(pad_of(game), field[1], name))
+                                                    : snx_console_why(console_of(game), field[1]) != NULL))
+            continue;
         for (; f < 12; ++f) field[f] = line + strlen(line); /* an older runtime's, with no last columns */
         if (page && strcmp(page, field[0])) page = NULL;
         if (!page && strchr(field[0], '/')) { /* a page: its row in the section, and its All first on it */
@@ -166,13 +213,13 @@ static int read_list(GuiSettings* s, const char* runtime, int game) {
         }
         int boxes = *field[8] && has_mark(field[11], "boxes");
         if (*field[8] && !boxes) words = words_of(field[8], &free_words, &values, game);
-        v = row(s, field[0], field[1], field[7], field[6], words, words ? GUI_KEY_WORD : GUI_KEY_TEXT);
+        v = row(s, field[0], field[1], name, field[6], words, words ? GUI_KEY_WORD : GUI_KEY_TEXT);
         if (boxes) items_of(field[8], &free_words, v);
         v->values = values;
         v->type_text = !strcmp(field[3], "text");
         v->number = field[3][0] == 'i' || field[3][0] == 'f' ? field[3][0] : 0;
-        v->lo = strtod(field[4], NULL);
-        v->hi = strtod(field[5], NULL);
+        v->lo = snx_strtod(field[4], NULL);
+        v->hi = snx_strtod(field[5], NULL);
         v->only = *field[9] ? field[9] : NULL;
         v->needs_build = !strcmp(field[10], "needs-build");
         if (!words && !boxes &&
@@ -180,8 +227,8 @@ static int read_list(GuiSettings* s, const char* runtime, int game) {
             GuiThemeKey* k = &s->keys[s->count - 1];
             k->numeric = 1;
             k->whole = field[3][0] == 'i';
-            k->lo = strtod(field[4], NULL);
-            k->hi = strtod(field[5], NULL);
+            k->lo = snx_strtod(field[4], NULL);
+            k->hi = snx_strtod(field[5], NULL);
         }
         v->fallback = v->def = field[2];
         s->keys[s->count - 1].def = v->def;                /* what a number's row shows when it is emptied */
@@ -229,6 +276,25 @@ int gui_settings_read_game(GuiSettings* s, const char* runtime) { return read_li
 int gui_settings_read_console(GuiSettings* s, const char* runtime, int console) {
     return read_list(s, runtime, console);
 }
+int gui_settings_link(GuiSettings* s, int i, const char* name, const char* about, const char* value) {
+    GuiThemeKey* k;
+    GuiSetting* v;
+    if (!s->keys || i < 0 || i >= GUI_SETTING_LINKS) return -1;
+    k = &s->keys[s->count + i];
+    v = &s->values[s->count + i];
+    memset(k, 0, sizeof *k);
+    memset(v, 0, sizeof *v);
+    k->section = "";
+    k->key = name;
+    k->about = about;
+    k->type = GUI_KEY_ACTION;
+    k->at = (size_t)((char*)v->text - (char*)s->values);
+    k->size = sizeof v->text;
+    v->key = name;
+    v->kind = GUI_SETTING_LINK;
+    snprintf(v->text, sizeof v->text, "%s", value ? value : "");
+    return s->count + i;
+}
 void gui_settings_free(GuiSettings* s) {
     for (int i = 0; i < s->count; ++i) free(s->values[i].grown);
     free(s->keys);
@@ -261,7 +327,7 @@ static int custom_fits(const GuiSetting* v, const char* value) {
     double x;
     if (!*value || strlen(value) >= sizeof v->text || (!v->open && !v->slider)) return 0;
     if (!v->number) return !strchr(value, '|');
-    x = strtod(value, &end);
+    x = snx_strtod(value, &end);
     if (end == value || *end || x != x || x < v->lo || x > v->hi) return 0;
     return v->number == 'f' || x == (double)(long long)x;
 }
@@ -278,14 +344,6 @@ static int set_custom(GuiSettings* s, int i, const char* value) {
     words[slot] = values[slot] = v->text;
     v->custom = v->word = slot;
     return 1;
-}
-/* row i's slot after its words emptied where the row keeps no value there (a try put back) */
-static void custom_drop(GuiSettings* s, int i) {
-    const char** words = (const char**)s->keys[i].words;
-    int k;
-    if (s->keys[i].type != GUI_KEY_WORD || !s->values[i].values || s->values[i].custom) return;
-    for (k = 0; words[k]; ++k)
-        if (words[k] == s->values[i].text) words[k] = ((const char**)s->values[i].values)[k] = NULL;
 }
 /* row i set to value, a value of its words or a text: 1 when it did */
 static int set(GuiSettings* s, int i, const char* value) {
@@ -334,16 +392,41 @@ static int file_gives(const char* path, const char* key) {
     free(text);
     return found;
 }
+static void settings_left(void* ctx, int line, const char* text, const char* does) {
+    (void)text;
+    (void)does;
+    snx_config_other_line((SnxConfigOthers*)ctx, line);
+}
+/* one more of what a load says, "; " after the one before */
+static void said_more(char* old, size_t size, size_t* n, int* count, const char* fmt, ...) {
+    va_list ap;
+    if (*n < size) *n += (size_t)snprintf(old + *n, size - *n, "%s", *count ? "; " : "");
+    va_start(ap, fmt);
+    if (*n < size) *n += (size_t)vsnprintf(old + *n, size - *n, fmt, ap);
+    va_end(ap);
+    ++*count;
+}
 int gui_settings_load(GuiSettings* s, const char* path, char* old, size_t size) {
     size_t bytes, n = 0;
-    char *text = path ? (char*)snx_read_file(path, &bytes) : NULL, *key, *value;
-    int count = 0, i;
+    char *text = NULL, *key, *value, why[1024], said[2048];
+    int count = 0, i, *line_of;
+    const char** value_of;
     SnxIni ini;
+    SnxConfigOthers others = {0};
     if (size) old[0] = 0;
+    if (!path) return 0;
+    if (snx_config_read(path, &text, &bytes, why, sizeof why) < 0) { /* said, and never written over (save) */
+        if (size) snprintf(old, size, "%s", why);
+        return 1;
+    }
     if (!text) return 0;
+    line_of = (int*)calloc((size_t)s->count + 1, sizeof *line_of);
+    value_of = (const char**)calloc((size_t)s->count + 1, sizeof *value_of);
     snx_ini_start(&ini, text); /* a key names one row whatever its section, as in the game's .ini */
+    ini.left = settings_left;
+    ini.ctx = &others;
     while (snx_ini_next(&ini, &key, &value)) {
-        int gone, given, moved = 0, taken = 0;
+        int gone, given, moved = 0, taken = 0, fits, setok = 0;
         const char* to = NULL;
         i = find(s, key);
         if (i == s->count && (to = ini_renamed(key)) != NULL) { /* a renamed key's pick: its new row's while the file
@@ -352,76 +435,98 @@ int gui_settings_load(GuiSettings* s, const char* path, char* old, size_t size) 
             moved = row < s->count && !file_gives(path, to);
             if (moved) i = row;
             taken = moved && set(s, i, value);
+        } else if (i == s->count && !ini_deprecated(key)) /* another version's or program's: kept, named */
+            snx_config_other_key(&others, "", key, ini.line);
+        if (!moved && i < s->count && line_of && value_of) { /* the last line's, said with both */
+            if (line_of[i]) snx_config_twice(&others, "", key, value_of[i], line_of[i], value, ini.line);
+            line_of[i] = ini.line;
+            value_of[i] = value;
         }
         gone = !moved && i < s->count && s->values[i].plain && !strcmp(value, ".ini"); /* passed nothing: not a value */
         if (gone) set(s, i, s->values[i].start);
+        if (!moved && !gone && i < s->count) setok = gui_settings_set(s, key, value);
+        /* a row this build does nothing with takes no value, and is no value it refuses */
+        fits = setok || moved || gone || i == s->count || s->values[i].needs_build;
         /* the default picked, which runs were given over the game's .ini: no pick now */
-        given = !moved && !gone && gui_settings_set(s, key, value) && s->values[i].plain && !picked(s, i);
-        if ((gone || given || moved) && n < size) n += (size_t)snprintf(old + n, size - n, "%s", count ? "; " : "");
-        if (gone && n < size)
-            n += (size_t)snprintf(old + n, size - n, snx_tr("%s=.ini is no longer a value of %s: %s=%s now"), key,
-                                  snx_tr(s->keys[i].key), key, s->values[i].start);
-        else if (given && n < size)
-            n += (size_t)snprintf(old + n, size - n,
-                                  snx_tr("%s=%s is the default of %s: no run is given it over the game's .ini"), key,
-                                  value, snx_tr(s->keys[i].key));
-        else if (taken && n < size)
-            n += (size_t)snprintf(old + n, size - n, snx_tr("%s=%s is deprecated: %s is %s=%s now"), key, value,
-                                  snx_tr(s->keys[i].key), to, kept(s, i));
-        else if (moved && n < size)
-            n += (size_t)snprintf(old + n, size - n, snx_tr("%s=%s is deprecated and no value of %s: %s=%s now"), key,
-                                  value, snx_tr(s->keys[i].key), to, kept(s, i));
-        count += gone || given || moved;
+        given = !moved && !gone && setok && s->values[i].plain && !picked(s, i);
+        if (gone)
+            said_more(old, size, &n, &count, snx_tr("%s=.ini is no longer a value of %s: %s=%s now"), key,
+                      snx_tr(s->keys[i].key), key, s->values[i].start);
+        else if (given)
+            said_more(old, size, &n, &count,
+                      snx_tr("%s=%s is the default of %s: no run is given it over the game's .ini"), key, value,
+                      snx_tr(s->keys[i].key));
+        else if (taken)
+            said_more(old, size, &n, &count, snx_tr("%s=%s is deprecated: %s is %s=%s now"), key, value,
+                      snx_tr(s->keys[i].key), to, kept(s, i));
+        else if (moved)
+            said_more(old, size, &n, &count, snx_tr("%s=%s is deprecated and no value of %s: %s=%s now"), key, value,
+                      snx_tr(s->keys[i].key), to, kept(s, i));
+        else if (!fits) /* the row keeps what it had */
+            said_more(old, size, &n, &count, snx_tr("%s=%s is not a value of %s: %s=%s now"), key, value,
+                      snx_tr(s->keys[i].key), key, kept(s, i));
     }
+    if (snx_config_others_said(&others, path, said, sizeof said)) /* without the file's name, which the caller says */
+        said_more(old, size, &n, &count, "%s", said + strlen(path) + 2);
+    free(line_of);
+    free((void*)value_of);
     free(text);
     gui_settings_sync(s);
     return count;
 }
-int gui_settings_save(const GuiSettings* s, const char* path) {
-    size_t room = 256 + (size_t)s->count * 200, at = 0, size = 0, lines = 1; /* a row's section, key, value: < 200 */
-    /* the launcher's rows alone (the runtime listed none): the file's other keys are no row's to leave out */
-    char *old = s->count > s->own ? NULL : (char*)snx_read_file(path, &size), *c, *key, *value;
-    char *text, *folder, *staged;
+/* the key of a row of s, which a write of its file makes; with clean, an older version's too, which it takes out */
+typedef struct {
+    const GuiSettings* s;
+    int clean;
+} RowOwns;
+static int row_owns(void* ctx, const char* section, const char* key) {
+    const RowOwns* o = (const RowOwns*)ctx;
+    (void)section;
+    /* a renamed key's value goes to its new row (gui_settings_load), which a write makes instead */
+    return find(o->s, key) < o->s->count || ini_renamed(key) || (o->clean && ini_deprecated(key));
+}
+/* the rows that are not at their start, by section, then the lines of the keys no row has, as they were (an older
+   version's ones too, but with clean) */
+static int settings_write(const GuiSettings* s, const char* path, int clean) {
+    size_t room = 256 + (size_t)s->count * 200, at = 0, size = 0; /* a row's section, key, value: < 200 */
+    char *old = NULL, *top = NULL, *rest = NULL, *text, why[1024];
     const char* section = "";
-    int i, failed;
-    SnxIni ini;
-    char now[sizeof ini.section]; /* the section the text is in */
-    /* one it cannot read: written over, they would be lost */
-    if (!old && s->count <= s->own && snx_is_file(path)) return 1;
-    for (c = old; c && *c; ++c) lines += *c == '\n';
-    room += old ? size + lines * (sizeof ini.section + 4) : 0; /* each line a key's, under a section of its own */
+    RowOwns owns = {s, clean};
+    int i, failed, rows = 0;
+    if (snx_config_read(path, &old, &size, why, sizeof why) < 0) return 1; /* what it holds is not known */
+    if (old) {
+        top = snx_config_kept(old, size, 1, row_owns, &owns);
+        rest = snx_config_kept(old, size, 0, row_owns, &owns);
+    }
+    room += size + (top ? strlen(top) : 0) + (rest ? strlen(rest) : 0);
     text = (char*)malloc(room);
-    folder = snx_dirname(path);
-    staged = snx_format("%s.new", path);
     if (text) /* a game's own picks file starts as the runtime writes it */
-        at = (size_t)snprintf(text, room, "%s",
+        at = (size_t)snprintf(text, room, "%s%s",
                               s->game ? SNX_GAME_PICKS_HEAD
                                       : "; what the launcher's Settings changed, for every game it runs: over each "
-                                        "game's .ini\n");
+                                        "game's .ini\n",
+                              top ? top : "");
     for (i = 0; text && i < s->count; ++i) {
         const char* value = kept(s, i);
         if (!strcmp(value, s->values[i].start)) continue;
         if (strcmp(section, s->keys[i].section))
             at += (size_t)snprintf(text + at, room - at, "[%s]\n", section = s->keys[i].section);
         at += (size_t)snprintf(text + at, room - at, "%s=%s\n", s->values[i].key, value);
+        ++rows;
     }
-    snprintf(now, sizeof now, "%s", section);
-    if (old) snx_ini_start(&ini, old);
-    while (text && old && snx_ini_next(&ini, &key, &value)) { /* a key names one row whatever its section */
-        if (find(s, key) < s->count) continue;
-        if (ini.section[0] && strcmp(now, ini.section))
-            at += (size_t)snprintf(text + at, room - at, "[%s]\n", strcpy(now, ini.section));
-        at += (size_t)snprintf(text + at, room - at, "%s=%s\n", key, value);
-    }
+    if (text && rest) at += (size_t)snprintf(text + at, room - at, "%s", rest);
+    if (s->game && !rows && (!top || !*top) && (!rest || !*rest)) /* a game's with no pick left: none */
+        failed = snx_path_exists(path) && remove(path) != 0;
+    else
+        failed = !text || snx_config_write(path, ".new", text, at, why, sizeof why);
+    free(rest);
+    free(top);
     free(old);
-    /* staged beside it, then put in place: a crash mid-write leaves the old picks */
-    failed = !text || snx_mkdirs(folder) || snx_write_file(staged, text, at) || plat_replace_file(staged, path);
-    if (failed) remove(staged);
-    free(staged);
-    free(folder);
     free(text);
     return failed;
 }
+int gui_settings_save(const GuiSettings* s, const char* path) { return settings_write(s, path, 0); }
+int gui_settings_clean(const GuiSettings* s, const char* path) { return settings_write(s, path, 1); }
 void gui_settings_reset(GuiSettings* s, int row) {
     int i, first = row < 0 ? 0 : row, end = row < 0 ? s->count : row + 1;
     if (row >= 0 && row < s->count && s->values[row].kind) { /* a page's or an All's: their rows */
@@ -455,21 +560,14 @@ int gui_settings_set(GuiSettings* s, const char* key, const char* value) {
 int gui_settings_unread(GuiSettings* s, const char* path, char* out, size_t size) {
     size_t n = 0, bytes;
     char *text = path ? (char*)snx_read_file(path, &bytes) : NULL, *key, *value;
-    int count = 0, i;
+    int count = 0;
     SnxIni ini;
     if (size) out[0] = 0;
     if (!text) return 0;
     snx_ini_start(&ini, text);
     while (snx_ini_next(&ini, &key, &value)) {
-        GuiSetting was;
-        int taken;
-        if ((i = find(s, key)) < s->count) { /* tried on the row, which is then put back as it was */
-            was = s->values[i];
-            taken = set(s, i, value);
-            s->values[i] = was;
-            custom_drop(s, i);
-            if (taken) continue;
-        }
+        /* an older version's key no row has: another version's or program's is kept (gui_settings_load) */
+        if (find(s, key) < s->count || (!ini_deprecated(key) && !ini_renamed(key))) continue;
         if (n < size) n += (size_t)snprintf(out + n, size - n, "%s%s=%s", count ? ", " : "", key, value);
         ++count;
     }
@@ -616,14 +714,14 @@ int gui_settings_step_number(GuiSettings* s, int row, int step) {
     double now, to;
     char text[64];
     if (!k || k->type != GUI_KEY_TEXT || !k->numeric || v->needs_build) return 0;
-    now = strtod(v->text[0] ? v->text : v->def ? v->def : "0", NULL);
+    now = snx_strtod(v->text[0] ? v->text : v->def ? v->def : "0", NULL);
     if (k->whole)
         to = now + (step < 0 ? -1 : 1);
     else
         to = ini_float_step(now, k->lo, k->hi, step);
     to = to < k->lo ? k->lo : to > k->hi ? k->hi : to;
     if (to == now) return 0;
-    snprintf(text, sizeof text, k->whole ? "%.0f" : "%g", to);
+    snx_snprintf_c(text, sizeof text, k->whole ? "%.0f" : "%g", to);
     snprintf(v->text, sizeof v->text, "%s", text);
     return 1;
 }
@@ -637,14 +735,14 @@ static int steps(const GuiSettings* s, int row) {
 /* the steps of a slider's row past value, a number its steps' values are in order of: how many */
 static int steps_below(const GuiSettings* s, int row, double value) {
     int n = steps(s, row), k = 0;
-    while (k < n && strtod(s->values[row].values[k], NULL) < value) ++k;
+    while (k < n && snx_strtod(s->values[row].values[k], NULL) < value) ++k;
     return k;
 }
 int gui_settings_slide(GuiSettings* s, int row, int step) {
     int n = steps(s, row), to, below;
     if (!n) return 0;
     if (s->values[row].custom && s->values[row].word == s->values[row].custom) { /* off its steps: the next one */
-        below = steps_below(s, row, strtod(s->values[row].text, NULL));
+        below = steps_below(s, row, snx_strtod(s->values[row].text, NULL));
         s->values[row].word = snx_clamp_int(step < 0 ? below - 1 : below, 0, n - 1);
         return 1;
     }
@@ -664,8 +762,9 @@ int gui_settings_slide_to(GuiSettings* s, int row, int at) {
 int gui_settings_knob(const GuiSettings* s, int row) {
     int n = steps(s, row);
     if (n > 1 && s->values[row].custom && s->values[row].word == s->values[row].custom) { /* by its value */
-        double first = strtod(s->values[row].values[0], NULL), last = strtod(s->values[row].values[n - 1], NULL);
-        double at = (strtod(s->values[row].text, NULL) - first) * 1000.0 / (last - first);
+        double first = snx_strtod(s->values[row].values[0], NULL),
+               last = snx_strtod(s->values[row].values[n - 1], NULL);
+        double at = (snx_strtod(s->values[row].text, NULL) - first) * 1000.0 / (last - first);
         return last > first ? snx_clamp_int((int)(at + 0.5), 0, 1000) : 0;
     }
     return n > 1 ? s->values[row].word * 1000 / (n - 1) : 0;
@@ -788,7 +887,7 @@ static int own_on(const GuiSettings* s, const char* key) {
 /* a and b the same value: the same number when both are one, else the same text */
 static int same_value(const char* a, const char* b) {
     char *a_end, *b_end;
-    double x = strtod(a, &a_end), y = strtod(b, &b_end);
+    double x = snx_strtod(a, &a_end), y = snx_strtod(b, &b_end);
     if (a_end != a && !*a_end && b_end != b && !*b_end) return x == y;
     return !strcmp(a, b);
 }
@@ -883,7 +982,7 @@ size_t gui_settings_recompile(GuiSettings* s, int make, const char* game_ini, co
     return n;
 }
 size_t gui_settings_recompile_shared(GuiSettings* s, const char** argv) {
-    static const char* const shared[] = {"opt", "aot_threads", "aot_threads_most"};
+    static const char* const shared[] = {"aot_threads", "aot_threads_most"};
     size_t n = 0;
     for (size_t k = 0; k < sizeof shared / sizeof *shared; ++k) {
         int i = find(s, shared[k]);
@@ -918,25 +1017,21 @@ size_t gui_settings_one(GuiSettings* s, const char* key, const char** argv) {
     return 1;
 }
 /* argv's --key=value of each setting picked; with a driver's prefix, that driver's only: its tables' (keys that start
-   with ctr_ or vita_), and for the 3DS the Switch's it takes too. A Switch run's (prefix NULL), the game's .ini at
-   game_ini (NULL: none), are the launcher's picks for every game, said by --launcher-picks=1, under the game's own
-   picks, which the runtime reads; the recompile, which reads none, gets the game's own of its settings (given). So are
-   a 3DS run's, when one of them is a setting a 3DS game has of its own, which its driver reads */
+   with linux_ or android_). A Switch run's (prefix NULL), the game's .ini at game_ini (NULL: none), are the launcher's
+   picks for every game, said by --launcher-picks=1, under the game's own picks, which the runtime reads; the
+   recompile, which reads none, gets the game's own of its settings (given) */
 static size_t picked_options(GuiSettings* s, const char** argv, const char* prefix, const char* game_ini) {
     char* picks = !prefix && game_ini ? snx_game_picks(game_ini) : NULL;
-    int ctr = prefix && !strcmp(prefix, "ctr_"), over = !prefix; /* what goes over them, said: the game's own picks */
     size_t n = 0;
     int i;
     for (i = s->own; i < s->count; ++i) {
         const char* key = s->values[i].key;
         const char* value;
-        if (!key || (prefix && strncmp(key, prefix, strlen(prefix)) && !(ctr && snx_ctr_shared_setting(key)))) continue;
-        if (prefix && !strncmp(key, "nds_wfc", 7)) continue; /* the driver reads the launcher's own from settings.ini */
+        if (!key || (prefix && strncmp(key, prefix, strlen(prefix)))) continue;
         if ((value = prefix ? picked(s, i) : given(s, i, picks)) == NULL) continue;
         argv[n++] = option_of(s, i, value);
-        over = over || (ctr && snx_ctr_game_setting(key));
     }
-    if (n && over) argv[n++] = "--" SNX_LAUNCHER_PICKS "=1";
+    if (n && !prefix) argv[n++] = "--" SNX_LAUNCHER_PICKS "=1";
     free(picks);
     return n;
 }
@@ -950,10 +1045,21 @@ size_t gui_settings_options(GuiSettings* s, int launch, const char* game_ini, co
     }
     return n;
 }
-size_t gui_settings_ctr_options(GuiSettings* s, const char** argv) { return picked_options(s, argv, "ctr_", NULL); }
-size_t gui_settings_vita_options(GuiSettings* s, const char** argv) { return picked_options(s, argv, "vita_", NULL); }
+size_t gui_settings_console_options(GuiSettings* s, int console, const char** argv) {
+    static const char* const own[SNX_SYSTEMS] = {NULL, "ctr_", "vita_", "gba_", "nds_"};
+    size_t n = 0;
+    if (console <= SNX_SYSTEM_SWITCH || console >= SNX_SYSTEMS) return 0;
+    for (int i = s->own; i < s->count; ++i) {
+        const char* key = s->values[i].key;
+        const char* value;
+        if (s->values[i].kind || !key || !strncmp(key, "nds_wfc", 7)) continue; /* that driver reads settings.ini's */
+        if (strncmp(key, own[console], strlen(own[console])) && snx_console_why((SnxSystem)console, key)) continue;
+        if ((value = picked(s, i)) != NULL) argv[n++] = option_of(s, i, value);
+    }
+    if (n) argv[n++] = "--" SNX_LAUNCHER_PICKS "=1";
+    return n;
+}
 size_t gui_settings_linux_options(GuiSettings* s, const char** argv) { return picked_options(s, argv, "linux_", NULL); }
 size_t gui_settings_android_options(GuiSettings* s, const char** argv) {
     return picked_options(s, argv, "android_", NULL);
 }
-size_t gui_settings_nds_options(GuiSettings* s, const char** argv) { return picked_options(s, argv, "nds_", NULL); }

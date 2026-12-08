@@ -5,6 +5,10 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
 
 /* ---- SHA-256 (FIPS 180-4) ---- */
 
@@ -13,6 +17,7 @@ typedef struct {
     uint64_t length; /* bytes so far */
     unsigned char block[64];
     size_t used;
+    int own; /* its blocks by the processor's SHA instructions */
 } Sha256;
 
 static const uint32_t g_sha256_k[64] = {
@@ -27,7 +32,52 @@ static const uint32_t g_sha256_k[64] = {
 
 static uint32_t rotr(uint32_t x, unsigned n) { return x >> n | x << (32 - n); }
 
+#if defined(__x86_64__)
+/* whether the processor has the SHA extensions and the SSE the block below is written with: asked at each hash, a
+   unit's key or a test's */
+static int sha256_own(void) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    return __get_cpuid(1, &a, &b, &c, &d) && (c >> 9 & 1) && (c >> 19 & 1) && /* CPUID.1:ECX.SSSE3, SSE4.1 */
+           __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b >> 29 & 1);          /* CPUID.7.0:EBX.SHA */
+}
+/* a block by SHA256RNDS2, four rounds a step: the state as ABEF and CDGH, the schedule's next four words from the
+   last sixteen (SHA256MSG1, SHA256MSG2). The digests are sha256_block's */
+[[gnu::target("sha,sse4.1,ssse3")]] static void sha256_block_own(uint32_t h[8], const unsigned char* p) {
+    const __m128i bytes = _mm_set_epi64x(0x0c0d0e0f08090a0bll, 0x0405060700010203ll); /* big-endian words */
+    __m128i m[4];
+    __m128i t = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i*)(const void*)&h[0]), 0xB1);  /* CDAB */
+    __m128i s1 = _mm_shuffle_epi32(_mm_loadu_si128((const __m128i*)(const void*)&h[4]), 0x1B); /* EFGH */
+    __m128i s0 = _mm_alignr_epi8(t, s1, 8);                                                    /* ABEF */
+    s1 = _mm_blend_epi16(s1, t, 0xF0);                                                         /* CDGH */
+    const __m128i abef = s0, cdgh = s1;
+    for (unsigned r = 0; r < 16; ++r) {
+        __m128i* w = &m[r & 3];
+        if (r < 4)
+            *w = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(const void*)(p + 16 * r)), bytes);
+        else
+            *w = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(*w, m[(r + 1) & 3]),
+                                                    _mm_alignr_epi8(m[(r + 3) & 3], m[(r + 2) & 3], 4)),
+                                      m[(r + 3) & 3]);
+        __m128i k = _mm_add_epi32(*w, _mm_loadu_si128((const __m128i*)(const void*)&g_sha256_k[4 * r]));
+        s1 = _mm_sha256rnds2_epu32(s1, s0, k);
+        s0 = _mm_sha256rnds2_epu32(s0, s1, _mm_shuffle_epi32(k, 0x0E));
+    }
+    s0 = _mm_add_epi32(s0, abef);
+    s1 = _mm_add_epi32(s1, cdgh);
+    t = _mm_shuffle_epi32(s0, 0x1B);                                        /* FEBA */
+    s1 = _mm_shuffle_epi32(s1, 0xB1);                                       /* DCHG */
+    _mm_storeu_si128((__m128i*)(void*)&h[0], _mm_blend_epi16(t, s1, 0xF0)); /* DCBA */
+    _mm_storeu_si128((__m128i*)(void*)&h[4], _mm_alignr_epi8(s1, t, 8));    /* HGFE */
+}
+#endif
+
 static void sha256_block(Sha256* s, const unsigned char* p) {
+#if defined(__x86_64__)
+    if (s->own) {
+        sha256_block_own(s->h, p);
+        return;
+    }
+#endif
     uint32_t w[64];
     for (unsigned i = 0; i < 16; ++i)
         w[i] = (uint32_t)p[4 * i] << 24 | (uint32_t)p[4 * i + 1] << 16 | (uint32_t)p[4 * i + 2] << 8 | p[4 * i + 3];
@@ -45,12 +95,19 @@ static void sha256_block(Sha256* s, const unsigned char* p) {
     s->h[0] += a, s->h[1] += b, s->h[2] += c, s->h[3] += d, s->h[4] += e, s->h[5] += f, s->h[6] += g, s->h[7] += h;
 }
 
-static void sha256_init(Sha256* s) {
+/* plain: by the C rounds whatever the processor has (a test's) */
+static void sha256_init(Sha256* s, int plain) {
     static const uint32_t h0[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
                                    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
     memcpy(s->h, h0, sizeof h0);
     s->length = 0;
     s->used = 0;
+    s->own = 0;
+#if defined(__x86_64__)
+    s->own = !plain && sha256_own();
+#else
+    (void)plain;
+#endif
 }
 
 static void sha256_put(void* user, const void* data, size_t size) {
@@ -58,6 +115,11 @@ static void sha256_put(void* user, const void* data, size_t size) {
     const unsigned char* p = (const unsigned char*)data;
     s->length += size;
     while (size) {
+        if (!s->used && size >= 64) { /* a whole block where it is */
+            sha256_block(s, p);
+            p += 64, size -= 64;
+            continue;
+        }
         size_t take = 64 - s->used < size ? 64 - s->used : size;
         memcpy(s->block + s->used, p, take);
         s->used += take, p += take, size -= take;
@@ -80,9 +142,18 @@ static void sha256_end(Sha256* s, unsigned char out[32]) {
 
 void snx_x64_cache_sha256(const void* data, size_t size, unsigned char out[32]) {
     Sha256 s;
-    sha256_init(&s);
+    sha256_init(&s, 0);
     sha256_put(&s, data, size);
     sha256_end(&s, out);
+}
+int snx_x64_cache_sha256_plain(const void* data, size_t size, unsigned char out[32]) {
+    Sha256 s;
+    sha256_init(&s, 0);
+    const int own = s.own;
+    sha256_init(&s, 1);
+    sha256_put(&s, data, size);
+    sha256_end(&s, out);
+    return own;
 }
 
 #if defined(__x86_64__) && defined(SNX_HAVE_X64)
@@ -177,24 +248,42 @@ static Entry* find_locked(const unsigned char key[32]) {
     return NULL;
 }
 
+/* a unit made whole (SnxNativeOptions.hold) between its two calls: the back end's own, and what its first call
+   refused */
+typedef struct {
+    SnxNativeHeld head; /* first: what snx_native_held_drop and snx_native_held_bytes read */
+    void* inner;
+    size_t refused;
+} CacheHeld;
+static void cache_held_drop(void* held) {
+    CacheHeld* c = (CacheHeld*)held;
+    snx_native_held_drop(c->inner);
+    free(c);
+}
+
 int snx_x64_cached_object(SnxCodegen* codegen, size_t first, size_t last, const SnxX64Options* options,
                           unsigned char* made, unsigned char** object, size_t* size, int* reused, char* error,
                           size_t error_size) {
     static const char tag[] = "snx-x64-unit";
     size_t count = last - first, refused = 0;
     SnxX64Options counting = *options; /* the unit's functions with an instruction the back end has no code for */
+    /* a unit made whole: its second call, or its first, which looks the unit up and makes only one not held */
+    CacheHeld* waits = options->hold ? (CacheHeld*)*options->hold : NULL;
+    void* inner = waits ? waits->inner : NULL;
     counting.refused = &refused;
+    if (options->hold) counting.hold = &inner;
     *reused = 0;
     SnxU64 limit = snx_x64_cache_limit();
-    if (!limit) return snx_x64_object(codegen, first, last, options, made, object, size, error, error_size);
+    if (!limit && !options->hold)
+        return snx_x64_object(codegen, first, last, options, made, object, size, error, error_size);
     Sha256 s;
-    sha256_init(&s);
+    sha256_init(&s, 0);
     sha256_put(&s, tag, sizeof tag);
     snx_x64_unit_facts(codegen, first, last, options, sha256_put, &s);
     unsigned char key[32];
     sha256_end(&s, key);
     lock_cache();
-    Entry* e = find_locked(key);
+    Entry* e = waits || !limit ? NULL : find_locked(key);
     if (e && e->count == count) {
         memcpy(made, e->bytes, count);
         *size = e->size;
@@ -206,11 +295,23 @@ int snx_x64_cached_object(SnxCodegen* codegen, size_t first, size_t last, const 
         *reused = 1;
         return 0;
     }
-    ++g_x64_cache.misses;
+    if (!waits && limit) ++g_x64_cache.misses;
     unlock_cache();
     int rc = snx_x64_object(codegen, first, last, &counting, made, object, size, error, error_size);
     if (options->refused) *options->refused += refused;
-    if (rc || refused) return rc; /* not kept: what it has no code for is said again the next time */
+    if (waits) {
+        /* the second call: what the first refused counts against keeping the unit too */
+        refused += waits->refused;
+        free(waits);
+        *options->hold = NULL;
+    } else if (!rc && inner) {
+        /* the first call of a unit not held: its regions wait for the second */
+        waits = (CacheHeld*)snx_alloc(sizeof *waits);
+        *waits = (CacheHeld){{cache_held_drop, snx_native_held_bytes(inner)}, inner, refused};
+        *options->hold = waits;
+        return 0;
+    }
+    if (rc || refused || !limit) return rc; /* not kept: what it has no code for is said again the next time */
     SnxU64 need = (SnxU64)*size + count;
     lock_cache();
     limit = limit_locked();

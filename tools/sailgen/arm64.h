@@ -33,6 +33,10 @@ enum { SGX_ARM_EQ, SGX_ARM_NE, SGX_ARM_CS, SGX_ARM_CC, SGX_ARM_MI, SGX_ARM_PL, S
        SGX_ARM_LS, SGX_ARM_GE, SGX_ARM_LT, SGX_ARM_GT, SGX_ARM_LE, SGX_ARM_COUNT };
 
 /* ---- what mach.h asks of the machine ---- */
+/* the assembler takes a region's records as the passes left them, as x86-64's does: storing each region and making it
+   again gave the same words for a fifth of the code units' CPU. A unit made whole stores them all the same (mach.h's
+   SGX_STORES), so this is for the units that are not: a function made and assembled alone */
+#define SGX_STORED_FORM 0
 #define SGX_NREG 32
 #define SGX_NXREG 32
 #define SGX_FIX 32
@@ -47,6 +51,18 @@ enum { SGX_ARM_EQ, SGX_ARM_NE, SGX_ARM_CS, SGX_ARM_CC, SGX_ARM_MI, SGX_ARM_PL, S
 /* no vector operand is implicit: every one is a field's */
 #define SGX_IMPLICIT_X0 0
 #define SGX_FRAME 31 /* SP, as a load's or a store's base */
+/* a guest access's register offset takes no displacement with it: mach_a64.h makes the memory's base plus the
+   register once a region, each access of it then [that, #displacement] with no ADD of its own */
+#define SGX_MEM_INDEX_OR_DISP 1
+/* the state's address (X19, the callee's) plus SGX_BASE_BIAS: the A64 state's V registers (CPU.v) and the A32 one's
+   D registers (SnxArmCPU.d) start 8 past a multiple of 16, so a Q register's LDR or STR of them takes the scaled
+   offset (no ADD of the address first) only from 8 past the structure. sga_ldst and sga_fp_ldst take its fields'
+   offsets; what enters sets X19 = X0 + SGX_BASE_BIAS, and a call out passes X0 = X19 - SGX_BASE_BIAS */
+#define SGX_BASE        19
+#define SGX_BASE_BIAS   8
+/* X19 from the state's address in X0, at an entry; X0 the state's address, for a call out */
+static inline void sga_state_in(SgXBuf* b) { sga_w(b, sge_a64_add_addsub_imm(SGX_BASE, 0, SGX_BASE_BIAS, 0, 1)); }
+static inline void sga_state_out(SgXBuf* b) { sga_w(b, sge_a64_sub_addsub_imm(0, SGX_BASE, SGX_BASE_BIAS, 0, 1)); }
 #define SGA_X16 16
 #define SGA_X17 17
 #define SGA_ZR 31
@@ -180,11 +196,13 @@ SGA_E(clz_64) { (void)imm, (void)cc; sga_w(b, sge_a64_clz_int(r[0], r[1], 1)); }
 SGA_E(clz_32) { (void)imm, (void)cc; sga_w(b, sge_a64_clz_int(r[0], r[1], 0)); }
 SGA_E(rev_64) { (void)imm, (void)cc; sga_w(b, sge_a64_rev(r[0], r[1], 3, 1)); }
 SGA_E(rev_32) { (void)imm, (void)cc; sga_w(b, sge_a64_rev(r[0], r[1], 2, 0)); }
+SGA_E(rbit_64) { (void)imm, (void)cc; sga_w(b, sge_a64_rbit_int(r[0], r[1], 1)); }
+SGA_E(rbit_32) { (void)imm, (void)cc; sga_w(b, sge_a64_rbit_int(r[0], r[1], 0)); }
 
 /* a load or a store of a general-purpose register at [base + index + disp] (b's), of bytes 1, 2, 4 or 8: LDR (and
    LDRB, LDRH) of an unsigned offset the size scales, LDUR of a signed 9-bit one, the register offset for an index of
    no displacement, else the address made in X16 first */
-static inline void sga_ldst(SgXBuf* b, int load, int bytes, int rt, int base, int index, int disp) {
+static inline void sga_ldst_at(SgXBuf* b, int load, int bytes, int rt, int base, int index, int disp) {
     unsigned size = bytes == 1 ? 0 : bytes == 2 ? 1 : bytes == 4 ? 2 : 3;
     if (index >= 0 && disp) {
         sga_w(b, sge_a64_add_addsub_shift(SGA_X16, (SnxU32)base, 0, (SnxU32)index, 0, 1));
@@ -233,8 +251,12 @@ static inline void sga_ldst(SgXBuf* b, int load, int bytes, int rt, int base, in
         int neg = disp < 0;
         sga_w(b, neg ? sge_a64_movn(SGA_X17, (SnxU32)(~d & 0xffff), 0, 1) : sge_a64_movz(SGA_X17, (SnxU32)(d & 0xffff), 0, 1));
         if (((d >> 16) & 0xffff) != (neg ? 0xffffu : 0u)) sga_w(b, sge_a64_movk(SGA_X17, (SnxU32)((d >> 16) & 0xffff), 1, 1));
-        sga_ldst(b, load, bytes, rt, base, SGA_X17, 0);
+        sga_ldst_at(b, load, bytes, rt, base, SGA_X17, 0);
     }
+}
+/* sga_ldst_at, a disp of the state being its field's offset */
+static inline void sga_ldst(SgXBuf* b, int load, int bytes, int rt, int base, int index, int disp) {
+    sga_ldst_at(b, load, bytes, rt, base, index, base == SGX_BASE ? disp - SGX_BASE_BIAS : disp);
 }
 /* a move whose operand rm may be memory (mach.h's memory operand: SGX_MEMR(base), b->index, b->disp): the load or the
    store of that many bytes, else the register's copy (ORR of the zero register) */
@@ -387,6 +409,7 @@ SGA_PAIR(SGA_R, neg, 0)
 SGA_PAIR(SGA_R, not, 0)
 SGA_PAIR(SGA_R, clz, 1)
 SGA_PAIR(SGA_R, rev, 1)
+SGA_PAIR(SGA_R, rbit, 1)
 SGA_RR(umulh, 64, 0, 3)
 SGA_RR(smulh, 64, 0, 3)
 SGA_RR(udiv, 64, 0, 3)
@@ -519,6 +542,7 @@ SGA_NS(cset)
    the address in X16 first */
 static inline void sga_fp_ldst(SgXBuf* b, int load, int bytes, int rt, int base, int index, int disp) {
     SnxU32 size = bytes == 16 ? 0 : bytes == 8 ? 3 : 2, opc = bytes == 16 ? (load ? 3 : 2) : (load ? 1 : 0);
+    if (base == SGX_BASE) disp -= SGX_BASE_BIAS; /* a disp of the state is its field's offset */
     if (index >= 0) {
         sga_w(b, sge_a64_add_addsub_shift(SGA_X16, (SnxU32)base, 0, (SnxU32)index, 0, 1));
         base = SGA_X16;
@@ -618,8 +642,7 @@ SGA_VF(clear, 2, 3)
 #define SGX_VF_LD4 (&sgx_v_ld4)
 #define SGX_VF_ST4 (&sgx_v_st4)
 
-/* the state's address (X19, the callee's), and a call's arguments from the state's (X0) on */
-#define SGX_BASE 19
+/* a call's arguments from the state's (X0) on */
 static const signed char sgx_arg_regs[6] = {0, 1, 2, 3, 4, 5};
 /* AArch32's calls' arguments after the state's (X1-X4), and its exclusive store's address, value and the memory's base
    (X1, X2, X3: mach_a32.h's SGX_A32_STREX), X4 and X5 its own */

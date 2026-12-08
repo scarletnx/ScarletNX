@@ -13,14 +13,21 @@
    is a load and a store.
    ADDR_GENS_CPU: by guest address (the offset of a host pointer into guest memory). The write tracking (buffer.c)
    bumps it when it stamps pages written, on the scanner thread or on a check's thread.
-   ADDR_GENS_WRITE: by GPU address, with tex_events_shadow on (render.c tex_events_on): each GPU-side write once the
+   ADDR_GENS_WRITE: by GPU address, always, for the TIC states (render.c vk_tex_events_on): each GPU-side write once the
    write record has published it (maxwell3d.c's write watch by GPU address), each draw to a render target, and each
-   surface made or freed in the surface table, over their ranges. */
+   surface made or freed in the surface table, over their ranges.
+   ADDR_GENS_TAKE: by GPU address. surface.c bumps it over a render target's range each time it moves the take count
+   (vk_rt_take_gen): the target enters or leaves the list of drawn targets, is parked or taken out of parking, or is
+   written again after a search returned it. A texture's search for drawn targets over it (texture.c tex_take_drawn)
+   then runs again only when a target over its own range changed.
+   ADDR_GENS_TEX: by GPU address, each bump of ADDR_GENS_GPU, ADDR_GENS_WRITE and ADDR_GENS_TAKE together, so that one
+   read tells whether any of them moved over a range (render.c tex_events_kept: a kept texture's answer depends on
+   them all). */
 #ifndef SNX_VK_ADDR_GENS_H
 #define SNX_VK_ADDR_GENS_H
 #include "common/cpu/aarch64/cpu.h"
 
-enum { ADDR_GENS_GPU, ADDR_GENS_CPU, ADDR_GENS_WRITE, ADDR_GENS_SPACES };
+enum { ADDR_GENS_GPU, ADDR_GENS_CPU, ADDR_GENS_WRITE, ADDR_GENS_TAKE, ADDR_GENS_TEX, ADDR_GENS_SPACES };
 #define ADDR_GENS_BITS     40   /* the GMMU drops a GPU address's bits past these (nvdrv.c): so do the generations */
 #define ADDR_GENS_SHIFT    18   /* 256 KiB granules */
 #define ADDR_GENS_SLOTS    8192 /* a power of two */
@@ -34,4 +41,26 @@ void addr_gens_bump_all(int space);
 /* the sum of the slots of the granules of [a, a + size) and of all into *gen: 1, or 0 where the range has more than
    ADDR_GENS_READ_MAX granules (or none): then the sum tells nothing */
 int addr_gens_read(int space, u64 a, u64 size, u32* gen);
+/* The log of ADDR_GENS_TEX's bumps, for a reader that keeps entries by address and lets the events clear them (render.c
+   tex_ix, option B of docs/dev/draw-path-rewrite.md). addr_gens_log_start turns it on. addr_gens_log_drain gives fn each
+   bump logged since tail, by slot and kind, and returns the new tail (start from addr_gens_log_head). Where the log
+   cannot tell (written over, or an entry not written yet), fn gets ADDR_GENS_LOG_ALL. From any thread */
+enum { ADDR_GENS_LOG_GPU, ADDR_GENS_LOG_OTHER, ADDR_GENS_LOG_ALL };
+void addr_gens_log_start(void);
+u64 addr_gens_log_head(void);
+u64 addr_gens_log_drain(u64 tail, void (*fn)(u32 slot, u32 kind, void* ctx), void* ctx);
+/* the slots of the granules of [a, a + size) into out: how many, 0 where there are more than cap (or none) */
+u32 addr_gens_slots(u64 a, u64 size, u32* out, u32 cap);
+/* item 7b's events are counted in ADDR_GENS_WRITE, which the TIC states always read */
+int addr_gens_tex_events(void);
+/* the count of the space's reads (addr_gens_read): a writer whose last bump came after the last read can leave out
+   the next bump of the same range, as no reader took a sum between them */
+u32 addr_gens_reads(int space);
+/* whether a read of the space took a sum over [a, a + size) after the read that addr_gens_reads counted as since,
+   by regions of ADDR_GENS_REGION_SHIFT bytes (a region whose slot another shares, or a range of more than
+   ADDR_GENS_REGION_MAX regions, says yes). A writer that no read met since its last bump leaves out the next */
+int addr_gens_read_since(int space, u64 a, u64 size, u32 since);
+#define ADDR_GENS_REGION_SHIFT 21   /* 2 MiB */
+#define ADDR_GENS_REGIONS      4096 /* a power of two */
+#define ADDR_GENS_REGION_MAX   64
 #endif

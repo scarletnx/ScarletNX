@@ -18,4 +18,6 @@ void ds_generations_renew(DsState* ds) {
     for (u32 b = 0; b < 2; b++)
         for (u32 s = 0; s < DS_GFX_STAGES; s++) ds->inl_gen[b][s] = ds_generation_next();
     ds->root_gen = ds_generation_next();
+    /* the binds' translations are of the saving process's mappings, whose generations this one numbers again */
+    ds->bind.cpu.gen = 0;
 }

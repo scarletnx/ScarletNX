@@ -22,6 +22,13 @@ void astc_bc7_cpu(uint32_t build, const uint8_t* blocks, uint32_t w, uint32_t h,
    blocks. listed, when not NULL: the blocks the first pass left to the second */
 void astc_bc7_cpu_passes(uint32_t build, const uint8_t* blocks, uint32_t w, uint32_t h, uint32_t depth, uint32_t bw,
                          uint32_t bh, int srgb, uint8_t* out, uint32_t* listed);
+/* levels whole levels of a texture in one dispatch of each pass, as vk/astc.c encodes a texture's small levels
+   (astc_bc7.glsl's levels > 1): blocks holds each level's ASTC blocks after the one before's, the first w x h texels
+   and depth slices, each after it half as wide and high (and as deep where deep, a volume's); out gets each level's
+   BC7 blocks after the one before's. The full (0) or the fast (1) build in two passes, mode 6 alone (2) in one;
+   listed as astc_bc7_cpu_passes's (0 for mode 6) */
+void astc_bc7_cpu_levels(uint32_t build, const uint8_t* blocks, uint32_t w, uint32_t h, uint32_t depth, int deep,
+                         uint32_t levels, uint32_t bw, uint32_t bh, int srgb, uint8_t* out, uint32_t* listed);
 #ifdef __cplusplus
 }
 #endif

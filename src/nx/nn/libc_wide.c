@@ -139,13 +139,17 @@ u32 libc_towupper(CPU* c, u32 wc) {
     return (u32)towupper_l((wint_t)wc, LOC);
 }
 
-/* ---- numbers from wide text: the end pointer back as a guest address, errno the guest's (libc_set_errno) */
+/* ---- numbers from wide text, in the C locale (libc_locale_c): the end pointer back as a guest address, errno the
+   guest's (libc_set_errno, after the locale is back) */
 #define WCSTO(name, T, call)                                                                                           \
     T libc_##name(CPU* c, u64 s, u64 end, i32 base) {                                                                  \
         wchar_t* e;                                                                                                    \
+        libc_locale_c();                                                                                               \
         errno = 0;                                                                                                     \
         T v = (T)call(W(s), &e, base);                                                                                 \
-        libc_set_errno(c, errno);                                                                                      \
+        int err = errno;                                                                                               \
+        libc_locale_back();                                                                                            \
+        libc_set_errno(c, err);                                                                                        \
         if (end) snx_st_le64(hook_host(c, end), G(e));                                                                 \
         return v;                                                                                                      \
     }
@@ -156,17 +160,23 @@ WCSTO(wcstoull, u64, wcstoull)
 #undef WCSTO
 f64 libc_wcstod(CPU* c, u64 s, u64 end) {
     wchar_t* e;
+    libc_locale_c();
     errno = 0;
     f64 v = wcstod(W(s), &e);
-    libc_set_errno(c, errno);
+    int err = errno;
+    libc_locale_back();
+    libc_set_errno(c, err);
     if (end) snx_st_le64(hook_host(c, end), G(e));
     return v;
 }
 f32 libc_wcstof(CPU* c, u64 s, u64 end) {
     wchar_t* e;
+    libc_locale_c();
     errno = 0;
     f32 v = wcstof(W(s), &e);
-    libc_set_errno(c, errno);
+    int err = errno;
+    libc_locale_back();
+    libc_set_errno(c, err);
     if (end) snx_st_le64(hook_host(c, end), G(e));
     return v;
 }

@@ -34,8 +34,8 @@ Every call to a hooked function goes through its slot in the dispatch table, `g_
   stub bound to a function whose symbol a hook names keeps calling through the slot;
 - a call through a function pointer or a virtual call (`BLR`), NVN's procedure table among them;
 - a direct call (`BL`, or a tail call's `B`) within a module to a function whose symbol a hook names: the recompiler
-  compiles it as a call through the slot (`snx_codegen_routed`, `ir_codegen.c`'s `call`), so LLVM never inlines that
-  function into its callers either;
+  compiles it as a call through the slot (`snx_codegen_routed`), so the function is never inlined into its callers
+  either;
 - a call from the runtime JIT's code, which calls an AOT function directly only while its slot still holds it
   (`jit_service.c`'s `direct`).
 
@@ -100,12 +100,17 @@ hook memcpy(void* dst, const void* src, u64 size) -> void* = hook_memmove
   arguments are the function's under AAPCS32 as written (a `usize` for a `size_t`, never a `u64`), and its handler
   reads nothing whose layout differs in the 32-bit SDK. A hook that `uses` a struct can't be one: a struct's layout
   is one SDK's. A `@version` after that `a32` gives the versions the declaration holds for in a 32-bit game, in place
-  of the hook's own: `hook SYMBOL() -> u32 = handler a32 @version(< 1.0.0)`. The 32-bit SDKs a function was read in
-  are not the 64-bit ones, and the runtime's own specs name them on every declaration for a 32-bit game
-  (`tests/nn_*.c` check each family's). A 32-bit game of another SDK then has no hook, and stops when its SDK opens
-  a service the runtime answers only natively ("Versions", below).
+  of the hook's own: `hook SYMBOL() -> u32 = handler a32 @version(< 11.0.0)`, and several give one group each, any of
+  which holds, for ranges apart: `a32 @version(< 1.0.0) @version(>= 4.0.0, < 6.0.0)`. The 32-bit SDKs a function was
+  read in are not the 64-bit ones: a range holds the SDKs read and the versions around them that the 32-bit SDKs read
+  agree on and that switchbrew shows the function's service unchanged in, stopping where the 64-bit declarations
+  change their handler or layout; each family's `.hook` says which SDKs were read and which versions hold by
+  inference (`tests/nn_*.c` check each family's ranges). A 32-bit game of a version inside a range but not read is
+  said once in the log (`hooks: SDK 9.3.0 of a 32-bit game (module sdk) is inside the ranges read at ...: not read
+  itself`), and one of a version outside them has no hook, and stops when its SDK opens a service the runtime answers
+  only natively ("Versions", below).
 - A line that begins with `a32` declares a hook for a 32-bit game alone: `a32 hook SYMBOL(...) ...`, with a
-  `@version` before it and `uses` after its handler as any hook. It is for a function whose declaration differs
+  `@version` before it (or several, one group each) and `uses` after its handler as any hook. It is for a function whose declaration differs
   there. A 32-bit SDK mangles a `size_t` as `j` where the 64-bit one has `m` (and an `int64_t` as `x` for `l`), so a
   function with one in its signature has another symbol. AAPCS32 returns a class of more than 4 bytes through a
   pointer the caller passes in r0, where AAPCS64 returns one of 8 bytes in x0, so `nn::time`'s `now()` is
@@ -184,7 +189,8 @@ hook lock(addr m) -> u32 = os_lock_old uses nn::os::MutexType
 ```
 
 - `@version(...)` goes on the line before the hook, or at the start of its line. It holds comparisons (`>=`, `>`,
-  `<=`, `<`, `==`) joined by commas, all of which must hold, and a key before them: `sdk` when none is given.
+  `<=`, `<`, `==`) joined by commas, all of which must hold, and a key before them: `sdk` when none is given. A
+  declaration takes one, but one for a 32-bit game, which takes a group for each range apart (above).
 - `sdk` is the module's SDK version. An SDK-built module carries middleware labels in its read-only data, of the
   form `SDK MW+<vendor>+<vendor>SDK_nnSdk-<x>_<y>_<z>` (and `..._NVN-...` for the NVN library). `hook_install`
   reads each module's when the game starts (`hook_label_version`, packed `x << 16 | y << 8 | z`, each part at most
@@ -217,9 +223,9 @@ hook lock(addr m) -> u32 = os_lock_old uses nn::os::MutexType
   name, module, version and declared versions (`hook_missed_text`: `41 of the SDK functions the runtime has a hook
   for run their own code in this 32-bit game, ...: the first is ... in sdk, of version 3.0.1, declared for sdk <
   1.0.0`). In a 32-bit game whose SDK no declaration for a 32-bit game was read in, that reason takes the place of the
-  advice for a homebrew program (`hook_unread_text`): its SDK and the module it is in, the SDK the declarations were
-  read in (`HOOK_A32_READ_SDK`, 0.12.16), how many of its functions run their own code by family, and what to do (`This
-  32-bit game's SDK is 4.4.0 (module sdk) ...`).
+  advice for a homebrew program (`hook_unread_text`): its SDK and the module it is in, the SDKs the declarations were
+  read in (`HOOK_A32_READ_SDKS`, 0.12.16, 4.4.0 and 10.6.0), how many of its functions run their own code by family,
+  and what to do (`This 32-bit game's SDK is 9.3.0 (module sdk) ...`).
 
 ## Struct layouts
 

@@ -17,6 +17,7 @@
 #include "nx/gpu/shader/warp_notes.h"
 #include "nx/gpu/shader/fuse.h"
 #include "nx/gpu/shader/minmax_spirv.h"
+#include "nx/gpu/shader/vertex_fetch.h"
 #include "common/utilities/spirv_emit.h"
 #include "common/utilities/bits.h"
 #include "nx/runtime/platform/tracy.h"
@@ -110,7 +111,6 @@ typedef struct {
     u32 push, push_ptr; /* a compute dispatch's push constant vec4 (push_component): a task program's first workgroup */
     /* with tex_table: the words' uniform buffer, the samplers' table, and each kind of image's table (table_kind) */
     u32 tex_words, tex_words_ptr, table_samplers;
-    u32 map, map_ptr; /* with pool_map and no device address: the map's storage buffer (map_word) */
     u32 table_kinds, table_kind_key[32], table_kind_var[32], table_kind_sampled[32];
     u32 tex_images[SH_MAXTEX]; /* a table slot's image table, 0 for a slot of its own variable */
     u32 centroid_mask;  /* the inputs decorated Centroid */
@@ -130,7 +130,11 @@ typedef struct {
     /* a graphics stage's per-draw block (SNX_VKB_DRAW, draw_component) and the push constant word 0 that says where it
        starts (draw_at) */
     u32 draw, draw_ptr, draw_at, draw_at_ptr;
+    /* with draw_index: the vertex program's DrawIndex and its output of the block's place, the fragment program's
+       input of it, and its SH_SPEC_DRAW_VARYING */
+    u32 draw_id, draw_out, draw_in, draw_spec;
     u32 tex[SH_MAXTEX], tex_sampled[SH_MAXTEX];
+    u32 tex_scalar[SH_MAXTEX]; /* a plain slot's sampled type (tex_scalar), 0 for float */
     /* an indexed slot's arrays on SNX_VKB_TEXARRAY and SNX_VKB_TEXDEPTH, by kind (its tex[] is the element of the
        instruction being written), and SNX_VKB_TEXMAP and SNX_VKB_TEXFUNCS */
     u32 tex_array[SH_MAXTEX], tex_depth[SH_MAXTEX], tex_depth_type[SH_MAXTEX];
@@ -147,6 +151,16 @@ typedef struct {
     u32* mh_new;
     u32 nmh_new;
     char mh_why[96];
+    /* the guard under which the value being found matters (mh_guard_code, 0 for none): the texture instruction's,
+       while no write of its predicate lies between; whether a writer under it was taken (mh_writer), and by
+       instruction the guard its value was found under (0 where none was needed) */
+    u32 mh_guard;
+    int mh_used;
+    u8* mh_gneed;
+    /* by instruction, whether it joined as a conditional write (mh_writer): its guard kept for sm86_eval, with the
+       guard's predicate and the value it leaves where the guard doesn't hold; and whether the one being added does */
+    u8* mh_cond;
+    int mh_take_cond;
     u32 img[8], img_type[8];
     u32 interfaces[MAX_INTERFACES], ninterfaces;
     /* the uniform register pair a ULDC.64 last loaded from a constant buffer: (bank << 16 | offset) + 1, 0 for none */
@@ -185,6 +199,8 @@ typedef struct {
     u32 vertex_words, primitive_words; /* the output words of a vertex and of a primitive (omap_words) */
     u32 prim_attr[32];                 /* a mesh program's per-primitive generic outputs */
     int soft_ftz;                      /* FTZ instructions flush their operands and results here (sm86_to_spirv_ftz) */
+    int no_draw_index; /* translated again with draw_index off: the program uses the generic that draw_index takes */
+    int draw_index_clash; /* the program uses that generic, which its SPH does not name (sm86_to_spirv_ftz) */
     int lanes;                         /* what the stage's subgroups give (SM86_LANES_) */
     int lone; /* the stage has no warp of 32 lanes: an invocation is one alone, lane 0 (lane_gate) */
     ShNotes* notes; /* a compute program's, whose proof sm86_lone.c makes: NULL in others */
@@ -363,7 +379,10 @@ static u32 root_var(Ctx* c, u32 end) {
    past those of the tables before it, and an index stays in the tables */
 static u32 push_component(Ctx* c, u32 k);
 static u32 cbuf_window(Ctx* c, u32 bank, u32 element);
+static u32 cbuf_inside(Ctx* c, u32 bank, u32 element, u32 component);
 static u32 builtin_u32(Ctx* c, u32* var, u32 builtin);
+static int cbuf_by_address(const Ctx* c, u32 bank);
+static u32 cbuf_address_load(Ctx* c, u32 bank, u32 off, u32 index);
 static u32 cbuf_load(Ctx* c, u32 bank, u32 off, u32 index) {
     /* The draw's base instance, which the console's driver writes into bank 0 for a vertex program to add to its
        instance ID (counted from 0, attr_load): BaseInstance less what the draw's first instance adds to the base
@@ -380,6 +399,7 @@ static u32 cbuf_load(Ctx* c, u32 bank, u32 off, u32 index) {
     u32 root = bank >= SH_ROOT_BANK && bank < SH_ROOT_BANK + SH_ROOT_TABLES;
     u32 elements = root ? SH_ROOT_BYTES / 16 : 4096;
     if (root) off += (bank - SH_ROOT_BANK) * SH_ROOT_TABLE;
+    if (!root && cbuf_by_address(c, bank)) return cbuf_address_load(c, bank, off, index);
     u32 var = root ? root_var(c, index ? SH_ROOT_BYTES : off + 4) : cbuf_var(c, bank, index ? 0x10000 : off + 4);
     if (!var) return c->zero;
     u32 element, component;
@@ -395,8 +415,14 @@ static u32 cbuf_load(Ctx* c, u32 bank, u32 off, u32 index) {
         element = cu(c, (off >> 4) & (elements - 1));
         component = cu(c, (off >> 2) & 3);
     }
-    if (!root) element = cbuf_window(c, bank, element);
-    return spv_emit_uniform_component(&c->e, c->cbuf_ptr, var, c->zero, element, component, c->t_u32);
+    if (root) return spv_emit_uniform_component(&c->e, c->cbuf_ptr, var, c->zero, element, component, c->t_u32);
+    /* with the bank's guest size (cbuf_inside), an element past it loads element 0 and reads 0: the load stays in the
+       bank's window, which ends at the bank's size where the program reads past it (render.c's windowed) */
+    const u32 inside = cbuf_inside(c, bank, element, component);
+    if (inside) element = spv_emit_ternary(&c->e, SPV_OP_SELECT, c->t_u32, inside, element, c->zero);
+    const u32 value = spv_emit_uniform_component(&c->e, c->cbuf_ptr, var, c->zero, cbuf_window(c, bank, element),
+                                                 component, c->t_u32);
+    return inside ? spv_emit_ternary(&c->e, SPV_OP_SELECT, c->t_u32, inside, value, c->zero) : value;
 }
 /* NAK's MemType U8 (0), I8 (1), U16 (2), I16 (3) at byte offset off of a bank, plus index when it isn't 0: a byte or
    a halfword of the word that holds it, zero or sign extended, as mem_load takes one from memory. LDC's, ULDC's and
@@ -457,7 +483,8 @@ static u32 saturate(Ctx* c, u32 v, int on) {
    interface programs exit the lanes their KILL took with @P0 EXIT P1: with P1 left out, every lane of a draw with P0
    set exited before the MOVs to its outputs, and the whole title screen drew transparent black */
 static u32 guard(Ctx* c, const Sm86Insn* in) {
-    u32 v = prd(c, in->pred, in->pred_not, 0), p = sm86_field(in, 87, 3), negate = sm86_field(in, 90, 1);
+    u32 v = prd(c, in->pred, in->pred_not, sm86_uniform_guard(in)), p = sm86_field(in, 87, 3),
+        negate = sm86_field(in, 90, 1);
     if (!sm86_has_cond(in) || (p == SM86_PT && !negate)) return v;
     return op2(c, SPV_OP_LOGICAL_AND, c->t_bool, v, prd(c, p, negate, 0));
 }
@@ -667,12 +694,36 @@ static int cb_windowed(const Ctx* c) {
 }
 /* where the draw's per-draw block (SNX_VKB_DRAW) starts in its window, in 16-byte units: the push constant word 0 that
    the renderer gives a graphics program */
+static u32 u_select(Ctx* c, u32 cond, u32 a, u32 b);
+/* draw_index: a vertex or fragment program whose SPH names no generic SH_DRAW_INDEX_LOCATION of its own. One that
+   does reads push.x as before, and its draws join no run (vk/render.c's run_draw) */
+static int draw_index_on(const Ctx* c) {
+    if (c->no_draw_index || !g_spirv_translate.draw_index || !g_spirv_translate.cb_address) return 0;
+    const u32 l = SH_DRAW_INDEX_LOCATION;
+    if (c->stage == ST_VS) return !(sm86_omap_generics(c->sph) >> l & 1);
+    return c->stage == ST_FS && !(c->sph[6 + l / 4] >> (l % 4 * 8) & 0xff);
+}
 static u32 draw_at(Ctx* c) {
     if (!c->draw_at) {
         c->draw_at = spv_emit_push_vec4(&c->e, c->t_v4u, c->t_u32, 0, 0, &c->draw_at_ptr);
         add_interface(c, c->draw_at);
     }
-    return spv_emit_push_component_f32(&c->e, c->draw_at_ptr, c->draw_at, c->zero, c->zero, c->t_u32);
+    const u32 at = spv_emit_push_component_f32(&c->e, c->draw_at_ptr, c->draw_at, c->zero, c->zero, c->t_u32);
+    if (!draw_index_on(c)) return at;
+    if (c->stage == ST_VS) { /* the run's first block, and DrawIndex blocks after it */
+        spv_emit_draw_parameters_capability(&c->e);
+        const u32 id = builtin_u32(c, &c->draw_id, SPV_BUILT_IN_DRAW_INDEX);
+        return spv_emit_iadd_u32(&c->e, c->t_u32, at,
+                                 spv_emit_binary(&c->e, SPV_OP_I_MUL, c->t_u32, id, cu(c, SH_DRAW_STRIDE)));
+    }
+    if (!c->draw_in) {
+        c->draw_in = spv_emit_input_vec4(&c->e, c->t_f32, SH_DRAW_INDEX_LOCATION, 1); /* flat, a float */
+        add_interface(c, c->draw_in);
+        c->draw_spec = spv_emit_spec_constant_u32(&c->e, c->t_u32, SH_SPEC_DRAW_VARYING, 0);
+        c->si->spec |= 1u << SH_SPEC_DRAW_VARYING;
+    }
+    return u_select(c, spv_emit_binary(&c->e, SPV_OP_I_NOT_EQUAL, c->t_bool, c->draw_spec, c->zero),
+                    spv_emit_unary(&c->e, SPV_OP_CONVERT_F_TO_U, c->t_u32, spv_emit_load(&c->e, c->t_f32, c->draw_in)), at);
 }
 /* word k of a graphics stage's per-draw block (SNX_VKB_DRAW) at draw_at: its float bits, as the renderer's pc[] holds
    them (callers that read a u32 word bitcast it with to_u). The program declares the whole window (SNX_DRAW_WINDOW) */
@@ -707,6 +758,57 @@ static u32 cbuf_window(Ctx* c, u32 bank, u32 element) {
     if (bank & 1) packed = spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, packed, cu(c, 16));
     return spv_emit_iadd_u32(&c->e, c->t_u32, element,
                              spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32, packed, cu(c, 0xFFFF)));
+}
+/* whether word component of element of a windowed bank is below the bank's guest size in words (ShCaps.cb_sizes), as
+   a bool id, or 0 where the bank takes no size: the window reads on into the ring's next bytes, and the console reads 0
+   past a bank's size */
+static u32 cbuf_inside(Ctx* c, u32 bank, u32 element, u32 component) {
+    if ((!g_spirv_translate.cb_sizes && !cbuf_by_address(c, bank)) || !cb_windowed(c) || bank >= 18 ||
+        bank >= g_spirv_translate.uniform_cbufs)
+        return 0;
+    if (!c->si->cb_sizes) c->si->cb_sizes = 1;
+    u32 packed = to_u(c, draw_component(c, (c->stage == ST_VS ? SH_DRAW_CB_SIZES : SH_DRAW_CB_SIZES_FS) + bank / 2));
+    if (bank & 1) packed = spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, packed, cu(c, 16));
+    const u32 size = spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32, packed, cu(c, 0xFFFF));
+    const u32 word = spv_emit_iadd_u32(
+        &c->e, c->t_u32, spv_emit_binary(&c->e, SPV_OP_SHIFT_LEFT_LOGICAL, c->t_u32, element, cu(c, 2)), component);
+    return spv_emit_binary(&c->e, SPV_OP_U_LESS_THAN, c->t_bool, word, size);
+}
+/* whether a bank is read by device address (ShCaps.cb_address): a vertex or fragment program's bank that would take
+   a window. Its size bounds the reads, from the block, with cb_sizes or without it */
+static int cbuf_by_address(const Ctx* c, u32 bank) {
+    return g_spirv_translate.cb_address && cb_windowed(c) && bank < 18 && bank < g_spirv_translate.uniform_cbufs;
+}
+/* the word at byte offset off of a bank read by device address, plus index when it isn't 0: a load from the bank's base
+   in the per-draw block (SH_DRAW_CB_BASE), at the word the uniform read would take (in the bank's 64 KiB). A word at
+   the bank's size or past it reads 0, from the base, which the renderer keeps at a valid word of the bank's bytes */
+static u32 cbuf_address_load(Ctx* c, u32 bank, u32 off, u32 index) {
+    c->si->cbuf_mask |= 1u << bank;
+    const u32 end = index ? 0x10000 : off + 4;
+    if (end > c->si->cbuf_max[bank]) c->si->cbuf_max[bank] = end > 0x10000 ? 0x10000 : end;
+    c->si->cb_sizes = 2;
+    u32 element, component;
+    if (index) {
+        const u32 at = spv_emit_iadd_u32(&c->e, c->t_u32, index, cu(c, off));
+        element =
+            spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32,
+                            spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, at, cu(c, 4)), cu(c, 4095));
+        component =
+            spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32,
+                            spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, at, cu(c, 2)), cu(c, 3));
+    } else {
+        element = cu(c, (off >> 4) & 4095);
+        component = cu(c, (off >> 2) & 3);
+    }
+    const u32 inside = cbuf_inside(c, bank, element, component);
+    const u32 word = spv_emit_iadd_u32(
+        &c->e, c->t_u32, spv_emit_binary(&c->e, SPV_OP_SHIFT_LEFT_LOGICAL, c->t_u32, element, cu(c, 2)), component);
+    const u32 k = (c->stage == ST_VS ? SH_DRAW_CB_BASE : SH_DRAW_CB_BASE_FS) + 2 * bank, t64 = u64_type(c);
+    const u32 base = pair64(c, to_u(c, draw_component(c, k)), to_u(c, draw_component(c, k + 1)));
+    const u32 safe = spv_emit_ternary(&c->e, SPV_OP_SELECT, c->t_u32, inside, word, c->zero);
+    const u32 at = op2(c, SPV_OP_I_ADD, t64, base, op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, t64, to64(c, safe), c64(c, 2)));
+    const u32 value = spv_emit_load_aligned(&c->e, c->t_u32, spv_emit_address_pointer(&c->e, c->t_u32, at), 4, 0);
+    return spv_emit_ternary(&c->e, SPV_OP_SELECT, c->t_u32, inside, value, c->zero);
 }
 /* The depth fix of spirv_translate.c's vertex_depth_fix: with the push constant's y not 0, z becomes (z + w) / 2,
    from the console's clip space depth of -w to w to Vulkan's of 0 to w */
@@ -1197,11 +1299,12 @@ static u32 gbuf_pointer(Ctx* c, u32 buffer, u32 index, u32 type) {
 /* ---- a vertex program's own attribute fetch (ShCaps.vertex_fetch) ---- */
 
 /* An SM86 vertex program of the record reads its generic attributes from the vertex streams by device address, where
-   the draw bound vertex buffers and set a vertex input state before. Attribute i's 4 words in the record
-   (SH_RECORD_ATTR + 4 i) give the address of its first element, the bytes from there to its stream's end, and its
-   format in the SH_ATTR_ fields (vk/render.c's fetch_plan). The element is the vertex's (VertexIndex holds the draw's
-   first vertex and vertex offset), or for an attribute stepped per instance firstInstance + (InstanceIndex -
-   firstInstance) / divisor, as Vulkan's fetch has it, BaseInstance being firstInstance */
+   the draw bound vertex buffers and set a vertex input state before. The words of each attribute it reads, in the
+   record (SH_RECORD_ATTR, in the order of the attributes' numbers), give the address of its first element, the bytes
+   from there to its stream's end, its format in the SH_ATTR_ fields (vk/render.c's fetch_plan) and its divisor. The
+   element is the vertex's (VertexIndex holds the draw's first vertex and vertex offset), or for an attribute stepped
+   per instance firstInstance + (InstanceIndex - firstInstance) / divisor, as Vulkan's fetch has it, BaseInstance being
+   firstInstance */
 static int vertex_fetches(const Ctx* c) {
     return g_spirv_translate.vertex_fetch && g_spirv_translate.draw_parameters && c->stage == ST_VS &&
            gbuf_by_address(c);
@@ -1216,97 +1319,6 @@ static u32 u_select(Ctx* c, u32 cond, u32 a, u32 b) {
 static u32 f_select(Ctx* c, u32 cond, u32 a, u32 b) {
     return spv_emit_ternary(&c->e, SPV_OP_SELECT, c->t_f32, cond, a, b);
 }
-/* the n aligned words from address al on, each 0 where it starts at or past lim, the stream's end: robustness doesn't
-   cover addresses, so such a word's load reads the record's scratch word. The word with the stream's last bytes ends
-   past lim where the stream ends inside a word, and the renderer binds that word whole (render_draw_main) */
-static void fetch_words(Ctx* c, u32 al, u32 lim, u32 scratch, u32 n, u32* w) {
-    const u32 t64 = u64_type(c);
-    for (u32 j = 0; j < n; j++) {
-        u32 at = j ? op2(c, SPV_OP_I_ADD, t64, al, c64(c, 4u * j)) : al;
-        u32 inside = op2(c, SPV_OP_U_LESS_THAN, c->t_bool, at, lim);
-        u32 pointer =
-            spv_emit_address_pointer(&c->e, c->t_u32, spv_emit_ternary(&c->e, SPV_OP_SELECT, t64, inside, at, scratch));
-        w[j] = u_select(c, inside, spv_emit_load_aligned(&c->e, c->t_u32, pointer, 4, 0), c->zero);
-    }
-}
-/* the first m words of the attribute's bytes, which start sh bits into w[0] (sh 0, 8, 16 or 24): w[j] >> sh, with
-   the low bits of w[j + 1] above. (x << 1) << (31 - sh) is x << (32 - sh), and defined at sh 0, where it is 0 */
-static void fetch_align(Ctx* c, const u32* w, u32 n, u32 sh, u32 m, u32* aw) {
-    for (u32 j = 0; j < m; j++) {
-        aw[j] = op2(c, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, w[j], sh);
-        if (j + 1 >= n) continue;
-        u32 high =
-            op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, c->t_u32, op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, c->t_u32, w[j + 1], cu(c, 1)),
-                op2(c, SPV_OP_I_SUB, c->t_u32, cu(c, 31), sh));
-        aw[j] = op2(c, SPV_OP_BITWISE_OR, c->t_u32, aw[j], high);
-    }
-}
-/* an unsigned float of 5 exponent bits over mb mantissa bits (B10G11R11's components) as f32 bits: a denormal is
-   m 2^(-14 - mb), exponent 31 an infinity or a NaN */
-static u32 small_float(Ctx* c, u32 v, u32 mb) {
-    u32 m = ubits(c, v, 0, mb), e = ubits(c, v, mb, 5);
-    u32 mantissa = op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, c->t_u32, m, cu(c, 23 - mb));
-    u32 normal =
-        op2(c, SPV_OP_BITWISE_OR, c->t_u32,
-            op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, c->t_u32, spv_emit_iadd_u32(&c->e, c->t_u32, e, cu(c, 112)), cu(c, 23)),
-            mantissa);
-    u32 special = op2(c, SPV_OP_BITWISE_OR, c->t_u32, cu(c, 0x7F800000u), mantissa);
-    u32 denormal = to_u(c, op2(c, SPV_OP_F_MUL, c->t_f32, spv_emit_unary(&c->e, SPV_OP_CONVERT_U_TO_F, c->t_f32, m),
-                               cf(c, 1.0f / (float)(1u << (14 + mb)))));
-    return u_select(c, u_equal(c, e, c->zero), denormal, u_select(c, u_equal(c, e, cu(c, 31)), special, normal));
-}
-/* component k of an attribute as the program reads it, from its bits r (zero-extended) of wd bits (0: the format has
-   no such component) and the attribute's type: an integer attribute (attr_int_mask) its integer's bits, as its Input
-   variable had them, and else a float. A missing component is 0, and 1 as the last */
-static u32 fetch_decode(Ctx* c, u32 r, u32 wd, u32 type, u32 k, int integer) {
-    u32 s = to_u(c, spv_emit_ternary(&c->e, SPV_OP_BIT_FIELD_S_EXTRACT, c->t_i32,
-                                     spv_emit_unary(&c->e, SPV_OP_BITCAST, c->t_i32, r), c->zero, wd));
-    u32 value = u_select(c, u_equal(c, type, cu(c, 3)), s, r);
-    u32 one = cu(c, integer ? 1u : 0x3F800000u);
-    if (!integer) {
-        /* the largest value of wd bits: (1 << (wd & 31)) - 1 is defined at wd 32 too, where the select takes ~0 */
-        u32 most = u_select(c, u_equal(c, wd, cu(c, 32)), cu(c, 0xFFFFFFFFu),
-                            op2(c, SPV_OP_I_SUB, c->t_u32,
-                                op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, c->t_u32, cu(c, 1),
-                                    op2(c, SPV_OP_BITWISE_AND, c->t_u32, wd, cu(c, 31))),
-                                cu(c, 1)));
-        u32 fu = spv_emit_unary(&c->e, SPV_OP_CONVERT_U_TO_F, c->t_f32, r);
-        u32 fs =
-            spv_emit_unary(&c->e, SPV_OP_CONVERT_S_TO_F, c->t_f32, spv_emit_unary(&c->e, SPV_OP_BITCAST, c->t_i32, s));
-        /* the largest value is exactly 1, as Vulkan's fixed-function conversion makes it: OpFDiv may be 2.5 ulp off */
-        const u32 smost = op2(c, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, most, cu(c, 1));
-        u32 unorm =
-            f_select(c, u_equal(c, r, most), cf(c, 1.0f),
-                     op2(c, SPV_OP_F_DIV, c->t_f32, fu, spv_emit_unary(&c->e, SPV_OP_CONVERT_U_TO_F, c->t_f32, most)));
-        u32 snorm =
-            f_select(c, u_equal(c, s, smost), cf(c, 1.0f),
-                     f_select(c, u_equal(c, s, op2(c, SPV_OP_I_SUB, c->t_u32, c->zero, smost)), cf(c, -1.0f),
-                              spv_emit_glsl_binary(&c->e, c->t_f32, c->glsl, SPV_GLSL_F_MAX,
-                                                   op2(c, SPV_OP_F_DIV, c->t_f32, fs,
-                                                       spv_emit_unary(&c->e, SPV_OP_CONVERT_U_TO_F, c->t_f32, smost)),
-                                                   cf(c, -1.0f))));
-        u32 half = spv_emit_vec4_extract(&c->e, c->t_f32, SPV_EXT(&c->e, c->t_v2f, SPV_GLSL_UNPACK_HALF2X16, r), 0);
-        /* float: 32 bits as they are, 16 a half, and the 8-bit and packed formats unorm (the renderer gives those
-           type 2) */
-        u32 flt =
-            f_select(c, u_equal(c, wd, cu(c, 32)), to_f(c, r), f_select(c, u_equal(c, wd, cu(c, 16)), half, unorm));
-        u32 f = f_select(
-            c, u_equal(c, type, cu(c, 1)), snorm,
-            f_select(c, u_equal(c, type, cu(c, 2)), unorm,
-                     f_select(c, u_equal(c, type, cu(c, 5)), fu, f_select(c, u_equal(c, type, cu(c, 6)), fs, flt))));
-        u32 is_int = op2(c, SPV_OP_LOGICAL_OR, c->t_bool, u_equal(c, type, cu(c, 3)), u_equal(c, type, cu(c, 4)));
-        value = u_select(c, is_int, value, to_u(c, f));
-    }
-    return u_select(c, u_equal(c, wd, c->zero), k == 3 ? one : c->zero, value);
-}
-/* The size codes a vertex program fetches: the attribute's bytes, the bytes of each component (0 for a packed
-   format), and its components */
-static const struct {
-    u8 code, bytes, comp, n;
-} g_fetch_sizes[] = {{0x01, 16, 4, 4}, {0x02, 12, 4, 3}, {0x04, 8, 4, 2}, {0x12, 4, 4, 1}, {0x03, 8, 2, 4},
-                     {0x05, 6, 2, 3},  {0x0F, 4, 2, 2},  {0x1B, 2, 2, 1}, {0x0A, 4, 1, 4}, {0x13, 3, 1, 3},
-                     {0x18, 2, 1, 2},  {0x1D, 1, 1, 1},  {0x30, 4, 0, 4}, {0x31, 4, 0, 3}};
-enum { FETCH_SIZES = sizeof g_fetch_sizes / sizeof *g_fetch_sizes };
 /* The fetch of each attribute the program reads, in its first block, before its code: what each ALD of a generic
    reads is then a value of the prologue (input_load). Each attribute reads the aligned words that hold its bytes and
    decodes them in a switch on its size code, uniform in the draw: an attribute marked constant takes the default,
@@ -1322,6 +1334,7 @@ static void vertex_fetch_prologue(Ctx* c) {
         for (u32 k = 0; k < comps; k++)
             if (addr + 4 * k >= 0x80 && addr + 4 * k < 0x280) mask |= 1u << ((addr + 4 * k - 0x80) >> 4);
     }
+    c->si->fetch_attrs = mask; /* their words in the record, and where the texture words start after them */
     if (!mask) return;
     /* the Function variables the cases write, before the first block's other instructions */
     const u32 ptr = spv_emit_type_function_pointer(&c->e, c->t_u32);
@@ -1331,6 +1344,7 @@ static void vertex_fetch_prologue(Ctx* c) {
         width[k] = spv_emit_function_variable_init(&c->e, ptr, c->zero);
     }
     const u32 t64 = u64_type(c);
+    const VfTypes vt = {&c->e, c->t_bool, c->t_u32, c->t_i32, c->t_f32, c->t_v2f, t64, c->glsl, c->zero};
     u32 scratch = pair64(c, record_word(c, SH_RECORD_SCRATCH), record_word(c, SH_RECORD_SCRATCH + 1));
     u32 vertex = builtin_u32(c, &c->vertex_index, SPV_BUILT_IN_VERTEX_INDEX);
     spv_emit_draw_parameters_capability(&c->e);
@@ -1338,7 +1352,7 @@ static void vertex_fetch_prologue(Ctx* c) {
     u32 since = op2(c, SPV_OP_I_SUB, c->t_u32, builtin_u32(c, &c->instance_index, SPV_BUILT_IN_INSTANCE_INDEX), first);
     for (u32 i = 0; i < 32; i++) {
         if (!(mask >> i & 1)) continue;
-        const u32 rec = SH_RECORD_ATTR + 4 * i;
+        const u32 rec = SH_RECORD_FETCH_TEX(snx_popcount64(mask & ((1u << i) - 1)));
         u32 addr = pair64(c, record_word(c, rec), record_word(c, rec + 1));
         u32 lim = op2(c, SPV_OP_I_ADD, t64, addr, to64(c, record_word(c, rec + 2)));
         u32 info = record_word(c, rec + 3);
@@ -1350,7 +1364,7 @@ static void vertex_fetch_prologue(Ctx* c) {
         for (u32 f = 0; f < 3; f++)
             flag[f] = spv_emit_binary(&c->e, SPV_OP_I_NOT_EQUAL, c->t_bool,
                                       op2(c, SPV_OP_BITWISE_AND, c->t_u32, info, cu(c, bits[f])), c->zero);
-        u32 divisor = record_word(c, SH_RECORD_DIVISOR + i);
+        u32 divisor = record_word(c, rec + 4);
         divisor = u_select(c, u_equal(c, divisor, c->zero), cu(c, 1), divisor);
         u32 element =
             u_select(c, flag[0],
@@ -1360,34 +1374,25 @@ static void vertex_fetch_prologue(Ctx* c) {
         u32 sh = op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, c->t_u32,
                      op2(c, SPV_OP_BITWISE_AND, c->t_u32, lo32(c, at), cu(c, 3)), cu(c, 3));
         for (u32 k = 0; k < 4; k++) spv_emit_store(&c->e, width[k], c->zero);
-        u32 merge = spv_emit_id(&c->e), literals[FETCH_SIZES], labels[FETCH_SIZES];
-        for (u32 f = 0; f < FETCH_SIZES; f++) {
-            literals[f] = g_fetch_sizes[f].code;
+        u32 merge = spv_emit_id(&c->e), literals[VF_SIZES], labels[VF_SIZES];
+        for (u32 f = 0; f < VF_SIZES; f++) {
+            literals[f] = g_vf_sizes[f].code;
             labels[f] = spv_emit_id(&c->e);
         }
         /* the selector before the merge: OpSelectionMerge must come right before the OpSwitch */
         const u32 selector = u_select(c, flag[1], c->zero, size);
         coop_merge(c, merge);
-        coop_switch(c, selector, merge, literals, labels, FETCH_SIZES);
-        for (u32 f = 0; f < FETCH_SIZES; f++) {
-            const u32 bytes = g_fetch_sizes[f].bytes, comp = g_fetch_sizes[f].comp, code = g_fetch_sizes[f].code;
+        coop_switch(c, selector, merge, literals, labels, VF_SIZES);
+        for (u32 f = 0; f < VF_SIZES; f++) {
+            const u32 bytes = g_vf_sizes[f].bytes;
             const u32 n = (bytes + 6) / 4, m = (bytes + 3) / 4; /* the words that hold the bytes at any sh */
             u32 w[5], aw[4];
             coop_label(c, labels[f]);
-            fetch_words(c, al, lim, scratch, n, w);
-            fetch_align(c, w, n, sh, m, aw);
-            for (u32 k = 0; k < g_fetch_sizes[f].n; k++) {
+            vf_words(&vt, al, lim, scratch, n, w);
+            vf_align(&vt, w, n, sh, m, aw);
+            for (u32 k = 0; k < g_vf_sizes[f].n; k++) {
                 u32 r, wd;
-                if (code == 0x30) { /* A2B10G10R10: 10 bits each from bit 0, the last 2 */
-                    r = ubits(c, aw[0], 10 * k, k < 3 ? 10 : 2);
-                    wd = k < 3 ? 10 : 2;
-                } else if (code == 0x31) { /* B10G11R11 UFLOAT: 6 and 5 mantissa bits, then 5 */
-                    r = small_float(c, ubits(c, aw[0], 11 * k, k < 2 ? 11 : 10), k < 2 ? 6 : 5);
-                    wd = 32;
-                } else {
-                    r = comp == 4 ? aw[k] : ubits(c, aw[k * comp / 4], (k * comp % 4) * 8, comp * 8);
-                    wd = comp * 8;
-                }
+                vf_component(&vt, f, aw, k, &r, &wd);
                 spv_emit_store(&c->e, raw[k], r);
                 spv_emit_store(&c->e, width[k], cu(c, wd));
             }
@@ -1404,7 +1409,7 @@ static void vertex_fetch_prologue(Ctx* c) {
         r[0] = u_select(c, flag[2], r[2], x);
         r[2] = u_select(c, flag[2], x, r[2]);
         const int integer = c->si->attr_int_mask >> i & 1;
-        for (u32 k = 0; k < 4; k++) c->fetched[i][k] = fetch_decode(c, r[k], wd[k], type, k, integer);
+        for (u32 k = 0; k < 4; k++) c->fetched[i][k] = vf_decode(&vt, r[k], wd[k], type, k, integer);
     }
     c->fetched_mask = mask;
     c->si->in_mask |= mask;
@@ -3056,34 +3061,25 @@ static u32 record_word(Ctx* c, u32 k) {
 }
 /* ---- the pool map (ShCaps.pool_map, shader.h's SH_MAP_*) ---- */
 
-/* word index of the draw's map: by its device address where the program reads global memory by address, else in the
-   storage buffer at the table set's SNX_TABLE_MAP, from the word the per-draw block names. A map holds every index
+/* word index of the draw's map, by its device address in the per-draw block (SH_DRAW_MAP). A map holds every index
    its directories name (map_slots clamps the others to 0), so the reads stay in it */
 static u32 map_word(Ctx* c, u32 index) {
-    if (gbuf_by_address(c)) {
-        const u32 t64 = u64_type(c);
-        u32 base = pair64(c, to_u(c, draw_component(c, SH_DRAW_MAP)), to_u(c, draw_component(c, SH_DRAW_MAP + 1)));
-        u32 at = op2(c, SPV_OP_I_ADD, t64, base, op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, t64, to64(c, index), c64(c, 2)));
-        return spv_emit_load_aligned(&c->e, c->t_u32, spv_emit_address_pointer(&c->e, c->t_u32, at), 4, 0);
-    }
-    if (!c->map) {
-        c->map = spv_emit_readonly_vec4_array(&c->e, c->t_v4u, c->t_u32, c->t_u32, g_spirv_translate.table_set,
-                                              SNX_TABLE_MAP, SH_MAP_WINDOW / 16, &c->map_ptr);
-        add_interface(c, c->map);
-    }
-    u32 at = spv_emit_iadd_u32(&c->e, c->t_u32, to_u(c, draw_component(c, SH_DRAW_MAP)), index);
-    return spv_emit_uniform_component(&c->e, c->map_ptr, c->map, c->zero,
-                                      spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, at, cu(c, 2)),
-                                      spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32, at, cu(c, 3)), c->t_u32);
+    const u32 t64 = u64_type(c);
+    u32 base = pair64(c, to_u(c, draw_component(c, SH_DRAW_MAP)), to_u(c, draw_component(c, SH_DRAW_MAP + 1)));
+    u32 at = op2(c, SPV_OP_I_ADD, t64, base, op2(c, SPV_OP_SHIFT_LEFT_LOGICAL, t64, to64(c, index), c64(c, 2)));
+    return spv_emit_load_aligned(&c->e, c->t_u32, spv_emit_address_pointer(&c->e, c->t_u32, at), 4, 0);
 }
 /* the 16-bit field half (0 low, 1 high) of map word index */
 static u32 map_half(Ctx* c, u32 index, u32 half) {
     return ubits(c, map_word(c, index), 16u * half, 16);
 }
-/* whether the pool map gives slot's view and sampler: a plain slot, its handle one word of a constant buffer */
+/* whether the pool map gives slot's view and sampler: a plain slot, its handle one word of a constant buffer, in a
+   program that reads global memory by address. The renderer puts only the map's device address in the per-draw
+   block. A program that reads its global memory through descriptors (a renderer set up for Maxwell programs, or no
+   constant buffer windows) takes the draw's texture words */
 static int map_slot(const Ctx* c, int slot) {
     const ShTex* t = &c->si->tex[slot];
-    return g_spirv_translate.pool_map && !(t->flags & (SNX_TEX_INDEXED | SNX_TEX_MEMORY)) && !t->bl2;
+    return g_spirv_translate.pool_map && gbuf_by_address(c) && shader_map_plain(t);
 }
 /* slot's word as the draw's texture words hold one (image slot | sampler slot << SNX_TABLE_SAMPLER_SHIFT), from the
    pool map: the handle the slot's constant buffer word holds, its TIC index (bits 0-19) and its TSC index (20-31),
@@ -3103,11 +3099,7 @@ static u32 map_slots(Ctx* c, int slot) {
                  op2(c, SPV_OP_U_LESS_THAN_EQUAL, c->t_bool, tsc, ubits(c, limits, 20, 12)));
     tic = u_select(c, ok, tic, c->zero);
     tsc = u_select(c, ok, tsc, c->zero);
-    const u32 ms = (t->flags & 2) != 0, type = t->type == 0 ? 1u : t->type;
-    const u32 cls = ms ? (t->array ? SH_MAP_CLASS_MS_ARRAY : SH_MAP_CLASS_MS)
-                    : type == 2 ? SH_MAP_CLASS_3D
-                    : type == 3 ? (t->array ? SH_MAP_CLASS_CUBE_ARRAY : SH_MAP_CLASS_CUBE)
-                                : (t->array ? SH_MAP_CLASS_2D_ARRAY : SH_MAP_CLASS_2D);
+    const u32 cls = shader_map_class(t);
     u32 page = map_word(c, spv_emit_iadd_u32(&c->e, c->t_u32,
                                              map_word(c, spv_emit_iadd_u32(&c->e, c->t_u32, header, cu(c, SH_MAP_TIC_DIR))),
                                              spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, tic,
@@ -3143,7 +3135,7 @@ static void table_element(Ctx* c, int slot) {
     /* after the attributes in a vertex program that fetches them, else after the global buffers, as render.c's
        stage_set_ writes them: by the stage too, as a ShaderInfo that a vertex program's translation set vertex_fetch on
        keeps it */
-    const u32 at = c->stage == ST_VS && c->si->vertex_fetch ? SH_RECORD_TEX_FETCH
+    const u32 at = c->stage == ST_VS && c->si->vertex_fetch ? SH_RECORD_FETCH_TEX(snx_popcount64(c->si->fetch_attrs))
                    : g_spirv_translate.gbuf_address         ? SH_RECORD_GBUF
                                                             : 0;
     u32 word = record_word(c, at + (u32)slot);
@@ -3158,10 +3150,31 @@ static void table_element(Ctx* c, int slot) {
        robustness doesn't reach */
     u32 image = spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32, word, cu(c, SNX_TABLE_IMAGES - 1));
     u32 sampler = spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_LOGICAL, c->t_u32, word, cu(c, SNX_TABLE_SAMPLER_SHIFT));
-    c->tex[slot] =
-        spv_emit_table_element(&c->e, c->tex_sampled[slot], c->tex_images[slot], image, c->table_samplers, sampler);
+    /* a program that finds its block by DrawIndex or the draw varying (draw_index_on) can be one of a run's draws, which
+       one indirect draw draws: the word, from each draw's block, differs between them, in one fragment warp too */
+    c->tex[slot] = spv_emit_table_element(&c->e, c->tex_sampled[slot], c->tex_images[slot], image, c->table_samplers,
+                                          sampler, draw_index_on(c));
 }
 /* the texture slot of a handle at byte offset off of a bank */
+/* the scalar type a plain texture slot is sampled as: an integer texture's header (the key's tex_int_mask, signed in
+   tex_sint_mask) gives an image of its integer type, as spirv_translate.c declares Maxwell's, so that the view the
+   renderer binds of it (vk_tex_bind_view) is of the image's numeric type (VUID-vkCmdDispatch-format-07753). A compare,
+   a table's slot and an indexed one stay float */
+static u32 tex_scalar(const Ctx* c, int slot, int shadow) {
+    if (shadow || !(c->si->tex_int_mask >> slot & 1)) return c->t_f32;
+    return c->si->tex_sint_mask >> slot & 1 ? c->t_i32 : c->t_u32;
+}
+/* the vec4 a sample of the slot gives, and that vec4 as the float bits the registers take: an integer texel's bits are
+   the register's, as the console's TEX writes them */
+static u32 tex_vec4(Ctx* c, int slot) {
+    const u32 scalar = c->tex_scalar[slot] ? c->tex_scalar[slot] : c->t_f32;
+    return scalar == c->t_f32 ? c->t_v4f : spv_emit_type_vec4(&c->e, scalar);
+}
+static u32 tex_bits(Ctx* c, int slot, u32 value) {
+    return c->tex_scalar[slot] && c->tex_scalar[slot] != c->t_f32
+               ? spv_emit_unary(&c->e, SPV_OP_BITCAST, c->t_v4f, value)
+               : value;
+}
 /* the texture slot of the handle at c[bank][off] with that view: ms for a multisampled 2D texture (ShTex.flags bit 1,
    which the renderer binds a multisampled view for) */
 static int tex_slot(Ctx* c, u32 bank, u32 off, u32 type, u32 array, u32 shadow, u32 ms) {
@@ -3188,7 +3201,8 @@ static int tex_slot(Ctx* c, u32 bank, u32 off, u32 type, u32 array, u32 shadow, 
     si->tex[i] = t;
     if (tex_table_slot(c, i, type, array, shadow, ms)) return i;
     /* a 1D texture is bound as a 2D one (shader.h) */
-    c->tex[i] = spv_emit_sampler_image(&c->e, c->t_f32, (u32)shader_vk_tex_set(c->stage), SNX_VKB_TEX + (u32)i,
+    c->tex_scalar[i] = tex_scalar(c, i, (int)shadow);
+    c->tex[i] = spv_emit_sampler_image(&c->e, c->tex_scalar[i], (u32)shader_vk_tex_set(c->stage), SNX_VKB_TEX + (u32)i,
                                        type == 0 ? 1 : type, (int)array, (int)shadow, ms ? 1 : 0, &c->tex_sampled[i]);
     add_interface(c, c->tex[i]);
     return i;
@@ -3374,11 +3388,13 @@ static u32 coord_vector(Ctx* c, const u32* f, u32 count) {
 }
 static void texture(Ctx* c, const Sm86Insn* in) {
     /* a handle from memory (TEX and TLD4 with it in a uniform register) has its slot from memory_handles and none in
-       the operand list, as a constant buffer handle */
+       the operand list, as a constant buffer handle. A TEX.B's or a TLD4.B's handle is the first of list1, its slot
+       prepare_handles' or memory_handles' */
     int memory = in->op == SM86_TEX_U || in->op == SM86_TLD4_U;
-    int bindless = in->op == SM86_TEX_B, op = bindless || in->op == SM86_TEX_U ? SM86_TEX
-                                              : in->op == SM86_TLD4_U          ? SM86_TLD4
-                                                                               : in->op;
+    int bindless = in->op == SM86_TEX_B || in->op == SM86_TLD4_B;
+    int op = in->op == SM86_TEX_B || in->op == SM86_TEX_U    ? SM86_TEX
+             : in->op == SM86_TLD4_B || in->op == SM86_TLD4_U ? SM86_TLD4
+                                                              : in->op;
     u32 type, array, coords;
     if (!tex_dim(sm86_field(in, 61, 3), &type, &array, &coords)) {
         fail(c, "%s dimension 6", sm86_ops[op].name);
@@ -3424,6 +3440,11 @@ static void texture(Ctx* c, const Sm86Insn* in) {
     u32 coord = coord_vector(c, f, count);
     u32 next = n0 + (u32)bindless, level = 0, dref = 0, off_reg = SM86_RZ;
     int indexed = (c->si->tex[slot].flags & SNX_TEX_INDEXED) != 0;
+    if (indexed && op == SM86_TLD4 && shadow) {
+        /* sample_indexed_shadow compares one texel: a gather's four have no path here */
+        fail(c, "TLD4.B of a table of handles with a depth reference");
+        return;
+    }
     u32 element = indexed ? indexed_element(c, slot, c->handle[c->handle[c->cur].ldc - 1].var) : 0;
     if (lod_mode == 2 || lod_mode == 3) level = to_f(c, rd(c, regs[next++]));
     if (offset) {
@@ -3441,8 +3462,9 @@ static void texture(Ctx* c, const Sm86Insn* in) {
         u32 comp = cu(c, sm86_field(in, 87, 2)), v[4];
         if (offset == 1) {
             u32 o = offset_vector(c, 0, 0, rd(c, off_reg), dims, used, 8);
-            result =
-                spv_emit_image_gather_ex(&c->e, c->t_v4f, c->tex_sampled[slot], c->tex[slot], coord, comp, dref, o);
+            result = tex_bits(c, slot,
+                              spv_emit_image_gather_ex(&c->e, tex_vec4(c, slot), c->tex_sampled[slot], c->tex[slot],
+                                                       coord, comp, dref, o));
         } else {
             for (u32 k = 0; k < 4; k++) {
                 u32 word = rd(c, off_reg >= SM86_RZ ? off_reg : off_reg + k / 2);
@@ -3451,14 +3473,17 @@ static void texture(Ctx* c, const Sm86Insn* in) {
                                                 offset_part(c, 0, 0, word, (k % 2) * 2 + 1, 8));
                 v[k] = spv_emit_vec4_extract(
                     &c->e, c->t_f32,
-                    spv_emit_image_gather_ex(&c->e, c->t_v4f, c->tex_sampled[slot], c->tex[slot], coord, comp, dref, o),
+                    tex_bits(c, slot,
+                             spv_emit_image_gather_ex(&c->e, tex_vec4(c, slot), c->tex_sampled[slot], c->tex[slot],
+                                                      coord, comp, dref, o)),
                     k);
             }
             result = spv_emit_vec4_construct(&c->e, c->t_v4f, v);
         }
     } else if (op == SM86_TLD4) {
-        result = spv_emit_image_gather_ex(&c->e, c->t_v4f, c->tex_sampled[slot], c->tex[slot], coord,
-                                          cu(c, sm86_field(in, 87, 2)), dref, 0);
+        result = tex_bits(c, slot,
+                          spv_emit_image_gather_ex(&c->e, tex_vec4(c, slot), c->tex_sampled[slot], c->tex[slot], coord,
+                                                   cu(c, sm86_field(in, 87, 2)), dref, 0));
     } else if (op == SM86_TMML) {
         u32 lod = spv_emit_image_query_lod(&c->e, c->t_v2f, c->tex_sampled[slot], c->tex[slot], coord);
         u32 v[4] = {0};
@@ -3521,8 +3546,10 @@ static void texture(Ctx* c, const Sm86Insn* in) {
         int reduce = shadow ? 0 : shader_minmax_slot(c->si->tex_minmax_mask, c->si->tex_minmax_max, slot);
         result = indexed && shadow ? sample_indexed_shadow(c, slot, element, coord, dref, mode, level, const_offset)
                  : reduce ? minmax_sample(c, slot, coord, (int)array, const_offset, reduce)
-                          : spv_emit_sample_image(&c->e, rtype, c->tex_sampled[slot], c->tex[slot], coord, dref, mode,
-                                                  level, const_offset, 0);
+                          : tex_bits(c, slot,
+                                     spv_emit_sample_image(&c->e, shadow ? rtype : tex_vec4(c, slot),
+                                                           c->tex_sampled[slot], c->tex[slot], coord, dref, mode, level,
+                                                           const_offset, 0));
         if (shadow) {
             u32 v[4] = {result, cf(c, 0.0f), cf(c, 0.0f), cf(c, 1.0f)};
             result = spv_emit_vec4_construct(&c->e, c->t_v4f, v);
@@ -3602,7 +3629,9 @@ static void texture_grad(Ctx* c, const Sm86Insn* in) {
     u32 coord = coord_vector(c, f, count);
     tex_results(c, in,
                 reduce ? minmax_sample(c, slot, coord, (int)array, 0, reduce)
-                       : spv_emit_sample_grad(&c->e, c->t_v4f, c->tex_sampled[slot], c->tex[slot], coord, gx, gy, 0),
+                       : tex_bits(c, slot,
+                                  spv_emit_sample_grad(&c->e, tex_vec4(c, slot), c->tex_sampled[slot], c->tex[slot],
+                                                       coord, gx, gy, 0)),
                 c->t_f32);
 }
 /* TLD: a texel at integer coordinates and an explicit level (bits 87-89, NAK's TexLodMode: 1 the base level, 3 a
@@ -3640,6 +3669,15 @@ static void texel_fetch(Ctx* c, const Sm86Insn* in) {
             v[k] = spv_emit_iadd_u32(&c->e, c->t_u32, v[k],
                                      spv_emit_unary(&c->e, SPV_OP_BITCAST, c->t_u32,
                                                     offset_part(c, 0, 0, rd(c, regs[n0 + (lod_mode == 3)]), k, 4)));
+    /* a 1D texture is bound as rows of 2^SH_TEXEL_ROW_SHIFT texels (shader.h): texel x is column x mod row of row
+       x / row, which is (x, 0) where the texture fits one row. A negative x lands in a negative row, out of the image */
+    if (type == 0 && !array) {
+        u32 x = spv_emit_unary(&c->e, SPV_OP_BITCAST, c->t_i32, v[0]);
+        v[1] = spv_emit_unary(
+            &c->e, SPV_OP_BITCAST, c->t_u32,
+            spv_emit_binary(&c->e, SPV_OP_SHIFT_RIGHT_ARITHMETIC, c->t_i32, x, cu(c, SH_TEXEL_ROW_SHIFT)));
+        v[0] = spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32, v[0], cu(c, (1u << SH_TEXEL_ROW_SHIFT) - 1));
+    }
     if (c->stage == ST_FS && type == 1) scaled_fetch(c, slot, &v[0], &v[1]);
     if (array) v[count++] = spv_emit_binary(&c->e, SPV_OP_BITWISE_AND, c->t_u32, rd(c, regs[0]), cu(c, 0xffff));
     u32 ivec = spv_emit_type_vector(&c->e, c->t_i32, count);
@@ -3650,9 +3688,12 @@ static void texel_fetch(Ctx* c, const Sm86Insn* in) {
     u32 level = lod_mode == 3 ? spv_emit_unary(&c->e, SPV_OP_BITCAST, c->t_i32, rd(c, regs[n0]))
                               : spv_emit_unary(&c->e, SPV_OP_BITCAST, c->t_i32, c->zero);
     u32 texel =
-        ms ? spv_emit_image_fetch_sample(&c->e, c->t_v4f, c->tex_sampled[slot], c->tex[slot], coord,
-                                         spv_emit_unary(&c->e, SPV_OP_BITCAST, c->t_i32, rd(c, regs[n0 + offset])))
-           : spv_emit_image_fetch(&c->e, c->t_v4f, c->tex_sampled[slot], c->tex[slot], coord, level);
+        tex_bits(c, slot,
+                 ms ? spv_emit_image_fetch_sample(&c->e, tex_vec4(c, slot), c->tex_sampled[slot], c->tex[slot], coord,
+                                                  spv_emit_unary(&c->e, SPV_OP_BITCAST, c->t_i32,
+                                                                 rd(c, regs[n0 + offset])))
+                    : spv_emit_image_fetch(&c->e, tex_vec4(c, slot), c->tex_sampled[slot], c->tex[slot], coord,
+                                           level));
     tex_results(c, in, texel, c->t_f32);
 }
 /* TXQ of the dimensions (bits 62-63 = 0): width, height, depth or layers, and the levels, at the level in register
@@ -4822,6 +4863,30 @@ static u32 fmul_over_w(Ctx* c, u32 i) {
    signed in rt_sint_mask) takes the registers' bits in an output of its own numeric type: Vulkan leaves a float
    output's values undefined in an integer attachment */
 static void epilogue(Ctx* c) {
+    if (c->stage == ST_VS && draw_index_on(c)) { /* the block's place, for the fragment program (draw_at) */
+        if (!c->draw_out) {
+            c->draw_out = spv_emit_output_vec4(&c->e, c->t_f32, SH_DRAW_INDEX_LOCATION);
+            add_interface(c, c->draw_out);
+            c->si->spec |= 1u << SH_SPEC_DRAW_VARYING; /* a vertex program's mark: it writes the block's place */
+        }
+        spv_emit_store(&c->e, c->draw_out, spv_emit_unary(&c->e, SPV_OP_CONVERT_U_TO_F, c->t_f32, draw_at(c)));
+    } else if ((c->stage == ST_TES || c->stage == ST_GS) && !(c->si->clip_enable & SNX_SH_NOT_LAST) &&
+               g_spirv_translate.draw_index && g_spirv_translate.cb_address && !c->draw_out &&
+               !(sm86_omap_generics(c->sph) >> SH_DRAW_INDEX_LOCATION & 1)) {
+        /* the last stage before the rasterizer declares the generic, never written: the fragment program's input
+           there needs an output in the stage before it (VUID-RuntimeSpirv-OpEntryPoint-08743). Its
+           SH_SPEC_DRAW_VARYING is 0 after this stage, so it reads push.x, not the input */
+        c->draw_out = spv_emit_output_vec4(&c->e, c->t_f32, SH_DRAW_INDEX_LOCATION);
+        add_interface(c, c->draw_out);
+    } else if (c->stage == ST_MS && g_spirv_translate.draw_index && g_spirv_translate.cb_address && !c->draw_out &&
+               !(sm86_omap_generics(c->sph) >> SH_DRAW_INDEX_LOCATION & 1) &&
+               !(c->si->mesh.prim_sph[0] && sm86_omap_generics(c->si->mesh.prim_sph) >> SH_DRAW_INDEX_LOCATION & 1)) {
+        /* the same for a mesh program, the last stage before the rasterizer: an output of one float for each vertex
+           (mesh_outputs' arrays), never written */
+        c->draw_out = spv_emit_interface_variable(&c->e, SPV_STORAGE_OUTPUT, c->t_f32, c->t_u32,
+                                                  c->si->mesh.max_vertices, SPV_NOT_BUILTIN, SH_DRAW_INDEX_LOCATION, 0);
+        add_interface(c, c->draw_out);
+    }
     if (c->stage == ST_VS && c->position && !(c->si->clip_enable & SNX_SH_NOT_LAST)) vertex_depth_fix(c);
     if (c->stage == ST_GS && c->passthrough) gs_passthrough(c);
     if (c->stage != ST_FS) return;
@@ -6133,7 +6198,7 @@ static int mh_may_write(const Sm86Insn* in, int file, u32 r) {
             case SM86_LOP3:
             case SM86_ULOP3: return uk == u && p81;
             case SM86_UVOTE: return u && p81;
-            case SM86_R2P: return !u;
+            case SM86_R2P: return !u && (in->b.kind != SM86_SRC_IMM || (in->b.value >> r & 1)); /* its mask's */
             case SM86_VOTE:
             case SM86_MATCH:
             case SM86_SHFL_II:
@@ -6180,27 +6245,79 @@ static int mh_may_write(const Sm86Insn* in, int file, u32 r) {
         for (u32 j = c->jump_first[k]; j < c->jump_first[(k) + 1]; j++)                                                \
             if (!seen[c->jump_from[j]]) seen[c->jump_from[j]] = 1, stack[top++] = c->jump_from[j];                     \
     } while (0)
-/* The one instruction whose write of value r of the file reaches instruction i on every path there, unguarded, as
-   reaching_write finds a register's: -1 when that can't be shown, -2 for RZ, URZ and PT, which no one writes */
-static int mh_writer(Ctx* c, u32 i, int file, u32 r) {
+/* an instruction's guard as mh_guard holds it: 0 for none (PT), else 0x80, a uniform predicate at bit 4
+   (sm86_uniform_guard), the negation at bit 3, the predicate */
+static u32 mh_guard_code(const Sm86Insn* in) {
+    return in->pred == SM86_PT && !in->pred_not
+               ? 0
+               : 0x80u | (u32)sm86_uniform_guard(in) << 4 | (u32)in->pred_not << 3 | in->pred;
+}
+/* the file of a guard's predicate (mh_guard_code) */
+static int mh_guard_file(u32 g) { return g & 0x10u ? MH_UP : MH_P; }
+/* The one instruction whose write of value r of the file reaches instruction i on every path there, as
+   reaching_write finds a register's: -1 when that can't be shown, -2 for RZ, URZ and PT, which no one writes. A
+   write needs no guard, or the one of c->mh_guard, or one that guard implies (mh_guard_implied): the compiler computes
+   a handle under the guard of the texture instruction that takes it (@P1 MOV R18 = c[3][0x70], @P1 LOP3 R18 = R18 |
+   c[3][0x78], then @P1 TEX.B of R18), and where the texture instruction runs, so does that write, when no write of
+   the guard's predicate lies between them. *changed: one does (the writer's own too), so that the
+   instructions before it can't count on the guard. A write under another guard, or under that one with such a write
+   between, is a conditional one (*cond): the value is the write's where its guard holds and the one before it where it
+   doesn't, which sm86_eval decides with the guard's predicate (mh_add). One program makes a handle so: UR4 =
+   c[4][0x8], UP0 = UR4 != 0, @UP0 UR4 = c[3][0x20], @UP0 UR4 |= c[3][0x48], P2 = UP0, then @P2 TEX of UR4 */
+static int mh_writer(Ctx* c, u32 i, int file, u32 r, int* changed, int* cond);
+/* whether guard g (a lane's predicate), which holds at instruction i, implies the uniform guard of instruction k: its
+   predicate is a VOTEU of g's predicate, as written there and at i alike. With ALL, a lane where the predicate is false
+   sees the vote false; with ANY, one where it is true sees it true. The compiler computes a handle in uniform registers
+   so: UP0 = VOTEU.ALL(P0), @!UP0 ULOP3 UR4 = UR8 | UR4, then @!P0 TEX of UR4 */
+static int mh_guard_implied(Ctx* c, u32 i, u32 k, u32 g) {
+    u32 w = mh_guard_code(&c->in[k]), keep = c->mh_guard;
+    if (!g || (g & 0x10u) || !(w & 0x10u)) return 0;
+    int changed, cond, ok = 0;
+    c->mh_guard = 0;
+    int v = mh_writer(c, k, MH_UP, w & 7, &changed, &cond);
+    if (v >= 0 && !cond && c->in[v].op == SM86_UVOTE && sm86_always(&c->in[v])) {
+        const Sm86Insn* vi = &c->in[v];
+        u32 how = sm86_field(vi, 72, 2), p = sm86_field(vi, 87, 3), neg = sm86_field(vi, 90, 1);
+        /* g holds where the lane's vote input is false (ALL) or true (ANY), and w is the vote's !UP or UP */
+        int lane = (g & 7) == p && p < SM86_PT && (how == 0 ? (g >> 3 & 1) != neg : how == 1 && (g >> 3 & 1) == neg);
+        int vote = sm86_field(vi, 81, 3) == (w & 7) && (w >> 3 & 1) == (how == 0);
+        int pv = mh_writer(c, v, MH_P, p, &changed, &cond),
+            pi = pv >= 0 ? mh_writer(c, i, MH_P, p, &changed, &cond) : -1;
+        ok = lane && vote && pv >= 0 && pv == pi;
+    }
+    c->mh_guard = keep;
+    return ok;
+}
+static int mh_writer(Ctx* c, u32 i, int file, u32 r, int* changed, int* cond) {
+    *changed = 0;
+    *cond = 0;
     if ((file == MH_R && r >= SM86_RZ) || (file == MH_UR && r >= SM86_URZ) || (file >= MH_P && r >= SM86_PT)) return -2;
     if (!flow_sources(c)) return -1;
-    u32 n = c->n, *stack = malloc(((size_t)n + 1) * sizeof *stack), top = 0;
+    u32 n = c->n, *stack = malloc(((size_t)n + 1) * sizeof *stack), top = 0, g = c->mh_guard;
     u8* seen = calloc((size_t)n + 1, 1);
-    int ok = stack && seen, found = -1;
+    int ok = stack && seen, found = -1, under = 0, other = 0;
     if (ok) MH_FLOW_PREDS(i);
     while (ok && top) {
         u32 k = stack[--top];
         const Sm86Insn* in = &c->in[k];
+        if (g && mh_may_write(in, mh_guard_file(g), g & 7)) *changed = 1;
         if (!mh_may_write(in, file, r)) {
             MH_FLOW_PREDS(k);
             continue;
         }
-        if (!sm86_always(in) || (found >= 0 && (u32)found != k)) ok = 0;
+        int guarded =
+            !sm86_always(in) && g && !sm86_has_cond(in) && (mh_guard_code(in) == g || mh_guard_implied(c, i, k, g));
+        if ((!sm86_always(in) && sm86_has_cond(in)) || (found >= 0 && (u32)found != k)) ok = 0;
+        under |= guarded;
+        other |= !sm86_always(in) && !guarded;
         found = (int)k;
     }
     free(stack);
     free(seen);
+    if (ok && under && *changed) under = 0, other = 1;
+    if (other && file >= MH_P) ok = 0; /* a predicate's conditional write: not taken */
+    if (ok && under) c->mh_used = 1;
+    *cond = ok && other;
     return ok ? found : -1;
 }
 #undef MH_FLOW_PREDS
@@ -6216,9 +6333,20 @@ static int mh_fail(Ctx* c, const char* fmt, ...) {
     return 0;
 }
 static int mh_add(Ctx* c, u32 k, u32 reader);
+/* the writer k of a value that instruction at reads joins ShaderInfo.memh, under the guard only where no write of its
+   predicate lies between them */
+static int mh_add_under(Ctx* c, u32 k, u32 at, int changed, int cond) {
+    u32 g = c->mh_guard;
+    if (changed) c->mh_guard = 0;
+    c->mh_take_cond = cond;
+    int ok = mh_add(c, k, at);
+    c->mh_guard = g;
+    return ok;
+}
 /* instruction at, of ShaderInfo.memh or the texture instruction, reads value r of the file: its writer joins them */
 static int mh_need(Ctx* c, u32 at, int file, u32 r) {
-    int k = mh_writer(c, at, file, r);
+    int changed, cond;
+    int k = mh_writer(c, at, file, r, &changed, &cond);
     if (k == -2) return 1;
     if (k < 0 || (u32)k >= at)
         return mh_fail(c, "a texture handle from memory whose %s%u at %u has no one writer before", mh_file_name(file),
@@ -6233,7 +6361,7 @@ static int mh_need(Ctx* c, u32 at, int file, u32 r) {
         c->mh_dep = grown, c->mh_dep_cap = cap;
     }
     c->mh_dep[c->nmh_dep++] = (MhDep){at, (u32)file, r, (u32)k};
-    return mh_add(c, (u32)k, at);
+    return mh_add_under(c, (u32)k, at, changed, cond);
 }
 static int mh_src(Ctx* c, u32 at, const Sm86Src* s) {
     if (s->kind == SM86_SRC_REG) return mh_need(c, at, MH_R, s->reg);
@@ -6245,9 +6373,22 @@ static int mh_src(Ctx* c, u32 at, const Sm86Src* s) {
 static int mh_pred(Ctx* c, u32 at, int uniform, u32 field) {
     return mh_need(c, at, uniform ? MH_UP : MH_P, sm86_field(&c->in[at], field, 3));
 }
-/* instruction k, which reader reads, joins ShaderInfo.memh, with the writers of what it reads */
+static int mh_sources(Ctx* c, u32 k);
+/* instruction k, which reader reads, joins ShaderInfo.memh, with the writers of what it reads. One already there that
+   took a write under a guard holds for a reader under that guard alone */
 static int mh_add(Ctx* c, u32 k, u32 reader) {
-    if (c->mh_mark[k]) return 1;
+    int cond = c->mh_take_cond;
+    c->mh_take_cond = 0;
+    if (c->mh_mark[k]) {
+        if (cond && !c->mh_cond[k])
+            return mh_fail(c, "a texture handle from memory made with %s at %u under another guard",
+                           sm86_ops[c->in[k].op].name, k);
+        if (c->mh_gneed[k] && c->mh_gneed[k] != c->mh_guard)
+            return mh_fail(c, "a texture handle from memory made with %s at %u under another guard",
+                           sm86_ops[c->in[k].op].name, k);
+        c->mh_used |= c->mh_gneed[k] != 0;
+        return 1;
+    }
     const Sm86Insn* in = &c->in[k];
     if (!sm86_eval_takes(in))
         return mh_fail(c, "a texture handle from memory made with %s at %u (for %u)", sm86_ops[in->op].name, k, reader);
@@ -6255,7 +6396,25 @@ static int mh_add(Ctx* c, u32 k, u32 reader) {
         return mh_fail(c, "texture handles from memory made with more than %u instructions", SH_MEMH_MAX);
     c->nmh++;
     c->mh_mark[k] = 1;
+    c->mh_cond[k] = (u8)cond;
     c->mh_new[c->nmh_new++] = k;
+    int outer = c->mh_used;
+    c->mh_used = 0;
+    int ok = mh_sources(c, k);
+    /* a conditional write: its guard's predicate, and what its destination held before it */
+    if (ok && cond) {
+        int u = mh_uniform_dst(in);
+        u32 d = u && sm86_ops[in->op].kind != SM86_K_UALU ? sm86_field(in, 16, 6) : in->dst;
+        ok = mh_need(c, k, mh_guard_file(mh_guard_code(in)), in->pred);
+        for (u32 w = 0; ok && w < mh_words(in); w++) ok = mh_need(c, k, u ? MH_UR : MH_R, d + w);
+    }
+    c->mh_gneed[k] = (u8)(c->mh_used ? c->mh_guard : 0);
+    c->mh_used |= outer;
+    return ok;
+}
+/* the writers of what instruction k of ShaderInfo.memh reads join it */
+static int mh_sources(Ctx* c, u32 k) {
+    const Sm86Insn* in = &c->in[k];
     int op = in->op, u = sm86_ops[op].kind == SM86_K_UALU;
     switch (op) {
         case SM86_MOV:
@@ -6321,16 +6480,93 @@ static int mh_add(Ctx* c, u32 k, u32 reader) {
         default: return mh_fail(c, "a texture handle from memory made with %s", sm86_ops[op].name);
     }
 }
-/* the probe (SH_PROBE, by instruction index until mh_finish) of value r of the file at texture instruction at, whose
-   writer joins ShaderInfo.memh: ~0 when it can't */
-static u32 mh_probe(Ctx* c, u32 at, int file, u32 r) {
-    int k = mh_writer(c, at, file, r);
-    if (k < 0 || (u32)k >= at) {
-        mh_fail(c, "a texture handle from memory whose %s%u at %u has no one writer before", mh_file_name(file), r, at);
-        return SH_PROBE_NONE;
+/* the condition (mh_guard_code) that the edge from instruction j to k carries: a BRA guarded by a predicate alone (its
+   operand PT) jumps where the guard holds and goes on to the next instruction where it doesn't. 0 for none */
+static u32 mh_edge_guard(Ctx* c, u32 j, u32 k) {
+    const Sm86Insn* in = &c->in[j];
+    if (in->op != SM86_BRA || sm86_always(in) || sm86_never(in) || in->pred == SM86_PT ||
+        sm86_field(in, 87, 3) != SM86_PT || sm86_field(in, 90, 1))
+        return 0;
+    u32 t = sm86_branch_target(in, j);
+    if (t == j + 1) return 0;
+    return t == k ? mh_guard_code(in) : k == j + 1 ? mh_guard_code(in) ^ 8u : 0;
+}
+#define MH_GUARD_PREDS(k)                                                                                              \
+    do {                                                                                                               \
+        if ((k) == 0) ok = 0;                                                                                          \
+        if ((k) > 0 && falls_through(&c->in[(k) - 1])) MH_GUARD_EDGE((k) - 1, k);                                      \
+        for (u32 e = c->jump_first[k]; e < c->jump_first[(k) + 1]; e++) MH_GUARD_EDGE(c->jump_from[e], k);             \
+    } while (0)
+#define MH_GUARD_EDGE(j, k)                                                                                            \
+    do {                                                                                                               \
+        u32 eg = mh_edge_guard(c, j, k);                                                                               \
+        if (!g && eg) g = eg;                                                                                          \
+        if ((!eg || eg != g) && !seen[j]) seen[j] = 1, stack[top++] = (j);                                             \
+    } while (0)
+/* The guard under which instruction i runs though it has none of its own, 0 when none shows: every path to it from the
+   program's start takes an edge of a BRA that holds the guard (the fall-through of @!P0 BRA, the jump of @P0 BRA), and
+   no write of the guard's predicate lies after that edge on the way to i. The compiler computes the handle of a texture
+   instruction inside a block that a branch skips before the branch, under its predicate: @P6 MOV R49 = c[3][0x18],
+   @P6 LOP3 R49 = R49 | c[3][0x60], later @!P6 BRA past the block and an unguarded TLD4.B of R49 in it. The first
+   walk back names the guard by the first such edge it finds, the second checks it on every path */
+static u32 mh_flow_guard(Ctx* c, u32 i) {
+    if (!flow_sources(c)) return 0;
+    u32 n = c->n, *stack = malloc(((size_t)n + 1) * sizeof *stack), top = 0, g = 0;
+    u8* seen = calloc((size_t)n + 1, 1);
+    int ok = stack && seen;
+    if (ok) MH_GUARD_PREDS(i);
+    while (ok && top && !g) {
+        u32 k = stack[--top];
+        MH_GUARD_PREDS(k);
     }
-    if (!mh_add(c, (u32)k, at)) return SH_PROBE_NONE;
-    return SH_PROBE(k, file == MH_UR, r);
+    if (ok && g) {
+        memset(seen, 0, (size_t)n + 1);
+        top = 0;
+        MH_GUARD_PREDS(i);
+        while (ok && top) {
+            u32 k = stack[--top];
+            if (mh_may_write(&c->in[k], mh_guard_file(g), g & 7))
+                ok = 0;
+            else
+                MH_GUARD_PREDS(k);
+        }
+    }
+    free(stack);
+    free(seen);
+    return ok ? g : 0;
+}
+#undef MH_GUARD_EDGE
+#undef MH_GUARD_PREDS
+/* the probe (SH_PROBE, by instruction index until mh_finish) of value r of the file at texture instruction at, whose
+   writer joins ShaderInfo.memh: ~0 when it can't. The handle's value matters where the texture instruction runs,
+   under its guard, or under the one its block runs under where it has none (mh_flow_guard) */
+static u32 mh_probe(Ctx* c, u32 at, int file, u32 r) {
+    int changed, cond;
+    c->mh_guard = mh_guard_code(&c->in[at]);
+    if (!c->mh_guard) c->mh_guard = mh_flow_guard(c, at);
+    c->mh_used = 0;
+    int k = mh_writer(c, at, file, r, &changed, &cond);
+    int ok = k >= 0 && (u32)k < at;
+    if (!ok)
+        mh_fail(c, "a texture handle from memory whose %s%u at %u has no one writer before", mh_file_name(file), r, at);
+    else
+        ok = mh_add_under(c, (u32)k, at, changed, cond);
+    c->mh_guard = 0;
+    return ok ? SH_PROBE(k, file == MH_UR, r) : SH_PROBE_NONE;
+}
+/* whether an instruction of ShaderInfo.memh writes a value between its writer and an instruction there that reads it,
+   which the renderer, running only the list in order, would read instead (why in mh_why). memory_handles asks after
+   each texture instruction's handle, and samples one that brings such an instruction as none: one game's compute
+   program wrote UR6 twice for two handles, and as one list of the two it was not translated at all */
+static int mh_conflict(Ctx* c) {
+    for (u32 d = 0; d < c->nmh_dep; d++) {
+        const MhDep* x = &c->mh_dep[d];
+        for (u32 j = x->writer + 1; j < x->at; j++)
+            if (c->mh_mark[j] && mh_may_write(&c->in[j], (int)x->file, x->reg))
+                return !mh_fail(c, "a texture handle from memory whose %s%u another of its instructions writes",
+                                mh_file_name((int)x->file), x->reg);
+    }
+    return 0;
 }
 /* ShaderInfo.memh in program order. Each value an instruction there reads must be the one its writer left: no other
    instruction of the list between the two may write it, as the renderer runs only the list, in order */
@@ -6339,7 +6575,9 @@ static int mh_finish(Ctx* c) {
     for (u32 k = 0; k < c->n; k++) {
         if (!c->mh_mark[k]) continue;
         c->mh_pos[k] = pos + 1;
-        c->si->memh[pos][0] = c->in[k].lo;
+        /* sm86_eval keeps a conditional write's guard; the others run where the texture instruction does (their
+           guard PT) */
+        c->si->memh[pos][0] = c->mh_cond[k] ? c->in[k].lo : (c->in[k].lo & ~0xf000ull) | 0x7000ull;
         c->si->memh[pos][1] = c->in[k].hi;
         pos++;
     }
@@ -6386,23 +6624,33 @@ static int tex_slot_memory(Ctx* c, u32 tex_probe, int smp, u32 smp_probe, u32 ty
     t.flags = (u8)(SNX_TEX_MEMORY | (ms ? 2 : 0));
     si->tex[i] = t;
     if (!tex_table_slot(c, i, type, array, shadow, ms)) {
+        c->tex_scalar[i] = tex_scalar(c, i, (int)shadow);
         c->tex[i] =
-            spv_emit_sampler_image(&c->e, c->t_f32, (u32)shader_vk_tex_set(c->stage), SNX_VKB_TEX + (u32)i,
+            spv_emit_sampler_image(&c->e, c->tex_scalar[i], (u32)shader_vk_tex_set(c->stage), SNX_VKB_TEX + (u32)i,
                                    type == 0 ? 1 : type, (int)array, (int)shadow, ms ? 1 : 0, &c->tex_sampled[i]);
         add_interface(c, c->tex[i]);
     }
     return i;
 }
 static int tex_operands(const Sm86Insn* in, u32 n0, u32 n1, u32* regs);
-/* the register of a TEX.B's handle, the first of list1 (as prepare_handles finds it): RZ when it can't tell */
-static u32 tex_b_handle_reg(const Sm86Insn* in) {
-    u32 type, array, coords, regs[8], lod = sm86_field(in, 87, 3);
-    if (!tex_dim(sm86_field(in, 61, 3), &type, &array, &coords)) return SM86_RZ;
-    u32 n0 = array + coords, n1 = 1 + (lod == 2 || lod == 3) + sm86_field(in, 76, 1) + sm86_field(in, 78, 1);
-    return tex_operands(in, n0, n1, regs) ? regs[n0] : SM86_RZ;
+/* the values of a TEX.B's or a TLD4.B's list1 (nak_nir_lower_tex.c): the handle; TEX's LOD or bias and its offset
+   register, or TLD4's offset registers, one or two by its offset mode (bits 76-77; its bits 87-88 are the gather's
+   component, not a LOD mode); then the depth reference */
+static u32 tex_b_list1(const Sm86Insn* in) {
+    u32 lod = sm86_field(in, 87, 3);
+    u32 more = in->op == SM86_TLD4_B ? sm86_field(in, 76, 2) : (lod == 2 || lod == 3) + sm86_field(in, 76, 1);
+    return 1 + more + sm86_field(in, 78, 1);
 }
-/* the handle register of a TEX.B, or of a TXQ.B: its first source, the level in the register after it (NAK's OpTxq
-   with TexRef::Bindless) */
+/* the register of a TEX.B's or a TLD4.B's handle, the first of list1 (as prepare_handles finds it): RZ when it can't
+   tell */
+static u32 tex_b_handle_reg(const Sm86Insn* in) {
+    u32 type, array, coords, regs[8];
+    if (!tex_dim(sm86_field(in, 61, 3), &type, &array, &coords)) return SM86_RZ;
+    u32 n0 = array + coords;
+    return tex_operands(in, n0, tex_b_list1(in), regs) ? regs[n0] : SM86_RZ;
+}
+/* the handle register of a TEX.B or a TLD4.B, or of a TXQ.B: its first source, the level in the register after it
+   (NAK's OpTxq with TexRef::Bindless) */
 static u32 handle_b_reg(const Sm86Insn* in) {
     return in->op == SM86_TXQ_B ? sm86_field(in, 24, 8) : tex_b_handle_reg(in);
 }
@@ -6428,16 +6676,18 @@ static void memory_handles(Ctx* c) {
     for (u32 i = 0; i < n; i++) {
         int op = c->in[i].op;
         any |= op == SM86_TEX_U || op == SM86_TLD_U || op == SM86_TLD4_U || op == SM86_TXD_U || op == SM86_TXQ_U ||
-               ((op == SM86_TEX_B || op == SM86_TXQ_B) && handle_b_reg(&c->in[i]) < SM86_RZ &&
+               ((op == SM86_TEX_B || op == SM86_TLD4_B || op == SM86_TXQ_B) && handle_b_reg(&c->in[i]) < SM86_RZ &&
                 !tex_b_cbuf_handle(c, i, handle_b_reg(&c->in[i])));
     }
     if (!any) return;
     c->mh_mark = calloc((size_t)n + 1, 1);
+    c->mh_gneed = calloc((size_t)n + 1, 1);
+    c->mh_cond = calloc((size_t)n + 1, 1);
     c->mh_pos = calloc((size_t)n + 1, sizeof *c->mh_pos);
     c->mh_new = calloc((size_t)n + 1, sizeof *c->mh_new);
     u32(*probe)[2] = malloc(((size_t)n + 1) * sizeof *probe); /* ~0 for none */
     if (!c->handle) c->handle = calloc((size_t)n + 1, sizeof *c->handle);
-    if (!c->mh_mark || !c->mh_pos || !c->mh_new || !probe || !c->handle) {
+    if (!c->mh_mark || !c->mh_gneed || !c->mh_cond || !c->mh_pos || !c->mh_new || !probe || !c->handle) {
         free(probe);
         fail(c, "out of memory");
         return;
@@ -6450,7 +6700,7 @@ static void memory_handles(Ctx* c) {
         const Sm86Insn* in = &c->in[i];
         int op = in->op, u = op == SM86_TEX_U || op == SM86_TLD_U || op == SM86_TLD4_U || op == SM86_TXQ_U ||
                              op == SM86_TXD_U;
-        int b = op == SM86_TEX_B || op == SM86_TXQ_B;
+        int b = op == SM86_TEX_B || op == SM86_TLD4_B || op == SM86_TXQ_B;
         u32 reg = b ? handle_b_reg(in) : SM86_RZ;
         if (!u && !(b && reg < SM86_RZ && !tex_b_cbuf_handle(c, i, reg))) continue;
         u32 ur = sm86_field(in, 40, 6), nmh = c->nmh, ndep = c->nmh_dep;
@@ -6462,7 +6712,7 @@ static void memory_handles(Ctx* c) {
         c->mh_why[0] = 0;
         probe[i][0] = mh_probe(c, i, u ? MH_UR : MH_R, u ? ur : reg);
         if (u && probe[i][0] != SH_PROBE_NONE) probe[i][1] = mh_probe(c, i, MH_UR, ur + 1);
-        if (probe[i][0] == SH_PROBE_NONE || (u && probe[i][1] == SH_PROBE_NONE)) {
+        if (probe[i][0] == SH_PROBE_NONE || (u && probe[i][1] == SH_PROBE_NONE) || mh_conflict(c)) {
             for (u32 k = 0; k < c->nmh_new; k++) c->mh_mark[c->mh_new[k]] = 0;
             c->nmh = nmh, c->nmh_dep = ndep;
             probe[i][0] = SH_PROBE_NONE, probe[i][1] = u ? SH_PROBE_NONE : ~0u;
@@ -6482,7 +6732,7 @@ static void memory_handles(Ctx* c) {
             int query = op == SM86_TXQ_U || op == SM86_TXQ_B;
             if (probe[i][0] == ~0u || query != (pass == 1)) continue;
             if (op != SM86_TEX_U && op != SM86_TLD_U && op != SM86_TLD4_U && op != SM86_TXD_U && !query &&
-                op != SM86_TEX_B)
+                op != SM86_TEX_B && op != SM86_TLD4_B)
                 continue;
             u32 tex = mh_final(c, probe[i][0]), smp = probe[i][1] == ~0u ? 0 : mh_final(c, probe[i][1]);
             int has_smp = probe[i][1] != ~0u;
@@ -6542,16 +6792,17 @@ static void prepare_handles(Ctx* c) {
     memory_handles(c);
     for (u32 i = 0; i < c->n && !c->failed; i++) {
         const Sm86Insn* in = &c->in[i];
-        if (in->op != SM86_TEX_B || (c->handle && c->handle[i].slot)) continue; /* memory_handles' */
-        u32 type, array, coords, regs[8], lod = sm86_field(in, 87, 3);
+        if ((in->op != SM86_TEX_B && in->op != SM86_TLD4_B) || (c->handle && c->handle[i].slot))
+            continue; /* memory_handles' */
+        const char* name = sm86_ops[in->op].name;
+        u32 type, array, coords, regs[8];
         if (!tex_dim(sm86_field(in, 61, 3), &type, &array, &coords)) {
-            fail(c, "TEX.B dimension 6");
+            fail(c, "%s dimension 6", name);
             return;
         }
-        u32 shadow = sm86_field(in, 78, 1), n0 = array + coords;
-        u32 n1 = 1 + (lod == 2 || lod == 3) + sm86_field(in, 76, 1) + shadow;
+        u32 shadow = sm86_field(in, 78, 1), n0 = array + coords, n1 = tex_b_list1(in);
         if (!tex_operands(in, n0, n1, regs)) {
-            fail(c, "TEX.B with %u operands in the scalar form", n0 + n1);
+            fail(c, "%s with %u operands in the scalar form", name, n0 + n1);
             return;
         }
         if (!c->handle) c->handle = calloc((size_t)c->n + 1, sizeof *c->handle);
@@ -6565,7 +6816,7 @@ static void prepare_handles(Ctx* c) {
         const Sm86Insn* w = k >= 0 ? &c->in[k] : NULL;
         int slot = -1;
         if (!w) {
-            fail(c, "TEX.B whose handle R%u has no one writer", regs[n0]);
+            fail(c, "%s whose handle R%u has no one writer", name, regs[n0]);
         } else if (w->op == SM86_MOV && w->b.kind == SM86_SRC_CBUF && !w->b.bindless) {
             slot = tex_slot(c, w->b.bank, w->b.value, type, array, shadow, 0);
         } else if (w->op == SM86_LDC && sm86_field(w, 73, 3) == 4 && !sm86_field(w, 78, 2)) {
@@ -6579,9 +6830,9 @@ static void prepare_handles(Ctx* c) {
                 if (!g_spirv_translate.texture_arrays || c->stage == ST_CS) {
                     /* a compute program's table doesn't come here: tex_b_cbuf_handle leaves its TEX.B to
                        memory_handles, which gives it a slot (the dispatch's element, or none) or fails the program */
-                    fail(c, "TEX.B of a table of handles, without texture arrays");
+                    fail(c, "%s of a table of handles, without texture arrays", name);
                 } else if (!handle_table_index(c, m, &stride, &base)) {
-                    fail(c, "TEX.B of a table of handles, indexed by %s",
+                    fail(c, "%s of a table of handles, indexed by %s", name,
                          mul ? sm86_ops[mul->op].name : "several writes");
                 } else {
                     /* the index of a FLO on a 32-bit mask */
@@ -6600,7 +6851,7 @@ static void prepare_handles(Ctx* c) {
                 }
             }
         } else {
-            fail(c, "TEX.B whose handle comes from %s", sm86_ops[w->op].name);
+            fail(c, "%s whose handle comes from %s", name, sm86_ops[w->op].name);
         }
         if (slot >= 0) c->handle[i].slot = (u32)slot + 1;
     }
@@ -6741,8 +6992,8 @@ static u32 pair_value(Ctx* c, const Sm86Insn* in, u32 i) {
 u32* sm86_to_spirv(const u8* code, u32 bytes, int stage, const u32* sph, ShaderInfo* si, size_t* word_count) {
     return sm86_to_spirv_ftz(code, bytes, stage, sph, si, word_count, SH_FTZ_EMULATE, SM86_LANES_WARP);
 }
-u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, ShaderInfo* si, size_t* word_count,
-                       int can_flush, int lanes) {
+static u32* sm86_translate_once(const u8* code, u32 bytes, int stage, const u32* sph, ShaderInfo* si,
+                                size_t* word_count, int can_flush, int lanes, int no_draw_index, int* clash) {
     /* the whole SM86 translation, with the clock read only when a client can take the plot */
     int trace = snx_tracy_enter();
     u64 t0 = trace ? plat_ns() : 0;
@@ -6786,6 +7037,7 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
     c->si = si;
     c->stage = stage;
     c->lanes = lanes;
+    c->no_draw_index = no_draw_index;
     c->sph = sph ? sph : zero_sph;
     c->in = insn;
     c->n = n;
@@ -7013,6 +7265,17 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
             if (c->position) spv_emit_store(e, c->position, empty);
             for (u32 i = 0; i < 32; i++)
                 if (c->out_attr[i]) spv_emit_store(e, c->out_attr[i], empty);
+            /* the point size, which a list of points needs from the stage before the rasterizer (Vulkan's
+               VUID-vkCmdDraw-primitiveTopology-10748, without maintenance5): the 3D engine's (pc[12], render.c) where
+               the program writes none, as spirv_translate.c gives Maxwell's, else 1 until its own write */
+            int writes_size = 0;
+            for (u32 i = 0; i < n && !writes_size; i++)
+                if (insn[i].op == SM86_AST)
+                    for (u32 k = 0; k <= sm86_field(&insn[i], 74, 2); k++)
+                        if (sm86_field(&insn[i], 40, 10) + 4 * k == 0x6c) writes_size = 1;
+            c->point_size = spv_emit_point_size_output(e, c->t_f32);
+            add_interface(c, c->point_size);
+            spv_emit_store(e, c->point_size, writes_size ? cf(c, 1.0f) : push_component(c, 12));
         }
         for (u32 plane = 0; plane < 8 && c->clip; plane++)
             spv_emit_store(e, spv_emit_output_element_pointer(e, c->t_f32, c->clip, cu(c, plane)), cf(c, 0.0f));
@@ -7089,6 +7352,14 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
         if (se.open && !c->failed) {
             epilogue(c);
             coop_end(c);
+        }
+        /* a fragment program that reads nothing of the block can be in a run as it is: the mark that it can */
+        if (!c->failed && c->stage == ST_FS && draw_index_on(c)) c->si->spec |= 1u << SH_SPEC_DRAW_VARYING;
+        /* the generic that carries the block's place (draw_index): a program that uses it itself can't have it */
+        if (!c->failed && draw_index_on(c) &&
+            ((c->si->out_mask | (c->stage == ST_FS ? c->si->in_mask : 0)) >> SH_DRAW_INDEX_LOCATION & 1)) {
+            c->draw_index_clash = 1;
+            fail(c, "generic %u, which draw_index takes", SH_DRAW_INDEX_LOCATION);
         }
         spv_emit_function_end(e);
         free(pair_first);
@@ -7169,6 +7440,8 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
     free(c->fused);
     free(c->handle);
     free(c->mh_mark);
+    free(c->mh_gneed);
+    free(c->mh_cond);
     free(c->mh_pos);
     free(c->mh_dep);
     free(c->mh_new);
@@ -7179,6 +7452,7 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
     }
     free(insn);
     free(words);
+    *clash = c->draw_index_clash;
     free(c);
     if (trace) {
         int dom = 0;
@@ -7192,4 +7466,17 @@ u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, Sha
         SNX_PLOT("shader sm86 translate us", (double)(plat_ns() - t0) / 1000.0);
     }
     return out;
+}
+/* A program that uses the generic that draw_index takes, though its SPH does not name it (a legacy varying, an
+   indexed store), is translated again with draw_index off: it reads push.x as before, and its draws join no run, as
+   spirv_translate.c gives a Maxwell program from the generics that it uses */
+u32* sm86_to_spirv_ftz(const u8* code, u32 bytes, int stage, const u32* sph, ShaderInfo* si, size_t* word_count,
+                       int can_flush, int lanes) {
+    int clash = 0;
+    if (!si) return sm86_translate_once(code, bytes, stage, sph, si, word_count, can_flush, lanes, 0, &clash);
+    const ShaderInfo before = *si;
+    u32* out = sm86_translate_once(code, bytes, stage, sph, si, word_count, can_flush, lanes, 0, &clash);
+    if (out || !clash) return out;
+    *si = before;
+    return sm86_translate_once(code, bytes, stage, sph, si, word_count, can_flush, lanes, 1, &clash);
 }

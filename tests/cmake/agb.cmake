@@ -47,8 +47,15 @@ if(BUILD_TESTING)
     target_compile_options(snx-test-agb-cpu PRIVATE -Wall -Wextra -Werror)
     set_target_properties(snx-test-agb-cpu PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON)
     add_test(NAME agb_cpu COMMAND snx-test-agb-cpu)
+    # the save states: the frames after a state loaded are the frames the run that went on had (agb_state.c)
+    add_executable(snx-test-agb-state "${PROJECT_SOURCE_DIR}/tests/agb_state.c")
+    target_link_libraries(snx-test-agb-state PRIVATE snx_agb_program)
+    target_compile_options(snx-test-agb-state PRIVATE -Wall -Wextra -Werror)
+    set_target_properties(snx-test-agb-state PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON)
+    add_test(NAME agb_state COMMAND snx-test-agb-state "${CMAKE_CURRENT_BINARY_DIR}")
     add_executable(snx-test-agb-host "${PROJECT_SOURCE_DIR}/tests/agb_host.c")
     target_link_libraries(snx-test-agb-host PRIVATE snx_agb_program)
+    target_include_directories(snx-test-agb-host PRIVATE "${PROJECT_SOURCE_DIR}/tests") # support/
     target_compile_options(snx-test-agb-host PRIVATE -Wall -Wextra -Werror)
     set_target_properties(snx-test-agb-host PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON)
     add_test(NAME agb_host COMMAND snx-test-agb-host)
@@ -60,6 +67,18 @@ if(BUILD_TESTING)
     set_target_properties(snx-test-agb-host-vk PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON)
     add_test(NAME agb_host_vk COMMAND snx-test-agb-host-vk)
     set_tests_properties(agb_host_vk PROPERTIES SKIP_RETURN_CODE 77)
+    if(SNX_TRACY AND NOT WIN32)
+        # a console's Tracy capture is not empty: F10's over a GBA window, read back by Tracy's tracy-csvexport
+        # (agb_tracy.c); skipped without Tracy's tools, found on PATH or given by these two
+        find_program(SNX_TRACY_CAPTURE_TOOL tracy-capture)
+        find_program(SNX_TRACY_CSVEXPORT tracy-csvexport)
+        add_executable(snx-test-agb-tracy "${PROJECT_SOURCE_DIR}/tests/agb_tracy.c")
+        target_link_libraries(snx-test-agb-tracy PRIVATE snx_agb_program)
+        target_compile_options(snx-test-agb-tracy PRIVATE -Wall -Wextra -Werror)
+        set_target_properties(snx-test-agb-tracy PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON)
+        add_test(NAME agb_tracy COMMAND snx-test-agb-tracy "${SNX_TRACY_CAPTURE_TOOL}" "${SNX_TRACY_CSVEXPORT}")
+        set_tests_properties(agb_tracy PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
     find_package(Python3 COMPONENTS Interpreter)
     # the runner's scripted presses, the BIOS's interrupt wait and its SoftReset, the open bus a write-only register
     # reads and an EEPROM save, each through a ROM the test makes
@@ -67,6 +86,9 @@ if(BUILD_TESTING)
         add_test(NAME agb_keys COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/agb_keys.py"
             "${SNX_AGB_PROGRAM}")
         add_test(NAME agb_irq COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/agb_irq.py"
+            "${SNX_AGB_PROGRAM}")
+        # the run's unattended save states (state_save, state_load), done between two frames by its loop
+        add_test(NAME agb_states COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/agb_states.py"
             "${SNX_AGB_PROGRAM}")
         add_test(NAME agb_reset COMMAND "${Python3_EXECUTABLE}" "${PROJECT_SOURCE_DIR}/tests/agb_reset.py"
             "${SNX_AGB_PROGRAM}")
@@ -114,6 +136,6 @@ endif()
 
 if(COMMAND snx_sanitizer_path) # tests/CMakeLists.txt: this folder's tests
     snx_test_sanitize(snx-test-agb-board snx-test-agb-bios snx-test-agb-ppu snx-test-agb-apu snx-test-agb-cpu
-                      snx-test-agb-host snx-test-agb-host-vk)
+                      snx-test-agb-state snx-test-agb-host snx-test-agb-host-vk)
     snx_sanitizer_path()
 endif()

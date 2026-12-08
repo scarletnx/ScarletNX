@@ -5,6 +5,7 @@
    keeps g_draws itself */
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/gpu_queue.h"
+#include "nx/gpu/guest_pools.h"
 
 /* a test that links maxwell/engines.c sets this to its gpu_render_state: the render enable's decision, which the
    renderer's side applies to the draws and clears (gpu/renderer.c ds_run) */
@@ -30,6 +31,8 @@ void gpu_dispatch(const DispatchState* d) {
     if (g_renderer->dispatch) g_renderer->dispatch(d);
 }
 void gpu_draw_states_reset(void) {}
+u64 gmmu_changes(void) { return 0; } /* no nvdrv here: the GPU MMU's table never changes */
+void gpu_ds_adjacent_pass(void) {} /* no draw before to continue: the stub draws each call itself */
 void gpu_method_barrier(int kind) {
     if (g_renderer->method_barrier) g_renderer->method_barrier(kind);
 }
@@ -91,4 +94,21 @@ void gpu_inline_end(int kind, u64 bytes, GpuInlineMark m) {
 #ifndef SNX_TEST_GPU_QUEUE
 void gq_call(GqFn fn, const void* arg, u64 bytes) { fn(arg, bytes); }
 int gq_queues(void) { return 0; } /* no renderer thread: the front end calls the renderer itself */
+void gq_call_writes(GqFn fn, const void* arg, u64 bytes, const GqRange* ranges, u32 n) {
+    (void)ranges;
+    (void)n;
+    fn(arg, bytes);
+}
+void gq_read_wait(u64 gva, u64 size) { /* nothing queued */
+    (void)gva;
+    (void)size;
+}
 #endif
+/* nvn_binds' translations at the bind (guest_pools.c): no pools and no mappings here */
+u32 gpu_map_gen(void) { return 1; }
+u64 gpu_pool_cpu(u64 gva, u64 len, u32* gen, int* how) {
+    (void)gva, (void)len;
+    *gen = 1;
+    *how = 0;
+    return 0;
+}

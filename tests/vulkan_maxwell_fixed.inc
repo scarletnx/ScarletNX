@@ -60,11 +60,11 @@ static int mx_fixed_channel(u32 id, u64 gpu, u64 cpu, GpuChannel** made) {
 /* the pixels the 3D engine's draw of count vertices from first, of its topology, covers over a blue clear, in
    covered (fixed_state_covered's bits) */
 static int mx_fixed_draw(GpuChannel* channel, u32 topology, u32 first, u32 count, u64* covered) {
-    u64 drawn = g_vk_drawn;
+    u64 drawn = vk_drawn();
     engine_clear(channel, 15 << 2); /* the color, blue: rt_clear_format's clear color */
     channel->r3d_dirty = ~0u;       /* the registers were set directly */
     r3d_draw(channel, 0, topology, first, count, 0, 0, 1);
-    CHECK(g_vk_drawn == drawn + 1);
+    CHECK(vk_drawn() == drawn + 1);
     vk_render_end();
     return fixed_state_covered(channel->r3d[0x201] | (u64)channel->r3d[0x200] << 32, "3D engine", covered);
 }
@@ -100,7 +100,7 @@ static int check_maxwell_point_size(void) {
 
 /* SET_DEPTH_BOUNDS_TEST (0x66F) and its bounds (0x3E7, 0x3E8) keep a pixel whose depth buffer holds a value inside
    them, both ends in, whatever the fragment's depth: the 3D engine's draws tested no bounds. A triangle over the
-   target at depth 0.25 over a buffer of 0.5, the depth test on, always passing and writing nothing, as edenprobe's
+   target at depth 0.25 over a buffer of 0.5, the depth test on, always passing and writing nothing, as Amberlith's
    fixed suite draws it: bounds around the fragment's depth but not the buffer's reject every pixel */
 static int check_maxwell_depth_bounds(void) {
     static const struct {

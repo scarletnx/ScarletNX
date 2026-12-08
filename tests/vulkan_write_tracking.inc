@@ -1209,8 +1209,10 @@ static int check_wt_sampled(void) {
 }
 /* A storage result pending over a range, read again in later epochs while it is: while the CPU leaves the range
    alone, write tracking stands in for comparing it with the result's original bytes; the CPU rewriting the same bytes
-   is compared, and the result is still read where it is; new bytes are compared, and the result lands before the read.
-   Without write tracking every read compares (vulkan_write_tracking_off) */
+   is compared, and the result is still read where it is; new bytes are compared, and the result either takes them on
+   the GPU (buffer.c gfx_rebase, result_merge.comp) and is read where it is, or lands before the read. Either way guest
+   memory ends with the draw's bytes where the CPU left the original and the CPU's where it wrote. Without write
+   tracking every read compares (vulkan_write_tracking_off) */
 static int check_wt_compares(void) {
     /* the binding ends short of its page: copied, with its original bytes to compare, on every host, where a binding of
        whole pages may stay on the GPU as their owner, with nothing to compare */
@@ -1258,7 +1260,8 @@ static int check_wt_compares(void) {
     vk_lock();
     CHECK(vk_buf_get_input(gva, len, 1, &b, &off));
     vk_buf_checks(&c3, &h, &s);
-    int landed = !vk_buf_pending_any();
+    /* merged: still pending, and the read binds the result itself; else it landed first */
+    int merged = vk_buf_pending_any() && b == out && off == at, landed = merged || !vk_buf_pending_any();
     vk_finish();
     vk_unlock();
     int bytes = 1;
@@ -1269,13 +1272,14 @@ static int check_wt_compares(void) {
     if (!kept || !landed || !bytes || !counts)
         fprintf(stderr,
                 "compares: untouched over %d epochs %llu compares, the same bytes again %llu, new bytes %llu (write "
-                "tracking %s); the result read where it is %d, landed for the new bytes %d, memory as expected %d\n",
+                "tracking %s); the result read where it is %d, merged or landed for the new bytes %d (merged %d), "
+                "memory as expected %d\n",
                 epochs, (unsigned long long)untouched, (unsigned long long)same, (unsigned long long)changed,
-                tracking ? "on" : "off", kept, landed, bytes);
+                tracking ? "on" : "off", kept, landed, merged, bytes);
     CHECK(kept && landed && bytes && counts);
     printf("write tracking: a pending result compared %llu times over %d untouched epochs (tracking %s), once for the "
-           "same bytes written again, once for new ones\n",
-           (unsigned long long)untouched, epochs, tracking ? "on" : "off");
+           "same bytes written again, once for new ones, which it %s\n",
+           (unsigned long long)untouched, epochs, tracking ? "on" : "off", merged ? "took on the GPU" : "landed for");
     return 0;
 }
 

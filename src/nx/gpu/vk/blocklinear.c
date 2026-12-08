@@ -15,6 +15,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/tracy.h"
+#include <stdio.h>
 
 /* blocklinear.comp's push constants, member for member */
 typedef struct {
@@ -37,7 +38,8 @@ static struct {
     VkBuffer scratch;
     DevMem mem;
     u64 cap, asked;
-    u64 recent; /* the most asked since vk_bl_scratch_trim last looked */
+    u64 recent;  /* the most asked of the scratch there was since vk_bl_scratch_trim last looked */
+    u64 refused; /* the sizes the device's memory refused since the scratch last changed, each said once (refused_bit) */
 } g_blocklinear;
 
 static const BlPipe* bl_init(int runs) {
@@ -74,22 +76,32 @@ void vk_bl_scratch_trim(void) {
     vk_defer_buffer(g_blocklinear.scratch, g_blocklinear.mem); /* once the frame's work that may use it is done */
     g_blocklinear.scratch = VK_NULL_HANDLE;
     g_blocklinear.cap = 0;
+    g_blocklinear.refused = 0; /* a refusal now keeps none: said again */
 }
 u64 vk_bl_scratch_asked(void) {
     u64 asked = g_blocklinear.asked;
     g_blocklinear.asked = 0;
     return asked;
 }
+/* a scratch's size, 4 MiB times a power of two or g_vk.alloc_cap, as its bit in g_blocklinear.refused: the power's,
+   or bit 63 for the cap */
+static u64 refused_bit(u64 cap) {
+    unsigned k = 0;
+    while (k < 62 && (4ull << 20) << k < cap) k++;
+    return (4ull << 20) << k == cap ? 1ull << k : 1ull << 63;
+}
 VkBuffer vk_bl_scratch(u64 size, u64* cap_out) {
     if (size > g_blocklinear.asked) g_blocklinear.asked = size;
-    if (size > g_blocklinear.recent) g_blocklinear.recent = size;
     *cap_out = g_blocklinear.cap;
-    if (size <= g_blocklinear.cap) return g_blocklinear.scratch;
-    if (size > g_vk.alloc_cap) return VK_NULL_HANDLE;
-    /* the old one stays alive until the frame's work that may use it is done */
-    if (g_blocklinear.scratch) vk_defer_buffer(g_blocklinear.scratch, g_blocklinear.mem);
-    g_blocklinear.scratch = VK_NULL_HANDLE;
-    g_blocklinear.cap = 0;
+    if (size <= g_blocklinear.cap) {
+        /* what the trim weighs the scratch by: what it served, not a refused ask, which it holds none of */
+        if (size > g_blocklinear.recent) g_blocklinear.recent = size;
+        return g_blocklinear.scratch;
+    }
+    if (size > g_vk.alloc_cap) {
+        *cap_out = 0; /* no buffer, no room: a caller keeps the two together */
+        return VK_NULL_HANDLE;
+    }
     u64 cap = 4ull << 20;
     while (cap < size) cap *= 2;
     if (cap > g_vk.alloc_cap) cap = g_vk.alloc_cap;
@@ -99,11 +111,31 @@ VkBuffer vk_bl_scratch(u64 size, u64* cap_out) {
                                       VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                              .sharingMode = VK_SHARING_MODE_EXCLUSIVE};
     DevMemWant ai = {.at = DM_DEVICE};
-    if (!VK_OK(vk_buffer_create(&bi, &ai, &g_blocklinear.scratch, &g_blocklinear.mem, NULL))) {
-        g_blocklinear.scratch = VK_NULL_HANDLE;
+    VkBuffer made = VK_NULL_HANDLE;
+    DevMem mem = 0;
+    VkResult r = vk_buffer_create(&bi, &ai, &made, &mem, NULL);
+    if (r != VK_SUCCESS) {
+        /* the scratch there was stays for the moves it holds; a conversion past it fails, as it asks for one again,
+           and its caller says so: this says the device's refusal once a size, not once a conversion */
+        const u64 bit = refused_bit(cap);
+        if (!(g_blocklinear.refused & bit)) {
+            char kept[48] = "none stays";
+            if (g_blocklinear.cap)
+                snprintf(kept, sizeof kept, "the one of %.1f MB stays", (double)g_blocklinear.cap / 1048576.0);
+            WARN("vulkan: the device refused a block linear scratch of %.1f MB (%llu bytes asked): %s; %s until memory "
+                 "is found\n",
+                 (double)cap / 1048576.0, (unsigned long long)size, snx_vk_result_str(r), kept);
+        }
+        g_blocklinear.refused |= bit;
         *cap_out = 0;
         return VK_NULL_HANDLE;
     }
+    /* the old one stays alive until the frame's work that may use it is done */
+    if (g_blocklinear.scratch) vk_defer_buffer(g_blocklinear.scratch, g_blocklinear.mem);
+    g_blocklinear.scratch = made;
+    g_blocklinear.mem = mem;
+    g_blocklinear.refused = 0;
+    if (size > g_blocklinear.recent) g_blocklinear.recent = size;
     vk_mem_track(g_blocklinear.mem, VK_OWN_CONVERT);
     *cap_out = g_blocklinear.cap = cap;
     static const char k_grown[] = "vk mem BL scratch grew";
@@ -124,6 +156,17 @@ void vk_bl_range(const VkBlMove* m, u64* lo, u64* hi) {
     *hi = (u64)(zl >> m->bd) * slab_bytes(m) + (u64)(((last >> 3) >> m->bh) + 1) * block_row_bytes(m);
 }
 
+/* before a copy or a fill writes the scratch buffer first: after the copies and the moves that read or wrote it before
+   (a load's copy out of it, then a publish's copy into it, was a write after a read with nothing between) */
+void vk_bl_scratch_reuse(VkCommandBuffer cb) {
+    VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                          .srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                          .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+                          .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT | VK_PIPELINE_STAGE_2_CLEAR_BIT,
+                          .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT};
+    VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
+    rec_CmdPipelineBarrier2(cb, &d);
+}
 /* global, as the buffers it orders are several and change */
 void vk_bl_barrier(VkCommandBuffer cb, int before) {
     VkMemoryBarrier2 b = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
@@ -138,8 +181,9 @@ void vk_bl_barrier(VkCommandBuffer cb, int before) {
         b.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
         b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
                          VK_PIPELINE_STAGE_2_HOST_BIT;
-        b.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
-                          VK_ACCESS_2_HOST_READ_BIT;
+        /* and the next copy into the scratch buffer, a write after the copy and the moves before it */
+        b.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT |
+                          VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_HOST_READ_BIT;
     }
     VkDependencyInfo d = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &b};
     rec_CmdPipelineBarrier2(cb, &d);

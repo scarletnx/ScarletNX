@@ -74,7 +74,7 @@ def said(isel, sailgen, kept, temp):
             % (' '.join(arguments), got, code, out, text),
         )
     check(not isel.difference(kept, kept), 'a file differs from itself')
-    middle = kept.index(b'sgx_byte(b, 0x', len(kept) // 2) + len(b'sgx_byte(b, 0x')
+    middle = kept.index(b't[n++] = 0x', len(kept) // 2) + len(b't[n++] = 0x')
     digit = b'1' if kept[middle : middle + 1] == b'0' else b'0'
     lines = kept.count(b'\n', 0, middle) + 1
     changed = kept[:middle] + digit + kept[middle + 1 :]

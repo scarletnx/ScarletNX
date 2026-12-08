@@ -10,6 +10,7 @@
 #include "vita/hle/hle.h"
 #include "vita/hle/hle.hook.h"
 #include "vita/runtime/watch.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/common.h"
 #include <ctype.h>
 #include <inttypes.h>
@@ -427,7 +428,7 @@ uint64_t vita_libc_lc_stoll(VitaProcess* p, VitaThread* t, uint32_t nptr, uint32
 double vita_libc_lc_stod(VitaProcess* p, VitaThread* t, uint32_t string, uint32_t endptr, int32_t pten) {
     (void)t;
     char *s = host(p, string), *end = s;
-    double v = strtod(s, &end);
+    double v = snx_strtod(s, &end);
     if (pten) v *= pow(10.0, pten);
     if (endptr) vita_write32(p, endptr, guest(p, end));
     return v;
@@ -556,7 +557,7 @@ static void format(Args* a, uint32_t fmt, bool wide, Out* o) {
                 double d;
                 memcpy(&d, &bits, sizeof d);
                 spec[n++] = (char)c, spec[n] = 0;
-                snprintf(text, sizeof text, spec, d);
+                snx_snprintf_c(text, sizeof text, spec, d);
                 put_text(o, text);
                 break;
             }
@@ -774,7 +775,7 @@ uint32_t vita_libc_lc_sscanf(VitaProcess* p, VitaThread* t, uint32_t str, uint32
             else if (to && shorts >= 2) p->mem[to] = (unsigned char)v;
             else if (to) vita_write32(p, to, (uint32_t)v);
         } else if (strchr("feEgGaA", c)) {
-            double v = strtod(field, &end);
+            double v = snx_strtod(field, &end);
             if (end == field) break;
             uint32_t to = skip ? 0 : next_word(&a);
             if (to && longs) {

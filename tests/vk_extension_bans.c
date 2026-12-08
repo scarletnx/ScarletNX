@@ -132,6 +132,15 @@ static void check_errors(void) {
         {HEAD "VK_EXT_x | off | radv | * | any | 0x60202G0 | b | s | headless: | never | -\n", "devices \"0x60202G0\""},
         {HEAD "VK_EXT_x | off | radv | * | any | 0x1,0x2,0x3,0x4,0x5 | b | s | headless: | never | -\n",
          "devices \"0x1,0x2,0x3,0x4,0x5\" are not * or up to 4"},
+        {HEAD "VK_EXT_x | off | radv | * | any | 0x1e00- | b | s | headless: | never | -\n", "devices \"0x1e00-\""},
+        {HEAD "VK_EXT_x | off | radv | * | any | 0x21ff-0x1e00 | b | s | headless: | never | -\n",
+         "devices \"0x21ff-0x1e00\""},
+        {HEAD "VK_EXT_x | off | radv | * | any | 0x1-0x2-0x3 | b | s | headless: | never | -\n",
+         "devices \"0x1-0x2-0x3\""},
+        {HEAD "VK_EXT_x | off | radv | * | any | 0x1e00-1fff | b | s | headless: | never | -\n",
+         "devices \"0x1e00-1fff\""},
+        {HEAD "VK_EXT_x | off | radv | * | any | 0x123456789 | b | s | headless: | never | -\n",
+         "devices \"0x123456789\""},
         {HEAD "VK_EXT_x | off | radv | * | any | * |  | s | headless: | never | -\n",
          "breaks: what goes wrong is empty"},
         {HEAD "VK_EXT_x | off | radv | * | any | * | b | - | headless: | never | -\n",
@@ -250,7 +259,8 @@ static const char g_table[] =
     "VK_EXT_b | off | radv | * | any | * | breaks b again | src b2 | headless: | never | -\n"
     "VK_EXT_h | off | moltenvk | < 1.2.11 | any | * | breaks h | src h | headless: | never | -\n"
     "VK_EXT_i | off | intel-windows | < 27.20.100.9684 | any | * | breaks i | src i | headless: | never | -\n"
-    "VK_EXT_j | off | radv | >= 26.0.0 | any | * | breaks j | src j | headless: | never | -\n";
+    "VK_EXT_j | off | radv | >= 26.0.0 | any | * | breaks j | src j | headless: | never | -\n"
+    "VK_EXT_k | off | nvidia | * | any | 0x1e00-0x1fff,0x2180-0x21ff | breaks k | src k | headless: | never | -\n";
 
 static void check_matching(void) {
     char err[512] = "", text[512];
@@ -290,6 +300,16 @@ static void check_matching(void) {
         {VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, INTEL_WIN(101u, 0u), 0, SNX_VK_BAN_WINDOWS, "VK_EXT_i", 0},
         {VK_DRIVER_ID_MESA_RADV, MESA(26u, 0u, 0u), 0, SNX_VK_BAN_LINUX, "VK_EXT_j", 13},
         {VK_DRIVER_ID_MESA_RADV, MESA(25u, 99u, 99u), 0, SNX_VK_BAN_LINUX, "VK_EXT_j", 0},
+        /* ranges of deviceIDs, at each one's edges: one GPU family's, around another's between them */
+        {VK_DRIVER_ID_NVIDIA_PROPRIETARY, NV(621u, 1u, 0u), 0x1dff, SNX_VK_BAN_WINDOWS, "VK_EXT_k", 0},
+        {VK_DRIVER_ID_NVIDIA_PROPRIETARY, NV(621u, 1u, 0u), 0x1e00, SNX_VK_BAN_WINDOWS, "VK_EXT_k", 14},
+        {VK_DRIVER_ID_NVIDIA_PROPRIETARY, NV(621u, 1u, 0u), 0x1e87, SNX_VK_BAN_WINDOWS, "VK_EXT_k", 14},
+        {VK_DRIVER_ID_NVIDIA_PROPRIETARY, NV(621u, 1u, 0u), 0x1fff, SNX_VK_BAN_WINDOWS, "VK_EXT_k", 14},
+        {VK_DRIVER_ID_NVIDIA_PROPRIETARY, NV(621u, 1u, 0u), 0x20b0, SNX_VK_BAN_WINDOWS, "VK_EXT_k", 0},
+        {VK_DRIVER_ID_NVIDIA_PROPRIETARY, NV(621u, 1u, 0u), 0x2180, SNX_VK_BAN_WINDOWS, "VK_EXT_k", 14},
+        {VK_DRIVER_ID_NVIDIA_PROPRIETARY, NV(621u, 1u, 0u), 0x21ff, SNX_VK_BAN_WINDOWS, "VK_EXT_k", 14},
+        {VK_DRIVER_ID_NVIDIA_PROPRIETARY, NV(621u, 1u, 0u), 0x2200, SNX_VK_BAN_WINDOWS, "VK_EXT_k", 0},
+        {VK_DRIVER_ID_NVIDIA_PROPRIETARY, NV(621u, 1u, 0u), 0x2684, SNX_VK_BAN_WINDOWS, "VK_EXT_k", 0},
     };
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         char what[160];
@@ -311,7 +331,8 @@ static void check_matching(void) {
                   {9, "RADV on Windows"},
                   {11, "MoltenVK before 1.2.11"},
                   {12, "Intel's Windows driver before 27.20.100.9684"},
-                  {13, "RADV from 26.0.0 on"}};
+                  {13, "RADV from 26.0.0 on"},
+                  {14, "NVIDIA's driver on the GPUs 0x1e00 to 0x1fff, 0x2180 to 0x21ff"}};
     for (size_t i = 0; i < sizeof scopes / sizeof *scopes; i++) {
         char what[400];
         vk_ban_scope(scopes[i].line, text, sizeof text);

@@ -611,8 +611,11 @@ timeout) and Xid 31 (MMU faults of `GPCCLIENT_GCC`, reads at addresses such as `
 did not remove the faults: the per-primitive SPH at the right offset, the fragment inputs no mesh output writes read
 as 0, 0, 0, 1, and storage buffers of the two stages bound to all the memory mapped from their addresses. A run that
 drew only the mesh programs alone without per-primitive outputs had no fault in 319 frames, which is too few to be
-sure. So `VK_EXT_mesh_shader` is off on NVIDIA's driver, by its line in `src/common/gpu/vk/extension_bans.txt`, which
-`vk_ext_mesh_shader=on` goes over to test it again (the `vulkan_headless_mesh` test does).
+sure. So `VK_EXT_mesh_shader` is off on NVIDIA's driver on Turing GPUs (deviceIDs 0x1e00 to 0x1fff and 0x2180 to
+0x21ff), by its line in `src/common/gpu/vk/extension_bans.txt`, which `vk_ext_mesh_shader=on` goes over to test it
+again (the `vulkan_headless_mesh` test does). Newer GPUs draw them: on an RTX 4090 (Ada, driver 621.01, Windows), a
+run of 181 seconds through the field drew 347,323 mesh draws with no fault, through the compute task path that
+`vk_mesh_path=auto` takes there. 7,178 of them (2%) were still skipped, for a reason the log does not give.
 
 ### Open questions
 

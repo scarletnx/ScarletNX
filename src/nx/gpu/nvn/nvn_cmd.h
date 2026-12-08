@@ -28,11 +28,14 @@ typedef struct {
    A piece moved into the small store has seg NVN_SPILL_SMALL plus its class, and at its block */
 typedef struct {
     u64 anchor, canchor, mark, at;
+    u64 csig; /* NVN_PIECE_NO_COMMAND: the 8 bytes at canchor as the recording ended (spill_sweep's test) */
     u32 seg, serial, next, cnext, flags, ctl;
 } NvnSpillPiece;
 /* its recording counted no bytes of command memory: the driver keeps it all in control memory, so only a look at the
    control memory gives it back */
 #define NVN_PIECE_NO_COMMAND 1u
+/* a piece spill_sweep gives back in bulk: out of both chains in one pass over them, then freed (nvn_cmd.c) */
+#define NVN_PIECE_DYING 2u
 /* A command buffer's control memory as the game's driver counts it: the memory last added [start, limit + 0x10), the
    cursor, the cursor at the last look, where the open recording's entries start, the serial at the last look, whether
    a block of command ranges is open, whether commands were counted since the last range entry, and whether the game
@@ -72,6 +75,11 @@ typedef struct {
 #define NVN_SPILL_GRANULE      8
 #define NVN_SPILL_PART_BUCKET(part) ((u32)(((u64)(part) * 0x9E3779B97F4A7C15ull) >> (64 - NVN_SPILL_BUCKETS_LOG2)))
 #define NVN_SPILL_BUCKET(a)    NVN_SPILL_PART_BUCKET((u64)(a) >> NVN_SPILL_GRANULE)
+/* The chains of a bucket: [0] the pieces with no mark, [1] those with one (a JUMP reaches them, spill_link). Only a
+   look that may give back a marked piece reads [1]. In one game, 99 percent of the pieces that the looks of a
+   command buffer's own bytes read had a mark: a look read 90 to 220 of them at each recording's end, and gave back
+   none, with 2 of every 3 waits for the lock behind it */
+#define NVN_SPILL_CHAIN(q) ((q)->mark != 0)
 /* the file's state, g_nvn.cmd (gpu/nvn/nvn_state.h), under the lock (the game's threads record into several command
    buffers at once): the segments (append only), the pieces' slots and their buckets, the pieces in use (np), the slots
    ever taken and the first free one, the serial of the last piece cut, the segment the last cut came from, the
@@ -81,7 +89,7 @@ typedef struct {
     PMutex lock;
     NvnSpillSeg s[NVN_SPILL_SEGS];
     NvnSpillPiece p[NVN_SPILL_PIECES + 1];
-    u32 bucket[NVN_SPILL_BUCKETS], cbucket[NVN_SPILL_BUCKETS];
+    u32 bucket[2][NVN_SPILL_BUCKETS], cbucket[2][NVN_SPILL_BUCKETS]; /* by NVN_SPILL_CHAIN */
     NvnCtl ctl[NVN_CTL_SLOTS];
     u32 ns;
     _Atomic u32 np;

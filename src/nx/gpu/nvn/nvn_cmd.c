@@ -319,13 +319,13 @@ static u32 spill_cut(u64 cb, u64 anchor, u32 need, u64* at, u32* piece) {
     st->p[slot].ctl = CB(cb)->ctl;
     if (canchor) {
         u32 cb2 = NVN_SPILL_BUCKET(canchor);
-        st->p[slot].cnext = st->cbucket[cb2];
-        st->cbucket[cb2] = slot;
+        st->p[slot].cnext = st->cbucket[0][cb2];
+        st->cbucket[0][cb2] = slot;
     }
     st->p[slot].seg = k;
     st->p[slot].serial = ++st->serial;
-    st->p[slot].next = st->bucket[b];
-    st->bucket[b] = slot;
+    st->p[slot].next = st->bucket[0][b];
+    st->bucket[0][b] = slot;
     atomic_store_explicit(&st->np, atomic_load_explicit(&st->np, memory_order_relaxed) + 1, memory_order_relaxed);
     if (atomic_load_explicit(&st->np, memory_order_relaxed) / (NVN_SPILL_PIECES / 4) >
         st->census) { /* a quarter, a half and three quarters of the slots */
@@ -393,14 +393,21 @@ static void small_give(NvnCmdState* st, u32 k, u64 at) {
     c->given[c->first + c->n++] = (NvnSmallFree){at, nvn_replay_submitted()};
 }
 /* piece slot, out of its chain by canchor (control) or by anchor, comes back */
+static void piece_release(NvnCmdState* st, u32 slot);
 static void piece_free(NvnCmdState* st, u32 slot, int control) {
     NvnSpillPiece* q = &st->p[slot];
-    u32* at = control ? &st->bucket[NVN_SPILL_BUCKET(q->anchor)]
-                      : &st->cbucket[NVN_SPILL_BUCKET(q->canchor)];
+    u32* at = control ? &st->bucket[NVN_SPILL_CHAIN(q)][NVN_SPILL_BUCKET(q->anchor)]
+                      : &st->cbucket[NVN_SPILL_CHAIN(q)][NVN_SPILL_BUCKET(q->canchor)];
     if (control || q->canchor) { /* out of its other chain */
         while (*at && *at != slot) at = control ? &st->p[*at].next : &st->p[*at].cnext;
         if (*at) *at = control ? q->next : q->cnext;
     }
+    piece_release(st, slot);
+}
+/* piece slot, out of both chains, back to the free list and its segment or block */
+static void piece_release(NvnCmdState* st, u32 slot) {
+    NvnSpillPiece* q = &st->p[slot];
+    q->flags = 0;
     q->next = st->free;
     st->free = slot;
     q->anchor = q->canchor = 0; /* free: nvn_cmd_describe lists the others */
@@ -416,7 +423,7 @@ static void piece_free(NvnCmdState* st, u32 slot, int control) {
 static void piece_drop(NvnCmdState* st, u32 slot) {
     NvnSpillPiece* q = &st->p[slot];
     if (q->canchor) {
-        u32* at = &st->cbucket[NVN_SPILL_BUCKET(q->canchor)];
+        u32* at = &st->cbucket[NVN_SPILL_CHAIN(q)][NVN_SPILL_BUCKET(q->canchor)];
         while (*at && *at != slot) at = &st->p[*at].cnext;
         if (*at) *at = q->cnext;
         q->canchor = 0;
@@ -428,7 +435,8 @@ static void piece_drop(NvnCmdState* st, u32 slot) {
    bytes isn't in command memory: only its control memory gives it back. A recording whose handle is a JUMP in its
    command bytes (spill_link) stays while the JUMP reaches it, as a recording counted over doesn't write all of the
    bytes it counted, and the game may still call the last: only spill_sweep, ring_look and a pool's end (marked) give it
-   back. Its block would otherwise be taken again at once, where a segment waits for all of its pieces.
+   back. Its block would otherwise be taken again at once, where a segment waits for all of its pieces. Such a piece
+   is in the marked chains (NVN_SPILL_CHAIN), which only a look with marked reads.
    The serial of the last piece cut */
 static u32 spill_back(u64 from, u64 to, u32 before, int control, int marked) {
     NvnCmdState* st = &g_nvn.cmd;
@@ -445,19 +453,20 @@ static u32 spill_back(u64 from, u64 to, u32 before, int control, int marked) {
     }
     for (; from < to && part <= last; part++) {
         u32 b = every ? (u32)part : NVN_SPILL_PART_BUCKET(part);
-        u32* at = control ? &st->cbucket[b] : &st->bucket[b];
-        while (*at) {
-            NvnSpillPiece* q = &st->p[*at];
-            u32 slot = *at;
-            u64 a = control ? q->canchor : q->anchor;
-            /* not over it, cut since, not in command memory, or reached by its JUMP */
-            if (a < from || a >= to || q->serial >= before || (!control && (q->flags & NVN_PIECE_NO_COMMAND)) ||
-                (q->mark && !marked)) {
-                at = control ? &q->cnext : &q->next;
-                continue;
+        for (int chain = 0; chain <= (marked != 0); chain++) {
+            u32* at = control ? &st->cbucket[chain][b] : &st->bucket[chain][b];
+            while (*at) {
+                NvnSpillPiece* q = &st->p[*at];
+                u32 slot = *at;
+                u64 a = control ? q->canchor : q->anchor;
+                /* not over it, cut since, or not in command memory */
+                if (a < from || a >= to || q->serial >= before || (!control && (q->flags & NVN_PIECE_NO_COMMAND))) {
+                    at = control ? &q->cnext : &q->next;
+                    continue;
+                }
+                *at = control ? q->cnext : q->next;
+                piece_free(st, slot, control);
             }
-            *at = control ? q->cnext : q->next;
-            piece_free(st, slot, control);
         }
     }
     pm_unlock(&st->lock);
@@ -683,13 +692,19 @@ static u64 spill_compact(u64 cb) {
     int linked = o->anchor >= o->origin && a <= end && end - a >= 16;
     if (!slot || (slot & (PIECE_MORE | PIECE_TAIL)) || !o->lent || k == NVN_SMALL_CLASSES) return o->begin;
     pm_lock(&st->lock);
-    for (u32 i = st->bucket[NVN_SPILL_BUCKET(o->anchor)]; !linked && i && !at; i = st->p[i].next) {
-        NvnSpillPiece* q = &st->p[i];
-        if (i != slot && q->anchor == o->anchor && q->seg >= NVN_SPILL_SMALL + k && q->at) {
-            at = q->at;
-            k = q->seg - NVN_SPILL_SMALL;
-            q->at = 0;
+    /* the last one cut, in either chain: the marked chains are in the order their pieces got their mark */
+    u32 last = 0;
+    for (int chain = 0; !linked && chain < 2; chain++)
+        for (u32 i = st->bucket[chain][NVN_SPILL_BUCKET(o->anchor)]; i; i = st->p[i].next) {
+            const NvnSpillPiece* q = &st->p[i];
+            if (i != slot && q->anchor == o->anchor && q->seg >= NVN_SPILL_SMALL + k && q->at &&
+                (!last || q->serial > st->p[last].serial))
+                last = i;
         }
+    if (last) {
+        at = st->p[last].at;
+        k = st->p[last].seg - NVN_SPILL_SMALL;
+        st->p[last].at = 0;
     }
     if (at || (at = small_take(st, k)) != 0) {
         NvnSpillPiece* q = &st->p[slot];
@@ -722,14 +737,32 @@ static u64 spill_link(u64 cb, u64 h) {
     pm_lock(&st->lock);
     int small = st->p[slot].seg >= NVN_SPILL_SMALL && st->p[slot].at == h;
     if (small) {
+        NvnSpillPiece* q = &st->p[slot];
         put_jump(a, h);
-        st->p[slot].mark = h;
-        /* the anchors that align to a, which can lie in two buckets */
+        /* into the marked chains, out of the ones the looks without marked read (it was cut last, near their heads) */
+        u32* at = &st->bucket[0][NVN_SPILL_BUCKET(q->anchor)];
+        while (*at && *at != slot) at = &st->p[*at].next;
+        if (*at) {
+            *at = q->next;
+            q->next = st->bucket[1][NVN_SPILL_BUCKET(q->anchor)];
+            st->bucket[1][NVN_SPILL_BUCKET(q->anchor)] = slot;
+        }
+        if (q->canchor) {
+            at = &st->cbucket[0][NVN_SPILL_BUCKET(q->canchor)];
+            while (*at && *at != slot) at = &st->p[*at].cnext;
+            if (*at) {
+                *at = q->cnext;
+                q->cnext = st->cbucket[1][NVN_SPILL_BUCKET(q->canchor)];
+                st->cbucket[1][NVN_SPILL_BUCKET(q->canchor)] = slot;
+            }
+        }
+        q->mark = h;
+        /* the anchors that align to a, which can lie in two buckets: only marked pieces are dropped */
         const u32 chain[2] = {NVN_SPILL_BUCKET(a - 7), NVN_SPILL_BUCKET(a)};
         for (u32 c = 0; c < (chain[0] == chain[1] ? 1u : 2u); c++)
-            for (u32 i = st->bucket[chain[c]], next; i; i = next) {
+            for (u32 i = st->bucket[1][chain[c]], next; i; i = next) {
                 next = st->p[i].next;
-                if (i != slot && st->p[i].mark && st->p[i].mark != h && ((st->p[i].anchor + 7) & ~7ull) == a)
+                if (i != slot && st->p[i].mark != h && ((st->p[i].anchor + 7) & ~7ull) == a)
                     piece_drop(st, i); /* the sweep's test, for the JUMP just written */
             }
     }
@@ -769,12 +802,15 @@ static void spill_tail(u64 cb) {
     o->cur = from;
     o->piece = 0;
 }
-/* The pieces whose recording's JUMP is gone (spill_link), or whose command memory is: taken under the lock, the game's
-   memory read without it (mem_mapped_run takes mem.c's), and each given back under it again while it is still the same
-   piece */
+/* The pieces whose recording's JUMP is gone (spill_link), or whose command memory is, and those of a recording with no
+   command bytes whose control memory the game wrote over (csig): taken under the lock, the game's memory read without
+   it (mem_mapped_run takes mem.c's), and each given back under it again while it is still the same piece. One game
+   gives a command buffer new control memory each frame, which moved over 1.3 GB of its heap: no write of control
+   memory reached its old recordings' anchors, and their pieces were 32,000 of the 65,000 in use within three minutes,
+   which spill_back walked at each recording's end */
 static void spill_sweep(NvnCmdState* st) {
     typedef struct {
-        u64 at, mark;
+        u64 at, mark, sig; /* sig: a piece with no command bytes (mark 0), its csig */
         u32 slot, serial;
     } Seen;
     u32 n = 0, gone = 0;
@@ -786,21 +822,42 @@ static void spill_sweep(NvnCmdState* st) {
                         sizeof *seen);
     for (u32 i = 1; seen && i <= st->slots && n < atomic_load_explicit(&st->np, memory_order_relaxed); i++)
         if (st->p[i].anchor && st->p[i].mark)
-            seen[n++] = (Seen){(st->p[i].anchor + 7) & ~7ull, st->p[i].mark, i, st->p[i].serial};
+            seen[n++] = (Seen){(st->p[i].anchor + 7) & ~7ull, st->p[i].mark, 0, i, st->p[i].serial};
+        else if (st->p[i].anchor && (st->p[i].flags & NVN_PIECE_NO_COMMAND) && st->p[i].canchor)
+            seen[n++] = (Seen){st->p[i].canchor, 0, st->p[i].csig, i, st->p[i].serial}; /* the control memory's test */
     pm_unlock(&st->lock);
     u32 dead = 0;
-    for (u32 j = 0; seen && j < n; j++)
-        if (mem_mapped_run(seen[j].at, 16) < 16 || NVN_REC_OP(gr32(seen[j].at)) != OP_JUMP ||
-            gr64(seen[j].at + 8) != seen[j].mark)
+    for (u32 j = 0; seen && j < n; j++) {
+        if (!seen[j].mark ? mem_mapped_run(seen[j].at, 8) < 8 || gr64(seen[j].at) != seen[j].sig
+                    : mem_mapped_run(seen[j].at, 16) < 16 || NVN_REC_OP(gr32(seen[j].at)) != OP_JUMP ||
+                          gr64(seen[j].at + 8) != seen[j].mark)
             seen[dead++] = seen[j];
+    }
     pm_lock(&st->lock);
+    /* Given back in bulk: each one marked, both chains walked once to take the marked out, then each freed. One at a
+       time, each walked its chains to come out of them: 22,000 took 335 ms of an Ounce game's recording thread */
     for (u32 j = 0; j < dead; j++) {
-        const NvnSpillPiece* q = &st->p[seen[j].slot];
-        if (q->anchor && q->serial == seen[j].serial && q->mark == seen[j].mark) {
-            piece_drop(st, seen[j].slot);
+        NvnSpillPiece* q = &st->p[seen[j].slot];
+        if (q->anchor && q->serial == seen[j].serial && q->mark == seen[j].mark &&
+            (q->mark || (q->flags & NVN_PIECE_NO_COMMAND))) {
+            q->flags |= NVN_PIECE_DYING;
             gone++;
         }
     }
+    for (u32 b = 0; gone && b < 2 * NVN_SPILL_BUCKETS; b++) {
+        for (u32* at = &st->bucket[b / NVN_SPILL_BUCKETS][b % NVN_SPILL_BUCKETS]; *at;)
+            if (st->p[*at].flags & NVN_PIECE_DYING)
+                *at = st->p[*at].next;
+            else
+                at = &st->p[*at].next;
+        for (u32* at = &st->cbucket[b / NVN_SPILL_BUCKETS][b % NVN_SPILL_BUCKETS]; *at;)
+            if (st->p[*at].flags & NVN_PIECE_DYING)
+                *at = st->p[*at].cnext;
+            else
+                at = &st->p[*at].cnext;
+    }
+    for (u32 j = 0; j < dead; j++)
+        if (st->p[seen[j].slot].flags & NVN_PIECE_DYING) piece_release(st, seen[j].slot);
     st->sweep = atomic_load_explicit(&st->np, memory_order_relaxed) +
                 (atomic_load_explicit(&st->np, memory_order_relaxed) > 4096
                      ? atomic_load_explicit(&st->np, memory_order_relaxed)
@@ -1131,10 +1188,23 @@ u64 nvn_CommandBufferEndRecording(CPU* c, u64 cb) {
     } else
         h = empty_recording();
     if (t && t->start && no_command) {
+        /* only its control memory gives its pieces back: its entries there as they are now, which the game writes
+           over once it uses the memory for something else (spill_sweep) */
+        const u64 sig = mem_mapped_run(t->rec, 8) >= 8 ? gr64(t->rec) : 0;
         pm_lock(&g_nvn.cmd.lock);
-        /* only its control memory gives its pieces back */
-        for (u32 i = g_nvn.cmd.cbucket[NVN_SPILL_BUCKET(t->rec)]; i; i = g_nvn.cmd.p[i].cnext)
-            if (g_nvn.cmd.p[i].canchor == t->rec) g_nvn.cmd.p[i].flags |= NVN_PIECE_NO_COMMAND;
+        for (int chain = 0; chain < 2; chain++)
+            for (u32 i = g_nvn.cmd.cbucket[chain][NVN_SPILL_BUCKET(t->rec)]; i; i = g_nvn.cmd.p[i].cnext)
+                if (g_nvn.cmd.p[i].canchor == t->rec && !(g_nvn.cmd.p[i].flags & NVN_PIECE_NO_COMMAND)) {
+                    NvnSpillPiece* q = &g_nvn.cmd.p[i];
+                    q->flags |= NVN_PIECE_NO_COMMAND;
+                    q->csig = sig;
+                    /* out of the command memory's chain, whose look (spill_back) never gives it back: one game anchored
+                   32,000 such pieces in 768 bytes of command memory, three chains that each recording's end walked */
+                    u32* at = &g_nvn.cmd.bucket[NVN_SPILL_CHAIN(q)][NVN_SPILL_BUCKET(q->anchor)];
+                    while (*at && *at != i) at = &g_nvn.cmd.p[*at].next;
+                    if (*at) *at = q->next;
+                    q->next = 0;
+                }
         pm_unlock(&g_nvn.cmd.lock);
     }
     spill_end(cb);
@@ -2010,7 +2080,7 @@ void nvn_CommandBufferBindDepthStencilState(CPU* c, u64 cb, u64 st) { bind_state
 static u32 even_words(u32 n) { return n + (n & 1); }
 void nvn_CommandBufferBindVertexAttribState(CPU* c, u64 cb, i32 n, u64 st) {
     NvnPBindVAttr* r;
-    if (n < 0 || n > 16) {
+    if (n < 0 || n > NVN_VATTRS) {
         LOG_LIMIT(4, "nvn: nvnCommandBufferBindVertexAttribState of %d attributes\n", n);
         return;
     }

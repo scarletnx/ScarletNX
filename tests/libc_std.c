@@ -3,10 +3,12 @@
 /* The libc_str family's handlers (src/nx/nn/libc_std.c) on guest memory: a pointer into an argument comes back
    as the guest address of the same byte, an end pointer is written as one, strtok keeps its place between calls,
    div packs div_t into x0 and ldiv puts ldiv_t's second long in x1, errno goes to the address __errno_location gives
-   (here a guest call answered by the test), and qsort and bsearch compare through the guest's function (the test's
-   comparison of ints) */
+   (here a guest call answered by the test), qsort and bsearch compare through the guest's function (the test's
+   comparison of ints), and numbers are read and written in the C locale under a process locale whose decimal point is
+   a comma */
 #include "nx/nn/hook.h"
 #include "nn/hooks.hook.h"
+#include "support/comma_locale.h"
 #include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -57,6 +59,39 @@ static void set_f64(CPU* c, int r, f64 v) {
 static u64 put(u64 at, const char* s) {
     memcpy(g_mem + at, s, strlen(s) + 1);
     return at;
+}
+
+/* the handlers' numbers are the C locale's, the SDK's C library's only one, whatever the process's: "0.25" is a
+   quarter (a host strtof under a decimal comma reads 0, and a game's projection with that near plane has no inverse),
+   and printf writes a point. The process's locale is as it was after them */
+static void numbers_in_c(CPU* c) {
+    const char* name = test_comma_locale();
+    if (!name) {
+        test_comma_locale_skip("libc_std");
+        return;
+    }
+    u64 q = put(0xC000, "0.25");
+    assert(libc_strtof(c, q, 0xC100) == 0.25f && snx_ld_le64(g_mem + 0xC100) == q + 4);
+    q = put(0xC000, "1.5e2!");
+    assert(libc_strtod(c, q, 0xC100) == 150.0 && snx_ld_le64(g_mem + 0xC100) == q + 5);
+    assert(libc_atof(c, put(0xC000, "2.5")) == 2.5);
+    set_f64(c, 0, 0.5);
+    set_f64(c, 1, 0.25);
+    assert(libc_snprintf(c, 0xC200, 64, put(0xC000, "%.2f|%g")) == 9 && !strcmp((char*)g_mem + 0xC200, "0.50|0.25"));
+    c->x[2] = 0xC300;
+    assert(libc_sscanf(c, put(0xC000, "0.75"), put(0xC100, "%f")) == 1);
+    f32 got;
+    memcpy(&got, g_mem + 0xC300, 4);
+    assert(got == 0.75f);
+    if (libc_wide_ready()) {
+        static const u32 w[] = {'2', '.', '5', 0};
+        for (int i = 0; i < 4; i++) snx_st_le32(g_mem + 0xC400 + 4 * i, w[i]);
+        assert(libc_wcstod(c, 0xC400, 0xC500) == 2.5 && snx_ld_le64(g_mem + 0xC500) == 0xC40C);
+    }
+    const char* point = localeconv()->decimal_point;
+    assert(!strcmp(point, ","));
+    printf("the numbers under %s: the C locale's\n", name);
+    setlocale(LC_ALL, "C");
 }
 
 int main(void) {
@@ -191,6 +226,7 @@ int main(void) {
     /* printf: the log, a line at a time */
     c->x[1] = 5;
     assert(libc_printf(c, put(0x8800, "n=%d\n")) == 4 && !strcmp(g_log, "[game] n=5\n"));
+    numbers_in_c(c);
     puts("PASS the C library's string, number, formatting and sorting functions on guest memory");
     return 0;
 }

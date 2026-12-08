@@ -198,6 +198,21 @@ static void wide_marker_case(void) {
     VkCkView view = {g_ck.ring, g_ck.newest};
     check(ck_find(&view, UINTPTR_MAX) != NULL, "the final representable generation remains reportable");
 }
+/* a driver without vkGetQueueCheckpointData2NV keeps the extension, as extension_commands.c's snx_vk_optional_commands
+   counts on checkpoints.c testing for it: the report reads the first query alone */
+static void without_data2_case(void) {
+    reset();
+    emit(31);
+    emit(32);
+    g_test.marker[0] = 1;
+    g_test.marker[1] = 2;
+    vkGetQueueCheckpointData2NV = NULL;
+    vk_ck_report();
+    vkGetQueueCheckpointData2NV = query2;
+    check(strstr(g_test.log, "checkpoints of the graphics queue: 4 stages reached a marker") &&
+              strstr(g_test.log, "reached marker 2 of 2, submission 77") && !strstr(g_test.log, "its second query"),
+          "a driver with no second query: the first one's markers named, the second skipped");
+}
 static void produce(void* argument) {
     u32 worker = (u32)(uintptr_t)argument;
     for (u32 i = 0; i < RECORDS; i++) emit(worker * RECORDS + i);
@@ -269,6 +284,7 @@ int main(void) {
     check(!g_test.calls && !g_test.submit_reads && !g_test.reports, "disabled diagnostics perform no publication or callbacks");
     wrap_case();
     wide_marker_case();
+    without_data2_case();
     concurrent_case();
     free(g_ck.ring);
     g_ck.ring = NULL;

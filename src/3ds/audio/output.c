@@ -57,10 +57,9 @@ bool snx_ctr_audio_init(const char* wav_path, bool headless) {
             fprintf(stderr, "3ds audio: no audio device: %s\n", SDL_GetError());
             SDL_QuitSubSystem(SDL_INIT_AUDIO);
         } else { /* the player's Volume (--volume, the Switch's), the recording keeping the game's own */
-            int applied = -1;
-            if (!snx_audio_volume_follow(g_output.stream, g_settings.volume, &applied))
-                fprintf(stderr, "3ds audio: the device cannot play at volume %d%%: %s\n", g_settings.volume,
-                        SDL_GetError());
+            char why[256];
+            if (!snx_audio_volume_open(g_output.stream, g_settings.volume, why, sizeof why))
+                fprintf(stderr, "3ds audio: %s\n", why);
         }
     }
     if (wav_path) {
@@ -88,7 +87,7 @@ void snx_ctr_audio_frame(const int16_t frame[SNX_CTR_DSP_SAMPLES][2]) {
     int pace = snx_ctr_clock_pace();
     if (g_output.stream && pace != g_output.pace) {
         char limit[16];
-        snx_ctr_clock_text(pace, limit, sizeof limit);
+        snx_pace_text(pace, limit, sizeof limit);
         if (pace == SNX_CTR_PACE_NONE)
             fprintf(stderr, "3ds audio: fps_limit=%s runs the game as fast as it goes: its sound is not played\n",
                     limit);

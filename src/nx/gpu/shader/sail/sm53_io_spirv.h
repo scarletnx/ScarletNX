@@ -32,7 +32,8 @@
     u32 variable = v < 32 ? t->inputs[v] : t->position_in;
     u32 type = v < 32 ? t->input_component_type[v] : c->f32_type;
     u32 bits = spv_emit_load(&c->emit, type,
-                             spv_emit_interface_scalar_pointer(&c->emit, SPV_STORAGE_INPUT, type, variable,
+                             spv_emit_interface_scalar_pointer(&c->emit, v < 32 ? t->input_storage : SPV_STORAGE_INPUT,
+                                                               type, variable,
                                                                has_vertex ? sg_u32(g, vertex) : 0, sg_u32(g, component)));
     if (type != c->u32_type) bits = spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type, bits);
     return sg_v(bits, SGT_U32);
@@ -76,8 +77,9 @@
 }
 [[maybe_unused]] static SgV sg_InputLoad(SgG* g, int64_t location, SgV vertex, SgV component) {
     const Tr* t = g->t;
-    return sg53_load_f32(g, spv_emit_interface_scalar_pointer(&g->c->emit, SPV_STORAGE_INPUT, g->c->f32_type,
-                                                              location < 0x80 ? t->position_in
+    return sg53_load_f32(g, spv_emit_interface_scalar_pointer(&g->c->emit,
+                                                              location < 0x80 ? SPV_STORAGE_INPUT : t->input_storage,
+                                                              g->c->f32_type, location < 0x80 ? t->position_in
                                                                               : t->inputs[(location - 0x80) >> 4],
                                                               sg_u32(g, vertex), sg_u32(g, component)));
 }
@@ -86,8 +88,7 @@
     const Tr* t = g->t;
     DirectCtx* c = g->c;
     u32 instance = spv_emit_load(&c->emit, c->u32_type, t->instance_index);
-    u32 base_bits = spv_emit_push_component_f32(&c->emit, t->push_pointer, t->push, c->zero, c->zero, c->f32_type);
-    u32 base = spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type, base_bits);
+    u32 base = spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type, shader_push_read(c, t->push, 0, 0, c->f32_type));
     /* with draw parameters the push holds what the draw's first instance adds to the base instance (render.c),
        which BaseInstance gives */
     if (t->base_instance)

@@ -5,17 +5,28 @@
    native module, then runs on the emulated board, the way the NX and GNU ABI system types prepare their
    code before playing. */
 #include "agb/board/board.h"
+#include "common/utilities/game_log.h"
+#include "common/utilities/tracy.h"
+#include "common/utilities/menu_window.h"
 #include "agb/cpu/agb_cpu.h"
 #include "agb/cpu/memmap.h"
 #include "agb/cpu/recomp.h"
 #include "agb/runtime/host.h"
 #include "agb/runtime/main.h"
+#include "common/cpu/recompiler/jit/jit_settings.h"
 #include "common/platform/time.h"
 #include "common/utilities/build_info.h"
 #include "common/utilities/cli.h"
 #include "common/utilities/common.h"
+#include "common/utilities/error_kind.h"
 #include "common/utilities/game_ini.h"
 #include "common/utilities/script.h"
+#include "common/utilities/vpad_consoles.h"
+#include "common/utilities/vpad_sdl.h"
+#include "common/utilities/console_settings.h"
+#include "common/utilities/state_header.h"
+#include "agb/runtime/state.h"
+#include "common/utilities/hotkeys.h"
 #include "snx_settings.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -34,7 +45,8 @@
 static const unsigned agb_cli = SNX_CLI_BIT(SNX_CLI_RECOMPILE) | SNX_CLI_BIT(SNX_CLI_GAME) | SNX_CLI_BIT(SNX_CLI_DATA) |
                                 SNX_CLI_BIT(SNX_CLI_OUTDIR) | SNX_CLI_BIT(SNX_CLI_OUTPUT) |
                                 SNX_CLI_BIT(SNX_CLI_FRAMES) | SNX_CLI_BIT(SNX_CLI_SHOT) | SNX_CLI_BIT(SNX_CLI_SCRIPT) |
-                                SNX_CLI_BIT(SNX_CLI_FULLSCREEN) | SNX_CLI_BIT(SNX_CLI_HELP) | SNX_CLI_RECOMPILE_OPTIONS;
+                                SNX_CLI_BIT(SNX_CLI_FULLSCREEN) | SNX_CLI_BIT(SNX_CLI_HELP) |
+                                SNX_CLI_BIT(SNX_CLI_FROM_LAUNCHER) | SNX_CLI_RECOMPILE_OPTIONS;
 static void usage(FILE* out) {
     fputs("Usage: scarletnx-agb [OPTIONS] ROM.gba|ROM.mb\n"
           "       scarletnx-agb [OPTIONS] --game=recompiled/<name>\n"
@@ -49,6 +61,10 @@ static void usage(FILE* out) {
           "  --registers            Print the CPU's registers when the run ends\n"
           "  --gba-color=gba|raw    The screen's colours: gba as the original GBA's unlit screen shows them\n"
           "                         (default), raw as the game writes them\n"
+          "  --controls=0|1|2       The on-screen controls: 1 shown, 0 hidden, 2 (Auto, the default) shown on a touch\n"
+          "                         screen while no gamepad is connected. --controls-scale=N, --controls-snap=0|1,\n"
+          "                         --controls-dpad-slide=0|1, --controls-haptics=0|1 and --controls-<ID>-shown=0|1\n"
+          "                         (ID one of a, b, l, r, plus for Start, minus for Select, dpad) as a Switch game's\n"
           "  --aot-threads=N        The threads a recompile may take (0 to 1024), as the other drivers': a ROM's code\n"
           "                         is one module, which compiles on 1 thread whatever N, and the recompile says so;\n"
           "                         --aot-threads-most=N the same\n"
@@ -57,12 +73,13 @@ static void usage(FILE* out) {
           "once.\n"
           "\n"
           "On the GBA, a ROM's code is one module, compiled on 1 thread as one unit: --jobs and --chunk change\n"
-          "nothing, which the recompile says. -O is the level of the blocks LLVM compiles (default 2, the setting\n"
-          "opt's): those this computer's native back end does not make, and every one with --keep-ir. --jit-cache\n"
-          "FILE is the map of the blocks runs reached that the recompile starts from, another game folder's\n"
-          "<name>_code.map (default: the game's own), --jit-only plays with no module, every block compiled as the\n"
-          "run reaches it, and --keep-ir has LLVM compile them all and keeps their IR in <name>_build of the game's\n"
-          "folder.\n"
+          "nothing, which the recompile says. --jit-cache FILE is the map of the blocks runs reached that the\n"
+          "recompile starts from, another game folder's <name>_code.map (default: the game's own), and --jit-only\n"
+          "plays with no module, every block compiled as the run reaches it. -O and --keep-ir, LLVM's, went with it:\n"
+          "said, and nothing done.\n"
+          "\n"
+          "F2, or Android's Back, edits the on-screen controls' layout: a control dragged moves, and one tapped is\n"
+          "sized from the bar; Done, Esc, F2 or Back ends it, and <name>.ini keeps it. Back twice quits.\n"
           "\n"
           "On the AGB, --frames runs with no window, sound or pacing, for tests. --shot writes the final frame as a\n"
           "PPM image. --script=MS:KEYS,... presses keys MS after the run's start, KEYS in hex as KEYINPUT has them (1\n"
@@ -89,6 +106,36 @@ static int write_shot(const char* path, const uint32_t* framebuffer) {
 static int multiboot_rom(const char* path) { return snx_ends_with_nocase(path, ".mb"); }
 
 /* the ROM's file name without its folder and its last extension: the game's folder's name */
+/* the GBA's pair as the window's save states call it */
+typedef struct {
+    AgbBoard* board;
+    AgbCpu* cpu;
+} StateGame;
+static int state_save(void* game, const char* path, const uint8_t* thumb, char* why, size_t whysize) {
+    StateGame* g = (StateGame*)game;
+    return snx_agb_state_save(g->board, g->cpu, path, thumb, why, whysize);
+}
+static int state_load(void* game, const char* path, char* why, size_t whysize) {
+    StateGame* g = (StateGame*)game;
+    return snx_agb_state_load(g->board, g->cpu, path, why, whysize);
+}
+/* between two frames: a save states' key asked of host (none without a window), and the unattended saves and loads
+   due at ms of the run's clock, the frame shown their picture */
+static void states_step(AgbHost* host, AgbBoard* board, AgbCpu* cpu, const char* folder, const char* name, double ms) {
+    int ask = host ? agb_host_state_ask(host) : -1;
+    if (ask < 0 && !snx_vpad_window_states_waiting()) return;
+    uint8_t* thumb = malloc((size_t)SNX_STATE_THUMB_W * SNX_STATE_THUMB_H * 4);
+    char* prefix = folder ? snx_format("%s/", folder) : NULL;
+    StateGame game = {board, cpu};
+    SnxVpadStates states = {prefix ? prefix : "./", name, &game, state_save, state_load};
+    if (thumb)
+        snx_state_thumb((const uint8_t*)board->ppu.framebuffer, AGB_SCREEN_WIDTH, AGB_SCREEN_HEIGHT,
+                        AGB_SCREEN_WIDTH * 4, thumb);
+    if (ask >= 0) snx_vpad_window_states(ask, &states, thumb);
+    snx_vpad_window_states_due((uint64_t)ms, &states, thumb);
+    free(prefix);
+    free(thumb);
+}
 static char* game_name(const char* rom) {
     char* name = snx_strdup(snx_path_leaf(rom));
     char* dot = strrchr(name, '.');
@@ -173,10 +220,11 @@ int snx_agb_main(int argc, char** argv) {
     const char* path = NULL;
     long press_len = 300;
     const char *threads = NULL, *most = NULL; /* the values of aot_threads and aot_threads_most, as given */
-    char opt = '2';             /* the setting opt's default, or -O's */
     int registers = 0;
     int lcd = 1; /* --gba-color: the original GBA's screen colours, raw the game's (settings.txt's gba_color) */
     SnxCli cli;
+    vpad_console(&snx_vpad_gba);
+    snx_vpad_sdl_settings(SNX_SYSTEM_GBA);
     snx_cli_init(&cli, "scarletnx-agb", agb_cli);
     for (int i = 1; i < argc; ++i) {
         char error[256];
@@ -189,8 +237,21 @@ int snx_agb_main(int argc, char** argv) {
             snx_cli_free(&cli);
             return common < 0 ? 2 : 0;
         }
-        if (common == SNX_CLI_OPT) opt = cli.value[SNX_CLI_OPT][0];
         if (common) continue;
+        /* the on-screen controls' settings, read with the game's own once its folder is known (vpad_settings) */
+        int controls = vpad_arg(argv[i], error, sizeof error);
+        if (controls < 0) {
+            fprintf(stderr, "scarletnx-agb: %s\n", error);
+            snx_cli_free(&cli);
+            return 2;
+        }
+        if (controls) continue;
+        /* one of the Switch's settings a GBA game does not take, said with why */
+        if (snx_console_arg(SNX_SYSTEM_GBA, argv[i], error, sizeof error) < 0) {
+            fprintf(stderr, "scarletnx-agb: %s\n", error);
+            snx_cli_free(&cli);
+            return 2;
+        }
         /* the settings it takes, their keys' _ a - or not */
         char key[64];
         const char* value = settings_arg(argv[i], key, sizeof key);
@@ -234,7 +295,11 @@ int snx_agb_main(int argc, char** argv) {
     const char *shot = cli.value[SNX_CLI_SHOT], *data = cli.value[SNX_CLI_DATA], *outdir = cli.value[SNX_CLI_OUTDIR];
     const char *output = cli.value[SNX_CLI_OUTPUT], *game = cli.value[SNX_CLI_GAME], *script = cli.value[SNX_CLI_SCRIPT];
     long frames = cli.frames;
-    int recompile = !!(cli.flags & SNX_CLI_BIT(SNX_CLI_RECOMPILE)), fullscreen = cli.fullscreen == 1;
+    int recompile = !!(cli.flags & SNX_CLI_BIT(SNX_CLI_RECOMPILE));
+    /* a stop shows its panel where someone is at the window: not a recompile, whose launcher says it, nor a run of a
+       set of frames */
+    snx_error_note_quiet(recompile || frames >= 0);
+    snx_error_launched(cli.value[SNX_CLI_FROM_LAUNCHER] != NULL);
     SnxCliRecompile asked = snx_cli_recompile(&cli);
     int jobs = cli.jobs;
     snx_cli_free(&cli);
@@ -262,6 +327,7 @@ int snx_agb_main(int argc, char** argv) {
         /* a ROM's game is made in its folder; a game's folder (--game=, or the copy's own) names its ROM */
         if (path) {
             name = game_name(path);
+            if (name) snx_error_note_game(name); /* until the cartridge says its title */
             folder = !output                ? snx_game_folder(data, outdir, argv[0], name, 1)
                      : snx_mkdirs(output) ? NULL
                                           : snx_absolute(output);
@@ -276,13 +342,19 @@ int snx_agb_main(int argc, char** argv) {
             own = NULL;
             name = folder ? program_name(folder) : NULL;
         }
+        /* the game's log, before any thread of the run's: every line from here in <name>.log too */
+        char logged[1600];
+        if (folder && name && snx_game_log_start(folder, name, &g_settings.log_size_limit, logged, sizeof logged))
+            fprintf(stderr, "scarletnx-agb: %s: the run's lines are on the terminal alone\n", logged);
         /* the folder's own, as a 3DS or Vita game's: source= and system=, which the launcher and the deploy read */
         ini = folder && name ? snx_format("%s/%s.ini", folder, name) : NULL;
         if (!rom && ini && !(rom = snx_ini_value(ini, "source")))
-            fprintf(stderr, "scarletnx-agb: %s names no ROM: source= in %s\n", folder, ini);
+            snx_error_note(SNX_ERROR_DUMP_MISSING, "scarletnx-agb", "%s names no ROM: source= in %s", folder, ini);
         if (!rom || !(image = snx_read_file(rom, &length))) {
             char why[256];
-            if (rom) fprintf(stderr, "scarletnx-agb: cannot read %s: %s\n", rom, snx_os_error(why, sizeof why));
+            if (rom)
+                snx_error_note(SNX_ERROR_DUMP_MISSING, "scarletnx-agb", "cannot read %s: %s", rom,
+                               snx_os_error(why, sizeof why));
             free(ini);
             free(rom);
             free(folder);
@@ -293,7 +365,7 @@ int snx_agb_main(int argc, char** argv) {
         agb_board_init(&board);
         agb_ppu_lcd(&board, lcd);
         if (!multiboot_rom(path) && agb_board_insert(&board, image, length, error, sizeof error)) {
-            fprintf(stderr, "scarletnx-agb: %s: %s\n", path, error);
+            snx_error_note(SNX_ERROR_BAD_FILE, "scarletnx-agb", "%s: %s", path, error);
             free(image);
             agb_board_destroy(&board);
             free(ini);
@@ -302,6 +374,7 @@ int snx_agb_main(int argc, char** argv) {
             free(name);
             return 1;
         }
+        snx_error_note_game(board.cartridge.title[0] ? board.cartridge.title : name);
         if (board.has_cartridge && board.cartridge.checksum != board.cartridge.checksum_title)
             printf("The ROM header's checksum is 0x%02X and its title block sums to 0x%02X: it runs, as mGBA runs it, "
                    "where the console's BIOS stops\n",
@@ -309,13 +382,13 @@ int snx_agb_main(int argc, char** argv) {
         base = snx_format("%s/%s_code", folder, name);
         save = snx_format("%s/%s.sav", folder, name);
         if (agb_map_init(&map, &board, error, sizeof error)) {
-            fprintf(stderr, "scarletnx-agb: %s\n", error);
+            snx_error_note(SNX_ERROR_INTERNAL, "scarletnx-agb", "%s", error);
             free(image);
             goto board;
         }
         /* a MultiBoot ROM goes where the BIOS receives one, in EWRAM, which is the map's now */
         if (multiboot_rom(path) && agb_board_multiboot(&board, image, length, error, sizeof error)) {
-            fprintf(stderr, "scarletnx-agb: %s: %s\n", path, error);
+            snx_error_note(SNX_ERROR_BAD_FILE, "scarletnx-agb", "%s: %s", path, error);
             free(image);
             goto map;
         }
@@ -343,6 +416,7 @@ int snx_agb_main(int argc, char** argv) {
             }
         }
         agb_cpu_init(&cpu, &board, map.base);
+        snx_jit_settings("scarletnx-agb", g_settings.perf_map, g_settings.gdb_jit_symbols);
         agb_recomp_init(&recomp, base);
         /* a recompile builds the module from every block the runs reached, the map's (another's that --jit-cache
            names); else the cache is loaded, and made when it is not there. --jit-only loads and makes none: the run
@@ -373,19 +447,11 @@ int snx_agb_main(int argc, char** argv) {
             if (jobs >= 0) printf("--jobs %d: a ROM's code is one module, compiled on 1 thread\n", jobs);
             if (asked.chunk) printf("--chunk %d: a ROM's code is one module, compiled as one unit\n", asked.chunk);
             error[0] = 0;
-            recomp.opt = opt;
-            if (asked.keep_ir &&
-                (!(recomp.keep_ir = snx_format("%s/%s_build", folder, name)) || snx_mkdirs(recomp.keep_ir))) {
-                char why[256];
-                fprintf(stderr, "scarletnx-agb: cannot make the folder of the IR --keep-ir keeps, %s: %s\n",
-                        recomp.keep_ir ? recomp.keep_ir : "(out of memory)", snx_os_error(why, sizeof why));
-                goto done;
-            }
             if (agb_recomp_build(&recomp, &board, error, sizeof error)) {
                 fprintf(stderr, "scarletnx-agb: %s\n", error);
                 goto done;
             }
-            snx_arm_aot_report(&recomp.made, "scarletnx-agb", asked.quiet);
+            snx_arm_aot_report(&recomp.made, asked.quiet ? NULL : stdout);
             if (!asked.quiet) printf("Built %zu blocks\n", recomp.count);
         }
         /* the game's copy of the runtime and its .ini, so the launcher's Games plays it as any game made */
@@ -420,12 +486,19 @@ int snx_agb_main(int argc, char** argv) {
         }
         audio = (int16_t*)malloc(2 * sizeof(int16_t) * AGB_APU_RATE);
         if (!audio) goto done;
+        /* the window's settings, and a run's with none (state_save, state_load) */
+        vpad_set_say(agb_host_say);
+        vpad_settings(folder, name, argc, argv);
+        snx_menu_window_open(SNX_SYSTEM_GBA, folder, name); /* the game's menu: Back, F2 or a pad's Home */
+        if (snx_tracy_console(folder, name, frames >= 0))
+            fputs("scarletnx-agb: tracy: no capture this run; it goes on without one\n", stderr);
+        if (snx_cli_fullscreen_flag(argc, argv)) g_settings.fullscreen = 1; /* -f's over the settings' */
         if (frames < 0) {
             char* title = snx_format("ScarletNX - %s (GBA)", board.cartridge.title[0] ? board.cartridge.title : name);
-            host = agb_host_open(title, fullscreen, error, sizeof error);
+            host = agb_host_open(title, ini, g_settings.fullscreen, error, sizeof error);
             free(title);
             if (!host) {
-                fprintf(stderr, "scarletnx-agb: %s\n", error);
+                snx_error_note(SNX_ERROR_GPU_START, "scarletnx-agb", "%s", error);
                 goto done;
             }
         }
@@ -446,13 +519,18 @@ int snx_agb_main(int argc, char** argv) {
             uint32_t written = 0;
             uint16_t keys = 0;
             if (host && !agb_host_poll(host, &keys)) break;
+            if (host && agb_host_held(host, board.ppu.framebuffer)) { /* paused: the board stopped */
+                states_step(host, &board, &cpu, folder, name, (double)frame * FRAME_MS);
+                --frame;
+                continue;
+            }
             keys |= (uint16_t)snx_script_held(presses, press_count, (double)frame * FRAME_MS, (uint32_t)press_len);
             agb_board_keys(&board, keys);
             /* a cartridge's clock keeps the host's local time, as the console's keeps its own on the cartridge's battery */
             board.gpio.clock = plat_unix_time() + plat_tz_offset() - AGB_RTC_EPOCH;
             if (agb_cpu_run(&board, &cpu, &recomp, AGB_SCANLINE_CYCLES * AGB_FRAME_LINES, audio, AGB_APU_RATE, &written,
                             error, sizeof error)) {
-                fprintf(stderr, "scarletnx-agb: %s\n", error);
+                snx_error_note(SNX_ERROR_NOT_YET, "scarletnx-agb", "%s", error);
                 goto done;
             }
             if (cpu.unknown_swi_count && (!told_swi || cpu.unknown_swi != told_swi_number)) {
@@ -464,6 +542,9 @@ int snx_agb_main(int argc, char** argv) {
                 told_swi_number = cpu.unknown_swi;
             }
             if (host) agb_host_frame(host, board.ppu.framebuffer, audio, written);
+            if (host)
+                agb_host_rumble(host, (float)agb_gpio_motor_take(&board) / (AGB_SCANLINE_CYCLES * AGB_FRAME_LINES));
+            states_step(host, &board, &cpu, folder, name, (double)frame * FRAME_MS);
             if (board.save.dirty && written_at < 0) written_at = frame;
             if (written_at >= 0 && frame - written_at >= SAVE_QUIET_FRAMES && board.save.dirty &&
                 agb_save_size(&board)) {
@@ -487,6 +568,7 @@ int snx_agb_main(int argc, char** argv) {
                    recomp.compiled);
         if (agb_recomp_save(&recomp, &board, error, sizeof error))
             fprintf(stderr, "scarletnx-agb: cannot save the recompiled ROM: %s\n", error);
+        snx_tracy_shutdown();                 /* a capture's lines before the last */
         if (played && !status) puts("Exit."); /* a run that ended well says so last, as every driver's */
         free(audio);
         free(presses);

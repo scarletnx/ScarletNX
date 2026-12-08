@@ -47,8 +47,11 @@ static unsigned errors;
 /* uma.c isn't here: no guest memory read in place for cmd.c's draws to settle */
 void vk_uma_settle(u64 ended) { (void)ended; }
 void vk_table_forget_view(VkImageView view) { (void)view; } /* no texture table here (table.c) */
-void vk_pool_map_view_gone(VkImageView view) { (void)view; } /* no pool map here (pool_map.c) */
+VkDeviceSize vk_table_descriptor_bytes(void) { return 0; } /* and no buffer of its own */
+void vk_pool_gpu_view_gone(VkImageView view) { (void)view; } /* no pool map here */
 int vk_own_make_room(void) { return 0; } /* no kept results here: the device ring finds no room in their pool */
+void vk_draw_run_end(void) {}       /* no draws here (render.c): no merged run to end */
+void vk_mirror_submit_sync(void) {} /* no mirror here (mirror.c): no held pages to copy before a submit */
 /* Synthetic upload sources have no guest GPU mappings, ownership or pending in-place writes. */
 OwnState g_own;
 int vk_uma_pending(u64 gva, u64 size) { (void)gva; (void)size; return 0; }
@@ -95,6 +98,11 @@ void vk_surf_use(VkCommandBuffer cb, Surf* s, VkImageLayout layout, VkPipelineSt
     s->layout = layout;
     s->stage = stage;
     s->access = access;
+}
+/* surface.c's census of the caches' images, which cmd.c logs when the GPU is lost: none here */
+int vk_surf_census_log(const char* when) {
+    (void)when;
+    return 0;
 }
 /* surface.c's table: the textures a case lists (live_cases), by address. Other cases list none, so a failed cache read
    finds no texture to load again (astc.c's cache_failed) and no level is copied from another texture (live_level) */
@@ -192,6 +200,7 @@ void vk_stamp_cb_end(VkCommandBuffer cb, u64 value) {
     (void)value;
 }
 void vk_stamp_fold(u64 done) { (void)done; }
+void vk_cbv_land_all(int why) { (void)why; } /* no inline constant buffer write is pending here (cbver.c) */
 /* and record.c's dispatches and transfers, which it would time, and the block linear moves' callers */
 void vk_gpuprof_tag(u64 key) { (void)key; }
 void vk_gpuprof_tag_at(u64 key, const void* site) { (void)key, (void)site; }
@@ -594,7 +603,7 @@ static void both_modes(u32 bw, u32 bh) {
     free(srgb);
 }
 
-/* uploads random blocks into a BC7 image, as texture.c does where the GPU samples BCn but not ASTC (astc_mode=0), and
+/* uploads random blocks into a BC7 image, as texture.c does where the GPU samples BCn but not ASTC (astc_textures=0), and
    compares each level's blocks with the CPU decoder's texels encoded by the same encoder run on the CPU
    (tests/glsl/bc7_cpu.cpp): the strips that start on whole 4x4 blocks, the second dispatch and the copy of the
    blocks, byte for byte */
@@ -2633,3 +2642,6 @@ int main(int argc, char** argv) {
        runtime. Process exit releases these rather than testing a new teardown. */
     return 0;
 }
+/* the draw slot of this thread (render.c) */
+_Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
+int g_shader_sm86;            /* shader.c isn't here: no SM86 programs, so the texture table needs no table features */

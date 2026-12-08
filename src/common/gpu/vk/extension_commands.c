@@ -142,6 +142,22 @@ int snx_vk_hide_check(const char* hide, char* err, size_t err_n) {
     return 1;
 }
 
+/* ---- the commands a renderer goes without ---- */
+
+static void unload_checkpoint_data2(void) { vkGetQueueCheckpointData2NV = NULL; }
+const SnxVkOptionalCommand snx_vk_optional_commands[] = {
+    {"vkGetQueueCheckpointData2NV", unload_checkpoint_data2,
+     "a lost device's checkpoints are read with vkGetQueueCheckpointDataNV alone"},
+};
+#define OPTIONAL_COMMANDS (sizeof snx_vk_optional_commands / sizeof *snx_vk_optional_commands)
+const uint32_t snx_vk_optional_command_count = OPTIONAL_COMMANDS;
+/* the list's entry of command, NULL for a command its extension can't stay without */
+static const SnxVkOptionalCommand* optional_command(const char* command) {
+    for (size_t i = 0; i < OPTIONAL_COMMANDS; i++)
+        if (!strcmp(snx_vk_optional_commands[i].name, command)) return &snx_vk_optional_commands[i];
+    return NULL;
+}
+
 /* ---- a device's check ---- */
 
 typedef struct {
@@ -163,8 +179,10 @@ static int device_holds(const char* name, size_t n, void* ctx) {
         if (strlen(d->enabled[i]) == n && !strncmp(d->enabled[i], name, n)) return 1;
     return 0;
 }
-int snx_vk_commands_lacking(const char* const* enabled, uint32_t n, uint32_t api, PFN_vkGetDeviceProcAddr get,
-                            VkDevice dev, const char* hide, SnxVkLacking* out, uint32_t max, char* err, size_t err_n) {
+/* snx_vk_commands_lacking's commands, or with optional set those of snx_vk_optional_commands instead, each once
+   whatever extensions list it (volk has one pointer for it), so never more than OPTIONAL_COMMANDS */
+static int lacking(const char* const* enabled, uint32_t n, uint32_t api, PFN_vkGetDeviceProcAddr get, VkDevice dev,
+                   const char* hide, int optional, SnxVkLacking* out, uint32_t max, char* err, size_t err_n) {
     Device device = {enabled, n, api};
     int count = 0;
     for (uint32_t i = 0; i < n; i++) {
@@ -184,13 +202,13 @@ int snx_vk_commands_lacking(const char* const* enabled, uint32_t n, uint32_t api
                          e->name, c->depends);
                 return -1;
             }
-            if (!holds) continue;
+            if (!holds || (optional_command(c->name) != NULL) != (optional != 0)) continue;
             int hidden = snx_vk_hide_has(hide, c->name), said = 0;
             PFN_vkVoidFunction fn = get(dev, c->name);
             if (fn && !hidden) continue;
-            /* listed again under another condition that holds too: one line */
+            /* listed again under another condition that holds too, or an optional one by another extension: one line */
             for (int j = 0; j < count && (uint32_t)j < max; j++)
-                said |= out[j].extension == enabled[i] && !strcmp(out[j].command, c->name);
+                said |= (optional || out[j].extension == enabled[i]) && !strcmp(out[j].command, c->name);
             if (said) continue;
             if ((uint32_t)count < max) out[count] = (SnxVkLacking){enabled[i], c->name, fn != NULL};
             count++;
@@ -198,18 +216,25 @@ int snx_vk_commands_lacking(const char* const* enabled, uint32_t n, uint32_t api
     }
     return count;
 }
+int snx_vk_commands_lacking(const char* const* enabled, uint32_t n, uint32_t api, PFN_vkGetDeviceProcAddr get,
+                            VkDevice dev, const char* hide, SnxVkLacking* out, uint32_t max, char* err, size_t err_n) {
+    return lacking(enabled, n, api, get, dev, hide, 0, out, max, err, err_n);
+}
 
 int snx_vk_device_commands(VkDevice dev, const char* device, uint32_t api, const char* const* enabled, uint32_t n,
                            const VkExtensionNeed* need, uint32_t needs, const char* hide, int again, VkBanSay say,
                            char* err, size_t err_n) {
-    SnxVkLacking found[VK_BANS_LACKING];
+    SnxVkLacking found[VK_BANS_LACKING], gone[OPTIONAL_COMMANDS];
     char line[1024];
     int lacks =
         snx_vk_commands_lacking(enabled, n, api, vkGetDeviceProcAddr, dev, hide, found, VK_BANS_LACKING, err, err_n);
     if (lacks < 0) return -1;
+    int goes = lacking(enabled, n, api, vkGetDeviceProcAddr, dev, hide, 1, gone, OPTIONAL_COMMANDS, err, err_n);
+    if (goes < 0) return -1;
     if (hide && hide[0]) {
         int hidden = 0;
         for (int i = 0; i < lacks && i < VK_BANS_LACKING; i++) hidden += found[i].hidden;
+        for (int i = 0; i < goes; i++) hidden += gone[i].hidden;
         snprintf(line, sizeof line,
                  "vulkan: vk_debug_hide_commands=%s hides %d command%s of the extensions %s is made "
                  "with",
@@ -254,5 +279,18 @@ int snx_vk_device_commands(VkDevice dev, const char* device, uint32_t api, const
             return -1;
         }
     }
-    return lacks;
+    if (lacks) return lacks;
+    /* only on a device that stands, so a device made again says them once */
+    for (int i = 0; i < goes; i++) {
+        const SnxVkOptionalCommand* o = optional_command(gone[i].command);
+        snprintf(line, sizeof line,
+                 "vulkan: %s's driver lists %s without %s, which it requires but the renderer can go without%s: the "
+                 "extension stays on, and %s",
+                 device, gone[i].extension, gone[i].command,
+                 gone[i].hidden ? " (vk_debug_hide_commands hides it from the check and from the renderer)" : "",
+                 o->without);
+        say(line, 1);
+        if (gone[i].hidden) o->unload();
+    }
+    return 0;
 }

@@ -4,7 +4,10 @@
    controls' and the gamepads' from their modules), the command line's overrides over it, its reload while the game
    runs, and the values the game's menu changes, written back */
 #include "nx/runtime/options.h"
+#include "common/utilities/c_locale.h"
 #include "common/utilities/common.h"
+#include "common/utilities/config_file.h"
+#include "common/utilities/error_kind.h"
 #include "common/utilities/game_ini.h"
 #include "common/utilities/ini_lines.h"
 #include "common/utilities/key_said.h"
@@ -21,10 +24,10 @@
 #include "nx/runtime/platform/gamepad.h"
 #include "nx/runtime/platform/hud.h"
 #include "nx/runtime/platform/log.h"
-#include "nx/runtime/platform/overlay.h"
+#include "common/utilities/overlay.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/unattended.h"
-#include "nx/runtime/platform/vpad.h"
+#include "common/utilities/vpad_showcase.h"
 #include "common/utilities/bits.h"
 #include <math.h>
 #include <stdio.h>
@@ -149,7 +152,7 @@ void options_fps_set(const IniOpt* o, const char* v) {
         atomic_store_explicit(&g_opt_fps, SNX_FPS_GAME, memory_order_relaxed);
         return;
     }
-    d = strtod(v, &end);
+    d = snx_strtod(v, &end);
     if (end == v || d != d) return;
     if (d < 0 || (d >= 1 && d < 2))
         fps = SNX_FPS_GAME;
@@ -218,17 +221,20 @@ void options_ldn_set(const IniOpt* o, const char* v) {
             g_opt_ldn = i;
             return;
         }
-    fatal("settings: ldn=%s is not lan, room or off", v);
+    fatal_given(1, &(SnxError){.kind = SNX_ERROR_SETTING_VALUE, .key = "ldn"},
+                "settings: ldn=%s is not lan, room or off", v);
 }
 void options_room_set(const IniOpt* o, const char* v) {
     (void)o;
-    if (v[strcspn(v, " \t\r")]) fatal("settings: room=%.64s is not host or host:port", v);
+    if (v[strcspn(v, " \t\r")])
+        fatal_given(1, &(SnxError){.kind = SNX_ERROR_SETTING_VALUE, .key = "room"},
+                    "settings: room=%.64s is not host or host:port", v);
 }
 
 /* MB: below 1 no cap but the heap region's own, which also caps a larger one */
 void options_heap_max_set(const IniOpt* o, const char* v) {
     char* end;
-    double mb = strtod(v, &end);
+    double mb = snx_strtod(v, &end);
     (void)o;
     if (end == v || mb != mb) return;
     if (mb < 1)
@@ -252,7 +258,8 @@ static const IniOpt* find_row(const char* key, int* own) {
 }
 
 int snx_setting_known(const char* key) {
-    return find_row(key, NULL) || unattended_known(key) || !strcmp(key, SNX_LAUNCHER_PICKS);
+    return find_row(key, NULL) || unattended_known(key) || !strcmp(key, SNX_LAUNCHER_PICKS) ||
+           !strcmp(key, SNX_FROM_LAUNCHER);
 }
 
 int snx_setting_text(const char* key, char* out, size_t size) {
@@ -328,6 +335,7 @@ static struct {
     Entry next[16];
     int nnext;
     _Atomic int clean_soon; /* atomic: the game's menu's Clean Old Settings, taken at the next tick */
+    int unread;             /* the file is there and could not be read: nothing is written over it */
 } g_picks;
 static PMutex g_picks_lock = PMUTEX_INIT;
 
@@ -426,22 +434,48 @@ static void line_left(void* ctx, int line, const char* text, const char* does) {
     (void)ctx;
     WARN("settings: line %d of the file, \"%.60s\", %s\n", line, text, does);
 }
+/* a key of the game's .ini this version knows: a setting's, a deprecated one's or an unattended run's */
+static int ini_known(void* ctx, const char* section, const char* key) {
+    (void)ctx;
+    (void)section;
+    return find_row(key, NULL) || ini_deprecated(key) || unattended_known(key);
+}
 /* a key the file gives twice takes its last line's value (sections only group the keys), and the file is written back
-   with that one line */
+   with that one line. One this version does not know is named once a run, never its value, which may be a secret */
 static void store_parse(char* text) {
     SnxIni ini;
-    char *key, *value;
+    SnxConfigOthers others = {0};
+    char *key, *value, said[2048];
     g_nstore = 0;
     snx_ini_start(&ini, text);
     ini.left = line_left;
     while (snx_ini_next(&ini, &key, &value)) {
         const Entry* e = store_find(key);
+        if (!ini_known(NULL, ini.section, key)) /* by its name: its section is only where the file groups it */
+            snx_config_other_key(&others, "", key, ini.line);
         if (e && strcmp(e->value, value))
             WARN("settings: %s is in the file twice, %s=%s and then %s=%s: it takes %s, the last, and the file keeps "
                  "that line only\n",
                  key, key, e->value, key, value, value);
         store_put(key, value);
     }
+    if (snx_config_others_said(&others, g_path, said, sizeof said)) WARN("settings: %s\n", said);
+}
+/* a key whose line a write of the .ini makes: one this version knows, and one the store no longer has */
+static int ini_written(void* ctx, const char* section, const char* key) {
+    return ini_known(ctx, section, key) || !store_find(key);
+}
+/* the lines of file's keys owns does not take, as the file has them now; NULL for none or no file */
+static char* lines_kept(const char* file, SnxConfigOwns owns) {
+    size_t size;
+    char* text = (char*)snx_read_file(file, &size);
+    char* kept = text ? snx_config_kept(text, size, -1, owns, NULL) : NULL;
+    free(text);
+    if (kept && !kept[0]) {
+        free(kept);
+        kept = NULL;
+    }
+    return kept;
 }
 /* a setting's value: this run's command line's, else the game's pick, else the launcher's pick for every game (its
    command line's too), else the .ini's, else its default */
@@ -506,7 +540,7 @@ static struct {
 /* v, a value of o's, as its word ("Off"): v itself where o's words do not name it */
 static void word_of(const IniOpt* o, const char* v, char* out, size_t n) {
     if (o->type == INI_INT && o->words)
-        ini_word(o, (int)strtod(v, NULL), out, n);
+        ini_word(o, (int)snx_strtod(v, NULL), out, n);
     else
         snprintf(out, n, "%s", v);
 }
@@ -543,8 +577,8 @@ int options_kind_value(const char* key, const char* value, const char* kind) {
              key, kind, key, value, key, now);
         return -1;
     }
-    v = (int)strtod(value, NULL);
-    def = (int)strtod(o->def, NULL);
+    v = (int)snx_strtod(value, NULL);
+    def = (int)snx_strtod(o->def, NULL);
     value_said(o, value, kind_said, sizeof kind_said);
     value_said(o, o->def, def_said, sizeof def_said);
     if (v < lo || v > hi || v == def) {
@@ -558,7 +592,7 @@ int options_kind_value(const char* key, const char* value, const char* kind) {
     if (!ini_at_default(o)) {
         by = given_by(key);
         value_said(o, now, now_said, sizeof now_said);
-        if (strtod(now, NULL) != (double)v)
+        if (snx_strtod(now, NULL) != (double)v)
             LOG("settings: %s=%s, %s, over the %s its %s gives %s\n", key, now_said, by ? by : "", kind_said, def_word,
                 kind);
         else
@@ -567,7 +601,7 @@ int options_kind_value(const char* key, const char* value, const char* kind) {
     }
     /* the default given by a layer as itself, not a value it could not read (ini_read said that one) */
     by = given_by(key);
-    if (!by || strtod(value_of(o), NULL) != (double)def) by = "its default";
+    if (!by || snx_strtod(value_of(o), NULL) != (double)def) by = "its default";
     snprintf(other, sizeof other, "%d", other_v);
     value_said(o, other, other_said, sizeof other_said);
     ini_option(option, sizeof option, key, other);
@@ -750,7 +784,8 @@ static void apply_all(void) {
     for (i = 0; i < g_nstore; i++)
         if (!find_row(g_store[i].key, NULL) && !override_of(g_store[i].key)) apply(g_store[i].key, g_store[i].value);
     for (i = 0; i < g_nover; i++)
-        if (!find_row(g_over[i].key, NULL) && strcmp(g_over[i].key, SNX_LAUNCHER_PICKS))
+        if (!find_row(g_over[i].key, NULL) && strcmp(g_over[i].key, SNX_LAUNCHER_PICKS) &&
+            strcmp(g_over[i].key, SNX_FROM_LAUNCHER))
             apply(g_over[i].key, g_over[i].value);
 }
 
@@ -818,6 +853,7 @@ static int write_file(void) {
     char tmp[sizeof g_path + 8], why[256];
     FILE* f;
     int s, t, i, other = 0, failed;
+    char* kept;
     unsigned char* text;
     size_t size;
     snprintf(tmp, sizeof tmp, "%s.tmp", g_path);
@@ -835,11 +871,17 @@ static int write_file(void) {
             put_rows(f, g_ini_sections[s].table[t]);
         }
     }
-    for (i = 0; i < g_nstore; i++) /* a newer version's keys, typos, the unattended options: as they are */
-        if (!find_row(g_store[i].key, NULL) && !ini_deprecated(g_store[i].key)) {
+    /* a newer version's keys, typos: their lines as the file has them; the unattended options as the store has them */
+    kept = lines_kept(g_path, ini_written);
+    for (i = 0; i < g_nstore; i++)
+        if (!find_row(g_store[i].key, NULL) && !ini_deprecated(g_store[i].key) &&
+            (unattended_known(g_store[i].key) || !kept)) {
             if (!other++) fprintf(f, "\n[Other]\n; keys this version does not know, kept as they are\n");
             fprintf(f, "%s=%s\n", g_store[i].key, g_store[i].value);
         }
+    if (kept)
+        fprintf(f, "%s%s", other++ ? "" : "\n[Other]\n; keys this version does not know, kept as they are\n", kept);
+    free(kept);
     for (i = 0, other = 0; i < g_nstore; i++) /* last, so the launcher's Clean Old Settings cuts to the end */
         if (ini_deprecated(g_store[i].key)) {
             if (!other++) ini_deprecated_head(f);
@@ -882,29 +924,62 @@ static void picks_emulated_cores_old(void) {
          "(docs/user/deprecations.md)\n",
          now, g_picks.path, now, words[now]);
 }
-/* the picks as they are on the disk now, none where there is no file; a key given twice takes its last line's. One no
-   pick takes (a newer version's, a typo, a control's place) is said with its value, kept in the file and does
-   nothing */
+/* a key whose line a write of the picks makes: one they take, and one taken out since (Clean Old Settings, an older
+   key carried over); a key it keeps is neither */
+static int picks_owns(void* ctx, const char* section, const char* key) {
+    (void)ctx;
+    (void)section;
+    return picks_key(key) || !picks_find(key);
+}
+static void picks_left(void* ctx, int line, const char* text, const char* does) {
+    (void)text;
+    (void)does;
+    snx_config_other_line((SnxConfigOthers*)ctx, line);
+}
+/* the picks as they are on the disk now, none where there is no file; a key given twice takes its last line's, said.
+   One no pick takes (a newer version's, a typo, a control's place) is named once a run, kept in the file and does
+   nothing. A file that cannot be read is said, and nothing is written over it */
 static void picks_load(void) {
     size_t size;
-    unsigned char* text = snx_read_file(g_picks.path, &size);
+    char *text, *key, *value, why[1024], said[2048];
     SnxIni ini;
-    char *key, *value;
-    int i;
+    SnxConfigOthers others = {0};
+    int lines[STORE_MAX] = {0}, read;
     pm_lock(&g_picks_lock);
     g_picks.n = 0;
     pm_unlock(&g_picks_lock);
+    read = snx_config_read(g_picks.path, &text, &size, why, sizeof why);
+    g_picks.unread = read < 0;
+    if (read < 0 && snx_config_first(g_picks.path, "cannot be read"))
+        WARN("settings: %s: this game's own settings are not read, and nothing is written over them\n", why);
     g_picks.hash = g_picks.seen = text ? snx_fnv1a(SNX_FNV_BASIS, text, size) : 0;
     if (text) {
-        snx_ini_start(&ini, (char*)text);
-        while (snx_ini_next(&ini, &key, &value)) picks_put(key, value);
+        snx_ini_start(&ini, text);
+        ini.left = picks_left;
+        ini.ctx = &others;
+        while (snx_ini_next(&ini, &key, &value)) {
+            const Entry* e = picks_find(key);
+            if (e && e - g_picks.entry < STORE_MAX) /* the last line's, said with both */
+                snx_config_twice(&others, "", key, e->value, lines[e - g_picks.entry], value, ini.line);
+            picks_put(key, value);
+            if ((e = picks_find(key)) != NULL) lines[e - g_picks.entry] = ini.line;
+        }
     }
     free(text);
-    picks_emulated_cores_old();
-    for (i = 0; i < g_picks.n; i++)
-        if (!picks_key(g_picks.entry[i].key))
-            WARN("settings: %s=%s in %s is no setting a game's picks take: it is kept there and does nothing\n",
-                 g_picks.entry[i].key, g_picks.entry[i].value, g_picks.path);
+    { /* the keys no pick takes, by their names, once an older one is carried over to its new key */
+        Entry* kept = (Entry*)calloc(STORE_MAX, sizeof *kept); /* a key each, its line in its value */
+        int n = 0, i;
+        for (i = 0; kept && i < g_picks.n; i++)
+            if (!picks_key(g_picks.entry[i].key)) {
+                memcpy(kept[n].key, g_picks.entry[i].key, KEY_MAX);
+                snprintf(kept[n++].value, VALUE_MAX, "%d", lines[i]);
+            }
+        picks_emulated_cores_old();
+        for (i = 0; i < n; i++)
+            if (picks_find(kept[i].key)) snx_config_other_key(&others, "", kept[i].key, atoi(kept[i].value));
+        free(kept);
+    }
+    if (snx_config_others_said(&others, g_picks.path, said, sizeof said)) WARN("settings: %s\n", said);
     atomic_fetch_add_explicit(&g_picks.changes, 1, memory_order_release);
 }
 /* the picks into their file by the .ini's sections, the keys no pick takes after them as they were; beside it, then
@@ -913,8 +988,14 @@ static int picks_write(void) {
     char tmp[sizeof g_picks.path + 8], why[256];
     FILE* f;
     int s, t, i, other = 0, failed;
+    char* kept;
     unsigned char* text;
     size_t size;
+    if (g_picks.unread) { /* what it holds is not known: the change waits */
+        WARN_LIMIT(1, "settings: %s cannot be read: this game's pick is not saved, and nothing is written over it\n",
+                   g_picks.path);
+        return -1;
+    }
     if (!g_picks.n) {
         if (remove(g_picks.path) && snx_path_exists(g_picks.path)) {
             WARN_LIMIT(1, "settings: could not remove %s, which has no pick left: %s\n", g_picks.path,
@@ -943,11 +1024,14 @@ static int picks_write(void) {
                 }
         }
     }
-    for (i = 0; i < g_picks.n; i++)
+    kept = lines_kept(g_picks.path, picks_owns); /* as the file has them, else as they were read */
+    for (i = 0; !kept && i < g_picks.n; i++)
         if (!picks_key(g_picks.entry[i].key)) {
             if (!other++) fprintf(f, "\n[Other]\n; keys no pick of this version takes, kept as they are\n");
             fprintf(f, "%s=%s\n", g_picks.entry[i].key, g_picks.entry[i].value);
         }
+    if (kept) fprintf(f, "\n[Other]\n; keys no pick of this version takes, kept as they are\n%s", kept);
+    free(kept);
     failed = ferror(f);
     if (fclose(f)) failed = 1;
     if (failed || plat_replace_file(tmp, g_picks.path)) {
@@ -966,12 +1050,14 @@ static int picks_write(void) {
 static void picks_said(void) {
     char line[2048];
     size_t at;
-    int i;
-    if (!g_picks.n) return;
+    int i, shown = 0;
+    for (i = 0; i < g_picks.n && !picks_key(g_picks.entry[i].key); i++) {}
+    if (i == g_picks.n) return;
     at = (size_t)snprintf(line, sizeof line, "settings: this game's own, from %s:", g_picks.path);
     for (i = 0; i < g_picks.n && at < sizeof line; i++) {
         const char* run = picks_key(g_picks.entry[i].key) ? run_value(g_picks.entry[i].key) : NULL;
-        at += (size_t)snprintf(line + at, sizeof line - at, "%s %s=%s", i ? "," : "", g_picks.entry[i].key,
+        if (!picks_key(g_picks.entry[i].key)) continue; /* named, never its value, as picks_load says */
+        at += (size_t)snprintf(line + at, sizeof line - at, "%s %s=%s", shown++ ? "," : "", g_picks.entry[i].key,
                                g_picks.entry[i].value);
         if (run && at < sizeof line)
             at += (size_t)snprintf(line + at, sizeof line - at, " (this run plays %s=%s, its command line's)",
@@ -1009,17 +1095,26 @@ static void launcher_picks(void) {
     }
     for (i = 0; i < g_nover; i++) g_over[i].launcher = strcmp(g_over[i].key, SNX_LAUNCHER_PICKS) != 0;
 }
+/* --from-launcher=1: the launcher reads this run's output, and an error's action goes to it there (error_kind.h) */
+static void from_launcher(void) {
+    const char* v = override_of(SNX_FROM_LAUNCHER);
+    if (v && strcmp(v, "1"))
+        WARN("settings: --%s=%s is not 1: this run is no launcher's, and an error's action starts the launcher\n",
+             SNX_FROM_LAUNCHER, v);
+    snx_error_launched(v && !strcmp(v, "1"));
+}
 
 /* the keys Clean Old Settings would take out, counted for the menu's row */
 static void old_counted(void) {
     int i, n = 0;
     for (i = 0; i < g_nstore; i++) n += ini_deprecated(g_store[i].key) != NULL;
-    for (i = 0; i < g_picks.n; i++) n += !picks_key(g_picks.entry[i].key);
+    for (i = 0; i < g_picks.n; i++) n += ini_deprecated(g_picks.entry[i].key) != NULL;
     if (atomic_exchange_explicit(&g_picks.old, n, memory_order_acq_rel) != n) /* the menu's row comes or goes */
         atomic_fetch_add_explicit(&g_picks.changes, 1, memory_order_release);
 }
-/* Clean Old Settings from the game's menu: the .ini's deprecated keys and the picks' keys no pick takes taken out,
-   both files written without them, and each said in the log with its value */
+/* Clean Old Settings from the game's menu: the deprecated keys of the .ini and of the picks taken out, both files
+   written without them, and each said in the log with its value. Another version's keys stay, as the rule of every
+   settings file keeps them (docs/user/deprecations.md) */
 static void clean_old(void) {
     char line[2048];
     size_t at = (size_t)snprintf(line, sizeof line, "settings: Clean Old Settings took out");
@@ -1033,7 +1128,7 @@ static void clean_old(void) {
         } else
             i++;
     for (i = 0; i < g_picks.n;)
-        if (!picks_key(g_picks.entry[i].key)) {
+        if (ini_deprecated(g_picks.entry[i].key)) {
             if (at < sizeof line)
                 at += (size_t)snprintf(line + at, sizeof line - at, "%s %s=%s (%s)", n++ ? "," : "",
                                        g_picks.entry[i].key, g_picks.entry[i].value, g_picks.path);
@@ -1093,23 +1188,49 @@ int options_astc_bc_old(const char* old) {
     if (!strcmp(old, "0")) return -1;
     return -2;
 }
-/* astc_bc, deprecated for astc_mode, read while the file and the command line give astc_mode no value, as memory_fit
-   is */
-static void astc_bc_old(void) {
-    const char* old = ini_deprecated_value("astc_bc");
-    int now;
-    if (!old || override_of("astc_mode") || store_find("astc_mode")) return;
-    now = options_astc_bc_old(old);
+int options_astc_mode_old(const char* old) {
+    if (!strcmp(old, "0") || !strcmp(old, "2")) return 0;
+    if (!strcmp(old, "1")) return 1;
+    if (!strcmp(old, "3")) return 2;
+    return -1;
+}
+static const char* const k_astc_textures_words[] = {"Approximate", "Exact", "BC7 at load"};
+/* astc_mode, deprecated for astc_textures: its Auto turned BC7 only once the GPU's memory filled and back to Exact
+   when room came, so it is BC7 from the start now, as its BC7 was. Read while the file and the command line give
+   astc_textures no value, as memory_fit is; before it, astc_bc, which astc_mode had taken the place of */
+static void astc_textures_old(void) {
+    if (override_of("astc_textures") || store_find("astc_textures")) return;
+    const char* old = ini_deprecated_value("astc_mode");
+    if (old) {
+        const int now = options_astc_mode_old(old);
+        if (now < 0)
+            WARN(
+                "settings: astc_mode=%s, deprecated, is none of 0 to 3: astc_textures takes its default, 0 (Approximate)\n",
+                old);
+        else {
+            char v[4];
+            snprintf(v, sizeof v, "%d", now);
+            store_put("astc_textures", v);
+            WARN("settings: astc_mode=%s, deprecated, is astc_textures=%d (%s) now (docs/user/deprecations.md)\n", old,
+                 now, k_astc_textures_words[now]);
+        }
+        return;
+    }
+    old = ini_deprecated_value("astc_bc");
+    if (!old) return;
+    const int now = options_astc_bc_old(old);
     if (now == -2)
-        WARN("settings: astc_bc=%s, deprecated, is neither 0 nor 1: astc_mode takes its default, 0 (Auto)\n", old);
-    else if (now == -1)
-        WARN("settings: astc_bc=%s, deprecated, was its default: astc_mode takes its own, 0 (Auto), which holds ASTC "
-             "textures as RGBA8 or BC7 by the GPU's memory where the GPU samples BCn but not ASTC "
-             "(docs/user/deprecations.md)\n",
+        WARN("settings: astc_bc=%s, deprecated, is neither 0 nor 1: astc_textures takes its default, 0 (Approximate)\n",
              old);
+    else if (now == -1)
+        WARN(
+            "settings: astc_bc=%s, deprecated, was its default: astc_textures takes its own, 0 (Approximate), which holds ASTC "
+            "textures as BC7 where the GPU samples BCn but not ASTC (docs/user/deprecations.md)\n",
+            old);
     else {
-        store_put("astc_mode", "0");
-        WARN("settings: astc_bc=%s, deprecated, is astc_mode=0 (Auto) now (docs/user/deprecations.md)\n", old);
+        store_put("astc_textures", "0");
+        WARN("settings: astc_bc=%s, deprecated, is astc_textures=0 (Approximate) now (docs/user/deprecations.md)\n",
+             old);
     }
 }
 
@@ -1406,7 +1527,7 @@ int options_settings(char* out, size_t n) {
 static int layer_differs(const IniOpt* o, const char* v) {
     if (!o->def) return v[0] != 0;
     if (o->type == INI_TEXT) return strcmp(v, o->def) != 0;
-    return strtod(v, NULL) != strtod(o->def, NULL);
+    return snx_strtod(v, NULL) != snx_strtod(o->def, NULL);
 }
 /* key appended to out at *at, after ", " but for the first */
 static void key_put(char* out, size_t n, size_t* at, const char* key) {
@@ -1445,17 +1566,12 @@ static int perf_changed(char* game, size_t game_n, char* global, size_t global_n
 int options_perf_notice(const char* base) {
     char game[1024] = "", global[1024] = "", *off = NULL;
     SnxGameMade made;
-    const IniOpt* opt = ini_find(g_recompile_ini, "opt");
     size_t at;
     int count = perf_changed(game, sizeof game, global, sizeof global);
     count += g_kind.n;
     if (snx_game_made_read(base, &made)) off = snx_game_made_off(base);
     at = strlen(global);
-    /* the code made ahead of time at another level than opt's default: what runs, whatever opt is now */
-    if (made.aot == 1 && opt && opt->def && made.opt != opt->def[0]) {
-        key_put(global, sizeof global, &at, "opt");
-        ++count;
-    }
+    /* the made line's level, LLVM's, names nothing: the native back end has one */
     for (char* k = off; k && *k;) {
         size_t len = strcspn(k, ",");
         char key[KEY_MAX];
@@ -1511,12 +1627,13 @@ void ini_open(const char* path) {
             strcmp(g_over[i].key, "emulated_cores") && strcmp(g_over[i].key, "emulated-cores"))
             WARN("--%s is not a setting, so it does nothing\n", g_over[i].key);
     launcher_picks();
+    from_launcher();
     options_old_environment();
     picks_load();
     text = snx_read_file(g_path, &size);
     if (!text) snx_os_error(why, sizeof why);
     if (!text && snx_path_exists(g_path)) {
-        WARN("settings: cannot read %s (%s): every setting takes its default, and the file is not written over\n",
+        WARN("settings: %s cannot be read (%s): every setting takes its default, and the file is not written over\n",
              g_path, why);
         vk_descriptors_old(); /* the command line's */
         write_tracking_hot_old();
@@ -1536,7 +1653,7 @@ void ini_open(const char* path) {
         free(text);
     }
     memory_fit_old();
-    astc_bc_old();
+    astc_textures_old();
     bc7_cache_gb_old();
     unit_cache_gb_old();
     compress_shader_cache_old();

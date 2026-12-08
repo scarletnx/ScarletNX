@@ -34,6 +34,7 @@ def main():
     assert '--ctr-screen-layout=4' in help_text and '--ctr-top-resolution=2' in help_text
     assert '--vk-memory=N' in help_text
     assert '--async-pipelines=1' in help_text and '--pipeline-threads=N' in help_text
+    assert '--prepare-shaders=2' in help_text and '--compress-prepared-shaders=0' in help_text
     assert '--gamepad-swap-ab=1' in help_text and '--gamepad-deadzone=N' in help_text
     assert '--gamepad-map=MAP' in help_text and '--touch=N' in help_text
     assert '--vsync=0' in help_text and '--fullscreen=1' in help_text and '--anisotropy=N' in help_text
@@ -74,10 +75,18 @@ def main():
     run(['--ctr-model=other', '--board-info'], 2, 'scarletnx-3ds: ctr_model=other is not auto, old or new')
     run(['--board-info', 'game.cia'], 2, 'Usage:')
     run(['--backend=gcc'], 2, 'unknown setting: --backend=gcc')  # --key=value is the 3DS tables'
-    # and the Switch's the 3DS takes too (vk_memory), never another of the Switch's Debug table
+    # and the Switch's the 3DS takes too (vk_memory), never another of the Switch's Debug table, which is refused
+    # with why (common/utilities/console_settings.c)
     run(['--board-info', '--vk-memory=1'], 0, 'Old 3DS')
     run(['--board-info', '--async-pipelines=1', '--pipeline-threads=2'], 0, 'Old 3DS')
-    run(['--board-info', '--vk-budget-mb=64'], 2, 'unknown setting: --vk-budget-mb=64')
+    run(['--board-info', '--prepare-shaders=1', '--compress-prepared-shaders=0'], 0, 'Old 3DS')
+    run(['--board-info', '--log-max=8'], 0, 'Old 3DS')
+    run(['--board-info', '--pipeline-libraries=0'], 0, 'Old 3DS')
+    run(
+        ['--board-info', '--vk-budget-mb=64'],
+        2,
+        "--vk-budget-mb=64 does nothing in a 3DS game: it tunes the Switch's GPU",
+    )
     # ctr_separate_windows is retired: screen layout 4 replaced it, so the old option is an unknown setting
     run(['--board-info', '--ctr-separate-windows=1'], 2, 'unknown setting: --ctr-separate-windows=1')
     # the recompile's threads, the Switch's setting, which the launcher's queue gives every driver: a value it does
@@ -113,18 +122,24 @@ def main():
     # stopping the run with it, and none where nothing is compiled
     assert '\n  -O, --opt LEVEL        LLVM' in help_text and '\n  --jobs N' in help_text
     assert '\n  --jit-only' in help_text and '\n  -q, --quiet' in help_text
-    assert 'On the 3DS, -O is the level' in help_text
-    run(['--board-info', '-O9'], 2, 'scarletnx-3ds: -O 9: not 0, 1, 2, 3, s or z')
+    # the paragraph of the 3DS's own: -O and --keep-ir said as gone, no level of blocks LLVM compiles
+    assert 'On the 3DS, --chunk N puts N instructions' in help_text and "-O and --keep-ir, LLVM's, went" in help_text
+    assert 'LLVM compiles' not in help_text
+    run(['--board-info', '-O9'], 0, "-O 9, LLVM's level, went with LLVM")
     run(['--board-info', '--jobs', 'x'], 2, 'scarletnx-3ds: --jobs x: not a whole number from 0 (Auto) to 1024')
     run(['--board-info', '--chunk=0'], 2, 'scarletnx-3ds: --chunk 0: not a whole number of instructions from 1')
-    run(['--board-info', '-O2'], 2, "scarletnx-3ds: -O is the recompile's, and --board-info compiles no code")
-    run(['--board-info', '--opt=1'], 2, "scarletnx-3ds: -O is the recompile's, and --board-info compiles no code")
-    run(['-x', '--keep-ir', 'game.cia'], 2, "scarletnx-3ds: --keep-ir is the recompile's, and -x compiles no code")
+    run(['--board-info', '--jobs', '2'], 2, "scarletnx-3ds: --jobs is the recompile's, and --board-info compiles no code")
+    run(['--board-info', '--opt=1'], 0, "--opt 1, LLVM's level, went with LLVM")
+    run(['-x', '--keep-ir', 'game.cia'], 2, "--keep-ir went with LLVM's IR")
     run(['-x', '--icon', '--out', 'icon', '--jobs', '0', 'game.cia'], 2, "--jobs is the recompile's, and --icon")
     # the Controllers table's A and B and dead zone, read as the Switch's (a dead zone past 90 is 90, said), never
     # its vibration, which the 3DS has none of
     run(['--board-info', '--gamepad-swap-ab=1', '--gamepad-deadzone=30'], 0, 'Old 3DS')
-    run(['--board-info', '--gamepad-rumble=50'], 2, 'unknown setting: --gamepad-rumble=50')
+    run(
+        ['--board-info', '--gamepad-rumble=50'],
+        2,
+        '--gamepad-rumble=50 does nothing in a 3DS game: it has no vibration',
+    )
     # and its button map, which the 3DS input reads itself: a map it cannot read keeps the one before, a control sent
     # to a button the 3DS lacks sends nothing, each said with the value
     out = run(['--board-info', '--gamepad-map=south:A east:B'], 0, 'Old 3DS')
@@ -142,16 +157,37 @@ def main():
     run(['--board-info', '--gamepad-map=ls:L3'], 0, "settings: gamepad_map's ls:L3 sends nothing: the 3DS has no L3")
     out = run(['--board-info', '--gamepad-map=lb:ZL rb:ZR'], 0, 'Old 3DS')  # ir:rst's, which the runtime has
     assert 'sends nothing' not in out, out
-    # the On-screen controls table's touch screen, as the Switch's (0 to 2), never its on-screen controls
+    # the On-screen controls table's touch screen, as the Switch's (0 to 2), and the window's controls, keys and states
     run(['--board-info', '--touch=1'], 0, 'Old 3DS')
     run(['--board-info', '--touch=5'], 0, 'settings: touch=5 is not a whole number from 0 to 2: it keeps 2')
-    run(['--board-info', '--controls-haptics=0'], 2, 'unknown setting: --controls-haptics=0')
-    # the Graphics table's vsync, never another of its rows
-    run(['--board-info', '--vsync=0', '--anisotropy=16'], 0, 'Old 3DS')
-    run(['--board-info', '--shadows=0'], 2, 'unknown setting: --shadows=0')
+    run(['--board-info', '--controls-haptics=0', '--hotkey-help=F1', '--state-slots=4'], 0, 'Old 3DS')
+    # the Switch's rows a 3DS game takes (common/utilities/console_settings.c), the stats' and the states' among them
+    run(
+        [
+            '--board-info',
+            '--vsync=0',
+            '--anisotropy=16',
+            '--gpu-pstate=auto',
+            '--perf-map=0',
+            '--frame-pacing=2',
+            '--vk-gpu-profile=0',
+            '--vk-checkpoints=0',
+        ],
+        0,
+        'Old 3DS',
+    )
+    run(['--board-info', '--stats=1', '--showcase-corner=tl', '--state-save=junk'], 0, 'Old 3DS')
+    run(
+        ['--board-info', '--shader-corpus=x'],
+        2,
+        "--shader-corpus=x does nothing in a 3DS game: its shaders are the PICA's",
+    )
+    run(['--board-info', '--shadows=0'], 2, "--shadows=0 does nothing in a 3DS game: it tunes the Switch's GPU")
+    # the GPU driver package, Freedreno's variables and the validation layer, as a Switch game's window takes them
+    run(['--board-info', '--gpu-driver=', '--freedreno-env=', '--vk-validation=1'], 0, 'Old 3DS')
     # and the Display table's fullscreen, never its others
     run(['--board-info', '--fullscreen=1'], 0, 'Old 3DS')
-    run(['--board-info', '--docked=0'], 2, 'unknown setting: --docked=0')
+    run(['--board-info', '--docked=0'], 2, '--docked=0 does nothing in a 3DS game: it has no dock')
     # and the Performance table's fps_limit, read as the Switch reads it, a value not taken as given said
     out = run(['--board-info', '--fps-limit=120'], 0, 'Old 3DS')
     assert 'fps_limit' not in out, out

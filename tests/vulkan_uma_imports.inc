@@ -383,6 +383,48 @@ static int check_uma_constants(void) {
     return 0;
 }
 
+/* Where vertices and constant buffers are read in place (uma_copies=1), the fast path binds them before the buffer
+   cache is looked at: a draw fetches none of the cache's entries ahead (vk_buf_prefetch). Where they are copied
+   (uma_copies=2), the cache looks them up, and the draw fetches its entries where it makes prefetches at all
+   (draw_state_check=1). Each draw reads its constant buffer */
+#define UMA_CP  (HEAP_BASE + 0x29c00000)
+#define UMA_GCP 0x5fe000000ull
+static int check_uma_prefetch(void) {
+    const u8 yellow[4] = {255, 255, 0, 255};
+    if (!vk_uma()) {
+        printf("skip: guest memory is copied on this device (vk_memory)\n");
+        return 0;
+    }
+    const int copies = g_settings.guest_buffers_copied;
+    GpuChannel* channel = uma_constants_draw(UMA_CP, UMA_GCP);
+    CHECK(channel);
+    g_settings.guest_buffers_copied = 1;
+    CHECK(!mesh_pixel(channel, UMA_CB_TARGET, 0, yellow)); /* the region made, through the chain */
+    u64 before = vk_buf_prefetched();
+    CHECK(!mesh_pixel(channel, UMA_CB_TARGET, 0, yellow));
+    const int inplace = vk_uma_imports(UMA_CP, 0x1000);
+    const u64 fetched_inplace = vk_buf_prefetched() - before;
+    g_settings.guest_buffers_copied = 2;
+    before = vk_buf_prefetched();
+    CHECK(!mesh_pixel(channel, UMA_CB_TARGET, 0, yellow));
+    const u64 fetched_copied = vk_buf_prefetched() - before;
+    g_settings.guest_buffers_copied = copies;
+    CHECK(!uma_constants_done(channel, UMA_CP));
+    g_renderer->mem_may_have_changed();
+    /* the prefetches are made only with draw_state_check, where the mirror does not serve the draw's ranges
+       (render.c's buf_prefetch_used): elsewhere the draw that copies fetches none either */
+    const int want = g_settings.draw_state_check;
+    if (!inplace || fetched_inplace || !fetched_copied != !want)
+        fprintf(stderr,
+                "buffer cache prefetch: read in place %d, %llu entries fetched ahead for its draw (0 expected), %llu "
+                "for the draw that copies (%s expected)\n",
+                inplace, (unsigned long long)fetched_inplace, (unsigned long long)fetched_copied, want ? "some" : "0");
+    CHECK(inplace && !fetched_inplace && !fetched_copied == !want);
+    printf("in place: a draw fetches no entry of the buffer cache ahead, and one that copies fetches them %s\n",
+           want ? "(draw_state_check=1)" : "only with draw_state_check=1");
+    return 0;
+}
+
 /* Where uma_copies copies constant buffers (vk_uma_imports_dear), their bytes are copied straight from guest memory
    into staging (render.c's cb_get), as on a GPU with memory of its own: the draw reads the 1.0 there. A draw that
    writes the page in place, recorded and not yet run, keeps the next lookup off that copy, whose bytes would be from
@@ -432,6 +474,71 @@ static int check_uma_constants_copied(void) {
     CHECK(copied && inplace && pending && cached);
     printf("in place: a constant buffer copied straight into staging where the buffer cache copies, and through the "
            "cache after a write in place over it\n");
+    return 0;
+}
+
+/* With the constant buffers in windows of the staging ring (vk_cb_windows), a bank read in place is in no chunk of the
+   rings: no window can be placed in its buffer, and it is bound alone. The rings' chunks are searched for that buffer
+   once, not at each draw: draws over it while no chunk is made search none. Each draw read the bank in place */
+#define UMA_CW  (HEAP_BASE + 0x29800000)
+#define UMA_GCW 0x5fd000000ull
+static int check_uma_constants_windows(void) {
+    const u8 yellow[4] = {255, 255, 0, 255};
+    VkDrawCounts before, after;
+    if (!vk_uma()) {
+        printf("skip: guest memory is copied on this device (vk_memory)\n");
+        return 0;
+    }
+    /* constant buffers by device address (vk_cb_bda, draw_slots) bind no window and no bank alone: the slots' reads in
+       place are checked by check_cb_slots */
+    if (g_spirv_translate.cb_bda) {
+        printf("skip: constant buffers are read by device address here, with no windows (vk_cb_bda, draw_slots)\n");
+        return 0;
+    }
+    const int copies = g_settings.guest_buffers_copied;
+    g_settings.guest_buffers_copied = 1;
+    GpuChannel* channel = uma_constants_draw(UMA_CW, UMA_GCW);
+    CHECK(channel);
+    CHECK(!mesh_pixel(channel, UMA_CB_TARGET, 0, yellow)); /* the region made, through the chain */
+    CHECK(!mesh_pixel(channel, UMA_CB_TARGET, 0, yellow)); /* read in place: its buffer searched for once */
+    const int inplace = vk_uma_imports(UMA_CW, 0x1000);
+    vk_draw_counts(&before);
+    const u64 made = vk_ring_made(), drawn = vk_drawn();
+    vk_lock();
+    for (u32 i = 0; i < 16; i++) {
+        channel->r3d_dirty = ~0u;
+        mx_draw_state_sync(channel);
+        DrawCall call = {.topology = 4, .count = 3, .instances = 1};
+        vk_render_draw(&channel->ds, &call, &channel->owner);
+    }
+    vk_finish();
+    vk_unlock();
+    vk_draw_counts(&after);
+    const u64 alone = after.cb_window[VK_CBW_ALONE] - before.cb_window[VK_CBW_ALONE],
+              searched = after.cb_window[VK_CBW_SEARCHED] - before.cb_window[VK_CBW_SEARCHED],
+              chunks = vk_ring_made() - made;
+    CHECK(vk_drawn() == drawn + 16);
+    CHECK(!mesh_pixel(channel, UMA_CB_TARGET, 0, yellow));
+    g_settings.guest_buffers_copied = copies;
+    CHECK(!uma_constants_done(channel, UMA_CW));
+    g_renderer->mem_may_have_changed();
+    if (!g_spirv_translate.cb_windows) {
+        printf("in place: constant buffers bound one by one, no window to place\n");
+        return 0;
+    }
+    if (g_spirv_translate.cb_address) { /* the program reads the bank by device address, from no window or import */
+        printf("in place: constant banks read by device address, no window to place\n");
+        return 0;
+    }
+    /* one search for each chunk made meanwhile at most, which could have taken the handle of a buffer gone */
+    if (!inplace || alone < 16 || searched > chunks)
+        fprintf(stderr,
+                "constant buffer windows: read in place %d; over 16 draws %llu banks bound alone (16 expected), %llu "
+                "searches of the rings' chunks for their buffer with %llu chunks made (no more expected)\n",
+                inplace, (unsigned long long)alone, (unsigned long long)searched, (unsigned long long)chunks);
+    CHECK(inplace && alone >= 16 && searched <= chunks);
+    printf("in place: a constant buffer bank read in place is bound alone, its buffer searched for in the rings' "
+           "chunks once\n");
     return 0;
 }
 
@@ -1305,57 +1412,66 @@ static int check_uma_placed_view(void) {
    imports, so it copies where 0 would move, and 2 only moves, on a driver that imports and under auto as well; neither
    puts guest memory in place where vk_memory copies */
 static int check_uma_way(void) {
-    CHECK(vk_uma_way(0, 0, VK_MEM_UMA, 0, 1, 0, 0, 0) == VK_UMA_WITH_NONE);
-    CHECK(vk_uma_way(2, 0, VK_MEM_UMA, 0, 1, 0, 0, 0) == VK_UMA_WITH_AHB);
-    CHECK(vk_uma_way(0, 0, VK_MEM_UMA, 1, 1, 0, 0, 0) == VK_UMA_WITH_HOST &&
-          vk_uma_way(2, 0, VK_MEM_UMA, 1, 1, 0, 0, 0) == VK_UMA_WITH_HOST);
-    CHECK(vk_uma_way(0, 0, VK_MEM_REBAR, 1, 1, 0, 0, 0) == VK_UMA_WITH_NONE &&
-          vk_uma_way(2, 0, VK_MEM_REBAR, 1, 0, 0, 0, 0) == VK_UMA_WITH_HOST);
-    CHECK(vk_uma_way(1, 0, VK_MEM_UMA, 1, 1, 0, 0, 0) == VK_UMA_WITH_NONE &&
-          vk_uma_way(2, 0, VK_MEM_UMA, 0, 0, 0, 0, 0) == VK_UMA_WITH_NONE);
+    CHECK(vk_uma_way(0, 0, VK_MEM_UMA, 0, 1, 0, 0, 0, 0) == VK_UMA_WITH_NONE);
+    CHECK(vk_uma_way(2, 0, VK_MEM_UMA, 0, 1, 0, 0, 0, 0) == VK_UMA_WITH_AHB);
+    CHECK(vk_uma_way(0, 0, VK_MEM_UMA, 1, 1, 0, 0, 0, 0) == VK_UMA_WITH_HOST &&
+          vk_uma_way(2, 0, VK_MEM_UMA, 1, 1, 0, 0, 0, 0) == VK_UMA_WITH_HOST);
+    CHECK(vk_uma_way(0, 0, VK_MEM_REBAR, 1, 1, 0, 0, 0, 0) == VK_UMA_WITH_NONE &&
+          vk_uma_way(2, 0, VK_MEM_REBAR, 1, 0, 0, 0, 0, 0) == VK_UMA_WITH_HOST);
+    CHECK(vk_uma_way(1, 0, VK_MEM_UMA, 1, 1, 0, 0, 0, 0) == VK_UMA_WITH_NONE &&
+          vk_uma_way(2, 0, VK_MEM_UMA, 0, 0, 0, 0, 0, 0) == VK_UMA_WITH_NONE);
     /* imported only */
-    CHECK(vk_uma_way(2, 1, VK_MEM_UMA, 1, 1, 0, 0, 0) == VK_UMA_WITH_HOST &&
-          vk_uma_way(0, 1, VK_MEM_UMA, 1, 1, 0, 0, 0) == VK_UMA_WITH_HOST);
-    CHECK(vk_uma_way(2, 1, VK_MEM_UMA, 0, 1, 0, 0, 0) == VK_UMA_WITH_NONE);
+    CHECK(vk_uma_way(2, 1, VK_MEM_UMA, 1, 1, 0, 0, 0, 0) == VK_UMA_WITH_HOST &&
+          vk_uma_way(0, 1, VK_MEM_UMA, 1, 1, 0, 0, 0, 0) == VK_UMA_WITH_HOST);
+    CHECK(vk_uma_way(2, 1, VK_MEM_UMA, 0, 1, 0, 0, 0, 0) == VK_UMA_WITH_NONE);
     /* moved only */
-    CHECK(vk_uma_way(2, 2, VK_MEM_UMA, 1, 1, 0, 0, 0) == VK_UMA_WITH_AHB &&
-          vk_uma_way(0, 2, VK_MEM_UMA, 1, 1, 0, 0, 0) == VK_UMA_WITH_AHB);
-    CHECK(vk_uma_way(0, 2, VK_MEM_UMA, 0, 1, 0, 0, 0) == VK_UMA_WITH_AHB &&
-          vk_uma_way(2, 2, VK_MEM_REBAR, 1, 1, 0, 0, 0) == VK_UMA_WITH_AHB);
-    CHECK(vk_uma_way(2, 2, VK_MEM_UMA, 1, 0, 0, 0, 0) == VK_UMA_WITH_NONE);
+    CHECK(vk_uma_way(2, 2, VK_MEM_UMA, 1, 1, 0, 0, 0, 0) == VK_UMA_WITH_AHB &&
+          vk_uma_way(0, 2, VK_MEM_UMA, 1, 1, 0, 0, 0, 0) == VK_UMA_WITH_AHB);
+    CHECK(vk_uma_way(0, 2, VK_MEM_UMA, 0, 1, 0, 0, 0, 0) == VK_UMA_WITH_AHB &&
+          vk_uma_way(2, 2, VK_MEM_REBAR, 1, 1, 0, 0, 0, 0) == VK_UMA_WITH_AHB);
+    CHECK(vk_uma_way(2, 2, VK_MEM_UMA, 1, 0, 0, 0, 0, 0) == VK_UMA_WITH_NONE);
     /* Windows' discrete GPU where the mirror can be (host_discrete): auto imports there, as vk_memory=2 does; moved only
        and copied are as before, and without the mirror auto copies */
-    CHECK(vk_uma_way(0, 0, VK_MEM_REBAR, 1, 0, 0, 0, 1) == VK_UMA_WITH_HOST &&
-          vk_uma_way(0, 1, VK_MEM_REBAR, 1, 0, 0, 0, 1) == VK_UMA_WITH_HOST);
-    CHECK(vk_uma_way(0, 0, VK_MEM_REBAR, 0, 0, 0, 0, 1) == VK_UMA_WITH_NONE &&
-          vk_uma_way(1, 0, VK_MEM_REBAR, 1, 0, 0, 0, 1) == VK_UMA_WITH_NONE &&
-          vk_uma_way(0, 2, VK_MEM_REBAR, 1, 0, 0, 0, 1) == VK_UMA_WITH_NONE &&
-          vk_uma_way(0, 0, VK_MEM_REBAR, 1, 0, 0, 0, 0) == VK_UMA_WITH_NONE);
+    CHECK(vk_uma_way(0, 0, VK_MEM_REBAR, 1, 0, 0, 0, 1, 0) == VK_UMA_WITH_HOST &&
+          vk_uma_way(0, 1, VK_MEM_REBAR, 1, 0, 0, 0, 1, 0) == VK_UMA_WITH_HOST);
+    CHECK(vk_uma_way(0, 0, VK_MEM_REBAR, 0, 0, 0, 0, 1, 0) == VK_UMA_WITH_NONE &&
+          vk_uma_way(1, 0, VK_MEM_REBAR, 1, 0, 0, 0, 1, 0) == VK_UMA_WITH_NONE &&
+          vk_uma_way(0, 2, VK_MEM_REBAR, 1, 0, 0, 0, 1, 0) == VK_UMA_WITH_NONE &&
+          vk_uma_way(0, 0, VK_MEM_REBAR, 1, 0, 0, 0, 0, 0) == VK_UMA_WITH_NONE);
     /* Linux's dma-bufs of memfds (udmabuf): auto moves into them where imports are dear (amdgpu), else imports as before;
        imported only never moves, moved only takes them where there are no AHardwareBuffers */
-    CHECK(vk_uma_way(0, 0, VK_MEM_UMA, 1, 0, 1, 1, 0) == VK_UMA_WITH_DMABUF &&
-          vk_uma_way(2, 0, VK_MEM_UMA, 1, 0, 1, 1, 0) == VK_UMA_WITH_DMABUF);
-    CHECK(vk_uma_way(0, 0, VK_MEM_UMA, 1, 0, 1, 0, 0) == VK_UMA_WITH_HOST &&
-          vk_uma_way(0, 0, VK_MEM_UMA, 1, 0, 0, 1, 0) == VK_UMA_WITH_HOST);
-    CHECK(vk_uma_way(0, 1, VK_MEM_UMA, 1, 0, 1, 1, 0) == VK_UMA_WITH_HOST &&
-          vk_uma_way(0, 1, VK_MEM_UMA, 0, 0, 1, 1, 0) == VK_UMA_WITH_NONE);
-    CHECK(vk_uma_way(0, 2, VK_MEM_UMA, 1, 0, 1, 0, 0) == VK_UMA_WITH_DMABUF &&
-          vk_uma_way(0, 2, VK_MEM_UMA, 1, 1, 1, 1, 0) == VK_UMA_WITH_AHB);
-    CHECK(vk_uma_way(1, 0, VK_MEM_UMA, 1, 0, 1, 1, 0) == VK_UMA_WITH_NONE);
+    CHECK(vk_uma_way(0, 0, VK_MEM_UMA, 1, 0, 1, 1, 0, 0) == VK_UMA_WITH_DMABUF &&
+          vk_uma_way(2, 0, VK_MEM_UMA, 1, 0, 1, 1, 0, 0) == VK_UMA_WITH_DMABUF);
+    CHECK(vk_uma_way(0, 0, VK_MEM_UMA, 1, 0, 1, 0, 0, 0) == VK_UMA_WITH_HOST &&
+          vk_uma_way(0, 0, VK_MEM_UMA, 1, 0, 0, 1, 0, 0) == VK_UMA_WITH_HOST);
+    CHECK(vk_uma_way(0, 1, VK_MEM_UMA, 1, 0, 1, 1, 0, 0) == VK_UMA_WITH_HOST &&
+          vk_uma_way(0, 1, VK_MEM_UMA, 0, 0, 1, 1, 0, 0) == VK_UMA_WITH_NONE);
+    CHECK(vk_uma_way(0, 2, VK_MEM_UMA, 1, 0, 1, 0, 0, 0) == VK_UMA_WITH_DMABUF &&
+          vk_uma_way(0, 2, VK_MEM_UMA, 1, 1, 1, 1, 0, 0) == VK_UMA_WITH_AHB);
+    CHECK(vk_uma_way(1, 0, VK_MEM_UMA, 1, 0, 1, 1, 0, 0) == VK_UMA_WITH_NONE);
     /* a discrete GPU: auto moves into dma-bufs where host imports are dear, and copies where they are not, where it has
        no udmabuf, or where uma_memory imports only; never a host pointer, which amdgpu takes again at each submission */
-    CHECK(vk_uma_way(0, 0, VK_MEM_REBAR, 1, 0, 1, 1, 0) == VK_UMA_WITH_DMABUF &&
-          vk_uma_way(0, 0, VK_MEM_SMALL_BAR, 1, 0, 1, 1, 0) == VK_UMA_WITH_DMABUF &&
-          vk_uma_way(0, 2, VK_MEM_REBAR, 1, 0, 1, 1, 0) == VK_UMA_WITH_DMABUF);
-    CHECK(vk_uma_way(0, 0, VK_MEM_REBAR, 1, 0, 1, 0, 0) == VK_UMA_WITH_NONE &&
-          vk_uma_way(0, 0, VK_MEM_REBAR, 1, 0, 0, 1, 0) == VK_UMA_WITH_NONE &&
-          vk_uma_way(0, 1, VK_MEM_REBAR, 1, 0, 1, 1, 0) == VK_UMA_WITH_NONE);
+    CHECK(vk_uma_way(0, 0, VK_MEM_REBAR, 1, 0, 1, 1, 0, 0) == VK_UMA_WITH_DMABUF &&
+          vk_uma_way(0, 0, VK_MEM_SMALL_BAR, 1, 0, 1, 1, 0, 0) == VK_UMA_WITH_DMABUF &&
+          vk_uma_way(0, 2, VK_MEM_REBAR, 1, 0, 1, 1, 0, 0) == VK_UMA_WITH_DMABUF);
+    CHECK(vk_uma_way(0, 0, VK_MEM_REBAR, 1, 0, 1, 0, 0, 0) == VK_UMA_WITH_NONE &&
+          vk_uma_way(0, 0, VK_MEM_REBAR, 1, 0, 0, 1, 0, 0) == VK_UMA_WITH_NONE &&
+          vk_uma_way(0, 1, VK_MEM_REBAR, 1, 0, 1, 1, 0, 0) == VK_UMA_WITH_NONE);
     /* vk_memory's copy stays a copy */
-    CHECK(vk_uma_way(1, 1, VK_MEM_UMA, 1, 1, 0, 0, 0) == VK_UMA_WITH_NONE &&
-          vk_uma_way(1, 2, VK_MEM_UMA, 1, 1, 0, 0, 0) == VK_UMA_WITH_NONE &&
-          vk_uma_way(0, 2, VK_MEM_REBAR, 1, 1, 0, 0, 0) == VK_UMA_WITH_NONE);
+    CHECK(vk_uma_way(1, 1, VK_MEM_UMA, 1, 1, 0, 0, 0, 0) == VK_UMA_WITH_NONE &&
+          vk_uma_way(1, 2, VK_MEM_UMA, 1, 1, 0, 0, 0, 0) == VK_UMA_WITH_NONE &&
+          vk_uma_way(0, 2, VK_MEM_REBAR, 1, 1, 0, 0, 0, 0) == VK_UMA_WITH_NONE);
     printf("in place: auto copies where only AHardwareBuffers would take guest memory; vk_memory=2 moves it there; "
            "uma_memory=1 only imports, uma_memory=2 only moves\n");
+    /* RenderDoc in the process: auto never moves into dma-bufs, so a capture replays. It copies on a discrete GPU and on
+       one that shares memory with no host import (RenderDoc offers none), and imports where there is one;
+       vk_memory=2 and uma_memory=2 still move */
+    CHECK(vk_uma_way(0, 0, VK_MEM_REBAR, 0, 0, 1, 1, 0, 1) == VK_UMA_WITH_NONE &&
+          vk_uma_way(0, 0, VK_MEM_SMALL_BAR, 0, 0, 1, 1, 0, 1) == VK_UMA_WITH_NONE &&
+          vk_uma_way(0, 0, VK_MEM_UMA, 0, 0, 1, 1, 0, 1) == VK_UMA_WITH_NONE &&
+          vk_uma_way(0, 0, VK_MEM_UMA, 1, 0, 1, 1, 0, 1) == VK_UMA_WITH_HOST);
+    CHECK(vk_uma_way(2, 0, VK_MEM_REBAR, 0, 0, 1, 1, 0, 1) == VK_UMA_WITH_DMABUF &&
+          vk_uma_way(0, 2, VK_MEM_REBAR, 0, 0, 1, 1, 0, 1) == VK_UMA_WITH_DMABUF);
     return 0;
 }
 /* The migrate way (Android's: guest memory moves into AHardwareBuffers; elsewhere into memfd regions the driver imports
@@ -1651,6 +1767,95 @@ static int check_uma_region_writes(void) {
     printf("in place, the migrate way: a write in place in a region lands in guest memory when its pages move on (a "
            "trap, a view) or the region moves back before the write's submit, and an engine's result over a region is "
            "copied there, nothing GPU-owned\n");
+    return 0;
+}
+/* A dma-buf region over a window with a view's source in it: the source's pages are the pool's, which the view maps
+   too, and the region's dma-buf takes them from the pool's memfd where they are (uma.c's region_make), its own buffer's
+   for the rest. A write through the view is one the GPU reads at the source and write tracking finds there; the GPU's
+   write in place is one the CPU reads through the view; and the view's end puts the source's pages back with what the
+   GPU wrote, the region with them */
+#define UMA_RV  (HEAP_BASE + 0xe000000)
+#define UMA_GRV 0x4fe000000ull
+static int check_uma_region_view(void) {
+    const u64 window = 0x200000, src = UMA_RV + 0x10000, dst = UMA_RV + 4 * window, n = 0x10000;
+    VkBuffer b, b2, rb, w;
+    u64 off, off2, wo;
+#if defined(__ANDROID__)
+    printf("skip: the migrate way runs here as the device chose it (vk_memory), not from this check\n");
+    return 0;
+#endif
+    if (!vk_uma()) {
+        printf("skip: guest memory is copied on this device (vk_memory)\n");
+        return 0;
+    }
+    if (!vk_uma_can_dmabuf() || plat_alias_fd() < 0) {
+        printf("skip: a region takes a view's pool pages only as a dma-buf of parts (udmabuf), with a sealed pool\n");
+        return 0;
+    }
+    CHECK(mem_map(UMA_RV, window, MS_NORMAL, PERM_RW) == 0);
+    gmmu_map(UMA_GRV, UMA_RV, window);
+    u8* g = GP(UMA_RV);
+    for (u64 i = 0; i < window; i++) g[i] = uma_fill(i);
+    /* a view of 64 KiB of it elsewhere: the source's pages move into the pool, which both addresses map */
+    CHECK(mem_alias_begin(src, n) == 0 && mem_alias_map(dst, src, n, MS_NORMAL, PERM_RW) == 0);
+    u8* v = GP(dst);
+    CHECK(v[0x100] == uma_fill(0x10100) && mem_pool_any(src, n));
+    vk_lock();
+    CHECK(vk_uma_migrate(2));
+    u8* result = vk_readback_buffer(512, &rb);
+    CHECK(result);
+    vk_unlock();
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    const int watched = vk_written_since(g, window, 0) >= 0;
+    const u32 quiet = vk_ww_now();
+    /* one region of the window: its own pages in its buffer, the source's the pool's where they were */
+    CHECK(vk_uma_get(UMA_GRV + 0x10100, 256, 1, &b, &off) && off == 0x10100);
+    CHECK(vk_uma_imports(UMA_RV, window) == 1 && vk_uma_region_held(UMA_RV, window));
+    CHECK(uma_in_buffer(g) == 1 && uma_in_buffer(g + 0x10000) == 0 && uma_in_buffer(g + 0x20000) == 1);
+    CHECK(mem_pool_any(src, n) && v[0x100] == uma_fill(0x10100) && g[0x30000] == uma_fill(0x30000));
+    /* a write through the view: write tracking finds it at the source, and the GPU reads it there */
+    vk_unlock();
+    v[0x100] = 0x5a;
+    g_renderer->mem_may_have_changed();
+    vk_lock();
+    if (watched)
+        CHECK(vk_written_since(g + 0x10000, 0x1000, quiet) == 1 && vk_written_since(g + 0x20000, 0x1000, quiet) == 0);
+    uma_read(b, off, rb, 0);
+    /* the GPU's write in place there: the CPU reads it through the view */
+    CHECK(vk_buf_copy_writable(UMA_GRV + 0x10200, 256, &w, &wo, 1));
+    CHECK(!owned_test_fill(w, wo, 256, 0x93));
+    vk_buf_writable_commit();
+    vk_finish();
+    vk_readback_ready();
+    for (u32 i = 0; i < 256; i++) CHECK(result[i] == (i ? uma_fill(0x10100 + i) : 0x5a));
+    vk_unlock();
+    CHECK(v[0x200] == 0x93 && v[0x2ff] == 0x93 && g[0x10200] == 0x93 && v[0x300] == uma_fill(0x10300));
+    /* a write in place pending there as the view goes: the source's pages go back to the reservation's own with it */
+    vk_lock();
+    CHECK(vk_buf_copy_writable(UMA_GRV + 0x10400, 256, &w, &wo, 1));
+    CHECK(!owned_test_fill(w, wo, 256, 0x94));
+    vk_buf_writable_commit();
+    vk_unlock();
+    CHECK(mem_alias_unmap(dst, n, 0) == 0);
+    mem_alias_end(src, n);
+    CHECK(!mem_pool_any(src, n));
+    CHECK(g[0x10400] == 0x94 && g[0x104ff] == 0x94 && g[0x10200] == 0x93 && g[0x10100] == 0x5a);
+    /* the region went with the source's pages: the next lookup makes one of the buffer's own pages alone */
+    vk_lock();
+    vk_uma_frame();
+    CHECK(vk_uma_get(UMA_GRV + 0x10100, 256, 1, &b2, &off2) && off2 == 0x10100 && uma_in_buffer(g + 0x10000) == 1);
+    CHECK(vk_uma_migrate(0));
+    uma_draw_submits(); /* what read them is submitted */
+    vk_finish();
+    vk_uma_frame(); /* and done: the regions go */
+    CHECK(vk_uma_imports(UMA_RV, window) == 0);
+    vk_unlock();
+    CHECK(g[0x10400] == 0x94 && g[0x10100] == 0x5a && g[0x20000] == uma_fill(0x20000) && uma_in_buffer(g) == 0);
+    CHECK(mem_unmap(UMA_RV, window) == 0);
+    printf("in place, the migrate way: a dma-buf region takes a view's pool pages where they are; a write through the "
+           "view is found and read at the source, the GPU's write there read through the view, and the view's end "
+           "puts the pages back with it\n");
     return 0;
 }
 /* A range over the edge between two regions makes one region of their union, whose buffer takes the bytes the pages

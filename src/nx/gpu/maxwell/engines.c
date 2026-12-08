@@ -102,6 +102,7 @@ static void report_run(const void* arg, u64 bytes) {
     if (w.counted && g_renderer->samples_report &&
         g_renderer->samples_report(w.owner, w.a, w.one ? 4 : MAXWELL3D_REPORT_BYTES, w.ticks)) {
         madeup_set(w.a, 0);
+        gpu_ds_adjacent_pass(); /* a counted report ends the open query segment and queues a release, as a reset does */
         return;
     }
     u8 d[MAXWELL3D_REPORT_BYTES]; /* guest memory's bytes, little-endian */
@@ -240,6 +241,7 @@ static void render_enable_run(const void* arg, u64 bytes) {
     SNX_ZONE(z, "gpu render enable");
     (void)bytes;
     memcpy(&e, arg, sizeof e);
+    gpu_ds_adjacent_pass();
     int at = render_owner(e.owner), on = 1;
     u32 pred = 0;
     if (g_render[at].pred) {

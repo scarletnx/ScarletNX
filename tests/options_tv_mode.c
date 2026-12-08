@@ -10,7 +10,8 @@
    deprecated: the
    default an older version wrote in every game's .ini is no pick, so the game runs Automatic and nothing is said over
    its picture; a pick is carried to vk_descriptors_mode, and --vk_descriptors=N is this run's. And the FPS limit's,
-   showcase's and stats's keys: the value now and before it, in the log and the toast alike, and the .ini given it */
+   showcase's and stats's keys: the value now and before it, in the log and the toast alike, and the .ini given it. And
+   heap_max_mb's megabytes under a process locale whose decimal point is a comma: "1.5" is a megabyte and a half */
 #include "common/utilities/common.h"
 #include "nx/hle/services/hid.h"
 #include "nx/hle/services/services.h"
@@ -21,6 +22,7 @@
 #include "common/utilities/game_ini.h"
 #include "snx_settings.h" /* settings_arg, as a driver and the game read a command line */
 #include "nx/runtime/options.h"
+#include "support/comma_locale.h"
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/hud.h"
 #include "nx/runtime/platform/log.h"
@@ -145,7 +147,7 @@ NO_SET(vpad_showcase_corner_set)
 NO_SET(stats_corner_set)
 NO_SET(vpad_on_set)
 NO_SET(vpad_place_set)
-NO_SET(backend_touch_mode_set)
+NO_SET(vpad_touch_set)
 NO_SET(gamepad_background_set)
 NO_SET(gamepad_joycon_pair_set)
 NO_SET(gamepad_map_set)
@@ -373,34 +375,66 @@ static void test_memory_fit_old(void) {
     g_test.write = 0;
 }
 
-/* astc_bc, deprecated for astc_mode, read from an old .ini while astc_mode has no value: 1 is astc_mode=0 (Auto),
-   written for the next run, and 0, the default every .ini had written, leaves astc_mode at its own */
-static void test_astc_bc_old(void) {
+/* astc_mode, deprecated for astc_textures, read from an old .ini while astc_textures has no value: its Auto (0) and
+   BC7 (2) are astc_textures=0 (Approximate), its Exact (1) is 1, its BC7 at load (3) is 2, written for the next run and said
+   once with both values; any other value leaves astc_textures at its default, said with it. astc_bc, which astc_mode had
+   taken the place of, is read only where astc_mode has no value either: 1 is astc_textures=0, and 0, the default every
+   .ini had written, leaves astc_textures at its own */
+static void test_astc_textures_old(void) {
     char *text, *again;
+    CHECK(options_astc_mode_old("0") == 0 && options_astc_mode_old("1") == 1 && options_astc_mode_old("2") == 0 &&
+          options_astc_mode_old("3") == 2);
+    CHECK(options_astc_mode_old("4") == -1 && options_astc_mode_old("") == -1 && options_astc_mode_old("bc7") == -1);
     CHECK(options_astc_bc_old("1") == 0 && options_astc_bc_old("0") == -1);
     CHECK(options_astc_bc_old("2") == -2 && options_astc_bc_old("") == -2);
     g_test.write = 1;
-    text = open_ini("[Graphics]\nastc_bc=1\n");
-    CHECK(strstr(g_test.said, "settings: astc_bc=1, deprecated, is astc_mode=0 (Auto) now (docs/user/deprecations.md)\n"));
-    CHECK(text && strstr(text, "\nastc_mode=0\n") && strstr(text, "\n[Deprecated]\n") &&
-          strstr(text, "\n[Deprecated]\n") < strstr(text, "\nastc_bc=1\n"));
-    again = open_ini(text); /* the next run: astc_mode given, astc_bc not read again */
-    CHECK(!strstr(g_test.said, "settings: astc_bc=") && again && strstr(again, "\nastc_mode=0\n"));
+    text = open_ini("[Graphics]\nastc_mode=3\n");
+    CHECK(strstr(
+        g_test.said,
+        "settings: astc_mode=3, deprecated, is astc_textures=2 (BC7 at load) now (docs/user/deprecations.md)\n"));
+    CHECK(text && strstr(text, "\nastc_textures=2\n") && strstr(text, "\n[Deprecated]\n") &&
+          strstr(text, "\n[Deprecated]\n") < strstr(text, "\nastc_mode=3\n"));
+    again = open_ini(text); /* the next run: astc_textures given, astc_mode not read again */
+    CHECK(!strstr(g_test.said, "settings: astc_mode=") && again && strstr(again, "\nastc_textures=2\n"));
     free(again);
     free(text);
+    text = open_ini("[Graphics]\nastc_mode=1\n");
+    CHECK(strstr(g_test.said, "settings: astc_mode=1, deprecated, is astc_textures=1 (Exact) now"));
+    CHECK(text && strstr(text, "\nastc_textures=1\n"));
+    free(text);
+    text = open_ini("[Graphics]\nastc_mode=0\n"); /* Auto, the default every .ini had written */
+    CHECK(strstr(g_test.said, "settings: astc_mode=0, deprecated, is astc_textures=0 (Approximate) now"));
+    free(text);
+    text = open_ini("[Graphics]\nastc_mode=9\n");
+    CHECK(strstr(
+        g_test.said,
+        "settings: astc_mode=9, deprecated, is none of 0 to 3: astc_textures takes its default, 0 (Approximate)\n"));
+    free(text);
+    /* astc_mode given, astc_bc is not read */
+    text = open_ini("[Graphics]\nastc_bc=1\nastc_mode=1\n");
+    CHECK(!strstr(g_test.said, "settings: astc_bc=") && text && strstr(text, "\nastc_textures=1\n"));
+    free(text);
+    text = open_ini("[Graphics]\nastc_bc=1\n");
+    CHECK(
+        strstr(g_test.said,
+               "settings: astc_bc=1, deprecated, is astc_textures=0 (Approximate) now (docs/user/deprecations.md)\n"));
+    CHECK(text && strstr(text, "\nastc_textures=0\n"));
+    free(text);
     text = open_ini("[Graphics]\nastc_bc=0\n");
-    CHECK(strstr(g_test.said, "settings: astc_bc=0, deprecated, was its default: astc_mode takes its own, 0 (Auto), "
-                              "which holds ASTC textures as RGBA8 or BC7 by the GPU's memory where the GPU samples BCn "
-                              "but not ASTC (docs/user/deprecations.md)\n"));
-    CHECK(text && strstr(text, "\nastc_mode=0\n"));
+    CHECK(strstr(g_test.said,
+                 "settings: astc_bc=0, deprecated, was its default: astc_textures takes its own, 0 (Approximate), "
+                 "which holds ASTC textures as BC7 where the GPU samples BCn but not ASTC "
+                 "(docs/user/deprecations.md)\n"));
     free(text);
     text = open_ini("[Graphics]\nastc_bc=yes\n");
-    CHECK(strstr(g_test.said, "settings: astc_bc=yes, deprecated, is neither 0 nor 1: astc_mode takes its default, 0 "
-                              "(Auto)\n"));
+    CHECK(strstr(g_test.said,
+                 "settings: astc_bc=yes, deprecated, is neither 0 nor 1: astc_textures takes its default, 0 "
+                 "(Approximate)\n"));
     free(text);
-    /* the new key given, the old one is not read */
-    text = open_ini("[Graphics]\nastc_bc=1\nastc_mode=1\n");
-    CHECK(!strstr(g_test.said, "settings: astc_bc=") && text && strstr(text, "\nastc_mode=1\n"));
+    /* the new key given, neither old one is read */
+    text = open_ini("[Graphics]\nastc_bc=1\nastc_mode=3\nastc_textures=1\n");
+    CHECK(!strstr(g_test.said, "settings: astc_bc=") && !strstr(g_test.said, "settings: astc_mode=") && text &&
+          strstr(text, "\nastc_textures=1\n"));
     free(text);
     g_test.write = 0;
 }
@@ -440,7 +474,7 @@ static void test_bc7_cache_gb_old(void) {
     CHECK(text && strstr(text, "\n[Deprecated]\n") &&
           strstr(text, "\n[Deprecated]\n") < strstr(text, "\nbc7_cache_gb=3\n"));
     free(text);
-    text = open_ini("[Graphics]\nastc_mode=0\n"); /* an .ini without it says nothing of it */
+    text = open_ini("[Graphics]\nastc_textures=0\n"); /* an .ini without it says nothing of it */
     CHECK(!strstr(g_test.said, "bc7_cache_gb"));
     free(text);
     g_test.write = 0;
@@ -469,11 +503,11 @@ static void test_unit_cache_gb_old(void) {
    default */
 static void test_settings_line(void) {
     char list[2048];
-    g_settings.astc_mode = 1;
-    CHECK(options_settings(list, sizeof list) >= 1 && strstr(list, "astc_mode=1 (default 0)"));
-    g_settings.astc_mode = 0;
+    g_settings.astc_textures = 1;
+    CHECK(options_settings(list, sizeof list) >= 1 && strstr(list, "astc_textures=1 (default 0)"));
+    g_settings.astc_textures = 0;
     options_settings(list, sizeof list);
-    CHECK(!strstr(list, "astc_mode"));
+    CHECK(!strstr(list, "astc_textures"));
     g_settings.volume = 40; /* the player's Volume: a silent game's log says why */
     CHECK(options_settings(list, sizeof list) >= 1 && strstr(list, "volume=40 (default 100)"));
     g_settings.volume = 100;
@@ -526,6 +560,47 @@ static void test_dropped_keys_old(void) {
     CHECK(strstr(g_test.said, "keeps 11 keys this version does not use (nvn_direct, nvn_verify, nvn_trace, mme_hle, "
                               "mme_jit, mme_verify, astc_background_threads, press, press_at, mesh_draws, "
                               "hmma_astat), under [Deprecated]"));
+    free(text);
+    g_test.write = 0;
+}
+
+/* LLVM's keys, gone with it: a .ini an older version wrote keeps each under [Deprecated] after what became of it, its
+   passes and options (llvm_pass_*, llvm_*) by their prefixes, none under [Other], and the run's line names every one */
+static void test_llvm_keys_old(void) {
+    static const char* const old[] = {"opt=3",
+                                      "jit_opt=z",
+                                      "llvm_batch=ipo",
+                                      "slp_vectorizer=1",
+                                      "fpsr_flags=0",
+                                      "abi_contract=1",
+                                      "volatile_memory=1",
+                                      "ir_stats=1",
+                                      "ir_dump_pc=1000",
+                                      "ir_branch_profile=b.txt",
+                                      "linux_jit_opt=0",
+                                      "android_jit_opt=1",
+                                      "android_jit_keep_ir=ir",
+                                      "llvm_pass_gvn=0",
+                                      "llvm_fast_isel=1"};
+    char *text, file[1024] = "[Debug]\n", key[64], line[256];
+    size_t i;
+    for (i = 0; i < sizeof old / sizeof old[0]; ++i)
+        snprintf(file + strlen(file), sizeof file - strlen(file), "%s\n", old[i]);
+    g_test.write = 1;
+    text = open_ini(file);
+    CHECK(text && strstr(text, "\n[Deprecated]\n") && !strstr(text, "\n[Other]\n"));
+    for (i = 0; i < sizeof old / sizeof old[0]; ++i) { /* "; key: what became of it", then the line as it was */
+        snprintf(key, sizeof key, "%.*s", (int)strcspn(old[i], "="), old[i]);
+        CHECK(ini_deprecated(key));
+        snprintf(line, sizeof line, "\n; %s: %s\n%s\n", key, ini_deprecated(key), old[i]);
+        CHECK(strstr(text, line) && strstr(text, "\n[Deprecated]\n") < strstr(text, line));
+    }
+    CHECK(!strcmp(ini_deprecated("llvm_pass_gvn"), "went with LLVM's passes: the native back ends run none") &&
+          !strcmp(ini_deprecated("llvm_fast_isel"), "went with LLVM's options: the native back ends have none"));
+    CHECK(strstr(g_test.said, "keeps 15 keys this version does not use (opt, jit_opt, llvm_batch, slp_vectorizer, "
+                              "fpsr_flags, abi_contract, volatile_memory, ir_stats, ir_dump_pc, ir_branch_profile, "
+                              "linux_jit_opt, android_jit_opt, android_jit_keep_ir, llvm_pass_gvn, llvm_fast_isel), "
+                              "under [Deprecated]"));
     free(text);
     g_test.write = 0;
 }
@@ -963,7 +1038,8 @@ static int picks_hand(void) {
     return 0;
 }
 /* the picks file changed while the game runs (the launcher's Settings of the game): read once it settles, applied and
-   said. A key no pick takes is said with its value, does nothing, and is kept when the menu's change writes the file.
+   said. A key no pick takes is named, never with its value, does nothing, and is kept when the menu's change writes the
+   file.
    --launcher-picks=2 is said with the 0 it is taken as */
 static int picks_reload(void) {
     char *ini, *picks, *dir = picks_game("[Audio]\nvolume=100\n", "[Audio]\nvolume=40\n", &ini, &picks), *text;
@@ -982,8 +1058,8 @@ static int picks_reload(void) {
     ini_poll(0);
     CHECK(g_settings.volume == 20);
     CHECK(strstr(g_test.said, "game.picks reloaded\n"));
-    CHECK(strstr(g_test.said, "settings: newer_key=5 in ") &&
-          strstr(g_test.said, "game.picks is no setting a game's picks take: it is kept there and does nothing\n"));
+    CHECK(strstr(g_test.said, "game.picks: this version does not read newer_key, which stays as it is\n") &&
+          !strstr(g_test.said, "newer_key=5"));
     ini_set("fps_limit", "45");
     ini_poll(0);
     CHECK((text = file_text(picks)) && strstr(text, "\n[Audio]\nvolume=20\n") &&
@@ -996,12 +1072,13 @@ static int picks_reload(void) {
     free(dir);
     return 0;
 }
-/* the game's menu's Clean Old Settings: the .ini's deprecated keys and the picks' keys no pick takes counted, then
-   at the next tick taken out of both files, said in the log with their values, and none counted after */
+/* the game's menu's Clean Old Settings: the deprecated keys of the .ini and of the picks counted, then at the next
+   tick taken out of both files, said in the log with their values, and none counted after; another version's stays */
 static int picks_clean(void) {
-    char *ini, *picks, *dir = picks_game("[Display]\nstats=0\n[Performance]\nmemory_fit=1\n",
-                                         "[Audio]\nvolume=40\n[Other]\nnewer_key=5\n", &ini, &picks),
-                      *text;
+    char *ini, *picks,
+        *dir = picks_game("[Display]\nstats=0\n[Performance]\nmemory_fit=1\n",
+                          "[Audio]\nvolume=40\n[Other]\nvk_defrag=1\nnewer_key=5\n", &ini, &picks),
+        *text;
     g_test.write = 1;
     ini_open(ini);
     CHECK(ini_old_settings() == 2);
@@ -1012,12 +1089,13 @@ static int picks_clean(void) {
     CHECK(ini_poll_due() && !ini_poll_due());
     ini_poll(0);
     CHECK(ini_old_settings() == 0);
-    CHECK(strstr(g_test.said, "settings: Clean Old Settings took out memory_fit=1, newer_key=5 (") &&
-          strstr(g_test.said, "game.picks)\n"));
+    CHECK(strstr(g_test.said, "settings: Clean Old Settings took out memory_fit=1, vk_defrag=1 (") &&
+          strstr(g_test.said, "game.picks)\n") && !strstr(g_test.said, "newer_key"));
     CHECK((text = file_text(ini)) && !strstr(text, "[Deprecated]") && !strstr(text, "memory_fit=") &&
           strstr(text, "\nstats=0\n"));
     free(text);
-    CHECK((text = file_text(picks)) && strstr(text, "\n[Audio]\nvolume=40\n") && !strstr(text, "newer_key"));
+    CHECK((text = file_text(picks)) && strstr(text, "\n[Audio]\nvolume=40\n") && !strstr(text, "vk_defrag") &&
+          strstr(text, "\nnewer_key=5\n")); /* another version's stays */
     free(text);
     CHECK(g_settings.volume == 40);
     CHECK(!snx_remove_tree(dir));
@@ -1050,23 +1128,22 @@ static int picks_perf(void) {
     g_settings.async_pipelines = 1; /* the runtime's own pick, as for an Ounce program: nobody gave it */
     base = snx_path_join(dir, "game");
     CHECK(base);
-    /* no .abi: nothing of how it was made */
-    CHECK(options_perf_notice(base) == 5 && g_test.notices == 1);
-    CHECK(!strcmp(g_test.game, "memory_gb, jit_opt"));
+    /* no .abi: nothing of how it was made; jit_opt, LLVM's and deprecated, is none of the game's settings */
+    CHECK(options_perf_notice(base) == 4 && g_test.notices == 1);
+    CHECK(!strcmp(g_test.game, "memory_gb"));
     CHECK(!strcmp(g_test.global, "resolution, vsync, fps_limit"));
-    /* made at -O0 ahead of time, by a recompile with its batch and unit size off their defaults */
+    /* made by a recompile with its batch and unit size off their defaults: the made line's keys as it names them */
     abi(dir, "14\nmade opt=0 aot=1 found=1 code=2 off=llvm_batch,unit_instructions\n");
-    CHECK(options_perf_notice(base) == 8 && g_test.notices == 2);
-    CHECK(!strcmp(g_test.game, "memory_gb, jit_opt"));
-    CHECK(!strcmp(g_test.global, "resolution, vsync, fps_limit, opt, llvm_batch, unit_instructions"));
-    /* an older version's made line: its opt alone */
+    CHECK(options_perf_notice(base) == 6 && g_test.notices == 2);
+    CHECK(!strcmp(g_test.game, "memory_gb"));
+    CHECK(!strcmp(g_test.global, "resolution, vsync, fps_limit, llvm_batch, unit_instructions"));
+    /* the made line's level, LLVM's, names nothing, ahead of time or not, at 0 or at 2 */
     abi(dir, "14\nmade opt=0 aot=1 found=1 code=2\n");
-    CHECK(options_perf_notice(base) == 6 && !strcmp(g_test.global, "resolution, vsync, fps_limit, opt"));
-    /* --jit-only's, no code made ahead of time: its opt made nothing that runs; and opt's default */
+    CHECK(options_perf_notice(base) == 4 && !strcmp(g_test.global, "resolution, vsync, fps_limit"));
     abi(dir, "14\nmade opt=0 aot=0 found=0 code=2\n");
-    CHECK(options_perf_notice(base) == 5 && !strcmp(g_test.global, "resolution, vsync, fps_limit"));
+    CHECK(options_perf_notice(base) == 4 && !strcmp(g_test.global, "resolution, vsync, fps_limit"));
     abi(dir, "14\nmade opt=2 aot=1 found=1 code=2\n");
-    CHECK(options_perf_notice(base) == 5 && !strcmp(g_test.global, "resolution, vsync, fps_limit"));
+    CHECK(options_perf_notice(base) == 4 && !strcmp(g_test.global, "resolution, vsync, fps_limit"));
     CHECK(!snx_remove_tree(dir));
     free(base);
     free(ini);
@@ -1201,7 +1278,7 @@ static int picks_kind_oldpick(void) {
     CHECK(strstr(g_test.said, "settings: emulated_cores=1 in ") &&
           strstr(g_test.said, "game.picks, deprecated, is emulated_cores_mode=1 (On) there now "
                               "(docs/user/deprecations.md)\n"));
-    CHECK(!strstr(g_test.said, "is no setting a game's picks take"));
+    CHECK(!strstr(g_test.said, "does not read emulated_cores")); /* carried over, not kept */
     CHECK(g_settings.emulated_cores_mode == 1 &&
           options_kind_value("emulated_cores_mode", "0", "an Ounce program") == 0);
     CHECK(strstr(g_test.said, "settings: emulated_cores_mode=1 (On), the game's own pick, over the 0 (Off) its Auto "
@@ -1220,8 +1297,8 @@ static int picks_kind_oldpick(void) {
                      &picks);
     g_test.said[0] = 0;
     ini_open(ini);
-    CHECK(strstr(g_test.said, "settings: emulated_cores=1 in ") &&
-          strstr(g_test.said, "game.picks is no setting a game's picks take: it is kept there and does nothing\n"));
+    CHECK(strstr(g_test.said, "game.picks: this version does not read emulated_cores, which stays as it is\n") &&
+          !strstr(g_test.said, "emulated_cores=1"));
     CHECK(!snx_remove_tree(dir));
     free(ini);
     free(picks);
@@ -1268,6 +1345,19 @@ static char* picks_written(const char* path) {
    words in the log and over the game (the toast's text), and writes the new one to the game's picks, the .ini keeping
    its own. The FPS limit's three:
    a number off and back to it, the game's pace off and back, and a run that started off going to the game's pace */
+void options_heap_max_set(const IniOpt* o, const char* v);
+static void test_heap_max_comma(void) {
+    const char* name = test_comma_locale();
+    if (!name) {
+        test_comma_locale_skip("options_tv_mode");
+        return;
+    }
+    g_layout.heap_size = 1ull << 32; /* the cap's own ceiling */
+    options_heap_max_set(NULL, "1.5");
+    CHECK(g_heap_max == 1572864); /* the host's strtod would read 1 */
+    g_heap_max = 0, g_layout.heap_size = 0;
+    setlocale(LC_ALL, "C");
+}
 static void test_key_steps(void) {
     char *dir = snx_temp_dir(NULL), *path, *text, said[64];
     int was = 0;
@@ -1332,7 +1422,10 @@ static void test_key_steps(void) {
     free(dir);
 }
 
+#include "config_files_options.c"
+
 int main(int argc, char** argv) {
+    if (argc > 2 && !strcmp(argv[1], "--config-files")) return config_files_options(argv[2]);
     if (argc > 1 && !strncmp(argv[1], "--picks-", 8)) return options_picks(argv[1]);
     if (argc > 1) return options_vk_descriptors_first(argv[1]);
     test_fixed();
@@ -1342,18 +1435,20 @@ int main(int argc, char** argv) {
     test_key_twice(); /* after the TV mode tests: the file's every setting applied, which they count from nought */
     test_settings_line();
     test_memory_fit_old();
-    test_astc_bc_old();
+    test_astc_textures_old();
     test_bc7_cache_gb_old();
     test_unit_cache_gb_old();
     test_compress_shader_cache_old();
     test_controls_opacity_old();
     test_dropped_keys_old();
+    test_llvm_keys_old();
     test_vk_descriptors_old_default();
     test_vk_descriptors_old();
     test_write_tracking_hot_old();
     test_emulated_cores_old();
     test_dlss_old();
     test_key_steps();
+    test_heap_max_comma();
     printf("options_tv_mode: ok\n");
     return 0;
 }

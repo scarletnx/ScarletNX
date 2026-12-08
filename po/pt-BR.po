@@ -338,7 +338,7 @@ msgstr "Um número inteiro de 0 a %lu"
 msgid "A whole number from %.0f to %.0f; empty, the default %s"
 msgstr "Um número inteiro de %.0f a %.0f; vazio, o padrão %s"
 
-#: src/gui/editor.c
+#: src/gui/editor.c src/gui/main.c
 #, c-format
 msgid "A whole number from %.0f to %.0f"
 msgstr "Um número inteiro de %.0f a %.0f"
@@ -353,7 +353,7 @@ msgstr "Um número de %g a %g, com no máximo duas casas decimais; vazio, o padr
 msgid "A number from %g to %g, two decimals at most"
 msgstr "Um número de %g a %g, com no máximo duas casas decimais"
 
-#: src/gui/editor.c
+#: src/gui/editor.c src/gui/main.c
 #, c-format
 msgid "Text, up to %u bytes"
 msgstr "Texto, de até %u bytes"
@@ -367,6 +367,11 @@ msgstr "Pasta"
 #: src/gui/editor.c src/gui/main.c
 msgid "Save"
 msgstr "Salvar"
+
+#: src/gui/editor.c src/gui/main.c
+#, c-format
+msgid "Not saved: %s"
+msgstr ""
 
 #: src/gui/editor.c src/gui/main.c
 #, c-format
@@ -760,6 +765,18 @@ msgstr "Arraste: mudar. Toque em #RRGGBB: digitar. Toque fora: OK."
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
+msgid "Hold: list."
+msgstr "Segurar: lista."
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Its group."
+msgstr "Seu grupo."
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
 msgid "Tap: open. Back."
 msgstr "Toque: abrir. Voltar."
 
@@ -1032,6 +1049,24 @@ msgstr "Del: padrão."
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
+msgid "Ctrl+F: search."
+msgstr "Ctrl+F: buscar."
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Alt+Down/right click: list."
+msgstr "Alt+Baixo/clique direito: lista."
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "G: its group."
+msgstr "G: seu grupo."
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
 msgid "Del: Global."
 msgstr ""
 
@@ -1262,6 +1297,24 @@ msgstr ""
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
+msgid "Y: search."
+msgstr "Y: buscar."
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Hold A: list."
+msgstr "Segurar A: lista."
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "L3: its group."
+msgstr "L3: seu grupo."
+
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
 msgid "D-pad: group. A: open. B: back."
 msgstr "Direcional: grupo. A: abrir. B: voltar."
 
@@ -1436,6 +1489,10 @@ msgid "Off"
 msgstr "Desligado"
 
 #: src/gui/main.c
+msgid "Ask"
+msgstr ""
+
+#: src/gui/main.c
 msgid "Full"
 msgstr "Total"
 
@@ -1502,6 +1559,11 @@ msgstr "Não guardado para a próxima vez: não foi possível gravar %s"
 #, c-format
 msgid " (it keeps %s)"
 msgstr " (fica %s)"
+
+#: src/gui/main.c
+#, c-format
+msgid " (it keeps %d)"
+msgstr ""
 
 #: src/gui/main.c
 #, c-format
@@ -1721,6 +1783,10 @@ msgid "Overwrite users.ini? It is kept as users.ini.old"
 msgstr ""
 
 #: src/gui/main.c
+msgid "Check for new nightlies?"
+msgstr ""
+
+#: src/gui/main.c
 msgid "A compile goes: exiting ScarletNX stops it, its work lost."
 msgstr "Uma compilação está rodando: sair do ScarletNX a interrompe, e o trabalho dela se perde."
 
@@ -1894,6 +1960,18 @@ msgstr ""
 msgid "Forget"
 msgstr ""
 
+#: src/gui/main.c
+msgid "Don't Ask Again"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Close"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Open Page"
+msgstr ""
+
 #. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
 #: src/gui/main.c
 #, snx-keys
@@ -2029,8 +2107,28 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
+msgid "Delete the old caches of %s? %s of a code cache LLVM made, %s. This version does not use it, and the game does not make it again; the caches it uses, its saves, settings and dump stay."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Delete the old caches of %s? %s of BC7 cache files (.vkbc7) an earlier version left in %s, and %s of a code cache LLVM made, %s. This version does not use them, and the game does not make them again; the caches it uses, its saves, settings and dump stay."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
 msgid "Could not delete %s: %s"
 msgstr "Não foi possível excluir %s: %s"
+
+#: src/gui/main.c
+#, c-format
+msgid "Could not read %s: out of memory"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Could not delete %s"
+msgstr ""
 
 #: src/gui/main.c
 #, c-format
@@ -2323,12 +2421,12 @@ msgid "%s has no save states: F7 saves one while it plays, the menu's Save state
 msgstr "%s não tem save states: F7 salva um durante o jogo, e a página Save states do menu também."
 
 #: src/gui/main.c
-msgid "S lists the save states of a recompiled Switch game in focus."
-msgstr "S lista os save states de um jogo de Switch recompilado em foco."
+msgid "S lists the save states of a recompiled Switch, GBA or DS game in focus."
+msgstr "S lista os save states de um jogo de Switch, GBA ou DS recompilado em foco."
 
 #: src/gui/main.c
-msgid "Settings of its own are a recompiled Switch or 3DS game's, in focus."
-msgstr "Configurações próprias são de um jogo de Switch ou 3DS recompilado, em foco."
+msgid "Settings of its own are a recompiled Switch, 3DS, Vita, GBA or DS game's, in focus."
+msgstr "Configurações próprias são de um jogo de Switch, 3DS, Vita, GBA ou DS recompilado, em foco."
 
 #: src/gui/main.c
 #, c-format
@@ -2392,6 +2490,10 @@ msgstr "SCARLETNX  /  CONFIGURAÇÕES  /  AJUSTES DO FREEDRENO"
 #, c-format
 msgid "SCARLETNX  /  SETTINGS  /  FREEDRENO SETTINGS  /  %s"
 msgstr "SCARLETNX  /  CONFIGURAÇÕES  /  AJUSTES DO FREEDRENO  /  %s"
+
+#: src/gui/main.c
+msgid "SCARLETNX  /  SETTINGS  /  SEARCH"
+msgstr "SCARLETNX  /  CONFIGURAÇÕES  /  BUSCA"
 
 #: src/gui/main.c
 #, c-format
@@ -2467,6 +2569,10 @@ msgstr "Arquivos antigos"
 
 #: src/gui/main.c
 msgid "Last Run"
+msgstr ""
+
+#: src/gui/main.c
+msgid "LLVM's Caches"
 msgstr ""
 
 #: src/gui/main.c
@@ -2857,6 +2963,14 @@ msgid "The Compile tab's: R's, B's and a game's first. Auto: Gentle on battery, 
 msgstr "As da aba Compilação: as do R, as do B e a primeira de um jogo. Auto: Leve na bateria, Total no carregador. Total: as threads que os ajustes da recompilação dão. Leve: quantas a memória comporta, até metade delas, em prioridade baixa. Cada uma fica leve enquanto um jogo roda"
 
 #: src/gui/main.c
+msgid "Check for updates"
+msgstr ""
+
+#: src/gui/main.c
+msgid "At each start, whether a newer nightly is out, said with what changed and its page; nothing is downloaded. Ask: asks first. On: looks. Off: never looks"
+msgstr ""
+
+#: src/gui/main.c
 msgid "Theme Editor"
 msgstr "Editor de tema"
 
@@ -2954,6 +3068,11 @@ msgstr "%d deixados"
 #: src/gui/main.c
 msgid "Nothing left"
 msgstr "Nada deixado"
+
+#: src/gui/main.c
+#, c-format
+msgid "%s%s: no folder of it is listed"
+msgstr ""
 
 #: src/gui/main.c
 msgid "recompiled"
@@ -3674,6 +3793,58 @@ msgid "Not downloaded: %s"
 msgstr "Não baixado: %s"
 
 #: src/gui/main.c
+msgid "Check for updates: this build of the launcher has no HTTPS client"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Check for updates: no memory to ask"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Check for updates: no thread: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Check for updates: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Check for updates: HTTP %d: %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Check for updates: HTTP %d for %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Check for updates: the newest nightly is tagged %s, not nightly-YYYY-MM-DD-<commit>"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Check for updates: the newest nightly is %s, and this build (%s %s, committed %s) has no day to compare"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is out; this build is %s %s."
+msgstr ""
+
+#: src/gui/main.c
+msgid "What changed:"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "and %d more"
+msgstr ""
+
+#: src/gui/main.c
 #, c-format
 msgid "cannot write %s: %s"
 msgstr ""
@@ -3959,14 +4130,32 @@ msgid "%s has no room for another item"
 msgstr "%s não tem espaço para outro item"
 
 #: src/gui/main.c
-#, c-format
-msgid "%s is no recompiled Switch or 3DS game: only they have settings of their own"
-msgstr "%s não é um jogo de Switch ou 3DS recompilado: só eles têm configurações próprias"
+msgid "Player"
+msgstr "Jogador"
+
+#: src/gui/main.c
+msgid "A setting's name, key, group or words: each one typed is looked for"
+msgstr "Nome, chave, grupo ou palavras de uma configuração: cada uma digitada é procurada"
 
 #: src/gui/main.c
 #, c-format
-msgid "%s holds what no setting takes, which the next change leaves out: %s"
-msgstr ""
+msgid "No setting matches \"%s\". ESC: the groups"
+msgstr "Nenhuma configuração tem \"%s\". ESC: os grupos"
+
+#: src/gui/main.c
+#, c-format
+msgid "%d of %d settings: type more to see the rest"
+msgstr "%d de %d configurações: digite mais para ver o resto"
+
+#: src/gui/main.c
+#, c-format
+msgid "%d of %d settings"
+msgstr "%d de %d configurações"
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is no recompiled Switch, 3DS, Vita, GBA or DS game: only they have settings of their own"
+msgstr "%s não é um jogo de Switch, 3DS, Vita, GBA ou DS recompilado: só eles têm configurações próprias"
 
 #: src/gui/main.c
 msgid "Keep"
@@ -4082,7 +4271,7 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "Search"
-msgstr ""
+msgstr "Busca"
 
 #: src/gui/main.c
 msgid "Listens 30 s for the Joy-Con 2 nearby, each shown with its state. Hold a controller's sync button, on its side, until its lights run: Enter on it syncs it. Nothing connects or pairs here"
@@ -4090,11 +4279,6 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "No config folder: controllers cannot be synced here"
-msgstr ""
-
-#: src/gui/main.c
-#, c-format
-msgid "%s does not read"
 msgstr ""
 
 #: src/gui/main.c
@@ -4303,6 +4487,10 @@ msgid "Data, Logs, Caches, Extractions and the recompiled library's Main"
 msgstr "Dados, Logs, Caches, Extrações e a Principal da biblioteca de recompilados"
 
 #: src/gui/main.c
+msgid "Enter: look for a setting by the words of its name, key, group or help"
+msgstr "Enter: procurar uma configuração pelas palavras do nome, da chave, do grupo ou da ajuda"
+
+#: src/gui/main.c
 msgid "The runtime listed no settings"
 msgstr "O runtime não listou nenhum ajuste"
 
@@ -4347,6 +4535,15 @@ msgid "A nickname, 1 to 32 bytes, no control character, no space at either end"
 msgstr "Um apelido, de 1 a 32 bytes, sem caractere de controle, sem espaço nas pontas"
 
 #: src/gui/main.c
+#, c-format
+msgid "A number from %g to %g"
+msgstr "Um número de %g a %g"
+
+#: src/gui/main.c
+msgid "Words of a setting's name, key, group, help or values"
+msgstr "Palavras do nome, da chave, do grupo, da ajuda ou dos valores de uma configuração"
+
+#: src/gui/main.c
 msgid "The room's password, 1 to 255 bytes, no control character, no space at either end"
 msgstr "A senha da sala, de 1 a 255 bytes, sem caractere de controle nem espaço nas pontas"
 
@@ -4370,6 +4567,11 @@ msgstr "Salva em %s"
 #: src/gui/main.c
 msgid "(no themes folder)"
 msgstr "(sem pasta de temas)"
+
+#: src/gui/main.c
+#, c-format
+msgid "Search: %s"
+msgstr "Busca: %s"
 
 #: src/gui/main.c
 msgid "was"
@@ -4531,6 +4733,40 @@ msgstr "Excluir tudo? %d excluídos"
 
 #: src/gui/main.c
 #, c-format
+msgid "%s%s: %d file, %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s%s: %d files, %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Delete LLVM's Caches? %s. Only these files go: this version neither reads nor makes them"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Deleted %d file, %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Deleted %d files, %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Deleted %d of %d files, %s; %d stay: %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "they changed since they were found, so they are not LLVM's now"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
 msgid "%s: the setup asks again"
 msgstr "%s: a configuração pergunta de novo"
 
@@ -4639,12 +4875,20 @@ msgid "Skip"
 msgstr "Pular"
 
 #: src/gui/main.c
+msgid "Delete LLVM's Caches"
+msgstr ""
+
+#: src/gui/main.c
 msgid "Changed since the last version"
 msgstr "Mudou desde a última versão"
 
 #: src/gui/main.c
 msgid "Changed in older versions"
 msgstr "Mudou em versões anteriores"
+
+#: src/gui/main.c
+msgid "What only LLVM made: this version neither reads nor makes it"
+msgstr ""
 
 #: src/gui/main.c
 #, c-format
@@ -4691,6 +4935,10 @@ msgstr "Dica: --no-setup pula a configuração"
 #: src/gui/main.c
 msgid "Tip: Settings > App > Move Old Files moves them later"
 msgstr "Dica: Configurações > App > Mover arquivos antigos os move depois"
+
+#: src/gui/main.c
+msgid "Tip: Settings > App > Move Old Files deletes them later"
+msgstr ""
 
 #: src/gui/main.c
 msgid "Tip: Settings > App > GPU Drivers' Continue goes on with it later"
@@ -4774,6 +5022,20 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "Continue goes on from its journal: %d cases so far"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "    %d file, %s"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "    %d files, %s"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Delete LLVM's Caches deletes these files alone, after asking; one that changed since stays"
 msgstr ""
 
 #: src/gui/main.c
@@ -4946,6 +5208,11 @@ msgstr "Toda tela"
 #: src/gui/main.c
 msgid "Shortcuts"
 msgstr "Atalhos"
+
+#: src/gui/main.c
+#, c-format
+msgid "Open Settings: no row is the setting %s"
+msgstr ""
 
 #: src/gui/main.c
 #, c-format
@@ -5241,6 +5508,20 @@ msgid "Remove from Games"
 msgstr ""
 
 #: src/gui/main.c
+msgid "Other..."
+msgstr "Outro..."
+
+#: src/gui/main.c
+#, c-format
+msgid "%s has no list: Enter changes it"
+msgstr "%s não tem lista: Enter muda o valor"
+
+#: src/gui/main.c
+#, c-format
+msgid "%s is no value of %s: it keeps %s"
+msgstr "%s não é um valor de %s: fica %s"
+
+#: src/gui/main.c
 msgid "Every key of this screen is in its foot"
 msgstr ""
 
@@ -5254,6 +5535,11 @@ msgstr ""
 #, c-format
 msgid "The saves of %s, the user playing: every console's in one zip, or a console's as its emulators keep them (the Switch's as Eden's zip). An import moves a save there to the trash first."
 msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s: %s. Enter picks one, ESC leaves it"
+msgstr "%s: %s. Enter escolhe um, ESC fecha sem mudar"
 
 #: src/gui/main.c
 msgid "The rest of this screen's keys"
@@ -5313,7 +5599,17 @@ msgstr ""
 
 #: src/gui/main.c
 #, c-format
-msgid "Removed games not kept: %s could not be written (%s)."
+msgid "Removed games not kept: %s."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Removed games not kept: %s could not be removed (%s)."
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "%s%s: no game is taken off Games by it"
 msgstr ""
 
 #: src/gui/main.c
@@ -5769,8 +6065,8 @@ msgstr "O cache JIT está ilegível. Jogue uma vez para refazê-lo."
 
 #: src/gui/main.c
 #, c-format
-msgid "The JIT cache's level (JIT optimization O%c) and the game's AOT optimization O%c differ. An AOT pack needs them equal: set Optimization level to O%c before building, or set JIT optimization to O%c and play once to make a matching cache."
-msgstr "O nível do cache JIT (JIT optimization O%c) e a otimização AOT do jogo, O%c, são diferentes. Um pacote AOT precisa deles iguais: ponha o Nível de otimização em O%c antes de gerar, ou ponha JIT optimization em O%c e jogue uma vez para fazer um cache que combine."
+msgid "The JIT cache's level, O%c, is an older version's, and a recompile makes the game at O%c. An AOT pack needs them equal: play the game once to make a cache at O%c."
+msgstr ""
 
 #: src/gui/main.c
 msgid "M opens the mods and cheats of a recompiled Switch game in focus."
@@ -5980,6 +6276,11 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "%s did not start: a game plays"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "Open Page: %s did not open: %s"
 msgstr ""
 
 #. A key of the foot's sentences, which a click finds by this word
@@ -6225,6 +6526,48 @@ msgstr "Ctrl+V"
 #. A key of the foot's sentences, which a click finds by this word
 #: src/gui/main.c
 #, snx-key
+msgid "Ctrl+F"
+msgstr "Ctrl+F"
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
+msgid "G"
+msgstr "G"
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
+msgid "Its group"
+msgstr "Seu grupo"
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
+msgid "Hold A"
+msgstr "Segurar A"
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
+msgid "Alt+Down"
+msgstr "Alt+Baixo"
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
+msgid "right click"
+msgstr "clique direito"
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
+msgid "Hold"
+msgstr "Segurar"
+
+#. A key of the foot's sentences, which a click finds by this word
+#: src/gui/main.c
+#, snx-key
 msgid "F5"
 msgstr "F5"
 
@@ -6421,6 +6764,16 @@ msgstr "Nenhum usuário mostrado: sem memória"
 msgid "%d to move, %d staying: --migrate=yes moves them"
 msgstr "%d a mover, %d ficando: --migrate=yes os move"
 
+#: src/gui/main.c
+#, c-format
+msgid "%s: on Games, in its box"
+msgstr ""
+
+#: src/gui/main.c
+#, c-format
+msgid "--open=%s is not settings:KEY, drivers, keys, addons:, recompile: or locate: with a game"
+msgstr ""
+
 #: src/gui/model.c
 #, c-format
 msgid "%s opens with %s, whose driver %s this app does not include."
@@ -6458,6 +6811,20 @@ msgstr "Onde o app guarda cada tipo de arquivo dele, e as bibliotecas: cada past
 
 #: src/gui/model.c
 msgid "Packs a folder of NCAs, or an extracted game's folder (exefs/, romfs/), into an NSP or an XCI whose NCAs are decrypted, which needs no keys to read"
+msgstr ""
+
+#: src/gui/nightly_check.c
+#, c-format
+msgid "GitHub's answer is no JSON object (%zu bytes)"
+msgstr ""
+
+#: src/gui/nightly_check.c
+#, c-format
+msgid "GitHub names no release: %s"
+msgstr ""
+
+#: src/gui/nightly_check.c
+msgid "its answer has no tag"
 msgstr ""
 
 #: src/gui/process_posix.c
@@ -6878,6 +7245,11 @@ msgstr "%s=%s está obsoleto e não é um valor de %s: agora %s=%s"
 
 #: src/gui/settings.c
 #, c-format
+msgid "%s=%s is not a value of %s: %s=%s now"
+msgstr ""
+
+#: src/gui/settings.c
+#, c-format
 msgid "%d on, %d other"
 msgstr "%d ligados, %d outros"
 
@@ -7225,11 +7597,6 @@ msgstr "[theme] layout = %s não é menu, loading, plain, debug ou skip: parte d
 
 #: src/gui/theme.c
 #, c-format
-msgid "[%s] %s = %s is not a key of a theme"
-msgstr "[%s] %s = %s não é uma chave de tema"
-
-#: src/gui/theme.c
-#, c-format
 msgid "[body] %s = %s does nothing: ui.txt lays out the lists now (delete it)"
 msgstr "[body] %s = %s não faz nada: o ui.txt agora dispõe as listas (apague)"
 
@@ -7242,6 +7609,11 @@ msgstr "[%s] %s = %s não faz nada: o ui.txt agora dispõe as telas (apague)"
 #, c-format
 msgid "%s could not be read (out of memory): it shows %s"
 msgstr "%s não pôde ser lido (sem memória): mostra %s"
+
+#: src/gui/theme.c
+#, c-format
+msgid "%s: it shows %s"
+msgstr ""
 
 #: src/gui/theme.c
 #, c-format
@@ -7462,8 +7834,8 @@ msgid "LLVM's, on in the recompile and the JIT"
 msgstr "o do LLVM, ligado na recompilação e no JIT"
 
 #: src/common/utilities/setup.c
-msgid "off, as LLVM 23 can break a module with it: Settings > Debug turns it on"
-msgstr "desligado, já que o LLVM 23 pode quebrar um módulo com ele: Configurações > Debug o liga"
+msgid "nothing: it went with LLVM, and a key of it is said"
+msgstr ""
 
 #: src/common/utilities/setup.c
 msgid "The launcher's UI scale"
@@ -7646,22 +8018,6 @@ msgid "The JDK, 21 or later, that Android apps run on: the folder that holds its
 msgstr "O JDK, 21 ou mais novo, em que os apps Android rodam: a pasta que contém o lib/server dele (bin/server no Windows). Vazio = o que o build achou. Definido, o launcher o passa ao scarletnx-android como --java-home"
 
 #: src/nx/runtime/settings.txt
-msgid "Optimization level"
-msgstr "Nível de otimização"
-
-#: src/nx/runtime/settings.txt
-msgid "LLVM's optimization of the game's code when it is recompiled: 0 none, 3 the most, z the smallest. A game made already keeps its code until it is recompiled. Only an AOT pack built from the game's JIT cache needs it to match JIT optimization"
-msgstr "A otimização do LLVM sobre o código do jogo quando ele é recompilado: 0 nenhuma, 3 a maior, z o menor código. Um jogo já feito mantém seu código até ser recompilado. Só um pacote AOT gerado do cache JIT do jogo precisa que ela bata com JIT optimization"
-
-#: src/nx/runtime/settings.txt
-msgid "LLVM batch"
-msgstr "Lote do LLVM"
-
-#: src/nx/runtime/settings.txt
-msgid "What LLVM runs over each code unit once its functions are cleaned, when the game is recompiled: full, the passes of the optimization level; ipo, only inlining and a cleanup after it, which recompiles in about two thirds of the time for slightly bigger code, up to a third faster or slower than full's depending on the code (a 64-bit game's). Not at -O0. A game made already keeps its code until it is recompiled"
-msgstr "O que o LLVM roda sobre cada unidade de código depois que suas funções são limpas, quando o jogo é recompilado: full, os passes do nível de otimização; ipo, só o inlining e uma limpeza depois dele, que recompila em cerca de dois terços do tempo com um código um pouco maior, até um terço mais rápido ou mais lento que o do full conforme o código (o de um jogo de 64 bits). Não em -O0. Um jogo já feito mantém seu código até ser recompilado"
-
-#: src/nx/runtime/settings.txt
 msgid "AOT threads"
 msgstr "Threads AOT"
 
@@ -7698,132 +8054,8 @@ msgid "The most memory, in MB, the x86-64 back end's code units are held in whil
 msgstr "A memória máxima, em MB, em que as unidades de código do backend x86-64 ficam guardadas enquanto o ScarletNX roda, para que uma unidade feita de novo (um NRO que o jogo carrega de novo, a próxima recompilação do launcher) seja copiada em vez de feita. Elas ocupam no máximo um centésimo da memória da máquina, e este teto acima disso; as usadas há mais tempo saem primeiro. 0 = nenhuma guardada. Nada fica no disco"
 
 #: src/nx/runtime/settings.txt
-msgid "Instruction combining"
-msgstr "Combinação de instruções"
-
-#: src/nx/runtime/settings.txt
-msgid "Combines instructions into fewer, simpler ones (instcombine)"
-msgstr "Junta instruções em menos instruções, mais simples (instcombine)"
-
-#: src/nx/runtime/settings.txt
-msgid "Inlining"
-msgstr "Inlining"
-
-#: src/nx/runtime/settings.txt
-msgid "Inlines calls into their callers (inline)"
-msgstr "Expande as chamadas dentro de quem chama (inline)"
-
-#: src/nx/runtime/settings.txt
-msgid "Scalar replacement of aggregates"
-msgstr "Substituição escalar de agregados"
-
-#: src/nx/runtime/settings.txt
-msgid "Splits stack objects into values kept in registers (sroa)"
-msgstr "Divide objetos da pilha em valores mantidos em registradores (sroa)"
-
-#: src/nx/runtime/settings.txt
-msgid "Global value numbering"
-msgstr "Numeração global de valores"
-
-#: src/nx/runtime/settings.txt
-msgid "Removes redundant computations and loads (gvn)"
-msgstr "Remove cálculos e leituras redundantes (gvn)"
-
-#: src/nx/runtime/settings.txt
-msgid "Control flow simplification"
-msgstr "Simplificação do fluxo de controle"
-
-#: src/nx/runtime/settings.txt
-msgid "Merges, removes and simplifies basic blocks (simplifycfg)"
-msgstr "Junta, remove e simplifica blocos básicos (simplifycfg)"
-
-#: src/nx/runtime/settings.txt
-msgid "Loop unrolling pass"
-msgstr "Desenrolar laços (passo)"
-
-#: src/nx/runtime/settings.txt
-msgid "Unrolls loops with known trip counts (loop-unroll)"
-msgstr "Desenrola laços com número de voltas conhecido (loop-unroll)"
-
-#: src/nx/runtime/settings.txt
-msgid "Loop vectorization pass"
-msgstr "Vetorizar laços (passo)"
-
-#: src/nx/runtime/settings.txt
-msgid "Vectorizes loops with SIMD instructions (loop-vectorize)"
-msgstr "Vetoriza laços com instruções SIMD (loop-vectorize)"
-
-#: src/nx/runtime/settings.txt
-msgid "SLP vectorization pass"
-msgstr "Vetorização SLP (passo)"
-
-#: src/nx/runtime/settings.txt
-msgid "Packs independent scalar instructions into SIMD ones (slp-vectorizer)"
-msgstr "Agrupa instruções escalares independentes em instruções SIMD (slp-vectorizer)"
-
-#: src/nx/runtime/settings.txt
-msgid "Loop invariant code motion"
-msgstr "Mover invariantes de laço"
-
-#: src/nx/runtime/settings.txt
-msgid "Hoists computations that do not change across a loop out of it (licm)"
-msgstr "Tira de um laço os cálculos que não mudam nele (licm)"
-
-#: src/nx/runtime/settings.txt
-msgid "Loop vectorization"
-msgstr "Vetorização de laços"
-
-#: src/nx/runtime/settings.txt
-msgid "Whether the pipeline vectorizes loops (LLVMPassBuilderOptionsSetLoopVectorization)"
-msgstr "Se o pipeline vetoriza laços (LLVMPassBuilderOptionsSetLoopVectorization)"
-
-#: src/nx/runtime/settings.txt
-msgid "SLP vectorization"
-msgstr "Vetorização SLP"
-
-#: src/nx/runtime/settings.txt
-msgid "Whether the pipeline packs scalar instructions into SIMD ones (LLVMPassBuilderOptionsSetSLPVectorization)"
-msgstr "Se o pipeline agrupa instruções escalares em instruções SIMD (LLVMPassBuilderOptionsSetSLPVectorization)"
-
-#: src/nx/runtime/settings.txt
-msgid "Loop unrolling"
-msgstr "Desenrolar laços"
-
-#: src/nx/runtime/settings.txt
-msgid "Whether the pipeline unrolls loops (LLVMPassBuilderOptionsSetLoopUnrolling)"
-msgstr "Se o pipeline desenrola laços (LLVMPassBuilderOptionsSetLoopUnrolling)"
-
-#: src/nx/runtime/settings.txt
-msgid "Fast instruction selection"
-msgstr "Seleção rápida de instruções"
-
-#: src/nx/runtime/settings.txt
-msgid "Whether code generation selects instructions with FastISel, quicker and worse (LLVMSetTargetMachineFastISel)"
-msgstr "Se a geração de código seleciona instruções com FastISel, mais rápida e pior (LLVMSetTargetMachineFastISel)"
-
-#: src/nx/runtime/settings.txt
-msgid "Global instruction selection"
-msgstr "Seleção global de instruções"
-
-#: src/nx/runtime/settings.txt
-msgid "Whether code generation selects instructions with GlobalISel (LLVMSetTargetMachineGlobalISel)"
-msgstr "Se a geração de código seleciona instruções com GlobalISel (LLVMSetTargetMachineGlobalISel)"
-
-#: src/nx/runtime/settings.txt
-msgid "Inliner threshold"
-msgstr "Limite do inliner"
-
-#: src/nx/runtime/settings.txt
-msgid "How large a function the inliner inlines; LLVM picks one for the level until it is set (LLVMPassBuilderOptionsSetInlinerThreshold)"
-msgstr "Até que tamanho de função o inliner expande; o LLVM escolhe um para o nível até ele ser definido (LLVMPassBuilderOptionsSetInlinerThreshold)"
-
-#: src/nx/runtime/settings.txt
 msgid "Launch"
 msgstr "Inicialização"
-
-#: src/nx/runtime/settings.txt
-msgid "LLVM Internals"
-msgstr "Internos do LLVM"
 
 #: src/nx/runtime/settings.txt
 msgid "GBA covers"
@@ -7853,11 +8085,132 @@ msgstr ""
 msgid "GBA"
 msgstr ""
 
+#~ msgid "off, as LLVM 23 can break a module with it: Settings > Debug turns it on"
+#~ msgstr "desligado, já que o LLVM 23 pode quebrar um módulo com ele: Configurações > Debug o liga"
+
+#~ msgid "The JIT cache's level (JIT optimization O%c) and the game's AOT optimization O%c differ. An AOT pack needs them equal: set Optimization level to O%c before building, or set JIT optimization to O%c and play once to make a matching cache."
+#~ msgstr "O nível do cache JIT (JIT optimization O%c) e a otimização AOT do jogo, O%c, são diferentes. Um pacote AOT precisa deles iguais: ponha o Nível de otimização em O%c antes de gerar, ou ponha JIT optimization em O%c e jogue uma vez para fazer um cache que combine."
+
+#~ msgid "Optimization level"
+#~ msgstr "Nível de otimização"
+
+#~ msgid "LLVM's optimization of the game's code when it is recompiled: 0 none, 3 the most, z the smallest. A game made already keeps its code until it is recompiled. Only an AOT pack built from the game's JIT cache needs it to match JIT optimization"
+#~ msgstr "A otimização do LLVM sobre o código do jogo quando ele é recompilado: 0 nenhuma, 3 a maior, z o menor código. Um jogo já feito mantém seu código até ser recompilado. Só um pacote AOT gerado do cache JIT do jogo precisa que ela bata com JIT optimization"
+
+#~ msgid "LLVM batch"
+#~ msgstr "Lote do LLVM"
+
+#~ msgid "What LLVM runs over each code unit once its functions are cleaned, when the game is recompiled: full, the passes of the optimization level; ipo, only inlining and a cleanup after it, which recompiles in about two thirds of the time for slightly bigger code, up to a third faster or slower than full's depending on the code (a 64-bit game's). Not at -O0. A game made already keeps its code until it is recompiled"
+#~ msgstr "O que o LLVM roda sobre cada unidade de código depois que suas funções são limpas, quando o jogo é recompilado: full, os passes do nível de otimização; ipo, só o inlining e uma limpeza depois dele, que recompila em cerca de dois terços do tempo com um código um pouco maior, até um terço mais rápido ou mais lento que o do full conforme o código (o de um jogo de 64 bits). Não em -O0. Um jogo já feito mantém seu código até ser recompilado"
+
+#~ msgid "Instruction combining"
+#~ msgstr "Combinação de instruções"
+
+#~ msgid "Combines instructions into fewer, simpler ones (instcombine)"
+#~ msgstr "Junta instruções em menos instruções, mais simples (instcombine)"
+
+#~ msgid "Inlining"
+#~ msgstr "Inlining"
+
+#~ msgid "Inlines calls into their callers (inline)"
+#~ msgstr "Expande as chamadas dentro de quem chama (inline)"
+
+#~ msgid "Scalar replacement of aggregates"
+#~ msgstr "Substituição escalar de agregados"
+
+#~ msgid "Splits stack objects into values kept in registers (sroa)"
+#~ msgstr "Divide objetos da pilha em valores mantidos em registradores (sroa)"
+
+#~ msgid "Global value numbering"
+#~ msgstr "Numeração global de valores"
+
+#~ msgid "Removes redundant computations and loads (gvn)"
+#~ msgstr "Remove cálculos e leituras redundantes (gvn)"
+
+#~ msgid "Control flow simplification"
+#~ msgstr "Simplificação do fluxo de controle"
+
+#~ msgid "Merges, removes and simplifies basic blocks (simplifycfg)"
+#~ msgstr "Junta, remove e simplifica blocos básicos (simplifycfg)"
+
+#~ msgid "Loop unrolling pass"
+#~ msgstr "Desenrolar laços (passo)"
+
+#~ msgid "Unrolls loops with known trip counts (loop-unroll)"
+#~ msgstr "Desenrola laços com número de voltas conhecido (loop-unroll)"
+
+#~ msgid "Loop vectorization pass"
+#~ msgstr "Vetorizar laços (passo)"
+
+#~ msgid "Vectorizes loops with SIMD instructions (loop-vectorize)"
+#~ msgstr "Vetoriza laços com instruções SIMD (loop-vectorize)"
+
+#~ msgid "SLP vectorization pass"
+#~ msgstr "Vetorização SLP (passo)"
+
+#~ msgid "Packs independent scalar instructions into SIMD ones (slp-vectorizer)"
+#~ msgstr "Agrupa instruções escalares independentes em instruções SIMD (slp-vectorizer)"
+
+#~ msgid "Loop invariant code motion"
+#~ msgstr "Mover invariantes de laço"
+
+#~ msgid "Hoists computations that do not change across a loop out of it (licm)"
+#~ msgstr "Tira de um laço os cálculos que não mudam nele (licm)"
+
+#~ msgid "Loop vectorization"
+#~ msgstr "Vetorização de laços"
+
+#~ msgid "Whether the pipeline vectorizes loops (LLVMPassBuilderOptionsSetLoopVectorization)"
+#~ msgstr "Se o pipeline vetoriza laços (LLVMPassBuilderOptionsSetLoopVectorization)"
+
+#~ msgid "SLP vectorization"
+#~ msgstr "Vetorização SLP"
+
+#~ msgid "Whether the pipeline packs scalar instructions into SIMD ones (LLVMPassBuilderOptionsSetSLPVectorization)"
+#~ msgstr "Se o pipeline agrupa instruções escalares em instruções SIMD (LLVMPassBuilderOptionsSetSLPVectorization)"
+
+#~ msgid "Loop unrolling"
+#~ msgstr "Desenrolar laços"
+
+#~ msgid "Whether the pipeline unrolls loops (LLVMPassBuilderOptionsSetLoopUnrolling)"
+#~ msgstr "Se o pipeline desenrola laços (LLVMPassBuilderOptionsSetLoopUnrolling)"
+
+#~ msgid "Fast instruction selection"
+#~ msgstr "Seleção rápida de instruções"
+
+#~ msgid "Whether code generation selects instructions with FastISel, quicker and worse (LLVMSetTargetMachineFastISel)"
+#~ msgstr "Se a geração de código seleciona instruções com FastISel, mais rápida e pior (LLVMSetTargetMachineFastISel)"
+
+#~ msgid "Global instruction selection"
+#~ msgstr "Seleção global de instruções"
+
+#~ msgid "Whether code generation selects instructions with GlobalISel (LLVMSetTargetMachineGlobalISel)"
+#~ msgstr "Se a geração de código seleciona instruções com GlobalISel (LLVMSetTargetMachineGlobalISel)"
+
+#~ msgid "Inliner threshold"
+#~ msgstr "Limite do inliner"
+
+#~ msgid "How large a function the inliner inlines; LLVM picks one for the level until it is set (LLVMPassBuilderOptionsSetInlinerThreshold)"
+#~ msgstr "Até que tamanho de função o inliner expande; o LLVM escolhe um para o nível até ele ser definido (LLVMPassBuilderOptionsSetInlinerThreshold)"
+
+#~ msgid "LLVM Internals"
+#~ msgstr "Internos do LLVM"
+
+#~ msgid "S lists the save states of a recompiled Switch game in focus."
+#~ msgstr "S lista os save states de um jogo de Switch recompilado em foco."
+
+#~ msgid "Settings of its own are a recompiled Switch or 3DS game's, in focus."
+#~ msgstr "Configurações próprias são de um jogo de Switch ou 3DS recompilado, em foco."
+
+#~ msgid "%s is no recompiled Switch or 3DS game: only they have settings of their own"
+#~ msgstr "%s não é um jogo de Switch ou 3DS recompilado: só eles têm configurações próprias"
+
+#~ msgid "[%s] %s = %s is not a key of a theme"
+#~ msgstr "[%s] %s = %s não é uma chave de tema"
+
 #~ msgid "Unit cache limit"
 #~ msgstr "Limite do cache de unidades"
 
-#~ msgid "The most the cache of compiled code units may hold, in GB: units/ of the cache folder, where every recompile finds the units it compiled before. Past it the units reused longest ago are removed. 0 = no limit. Either way the cache always leaves a tenth of its disk free, at most 10 GB, removing its oldest units for a new one"
-#~ msgstr "O máximo que o cache de unidades de código compiladas pode ocupar, em GB: units/ da pasta de cache, onde cada recompilação acha as unidades que já compilou. Passando dele, saem as unidades reusadas há mais tempo. 0 = sem limite. De todo jeito o cache sempre deixa um décimo do disco livre, no máximo 10 GB, tirando as unidades mais antigas para caber uma nova"
 #~ msgid "the picker could not open: %s. Enter now types the path"
 #~ msgstr "o seletor não abriu: %s. Enter agora digita o caminho"
 

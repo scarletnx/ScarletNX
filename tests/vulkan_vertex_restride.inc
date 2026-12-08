@@ -80,17 +80,21 @@ static int check_vertex_restride(void) {
     channel->r3d_dirty = ~0u;
     CHECK(!mesh_pixel(channel, target, 0, (const u8[4]){255, 255, 255, 255}));
     CHECK(!memcmp(GP(cpu + 0x12001), bytes, len)); /* and the copy lands when the CPU reads it */
-    /* each of the three draws restrided its stream, or none did */
+    /* each of the three draws restrided its stream, or none did: none where the stream is bound as it is, nor where
+       the vertex program fetches its own attributes from the stream's bytes (vertex_fetch), at any stride */
     const u64 restrided = vk_render_restrided() - restrides;
-    if (restrided != (g_vk.has_legacy_vertex ? 0u : 3u))
+    const int as_is = g_vk.has_legacy_vertex || g_spirv_translate.vertex_fetch;
+    if (restrided != (as_is ? 0u : 3u))
         fprintf(stderr,
                 "vertex restride: %llu of 3 draws restrided their stream, %u expected (legacy vertex "
-                "attributes %s)\n",
-                (unsigned long long)restrided, g_vk.has_legacy_vertex ? 0u : 3u, g_vk.has_legacy_vertex ? "on" : "off");
-    CHECK(restrided == (g_vk.has_legacy_vertex ? 0u : 3u));
+                "attributes %s, the vertex program's fetch %s)\n",
+                (unsigned long long)restrided, as_is ? 0u : 3u, g_vk.has_legacy_vertex ? "on" : "off",
+                g_spirv_translate.vertex_fetch ? "on" : "off");
+    CHECK(restrided == (as_is ? 0u : 3u));
     printf("vertex restride: a stride of %u drawn from CPU and GPU writes, %s\n", stride,
-           g_vk.has_legacy_vertex ? "the stream bound as it is (VK_EXT_legacy_vertex_attributes)"
-                                  : "each draw from a copy restrided on the GPU");
+           g_vk.has_legacy_vertex           ? "the stream bound as it is (VK_EXT_legacy_vertex_attributes)"
+           : g_spirv_translate.vertex_fetch ? "the stream's bytes fetched by the vertex program"
+                                            : "each draw from a copy restrided on the GPU");
     free(channel);
     return 0;
 }

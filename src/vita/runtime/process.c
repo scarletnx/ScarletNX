@@ -299,6 +299,22 @@ static uint32_t vita_module_start_next(VitaProcess* p, VitaThread* t, void* cont
 /* whether t is running a module_start of the chain. A module_start may end with sceKernelExitThread, which then
    counts as its return */
 bool vita_in_module_start(const VitaThread* t) { return t->call.active && t->call.next == vita_module_start_next; }
+void vita_module_start_resume(VitaThread* t, uintptr_t index) {
+    t->call.next = vita_module_start_next;
+    t->call.context = (void*)index;
+}
+bool vita_memory_adopt(VitaProcess* p, const VitaAllocation* allocations, char* why, size_t whysize) {
+    for (unsigned i = 0; i < VITA_ALLOCATIONS; ++i)
+        if (p->allocations[i].size) decommit(p, p->allocations[i].address, p->allocations[i].size);
+    memcpy(p->allocations, allocations, sizeof p->allocations);
+    for (unsigned i = 0; i < VITA_ALLOCATIONS; ++i)
+        if (p->allocations[i].size && !commit(p, p->allocations[i].address, p->allocations[i].size)) {
+            snprintf(why, whysize, "the guest memory at 0x%08" PRIx32 ", %" PRIu32 " bytes, can't be mapped",
+                     p->allocations[i].address, p->allocations[i].size);
+            return false;
+        }
+    return true;
+}
 VitaProcess* vita_process_new(const VitaImage* image, const char* folder, char* error, size_t error_size) {
     VitaProcess* p = calloc(1, sizeof *p);
     if (!p) {
@@ -311,7 +327,13 @@ VitaProcess* vita_process_new(const VitaImage* image, const char* folder, char* 
     p->app = p->folder ? snx_path_join(p->folder, "app") : NULL;
     p->ux0 = p->folder ? snx_path_join(p->folder, "ux0") : NULL;
     p->patch = p->folder ? snx_path_join(p->folder, "patch") : NULL;
-    p->user = (VitaRegion){VITA_USER_BASE, VITA_USER_END, VITA_USER_BASE};
+    /* the memory blocks go past the image's segments, a module's .bss that passes 16 MB among them */
+    uint32_t user = VITA_USER_BASE;
+    for (unsigned i = 0; i < image->segment_count; ++i) {
+        uint64_t end = (uint64_t)image->segment[i].address + image->segment[i].size;
+        if (end > user) user = (uint32_t)((end + 0xfffffu) & ~(uint64_t)0xfffffu);
+    }
+    p->user = (VitaRegion){user, VITA_USER_END, user};
     p->cdram = (VitaRegion){VITA_CDRAM_BASE, VITA_CDRAM_END, VITA_CDRAM_BASE};
     p->start_ns = plat_ns();
     p->unknown_logged = calloc(image->import_count ? image->import_count : 1, sizeof *p->unknown_logged);

@@ -16,6 +16,7 @@ typedef struct {
     int dynamic;  /* the bound graphics pipeline takes the layout as dynamic state */
     int set;      /* a layout is set and holds for it */
     u32 format1;  /* the format of the layout's attribute at location 1, 0 for none */
+    u32 fetch1;   /* the bound pipeline's: the format it names for the attribute its vertex program fetches at 1 */
     u32 nb, na;   /* the layout set: its bindings and attributes, field by field (the structs have padding) */
     u32 b[33][4]; /* binding, stride, input rate, divisor */
     u32 a[32][4]; /* location, binding, format, offset */
@@ -26,6 +27,7 @@ static struct {
     PFN_vkBeginCommandBuffer begin;
     PFN_vkCmdBindPipeline bind;
     PFN_vkCmdBindShadersEXT bind_shaders;
+    PFN_vkCreateShadersEXT create_shaders;
     PFN_vkCmdSetVertexInputEXT set;
     PFN_vkDestroyPipeline destroy;
     PFN_vkCmdDraw draw;
@@ -38,8 +40,18 @@ static struct {
         VkPipeline p;
         int dynamic;
         u32 format1; /* a static layout's attribute at location 1 */
+        /* the vertex stage's specialization constant SH_SPEC_FETCH + 1: what the pipeline names as the format of the
+           attribute at 1 for a vertex program that fetches it (pipeline_parts.c's vk_pipe_vs_fetch_values), else 0 */
+        u32 fetch1;
     } pipes[VIW_PIPES];
     u32 npipes, pipes_over;
+    /* the vertex stage's shader objects, which stand for a draw's program as a pipeline does: what each names for the
+       attribute at 1 (pipes' fetch1) */
+    struct {
+        VkShaderEXT s;
+        u32 fetch1;
+    } shaders[VIW_PIPES];
+    u32 nshaders;
     VIWBuffer cbs[VIW_CBS];
     u64 calls;
     u32 layouts_over; /* what the watch had no room for: a failure */
@@ -60,6 +72,7 @@ static struct {
         VkPipeline pipe;
         int dynamic;
         u32 format1;
+        u32 fetch1;
         u64 sets; /* the sets before it */
     } cap[VIW_DRAWS];
 } g_viw = {.lock = PMUTEX_INIT};
@@ -83,6 +96,14 @@ static u32 viw_format1(u32 n, const VkVertexInputAttributeDescription* a) {
         if (a[i].location == 1) return (u32)a[i].format;
     return 0;
 }
+/* SH_SPEC_FETCH + 1 of a vertex stage's specialization constants, 0 where it has none */
+static u32 viw_fetch1(const VkSpecializationInfo* sp) {
+    u32 fetch1 = 0;
+    for (u32 e = 0; sp && e < sp->mapEntryCount; e++)
+        if (sp->pMapEntries[e].constantID == SH_SPEC_FETCH + 1 && sp->pMapEntries[e].size == sizeof fetch1)
+            memcpy(&fetch1, (const u8*)sp->pData + sp->pMapEntries[e].offset, sizeof fetch1);
+    return fetch1;
+}
 static VKAPI_ATTR VkResult VKAPI_CALL viw_create(VkDevice dev, VkPipelineCache cache, u32 n,
                                                  const VkGraphicsPipelineCreateInfo* info,
                                                  const VkAllocationCallbacks* alloc, VkPipeline* out) {
@@ -95,6 +116,10 @@ static VKAPI_ATTR VkResult VKAPI_CALL viw_create(VkDevice dev, VkPipelineCache c
         const VkPipelineVertexInputStateCreateInfo* vi = info[i].pVertexInputState;
         u32 format1 =
             dynamic || !vi ? 0 : viw_format1(vi->vertexAttributeDescriptionCount, vi->pVertexAttributeDescriptions);
+        u32 fetch1 = 0;
+        for (u32 st = 0; st < info[i].stageCount; st++)
+            if (info[i].pStages[st].stage == VK_SHADER_STAGE_VERTEX_BIT)
+                fetch1 = viw_fetch1(info[i].pStages[st].pSpecializationInfo);
         /* a pipeline linked from libraries (pipeline.c, VK_EXT_graphics_pipeline_library) has its vertex input in its
            vertex input library, which the watch saw made */
         for (const VkBaseInStructure* x = info[i].pNext; x; x = x->pNext) {
@@ -105,6 +130,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL viw_create(VkDevice dev, VkPipelineCache c
                     if (g_viw.pipes[q].p == li->pLibraries[l]) {
                         dynamic |= g_viw.pipes[q].dynamic;
                         format1 |= g_viw.pipes[q].format1;
+                        fetch1 |= g_viw.pipes[q].fetch1;
                     }
         }
         if (g_viw.npipes == VIW_PIPES) {
@@ -118,7 +144,27 @@ static VKAPI_ATTR VkResult VKAPI_CALL viw_create(VkDevice dev, VkPipelineCache c
             }
         g_viw.pipes[g_viw.npipes].p = out[i];
         g_viw.pipes[g_viw.npipes].dynamic = dynamic;
+        g_viw.pipes[g_viw.npipes].fetch1 = fetch1;
         g_viw.pipes[g_viw.npipes++].format1 = dynamic ? 0 : format1;
+    }
+    pm_unlock(&g_viw.lock);
+    return r;
+}
+static VKAPI_ATTR VkResult VKAPI_CALL viw_create_shaders(VkDevice dev, u32 n, const VkShaderCreateInfoEXT* info,
+                                                         const VkAllocationCallbacks* alloc, VkShaderEXT* out) {
+    VkResult r = g_viw.create_shaders(dev, n, info, alloc, out);
+    pm_lock(&g_viw.lock);
+    for (u32 i = 0; i < n && r == VK_SUCCESS; i++) {
+        if (info[i].stage != VK_SHADER_STAGE_VERTEX_BIT) continue;
+        u32 q = 0; /* a handle the driver gives again takes its slot */
+        while (q < g_viw.nshaders && g_viw.shaders[q].s != out[i]) q++;
+        if (q == VIW_PIPES) {
+            g_viw.pipes_over++;
+            continue;
+        }
+        if (q == g_viw.nshaders) g_viw.nshaders++;
+        g_viw.shaders[q].s = out[i];
+        g_viw.shaders[q].fetch1 = viw_fetch1(info[i].pSpecializationInfo);
     }
     pm_unlock(&g_viw.lock);
     return r;
@@ -152,6 +198,7 @@ static VKAPI_ATTR void VKAPI_CALL viw_bind(VkCommandBuffer cb, VkPipelineBindPoi
             b->dynamic = i < g_viw.npipes && g_viw.pipes[i].dynamic;
             if (!b->dynamic) b->set = 0; /* a pipeline's own layout takes the dynamic one's place */
             if (!b->dynamic) b->format1 = i < g_viw.npipes ? g_viw.pipes[i].format1 : 0;
+            b->fetch1 = i < g_viw.npipes ? g_viw.pipes[i].fetch1 : 0;
         }
         pm_unlock(&g_viw.lock);
     }
@@ -167,6 +214,9 @@ static VKAPI_ATTR void VKAPI_CALL viw_bind_shaders(VkCommandBuffer cb, u32 n, co
         if (stages[i] == VK_SHADER_STAGE_VERTEX_BIT && shaders[i]) {
             b->pipe = (VkPipeline)(void*)shaders[i];
             b->dynamic = 1;
+            b->fetch1 = 0;
+            for (u32 q = 0; q < g_viw.nshaders; q++)
+                if (g_viw.shaders[q].s == shaders[i]) b->fetch1 = g_viw.shaders[q].fetch1;
         }
     pm_unlock(&g_viw.lock);
     g_viw.bind_shaders(cb, n, stages, shaders);
@@ -218,6 +268,7 @@ static void viw_draw(VkCommandBuffer cb) {
         g_viw.cap[g_viw.ncap].pipe = b->pipe;
         g_viw.cap[g_viw.ncap].dynamic = b->dynamic;
         g_viw.cap[g_viw.ncap].format1 = b->dynamic && !b->set ? ~0u : b->format1;
+        g_viw.cap[g_viw.ncap].fetch1 = b->fetch1;
         g_viw.cap[g_viw.ncap++].sets = g_viw.sets;
     }
     pm_unlock(&g_viw.lock);
@@ -254,6 +305,7 @@ static void viw_install(void) {
     g_viw.begin = vkBeginCommandBuffer;
     g_viw.bind = vkCmdBindPipeline;
     g_viw.bind_shaders = vkCmdBindShadersEXT;
+    g_viw.create_shaders = vkCreateShadersEXT;
     g_viw.destroy = vkDestroyPipeline;
     g_viw.set = vkCmdSetVertexInputEXT;
     g_viw.draw = vkCmdDraw;
@@ -266,6 +318,7 @@ static void viw_install(void) {
     vkBeginCommandBuffer = viw_begin;
     vkCmdBindPipeline = viw_bind;
     if (g_viw.bind_shaders) vkCmdBindShadersEXT = viw_bind_shaders;
+    if (g_viw.create_shaders) vkCreateShadersEXT = viw_create_shaders;
     vkDestroyPipeline = viw_destroy;
     if (g_viw.set) vkCmdSetVertexInputEXT = viw_set;
     vkCmdDraw = viw_draw0;
@@ -409,9 +462,9 @@ static int check_vertex_input_layouts(void) {
         channel->r3d_dirty = ~0u;
         mx_draw_state_sync(channel);
         DrawCall call = {.topology = 4, .count = 3, .instances = 1};
-        u64 before = g_vk_drawn;
+        u64 before = vk_drawn();
         vk_render_draw(&channel->ds, &call, &channel->owner);
-        CHECK(g_vk_drawn == before + 1);
+        CHECK(vk_drawn() == before + 1);
     }
     vk_render_end();
     VkBuffer buffer;
@@ -453,17 +506,44 @@ static int check_vertex_input_layouts(void) {
                 c, (void*)g_viw.cap[c].cb, (void*)g_viw.cap[c].pipe, g_viw.cap[c].dynamic, g_viw.cap[c].format1,
                 (unsigned long long)g_viw.cap[c].sets);
     CHECK(g_viw.ncap == captured + 1);
-    CHECK(g_viw.cap[captured].cb != g_viw.cap[0].cb && g_viw.cap[captured].format1 == (u32)layout[2].vk &&
-          g_viw.cap[captured].dynamic == g_vk.vertex_input_dynamic);
+    /* where the vertex program fetches its attributes (the device's draw path, pipeline.c), the color attribute is in
+       no vertex input: the program reads its bytes by address, decoded as the format that the draw's pipeline or
+       shader object names in a constant (PipeKey.vs_fetch). The format is then checked there, and the vertex input
+       for having none at location 1 */
+    const int fetched = g_spirv_translate.vertex_fetch && !g_vk.fetch_unnamed;
+    u32 named[3];
+    for (u32 l = 0; l < 3; l++) {
+        u32 size = layout[l].reg >> 21 & 0x3F, type = layout[l].reg >> 27 & 7, word[32] = {0}, key[16], values[32];
+        if (type == 7 && size == 0x0A) type = 2; /* a float of 8-bit components is unorm (render.c's fetch_plan) */
+        word[1] = size << SH_ATTR_SIZE_SHIFT | type << SH_ATTR_TYPE_SHIFT;
+        vk_pipe_vs_fetch(1u << 1, word, key);
+        vk_pipe_vs_fetch_values(key, values);
+        named[l] = fetched ? values[1] : 0;
+    }
+    const u32 last_format = fetched ? 0 : (u32)layout[2].vk;
+    if (g_viw.cap[captured].format1 != last_format || g_viw.cap[captured].fetch1 != named[2])
+        fprintf(stderr,
+                "vertex input, the last draw again: format %u at location 1 and %08x named for the fetch, expected %u "
+                "and %08x (dynamic %d)\n",
+                g_viw.cap[captured].format1, g_viw.cap[captured].fetch1, last_format, named[2],
+                g_viw.cap[captured].dynamic);
+    CHECK(g_viw.cap[captured].cb != g_viw.cap[0].cb && g_viw.cap[captured].format1 == last_format &&
+          g_viw.cap[captured].fetch1 == named[2] && g_viw.cap[captured].dynamic == g_vk.vertex_input_dynamic);
     VkPipeline pipes[VIW_DRAWS];
     u32 npipes = 0, want[VIW_DRAWS], kept = 0;
     for (u32 c = 0, i = 0; c <= captured; c++) {
         int clear = c == 2;
-        want[c] = clear ? 0 : c == captured ? (u32)layout[2].vk : (u32)layout[order[i++]].vk;
-        if (g_viw.cap[c].format1 != want[c])
-            fprintf(stderr, "vertex input draw %u: format %u at location 1, expected %u (dynamic %d)\n", c,
-                    g_viw.cap[c].format1, want[c], g_viw.cap[c].dynamic);
-        CHECK(g_viw.cap[c].format1 == want[c] && g_viw.cap[c].dynamic == g_vk.vertex_input_dynamic);
+        const u32 l = clear ? 0 : c == captured ? 2 : (u32)order[i++];
+        /* the draw's layout, 0 for the clear's empty one, which a program that fetches its attributes draws with too */
+        want[c] = clear || fetched ? 0 : l + 1;
+        const u32 format = clear || fetched ? 0 : (u32)layout[l].vk, fetch = clear ? 0 : named[l];
+        if (g_viw.cap[c].format1 != format || (!clear && g_viw.cap[c].fetch1 != fetch))
+            fprintf(stderr,
+                    "vertex input draw %u: format %u at location 1 and %08x named for the fetch, expected %u and %08x "
+                    "(dynamic %d)\n",
+                    c, g_viw.cap[c].format1, g_viw.cap[c].fetch1, format, fetch, g_viw.cap[c].dynamic);
+        CHECK(g_viw.cap[c].format1 == format && (clear || g_viw.cap[c].fetch1 == fetch) &&
+              g_viw.cap[c].dynamic == g_vk.vertex_input_dynamic);
         if (clear || c == captured) continue;
         u32 p = 0;
         while (p < npipes && pipes[p] != g_viw.cap[c].pipe) p++;
@@ -472,8 +552,11 @@ static int check_vertex_input_layouts(void) {
     /* A layout is set before a draw exactly when its command buffer has another or none: a new command buffer (the
        renderer submits one each vk_submit_every draws at most, and the last draw follows a finish), or another layout
        before it, the clear's empty one among them. Draws 0 and 1 share theirs where no submit fell between them */
+    /* Where the program fetches, every draw's layout is the empty one, the clear's too. The renderer sets all the state
+       of a draw of its own (plain_state) and of the draw after it, the layout among it: those two sets are of the
+       layout the command buffer has, and no other is */
     for (u32 c = 1; g_vk.vertex_input_dynamic && c <= captured; c++) {
-        int need = g_viw.cap[c].cb != g_viw.cap[c - 1].cb || want[c] != want[c - 1];
+        int need = g_viw.cap[c].cb != g_viw.cap[c - 1].cb || want[c] != want[c - 1] || (fetched && (c == 2 || c == 3));
         u64 set = g_viw.cap[c].sets - g_viw.cap[c - 1].sets;
         if (set != (u64)need)
             fprintf(stderr, "vertex input draw %u: %llu layouts set before it, expected %d\n", c,
@@ -483,16 +566,25 @@ static int check_vertex_input_layouts(void) {
     }
     g_vk.gpl_hold = hold;
     CHECK(g_viw.cap[captured].cb != g_viw.cap[captured - 1].cb);
-    if (npipes != (g_vk.vertex_input_dynamic ? 1u : 3u))
-        fprintf(stderr, "vertex input layouts: %u pipelines bound for 3 layouts, expected %u\n", npipes,
-                g_vk.vertex_input_dynamic ? 1u : 3u);
-    CHECK(npipes == (g_vk.vertex_input_dynamic ? 1u : 3u));
-    CHECK(g_viw.redundant == redundant && g_viw.unset == unset);
+    /* a pipeline for each layout where the layout is the pipeline's, or the format it names for the fetch is */
+    const u32 pipes_want = g_vk.vertex_input_dynamic && !fetched ? 1u : 3u;
+    if (npipes != pipes_want)
+        fprintf(stderr, "vertex input layouts: %u pipelines bound for 3 layouts, expected %u\n", npipes, pipes_want);
+    CHECK(npipes == pipes_want);
+    const u64 repeated = g_vk.vertex_input_dynamic && fetched ? 2 : 0; /* the clear's, and the draw's after it */
+    if (g_viw.redundant != redundant + repeated || g_viw.unset != unset)
+        fprintf(stderr,
+                "vertex input layouts: %llu layouts set that the command buffer already had (%llu expected), and %llu "
+                "draws with none set (0 expected)\n",
+                (unsigned long long)(g_viw.redundant - redundant), (unsigned long long)repeated,
+                (unsigned long long)(g_viw.unset - unset));
+    CHECK(g_viw.redundant == redundant + repeated && g_viw.unset == unset);
     CHECK(g_vk.vertex_input_dynamic ? g_viw.sets > sets : g_viw.sets == sets);
     printf("vertex input layouts: 3 layouts of one program in 7 draws, %u pipeline%s, %llu layouts set, %u draw%s with "
-           "the one before it (%s)\n",
+           "the one before it (%s%s)\n",
            npipes, npipes == 1 ? "" : "s", (unsigned long long)(g_viw.sets - sets), kept, kept == 1 ? "" : "s",
-           g_vk.vertex_input_dynamic ? "dynamic vertex input" : "a pipeline per layout");
+           g_vk.vertex_input_dynamic ? "dynamic vertex input" : "a pipeline per layout",
+           fetched ? ", the color attribute fetched by the program in the format its pipeline names" : "");
     free(channel);
     return 0;
 }
@@ -511,10 +603,10 @@ static int check_vertex_input_file_key(void) {
     g_vk.vertex_input_dynamic = was;
     CHECK(gwith && gwithout && (gwith != gwithout || memcmp(with, without, gwith)));
     CHECK(!strcmp(with + gwith, without + gwithout));
-    /* the records' version, the first word of the guest part: 7 since a PipeKey holds the fragment module's
-       specialization constants. A file of 6 has pipelines whose alpha function and origin were pushed, in no key */
-    if (strncmp(with, "guest=7 ", 8)) fprintf(stderr, "file key: the guest part is %.*s, not guest=7\n", 8, with);
-    CHECK(!strncmp(with, "guest=7 ", 8) && !strncmp(without, "guest=7 ", 8));
+    /* the records' version, the first word of the guest part: 9 since a PipeKey holds the formats of the attributes
+       its vertex program fetches. A file of 8 has pipelines that read each format from the draw's record */
+    if (strncmp(with, "guest=9 ", 8)) fprintf(stderr, "file key: the guest part is %.*s, not guest=9\n", 8, with);
+    CHECK(!strncmp(with, "guest=9 ", 8) && !strncmp(without, "guest=9 ", 8));
     printf("vertex input file key: with the layout dynamic %.*s\n", (int)gwith, with);
     printf("vertex input file key: with it in the key %.*s\n", (int)gwithout, without);
     return 0;

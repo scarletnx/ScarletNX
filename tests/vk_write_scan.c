@@ -73,7 +73,8 @@ Settings g_settings;
 ShCaps g_spirv_translate;
 VkState g_vk;
 u64 g_vk_dispatches;
-u64 g_vk_drawn;
+u64 vk_drawn(void) { return 0; }
+u64 vk_work_id(void) { return g_vk_dispatches << 2; } /* render.c's: one number, as no draw is recorded here */
 u32 g_vk_present;
 VkResourceStats g_vk_resource_stats;
 u8* gmem_host(u64 gva, u64 size) { abort(); }
@@ -82,10 +83,17 @@ u8* gmem_ptr(u64 gva, u64 size) { abort(); }
 u8* gmem_ptr_untracked(u64 gva, u64 size) { abort(); }
 int gmem_read(u64 gva, void* dst, u64 size) { abort(); }
 int gpu_mem_dirty_since(u64 since, u64 a, u64 sz) { abort(); }
+_Atomic int g_cbv_any; /* no renderer.c here: no inline constant buffer write is pending */
 u64 gpu_mem_generation(void) { abort(); }
 void gpu_mem_written_cpu(u64 cpu, u64 size) { abort(); }
 void gpu_mem_written_shader(u64 gva, u64 size) { abort(); }
 u32 gpu_pools(GpuPool* out, u32 cap) { abort(); }
+/* the mappings' generation (guest_pools.c), which vk_buf_mapping_changed moves */
+static u32 g_map_gen = 1;
+u32 gpu_map_gen(void) { return g_map_gen; }
+void gpu_map_changed(void) {
+    if (!++g_map_gen) g_map_gen = 1;
+}
 int mem_alias_any(void) { return 0; }
 int mem_alias_clear(u64 a, u64 size) { return 1; }
 void mem_alias_peers(u64 a, u64 size, void (*fn)(void*, u64, u64), void* user) {} /* no views */
@@ -100,6 +108,8 @@ void pc_init(PCond* c) {}
 void pc_signal(PCond* c) { abort(); }
 void pend_add_pages(PendPages* t, u64 first, u64 last, int delta) { abort(); }
 int pend_hit(const PendPages* t, u64 gva, u64 size) { abort(); }
+void pend_lock(void) { abort(); }
+void pend_unlock(void) { abort(); }
 u8* plat_alias_mirror(void) { abort(); }
 uint64_t plat_ns(void) { return 0; }
 int plat_thread(PThreadFn fn, void* arg, size_t stack) { return -1; } /* scanner_pass runs it */
@@ -149,6 +159,7 @@ void vk_mirror_harvest(VkCommandBuffer cb, u64 submit) { abort(); }
 int vk_mirror_holds(u64 gva, u64 len) { abort(); }
 int vk_mirror_holds_at(u64 cpu, u64 len) { abort(); }
 int vk_mirror_owns_any(void) { return 0; } /* no mirror here */
+int vk_mirror_publishing(void) { return 0; } /* no mirror, so no publish under way */
 int vk_mirror_slice_at(u64 gva, u64 cpu, u64 len, VkBuffer* buf, u64* off) { abort(); }
 u64 vk_mirror_idle(u32 presents) { abort(); }
 void vk_mirror_mem_need(u64 gva, u64 len) { abort(); }
@@ -286,3 +297,7 @@ int main(void) {
     puts("vk_write_scan: the scanner starts no scan while a check scans");
     return 0;
 }
+
+/* render.c's and device.c's calls: this test makes none of them */
+_Thread_local u32 g_vk_slot; /* render.c's: every thread uses slot 0 here */
+u32 vk_uma_prep_mark(void) { return 0; }
