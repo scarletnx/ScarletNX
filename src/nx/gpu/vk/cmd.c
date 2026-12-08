@@ -1130,7 +1130,7 @@ static void pool_recycle(Frame* f) {
     memset(f->ring, 0, sizeof f->ring);
     f->filled = 0;
     stream_trim();
-    f->made_at = g_cmd.made;
+    f->made_at = atomic_load_explicit(&g_cmd.made, memory_order_relaxed);
 }
 
 /* size bytes of the frame's ring at *off of *buf, the chunk's memory in *mem: the chunk, NULL when none could be had.
@@ -1762,11 +1762,11 @@ static void frame_check(void) {
     /* the headroom, read again only when the rings made memory: a pooled chunk adds nothing to the usage. A frame that
        made some while the headroom is low ends, so the next one waits for the other slot and takes its rings back from
        the pool instead of making more (a phone's level load held 1.4 GiB in its two slots and the system ended it) */
-    if (g_cmd.made != g_cmd.room_made) {
+    if (atomic_load_explicit(&g_cmd.made, memory_order_relaxed) != g_cmd.room_made) {
         g_cmd.room = vk_mem_staging_room();
-        g_cmd.room_made = g_cmd.made;
+        g_cmd.room_made = atomic_load_explicit(&g_cmd.made, memory_order_relaxed);
     }
-    int low = g_cmd.made > f->made_at && vk_staging_low(g_cmd.room, rings, g_vk.alloc_cap, VK_FRAMES);
+    int low = atomic_load_explicit(&g_cmd.made, memory_order_relaxed) > f->made_at && vk_staging_low(g_cmd.room, rings, g_vk.alloc_cap, VK_FRAMES);
     if (rings >= cap) {
         LOG_LIMIT(
             4,
@@ -1775,7 +1775,7 @@ static void frame_check(void) {
         vk_frame_next();
     } else if (low) {
         LOG_LIMIT(4, "vulkan: frame %llu ends before a present: %llu MiB in its rings, %llu MiB of headroom left\n",
-                  (unsigned long long)g_frame_id, (unsigned long long)(rings >> 20),
+                  (unsigned long long)atomic_load_explicit(&g_frame_id, memory_order_relaxed), (unsigned long long)(rings >> 20),
                   (unsigned long long)(g_cmd.room >> 20));
         vk_frame_next();
     } else if (f->icb >= 128 || f->ipool >= 32 || vk_rec_frame_sets(g_cur) >= 32 * 1024 || !vk_descriptors_room(g_cur))
