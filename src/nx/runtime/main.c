@@ -24,6 +24,7 @@
 #include "nx/gpu/renderer.h"
 #include "nx/hle/filesystem/fs.h"
 #include "nx/hle/hle.h"
+#include "nx/gpu/nvn/nvn_draw.h"
 #include "nx/hle/kernel/kernel.h"
 #include "nx/nn/hook.h"
 #include "nx/nn/fs.h"
@@ -1541,6 +1542,7 @@ int snx_main(int argc, char** argv) {
     game_dirs();
     if (g_arm_mod) mem_layout32(g_arm_mod->aspace); /* before anything sizes or reads guest memory */
     if (mod->title_id) g_hle.kernel.title_id = mod->title_id;
+    nvn_draw_title(g_hle.kernel.title_id);
     /* this run's settings: each --key=value before a "--", its key's _ a - or not (-v is log=2); -f and
        --fullscreen=0|1 through startup.c's record of the last given, which a --fullscreen=... here would only repeat */
     for (i = 1; i < argc && strcmp(argv[i], "--"); i++) {

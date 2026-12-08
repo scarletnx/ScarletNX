@@ -347,6 +347,15 @@ setting Jitter
     help pixel each frame, which a temporal upscaler resolves and a copy shows as a picture that shakes. 0 = as the game
     help draws it, 1 = steady: the picture is taken back by the jitter the game gives (a resample, a little softer).
     help SMAA T2x (render_anti_aliasing=2) does that itself
+setting Depth rule
+    key depth_rule
+    int 0 1
+    default 1
+    words Off|On
+    startup
+    help Whether a title's own rule may leave out the depth write of one of its passes: the table of those rules holds a
+    help single entry, and it is what takes the hard vertical seam out of Civilization VI's water at 1920x1200. 0 = every
+    help pass writes the depth it asks for, 1 = the table applies
 setting FSR sharpness
     key fsr_sharpness
     float 0 1
