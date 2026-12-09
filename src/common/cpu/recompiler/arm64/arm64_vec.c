@@ -255,7 +255,8 @@ static int vec(Unit* u, const SnxA64Insn* insn, SnxU32 word) {
         }
     }
     if (strstr(name, "_gen") || strstr(name, "float_int") || strstr(name, "float_fix") ||
-        (strncmp(name, "fcvt", 4) == 0 && strstr(name, "_float") != NULL && strcmp(name, "fcvt_float") != 0) ||
+        (strncmp(name, "fcvt", 4) == 0 && strstr(name, "_float") != NULL && strcmp(name, "fcvt_float") != 0 &&
+         !strstr(name, "advsimd")) ||
         !strncmp(name, "fcmp", 4) || !strncmp(name, "fccmp", 5) || !strncmp(name, "umov", 4) ||
         !strncmp(name, "smov", 4) || !strncmp(name, "fjcvtzs", 7))
         return 0;
