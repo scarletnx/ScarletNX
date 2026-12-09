@@ -900,8 +900,10 @@ static int may_need_stub(const Load* ld, const Target* t) {
 
 /* A call's veneer key in a load with islands: the calling object's index, then t's key. 21 bytes and Target's key
    (with its NUL) hold it */
-#define VENEER_KEY (21 + sizeof(((Target*)0)->key))
-static void veneer_key(char* key, size_t object, const Target* t) { sprintf(key, "%zu|%s", object, t->key); }
+#define VENEER_KEY (21 + sizeof(((Target*)0)->key) + 22)
+static void veneer_key(char* key, size_t object, const Target* t, int64_t addend) {
+    sprintf(key, "%zu|%s|%lld", object, t->key, (long long)addend);
+}
 
 /* Section number section when it holds the relocations of a loaded section, which the two passes walk; else NULL */
 static const Elf64_Shdr* relocations(const SnxElfObject* o, size_t section) {
@@ -1020,10 +1022,10 @@ static int scan(const SnxCodeLoader* loader, Load* ld, char* error, size_t error
                     }
                     if (!snx_link_find(&ld->got, t.key, &slot)) snx_link_insert(&ld->got, t.key, ld->got_count++);
                 } else if (ld->islands && snx_elf_call_relocation(ld->machine, type) && t.key[0] &&
-                           (!t.here || t.def_object != i)) {
+                           (!t.far || !r[k].r_addend) && (!t.here || t.def_object != i)) {
                     /* to the table or another object: the object's own call to its own code reaches it */
                     char key[VENEER_KEY];
-                    veneer_key(key, i, &t);
+                    veneer_key(key, i, &t, r[k].r_addend);
                     if (!snx_link_find(&ld->veneer, key, &slot)) snx_link_insert(&ld->veneer, key, o->veneers++);
                     if (t.far && !snx_link_find(&ld->got, t.key, &slot))
                         snx_link_insert(&ld->got, t.key, ld->got_count++);
@@ -1076,12 +1078,12 @@ static int island_stub(const SnxCodeLoader* loader, const Load* ld, size_t calle
                        int64_t A, uint64_t P) {
     char key[VENEER_KEY];
     size_t index;
-    if (A || !t->key[0]) return SNX_LINK_RANGE; /* the veneer goes to the symbol itself, shared by the object's calls */
-    veneer_key(key, caller, t);
+    if ((t->far && A) || !t->key[0]) return SNX_LINK_RANGE; /* external GOT veneers have no addend */
+    veneer_key(key, caller, t, A);
     if (!snx_link_find(&ld->veneer, key, &index)) return SNX_LINK_RANGE;
     uint64_t veneer = ld->text_address + ld->objs[caller].island + SNX_ELF_VENEER_SIZE * (uint64_t)index;
-    return snx_elf_branch_veneer(p, P, at(loader, veneer), veneer, t->far ? got_slot(loader, ld, t) : t->address,
-                                 t->far);
+    return snx_elf_branch_veneer(p, P, at(loader, veneer), veneer,
+                                 t->far ? got_slot(loader, ld, t) : t->address + (uint64_t)A, t->far);
 }
 
 /* PowerPC64's call (REL24, REL14) of relocation type at p (address P, addend A) to t: to its entry point, which keeps
