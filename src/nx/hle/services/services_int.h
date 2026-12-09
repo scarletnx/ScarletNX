@@ -280,6 +280,32 @@ typedef struct {
     int ctrl_cancelled;
 } HostAm;
 
+/* ---- audio_host.c */
+/* what a host output still held, in samples, past what the console would still be playing, each time sound came for
+   it while it played (a renderer's frame, an audio out's buffer). Since the log's last line about it: the turns of
+   sound that came and their samples, the samples held at their least and most and summed, the turns that found none
+   held, those dropped at the bound, and those played shorter to bring it to the target with the samples they left
+   out. For the target: the samples so far of the window that is open and the least held in it, the samples since a
+   turn found none held, the samples over the target the last whole window held, and the part of a sample to leave out
+   that the turns so far owe, in 65536ths */
+typedef struct {
+    u32 frames, samples, least, most, empty, dropped, shortened, cut;
+    u64 sum;
+    u32 window, floor, calm, over, owed;
+} AudioHostQueue;
+/* the words of an output's line in the log: what a turn of sound is called, what the sound held is counted past
+   (empty when it is all the host holds), and what a turn that found none held found */
+typedef struct {
+    const char *unit, *past, *none;
+} AudioHostWords;
+/* n samples at rate come for an output whose host holds queued samples past what the console would still play: -1
+   when they are dropped, not given to the host, else how many of them to leave out, playing them shorter
+   (snx_audio_host_shorten). Once in 10 s of sound, the log's line about q, with words, in line (else empty) */
+int snx_audio_host_frame(AudioHostQueue* q, u32 rate, u32 n, u32 queued, const AudioHostWords* words, char* line,
+                         size_t size);
+void snx_audio_host_shorten(const u8* in, u32 n, u32 channels, u32 m, u32 from, u32 count, u8* out);
+#define SNX_AUDIO_HOST_LINE 320 /* the bytes a line takes */
+
 /* ---- audio.c */
 #define SNX_AUDREN_METHODS 18 /* nn/audio_renderer.c's M_COUNT */
 #define AUDOUT_BUFFERS 64 /* appended and released buffers an audio out holds */
@@ -359,6 +385,10 @@ typedef struct {
     PMutex lk; /* the audio outs, the device's volume, and an hwopus open's count and take */
     /* a game pause: hold asks the clock's thread to stop at the top of its turn, held says it has, both under lk */
     PCond hold_cv;
+    /* each audio out's host output as its buffers found it (nn/audio.c), by the out's slot, and a piece of a buffer
+       played shorter, both under lk */
+    AudioHostQueue held[AUDOUT_MAX];
+    u8 shorter[512 * 6 * 2];
 } HostAudio;
 
 /* ---- audren.c */
@@ -385,21 +415,11 @@ typedef struct {
     float gain;
     i16 stereo[2 * 1024]; /* a frame is at most 1024 samples (audren_state_new); only the clock's thread */
 } HleAudren;
-/* what a renderer's host output still held at each frame of the clock. Since the log's last line about it: the bytes
-   at their least and most and summed, the frames that found it empty while playing, those dropped at the bound, and
-   those played shorter to bring it to the target with the samples they left out. For the target: the least of the
-   frames so far of the window that is open, the frames since one found it empty, the bytes over the target the last
-   whole window held, and the part of a sample to leave out that the frames so far owe, in 65536ths */
-typedef struct {
-    u32 frames, least, most, empty, dropped, shortened, cut;
-    u64 sum;
-    u32 window, floor, calm, over, owed;
-} AudrenQueued;
 /* audren's host side: locks and condition variables, which a save state never holds (hle.h's g_host), and each
    renderer's queue as the clock found it, by the renderer's slot */
 typedef struct {
     PMutex lk;
-    AudrenQueued queued[SNX_AUDREN_MAX];
+    AudioHostQueue queued[SNX_AUDREN_MAX];
     i16 shorter[2 * 1024]; /* a frame played shorter (audren_tick), only the clock's thread */
 } HostAudren;
 
