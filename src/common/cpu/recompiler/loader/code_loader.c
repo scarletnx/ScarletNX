@@ -257,7 +257,7 @@ static struct {
     vm_size_t size;
 } g_ios_hold;
 [[gnu::constructor]] static void ios_hold_low(void) {
-    for (vm_size_t size = 1024ull << 20; size >= 512ull << 20; size -= 128ull << 20) {
+    for (vm_size_t size = 1024ull << 20; size >= 512ull << 20; size -= 64ull << 20) {
         vm_address_t at = 0;
         if (vm_allocate(mach_task_self(), &at, size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) continue;
         if ((size_t)at + size <= IOS_EXEC_TOP) {
@@ -265,7 +265,7 @@ static struct {
             return;
         }
         vm_deallocate(mach_task_self(), at, size);
-        return; /* the first free run is already high: a smaller size lands there too */
+        /* 1024 MiB may land above IOS_EXEC_TOP simply because the largest low run is e.g. 600-900 MiB; try smaller */
     }
 }
 
