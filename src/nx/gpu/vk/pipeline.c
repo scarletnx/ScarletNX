@@ -894,13 +894,17 @@ void vk_pipeline_init(void) {
                                            : "in windows, as the reads by address need constant buffer windows, "
                                              "bufferDeviceAddress and shaderInt64, and for Maxwell programs a plain "
                                              "push of 240 bytes");
-    /* runs of draws as one indirect draw (render.c's draw runs): each vertex program's block by DrawIndex */
+    /* runs of draws as one indirect draw (render.c's draw runs): each vertex program's block by DrawIndex.
+       MoltenVK reports shaderDrawParameters for BaseVertex/BaseInstance, but SPIRV-Cross rejects DrawIndex in MSL */
     g_spirv_translate.draw_index =
-        g_spirv_translate.cb_address && g_vk.has_shader_draw_parameters && g_vk.feat.multiDrawIndirect;
+        g_spirv_translate.cb_address && g_vk.has_shader_draw_parameters && g_vk.feat.multiDrawIndirect &&
+        g_vk.driver_id != VK_DRIVER_ID_MOLTENVK;
     LOG("vulkan: draw runs %s\n", g_spirv_translate.draw_index
                                       ? "on: draws in a row become one indirect draw, each block found by DrawIndex"
-                                      : "off, as they need the constant banks by address, shaderDrawParameters and "
-                                        "multiDrawIndirect");
+                                      : g_vk.driver_id == VK_DRIVER_ID_MOLTENVK
+                                            ? "off, as MoltenVK MSL does not support DrawIndex"
+                                            : "off, as they need the constant banks by address, shaderDrawParameters and "
+                                              "multiDrawIndirect");
     /* SM86 programs' plain textures through the texture table (table.c), a set after the stages' sets: where the
        constant buffers are in windows (the words take one), and the device pushes the words' offsets and binds one
        more set. With descriptor buffers the table has a buffer of its own, which lasts from frame to frame: without
