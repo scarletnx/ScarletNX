@@ -251,6 +251,10 @@ int os_cs_mine(CPU* c, u64 cs) { return cs_mine(c, cs); }
 #define CV_SIGNAL  0x10000u
 static void cv_wake(CPU* c, u64 cv, int all) {
     _Atomic u32* p = word(c, cv);
+    /* the guest's own stores that made its predicate true come before this call. The kernel call that the SDK made
+       there was a full barrier, and this early out has to be one too: with an acquire load alone, the store and the
+       read of the waiters swap, and a waiter that tested the predicate just before it joined is never woken */
+    atomic_thread_fence(memory_order_seq_cst);
     if (!(ld(p) & CV_WAITERS)) return;
     add(p, CV_SIGNAL);
     if (all)
