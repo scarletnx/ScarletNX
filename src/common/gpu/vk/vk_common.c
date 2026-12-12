@@ -111,6 +111,10 @@ VkResult snx_vk_instance_create(const SnxVkInstanceInfo* info, SnxVkInstance* ou
                                .ppEnabledLayerNames = nlayers ? layers : NULL,
                                .enabledExtensionCount = next,
                                .ppEnabledExtensionNames = next ? ext : NULL};
+#if defined(__APPLE__)
+    /* Enable Metal fast-math on MoltenVK when not explicitly overridden, avoiding strict IEEE stalls in heavy shaders. */
+    setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 0);
+#endif
     VkResult r = vkCreateInstance(&ci, NULL, &out->instance);
     free(ext);
     if (r != VK_SUCCESS) {

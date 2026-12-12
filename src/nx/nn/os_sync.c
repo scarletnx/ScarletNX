@@ -421,9 +421,9 @@ static void lw_signal(CPU* c, u64 a, int all) {
     _Atomic u32* p = word(c, a);
     for (;;) {
         u32 v = ld(p);
-        if (v == LW_SIGNALED) return;
+        if (v == LW_SIGNALED) { arb_note(a, 4, LW_SIGNALED, 0x100u | (u32)all); return; }
         if (v == 0) {
-            if (cas(p, &v, LW_SIGNALED)) return;
+            if (cas(p, &v, LW_SIGNALED)) { arb_note(a, 4, 0, (u32)all); return; }
             continue;
         }
         if (v != 1) misuse("a light object's waiter word holds neither 0, 1 nor 2");
@@ -495,7 +495,7 @@ void os_light_event_wait(CPU* c, LightEventLayout* L, u64 e) {
     }
     for (;;) {
         u32 v = LW_SIGNALED;
-        if (cas(p, &v, 0)) return;
+        if (cas(p, &v, 0)) { arb_note(a, 5, LW_SIGNALED, 0); return; }
         /* woken: SignalAndModifyByWaitingCountIfEqual handed the signal to this thread */
         if (lw_wait(c, a) == 1) return;
     }

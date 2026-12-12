@@ -4570,31 +4570,41 @@ u64 vk_buf_ahead(void) { return g_buffer.ahead; }
    pass. Draws over the results of the GPU's engines landed them, a wait for the GPU each */
 /* the owners over guest memory [cpu, cpu + len) as a hash: each one's place, resource and write serial. A new owner,
    one landed or let go, and a write to one (vk_own_res_wrote) each change it */
-static u64 owners_sig(u64 cpu, u64 len) {
+static u64 owners_sig_gva(u64 gva, u64 len) {
     OwnRange r[64];
-    u64 h = SNX_FNV_BASIS;
-    for (u64 c = cpu, end = cpu + len; c < end;) {
-        const u32 k = own_lookup(c, end - c, r, 64), n = k < 64 ? k : 64;
-        for (u32 q = 0; q < n; q++) {
-            const VkOwnRes* res = r[q].res;
-            h = snx_fnv_step(h, r[q].addr);
-            h = snx_fnv_step(h, r[q].size);
-            h = snx_fnv_step(h, r[q].res_off);
-            h = snx_fnv_step(h, (u64)(uintptr_t)res);
-            h = snx_fnv_step(h, atomic_load_explicit(&res->serial, memory_order_acquire));
+    u64 h = snx_fnv_step(SNX_FNV_BASIS, vk_buf_map_gen());
+    for (u64 o = 0; o < len;) {
+        u64 cpu = 0, n = gmmu_run(gva + o, len - o, &cpu);
+        if (!n) {
+            n = 0x1000 - ((gva + o) & 0xFFF);
+            if (n > len - o) n = len - o;
+            h = snx_fnv_step(h, 0);
+        } else {
+            for (u64 c = cpu, end = cpu + n; c < end;) {
+                const u32 k = own_lookup(c, end - c, r, 64), m = k < 64 ? k : 64;
+                for (u32 q = 0; q < m; q++) {
+                    const VkOwnRes* res = r[q].res;
+                    h = snx_fnv_step(h, r[q].addr);
+                    h = snx_fnv_step(h, r[q].size);
+                    h = snx_fnv_step(h, r[q].res_off);
+                    h = snx_fnv_step(h, (u64)(uintptr_t)res);
+                    h = snx_fnv_step(h, atomic_load_explicit(&res->serial, memory_order_acquire));
+                }
+                if (k <= 64) break;
+                c = r[63].addr + r[63].size;
+            }
         }
-        if (k <= 64) break;
-        c = r[63].addr + r[63].size;
+        o += n;
     }
     return h;
 }
 /* A big range over GPU-owned bytes that no one owner holds whole, kept in a buffer of its own across submissions: in
    the frame's device ring it was copied again at each submission, and the renderer submits every millisecond it
    records. One game's draws bound a 64 MiB range over 184 owners about 175 times a present, 9 GB of copies, 95% of
-   the GPU's time at 4 frames a second. It is copied again only when its owners changed (owners_sig), a GPU-side write
+   the GPU's time at 4 frames a second. It is copied again only when its owners changed (owners_sig_gva), a GPU-side write
    touched it (gpu_mem_dirty_since) or the CPU wrote its pages. Without write tracking it is copied at each use */
-static int ocopy_get(Vb* e, u64 gva, u64 cpu, u64 len) {
-    const u64 sig = owners_sig(cpu, len);
+static int ocopy_get(Vb* e, u64 gva, u64 len) {
+    const u64 sig = owners_sig_gva(gva, len);
     if (e->obuf && e->osig == sig && !gpu_mem_dirty_since(e->ogw, gva, len) &&
         (e->frame != vk_submit_number() || e->pg_written == vk_pages_written()) &&
         written_since_gva(gva, len, e->owseen) == 0)
@@ -4657,8 +4667,8 @@ static int buf_get_owned(u32 i, Vb* e, u64 gva, u64 len, int strict, u32 epoch, 
         ((VkOwnRes*)o[0].res)->read = ++g_buffer.order.owner_reads;
         ((VkOwnRes*)o[0].res)->used = g_vk_present;
         if (copy_stats_on()) g_owned_bound += len;
-    } else if (len >= PATCH_MIN && gmmu_run(gva, len, &cpu) == len && !vk_uma_pending(gva, len)) {
-        if (!ocopy_get(e, gva, cpu, len)) return 0;
+    } else if (len >= PATCH_MIN && !vk_uma_pending(gva, len)) {
+        if (!ocopy_get(e, gva, len)) return 0;
         sb = e->obuf;
         so = 0;
     } else {

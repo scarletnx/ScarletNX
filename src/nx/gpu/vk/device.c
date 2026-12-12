@@ -2060,6 +2060,10 @@ static bool choose_device(SnxVkChoice* c, void* user) {
                         p12.shaderSignedZeroInfNanPreserveFloat64))
             g_spirv_translate.half_rounding = linked ? 3 : 1;
     }
+    if (!g_spirv_translate.half_rounding && p12.driverID == VK_DRIVER_ID_MOLTENVK && q12.shaderFloat16) {
+        /* Apple Silicon Metal hardware f32->f16 conversion (half / packHalf2x16) is native RTE */
+        g_spirv_translate.half_rounding = 1;
+    }
     g_spirv_translate.output_layer =
         q12.shaderOutputLayer != 0; /* ShaderLayer: a vertex or tessellation program's layer */
     g_spirv_translate.viewport_index = have.multiViewport ? 2 | (q12.shaderOutputViewportIndex ? 1 : 0) : 0;

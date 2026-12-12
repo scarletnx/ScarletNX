@@ -16395,6 +16395,14 @@ static void scale_keep(App* app) {
 static void setup_start(App* app) {
     char why[512], *file = snx_setup_file(app->home_dir ? app->home_dir : app->data_dir);
     int i;
+#ifdef SNX_IOS
+    { /* LAB: a scripted run (autorun.txt) skips the setup, whose pages wait for a finger (a notice of a new version
+         held the autorun on 2026-11-02). Here, not in snx_gui_main, so the patch applies to an older and a newer main */
+        char* lab_autorun = app->data_dir ? snx_path_join(app->data_dir, "autorun.txt") : NULL;
+        if (lab_autorun && snx_is_file(lab_autorun)) snx_setup_skip = 1;
+        free(lab_autorun);
+    }
+#endif
     app->setup_on = false;
     app->setup_count = app->setup_page = 0;
     app->clean_inis_found = app->clean_keys_found = -1;
@@ -26212,6 +26220,9 @@ static void forget(App* app) {
     snx_ui_rects_free(&app->box_rects);
     SDL_DestroyRenderer(app->renderer);
     gui_drawn_free();
+#ifdef SNX_IOS
+    gui_apple_window_closing(app->window);
+#endif
     SDL_DestroyWindow(app->window);
 }
 static void cleanup(App* app) {
@@ -26369,6 +26380,56 @@ static void open_asked(App* app) {
     }
     g_gui_open[0] = 0;
 }
+#ifdef SNX_IOS
+/* A game named in autorun.txt of the data folder (its title ID, or any part of its path), played once the games are
+   listed: how a script plays a game on a phone without touching the screen. The file is removed first, so a game that
+   stops the app is not started again, and a prepared game is preferred to its dump. "dump:" before the name opens
+   the dump, which prepares it */
+static void autorun_tick(App* app) {
+    static bool done;
+    char *file, *text = NULL, *want;
+    unsigned char* data;
+    size_t size = 0, i, pick = (size_t)-1;
+    bool dump_wanted = false;
+    static bool opened;
+    /* the list is made when Games opens: with no finger to open it (the simulator), the autorun opens it once */
+    if (!opened && !done && !app->menu.running && !app->setup_on && app->data_dir) {
+        char* wanted = snx_path_join(app->data_dir, "autorun.txt");
+        opened = true;
+        if (snx_is_file(wanted) && app->menu.view != GUI_LOAD_GAMES) go_tab(app, GUI_TAB_GAMES);
+        free(wanted);
+    }
+    if (done || app->menu.running || app->setup_on || app->games_fresh || !app->games.count || !app->data_dir) return;
+    done = true;
+    file = snx_path_join(app->data_dir, "autorun.txt");
+    data = snx_is_file(file) ? snx_read_file(file, &size) : NULL;
+    if (data) snx_remove_tree(file);
+    free(file);
+    if (!data) return;
+    text = snx_alloc(size + 1);
+    memcpy(text, data, size);
+    text[size] = 0;
+    free(data);
+    while (size && (text[size - 1] == '\n' || text[size - 1] == '\r' || text[size - 1] == ' ')) text[--size] = 0;
+    want = text;
+    if (!strncmp(want, "dump:", 5)) {
+        dump_wanted = true;
+        want += 5;
+    }
+    for (i = 0; i < app->games.count; ++i) {
+        if (gui_games_heading(&app->games, i) || !strstr(app->games.paths[i], want)) continue;
+        if (gui_is_dump(app->games.names[i]) == dump_wanted) {
+            pick = i;
+            break;
+        }
+    }
+    if (pick == (size_t)-1)
+        snprintf(app->message, sizeof app->message, "autorun: no %s matching %s", dump_wanted ? "dump" : "game", want);
+    else
+        open_game(app, pick, true);
+    free(text);
+}
+#endif
 int snx_gui_main(const char* self) {
     App* app = app_new();
     if (!app) return 1;
@@ -26427,6 +26488,9 @@ int snx_gui_main(const char* self) {
         while (SDL_PollEvent(&e)) event(app, &e);
         pads_repeat(app);
         pump(app);
+#ifdef SNX_IOS
+        autorun_tick(app);
+#endif
         updates_begin(app);
 #ifdef SDL_PLATFORM_ANDROID
         if (app->play_due && !app->hidden) play_take(app); /* after pump, which reads how the game before ended */

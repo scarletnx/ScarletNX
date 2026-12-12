@@ -899,6 +899,9 @@ void vk_pipeline_init(void) {
     g_spirv_translate.draw_index =
         g_spirv_translate.cb_address && g_vk.has_shader_draw_parameters && g_vk.feat.multiDrawIndirect &&
         g_vk.driver_id != VK_DRIVER_ID_MOLTENVK;
+    /* MoltenVK / SPIRV-Cross translates NoContraction to [[clang::optnone]] helper functions, disabling all Metal
+       compiler optimizations and causing massive register spilling on Apple GPUs */
+    g_spv_no_contraction = g_vk.driver_id != VK_DRIVER_ID_MOLTENVK;
     LOG("vulkan: draw runs %s\n", g_spirv_translate.draw_index
                                       ? "on: draws in a row become one indirect draw, each block found by DrawIndex"
                                       : g_vk.driver_id == VK_DRIVER_ID_MOLTENVK
@@ -4488,7 +4491,7 @@ void vk_pipeline_prepare(RendererPrepare* p) {
 
 /* the reading thread (arg non-NULL), or vk_pipeline_init's when there is none, which doesn't run the pass: the
    shipped file first, whose records the main file's PF_SHIPREFs name, then the main file, then the pass */
-void vk_pipeline_file_save(void) { pf_save(&g_pipeline.pf.file); }
+void vk_pipeline_file_save(int level) { pf_save(&g_pipeline.pf.file, level); }
 void vk_pipeline_file_saving(u64* total, u64* packed, u64* kept) {
     pf_saving(&g_pipeline.pf.file, total, packed, kept);
 }

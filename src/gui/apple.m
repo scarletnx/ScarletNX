@@ -407,6 +407,21 @@ static void* native_window(SDL_Window* window) {
 #endif
 }
 
+void gui_apple_window_closing(SDL_Window* window) {
+#if TARGET_OS_IPHONE
+    @autoreleasepool {
+        UIWindow* w = (__bridge UIWindow*)native_window(window);
+        UIViewController* vc = w.rootViewController;
+        /* SDL's view controller watches the keyboard's notifications, and SDL_DestroyWindow leaves it with a pointer to
+           the freed window: the game's keyboard later showed, the menu's old controller moved its view, and the app
+           crashed in objc_retain under -[SDL_uikitviewcontroller updateKeyboard] */
+        if (vc) [[NSNotificationCenter defaultCenter] removeObserver:vc];
+    }
+#else
+    (void)window;
+#endif
+}
+
 static SDL_DialogFileCallback pick_done;
 static void* pick_data;
 /* the picker's answer, as an SDL dialog gives it: a list of the one path, empty when none was picked */

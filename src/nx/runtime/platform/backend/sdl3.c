@@ -480,7 +480,12 @@ static bool SDLCALL lifecycle(void* unused, SDL_Event* e) {
         case SDL_EVENT_TERMINATING: LOG("lifecycle: the system is ending the app\n"); break;
         default: break;
     }
-    if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) atomic_store_explicit(&g_sdl3.hidden, 1, memory_order_release);
+    if (e->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+        atomic_store_explicit(&g_sdl3.hidden, 1, memory_order_release);
+        /* the system ends a background app with no exit: the shaders and pipelines this session made, written now,
+           or each run starts with none of them */
+        if (g_renderer && g_renderer->save) g_renderer->save(2);
+    }
     if (e->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
 #ifndef SDL_PLATFORM_IOS
         /* Android makes the window's surface anew when the app comes back. iOS keeps it: making another from the

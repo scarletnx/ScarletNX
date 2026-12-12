@@ -2733,6 +2733,7 @@ const char* vk_tex_view_refusal(const Surf* s, VkImageViewType type);
 const char* vk_view_type_name(VkImageViewType type);
 /* the format of s's views, its sRGB form when srgb (a depth format stays) */
 VkFormat vk_tex_view_format(const Surf* s, int srgb);
+int vk_tex_storage_alias(VkFormat f);
 /* One selected mip for storage; the sampled view retains the complete chain. */
 VkImageView vk_tex_storage_view(Surf* s, VkImageViewType type);
 /* an empty texture of a view type: num 0 float, 1 unsigned, 2 signed integer, 3 depth at 1.0 (shadow samplers);
@@ -3827,8 +3828,9 @@ void vk_tex_check_counts(u64* checks, u64* quiet, u64* quiet_wrong);
 void vk_tex_full_counts(u64 out[6]);
 void vk_pipeline_save(int at_exit);
 /* the shaders and pipelines this session made, held in memory while the game ran, written to the shader cache's file
-   (pipeline_file.h's pf_save): when the game closes. Any thread */
-void vk_pipeline_file_save(void);
+   (pipeline_file.h's pf_save): when the game closes, and when the app leaves the screen. Any thread. A level of 0
+   packs with zstd's highest */
+void vk_pipeline_file_save(int level);
 /* that save as it goes and its stop, from any thread (pipeline_file.h's pf_saving and pf_save_stop) */
 void vk_pipeline_file_saving(u64* total, u64* packed, u64* kept);
 void vk_pipeline_file_save_stop(void);

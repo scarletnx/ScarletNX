@@ -106,6 +106,10 @@ static void tail_tell(u64 tail) {
     }
 }
 
+#ifdef __APPLE__
+extern void* objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void*);
+#endif
 static void rec_thread(void* arg) {
     u64 tail = 0;
     (void)arg;
@@ -127,6 +131,9 @@ static void rec_thread(void* arg) {
         }
         u64 records = 0, submits = 0; /* the zone's value and how many submissions this batch recorded */
         SNX_ZONE(z_rec, "vk record");
+#ifdef __APPLE__
+        void* arp = objc_autoreleasePoolPush();
+#endif
         while (tail != head) {
             const RecHdr* h = (const RecHdr*)(g_ring + (tail & (REC_CAP - 1)));
             const RecFn fn = h->fn;
@@ -141,6 +148,9 @@ static void rec_thread(void* arg) {
                which may wait for that caller */
             if (fn == submit_run) tail_tell(tail);
         }
+#ifdef __APPLE__
+        objc_autoreleasePoolPop(arp);
+#endif
         SNX_ZONE_VALUE(z_rec, records);
         /* how many submissions the recorder got through in this batch, and how many bytes of commands are still
            queued behind it: how much of a present's work has not reached the GPU yet */
@@ -2022,6 +2032,10 @@ void rec_CmdPipelineBarrier2(VkCommandBuffer cb, const VkDependencyInfo* d) {
     rec_run_end();
     if (rec_on(cb)) g_rec_barriers++;
     if (!rec_on(cb) || barrier_chained(d)) {
+        static _Atomic u32 lab_n;
+        if (g_rec > 0 && atomic_fetch_add_explicit(&lab_n, 1, memory_order_relaxed) < 40)
+            LOG("lab: a barrier on cb %p goes direct (chained %d): the ring records %p, the upload cb %p, tid %u\n",
+                (void*)cb, barrier_chained(d), (void*)g_rec_cb, (void*)vk_cmd_upload_recording(), plat_tid());
         if (rec_on(cb)) {
             g_rec_barriers_synced++;
             barrier_flush(); /* what the drain waits for goes first */

@@ -148,7 +148,7 @@ typedef struct {
 void pf_open(PFile* pf, const char* path, const char* key, size_t guest, PfLoad* load, u32 loaded[2]);
 /* a PF_PACK_UNITS file's records held in memory written to it, packed into units at zstd's highest level: when the game
    closes (any thread; records appended meanwhile are held for the next call). The log says the bytes and the time */
-void pf_save(PFile* pf);
+void pf_save(PFile* pf, int level);
 /* the save under way, from any thread: the bytes of the records it packs, those packed so far, and those it wrote once
    it is done (all of them but after a stop, or a write that failed); 0 of 0 before the first save */
 void pf_saving(PFile* pf, u64* total, u64* packed, u64* kept);

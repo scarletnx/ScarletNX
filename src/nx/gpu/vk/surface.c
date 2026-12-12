@@ -622,6 +622,14 @@ static int surf_image_info(Surf* s, VkImageCreateInfo* ii, VkViewFormats* vf, Vk
     VkImageCreateFlags flags = 0;
     VkFormatProperties format_props;
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, storage_format, &format_props);
+    /* a packed float target the GPU won't store to stores through a view of its bytes as R32_UINT (texture.c's
+       vk_tex_storage_alias, which tex_view takes): the image has to list that format, or the view is invalid */
+    const int alias = !msaa && !f.depth && !(format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+                      vk_tex_storage_alias(f.vk);
+    if (alias) {
+        storage_format = VK_FORMAT_R32_UINT;
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, storage_format, &format_props);
+    }
     if ((!msaa || g_vk.feat.shaderStorageImageMultisample) &&
         (format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
         VkImageCreateFlags storage_flags =
@@ -675,7 +683,7 @@ static int surf_image_info(Surf* s, VkImageCreateInfo* ii, VkViewFormats* vf, Vk
                               .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     s->sample_locations_compatible = (ii->flags & VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT) != 0;
     if (s->sample_locations_compatible) s->sample_locations = vk_sample_locations_standard(vk_surf_samples(s));
-    vk_view_formats(ii, vf, raw);
+    vk_view_formats(ii, vf, raw ? raw : alias && s->storage_capable ? VK_FORMAT_R32_UINT : VK_FORMAT_UNDEFINED);
     *usage_out = usage;
     *storage_out = storage_format;
     return 1;

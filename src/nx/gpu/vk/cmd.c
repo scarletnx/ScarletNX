@@ -1789,10 +1789,11 @@ static void frame_check(void) {
         submit(NULL, NULL, 1, VK_SUB_PERIODIC);
         if (stream_busy(&oldest) >= 2 * cap && oldest) vk_wait_submit(oldest);
     }
-    else if (f->recording && ((g_settings.submit_every && g_work >= (u32)g_settings.submit_every) ||
-                              rings + g_cmd.stream_since >= g_work_rings + chunk_size()))
+    else if (f->recording && (!g_vk.has_portability || !vk_render_begun()) &&
+             ((g_settings.submit_every && g_work >= (u32)g_settings.submit_every) ||
+              rings + g_cmd.stream_since >= g_work_rings + chunk_size()))
         submit(NULL, NULL, 1, VK_SUB_PERIODIC);
-    else if (f->recording && gpu_starved())
+    else if (f->recording && (!g_vk.has_portability || !vk_render_begun()) && gpu_starved())
         submit(NULL, NULL, 1, VK_SUB_IDLE);
 }
 void vk_frame_check(void) {
