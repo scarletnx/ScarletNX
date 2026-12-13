@@ -2,6 +2,13 @@
    Copyright 2026 the ScarletNX contributors */
 /* The production ownership map with synthetic resources and trap hooks. No GPU or host trapping is needed here:
    cuts preserve byte ranges, resource offsets, region counts and references. memory_own.c tests real traps/threads. */
+#include <stdatomic.h>
+/* Each change of a count goes through region_moved, which notes a region whose count reached 0 (region_dips): a count
+   that goes to 0 and back while an entry stays on its region is one that region_owned, read without g_own.lk, can see
+   as "nothing owned" */
+static void region_moved(const volatile void* p);
+#undef atomic_fetch_add_explicit
+#define atomic_fetch_add_explicit(p, v, o) (__c11_atomic_fetch_add((p), (v), (o)) + (region_moved((const volatile void*)(p)), 0))
 #include "nx/memory/own.c"
 #include <stdarg.h>
 #include <time.h>
@@ -101,6 +108,21 @@ static void verify_regions(void) {
             count += g_own.ent[i].lo >> OWN_REGION_SHIFT <= region && (g_own.ent[i].hi - 1) >> OWN_REGION_SHIFT >= region;
         CHECK(g_own.region[region] == count);
     }
+}
+static u8* g_dipped; /* a flag for each region: its count was 0 after a change, since the last region_dips */
+static void region_moved(const volatile void* p) {
+    const volatile _Atomic u32* c = (const volatile _Atomic u32*)p;
+    if (!g_own.region || !g_dipped || c < g_own.region || c >= g_own.region + g_own.nregion) return;
+    if (!atomic_load_explicit(c, memory_order_relaxed)) g_dipped[c - g_own.region] = 1;
+}
+/* the regions whose count went to 0 since the last call and is above 0 now: each one an owner stayed on */
+static u32 region_dips(void) {
+    u32 dips = 0;
+    for (u64 r = 0; r < g_own.nregion; r++) {
+        if (g_dipped[r] && g_own.region[r]) dips++;
+        g_dipped[r] = 0;
+    }
+    return dips;
 }
 static void reset_map(void) {
     for (u32 i = 0; i < g_own.nown; i++)
@@ -230,6 +252,45 @@ static void land_and_replace(void) {
     verify_regions();
 }
 
+/* A trim, a split or a replace of an entry that stays on its 64 KiB region never takes that region's count through 0:
+   own_fault's landing reads the counts without g_own.lk, and a 0 there sent it back with its page still trapped */
+static void region_counts_never_dip(void) {
+    const u64 R = 1ull << OWN_REGION_SHIFT, base = 8 * R;
+    Resource r = {0}, s = {0};
+    g_dipped = calloc((size_t)g_own.nregion, 1);
+    CHECK(g_dipped != NULL);
+    /* each entry starts inside one region and ends inside the next */
+    struct { u64 lo, hi; } cut[3] = {
+        {base + R + 0x1000, base + R + 0x2000}, /* its end goes: it stays on both regions */
+        {base + 0x1000, base + 0x2000},         /* its start goes */
+        {base + R - 0x2000, base + R + 0x2000}, /* the middle goes: two entries, one on each region */
+    };
+    for (u32 k = 0; k < 3; k++) {
+        reset_map();
+        CHECK(own_begin(base + 0x800, 2 * R - 0x1000, &r, 0) == 0);
+        region_dips();
+        ResList rel = {0};
+        cut_nl(cut[k].lo, cut[k].hi, &rel);
+        res_release(&rel);
+        CHECK(region_dips() == 0);
+        verify_regions();
+    }
+    /* own_begin's replace: of the middle of one entry (a split), of the end of one, and of a whole entry with
+       another on the same regions */
+    u64 over[3][2] = {{base + R - 0x2000, 0x4000}, {base + R + 0x1000, R}, {base + 0x800, 2 * R - 0x1000}};
+    for (u32 k = 0; k < 3; k++) {
+        reset_map();
+        CHECK(own_begin(base + 0x800, 2 * R - 0x1000, &r, 0) == 0);
+        region_dips();
+        CHECK(own_begin(over[k][0], over[k][1], &s, 0) == 0);
+        CHECK(region_dips() == 0);
+        verify_regions();
+    }
+    reset_map();
+    free(g_dipped);
+    g_dipped = NULL;
+}
+
 /* The shadows (in place, where there is no mirror) by page: pages on both sides of a leaf's end, a page added again keeps
    the bytes it had when first armed, a drop takes the pages from its first whole one up to its end and no other, a slot
    let go is taken again, and once none is left the slab goes and a page takes a shadow again */
@@ -318,6 +379,7 @@ int main(int argc, char** argv) {
     differential_cuts();
     watch_walk_bound();
     land_and_replace();
+    region_counts_never_dip();
     shadow_pages();
     if (argc == 2 && !strcmp(argv[1], "--bench")) benchmark();
     else CHECK(argc == 1);
