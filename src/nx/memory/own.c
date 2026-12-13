@@ -66,6 +66,13 @@ static void cover_nl(const Own* o, u32 d) {
     for (u64 r = o->lo >> OWN_REGION_SHIFT, e = (o->hi - 1) >> OWN_REGION_SHIFT; r <= e && r < g_own.nregion; r++)
         atomic_fetch_add_explicit(&g_own.region[r], d, memory_order_release);
 }
+/* an entry's extent changed from was to now: the regions of now counted first, then those of was let go. region_owned
+   reads the counts without g_own.lk, so a region that the entry stays on must never read 0 between the two (a fault
+   there would take "nothing owned" and return with its page still trapped) */
+static void recover_nl(const Own* was, const Own* now) {
+    cover_nl(now, 1);
+    cover_nl(was, (u32)-1);
+}
 /* whether an entry may be on [lo, hi): 0 only when none is */
 static int region_owned(u64 lo, u64 hi) {
     if (!g_own.region) return 1;
@@ -284,24 +291,25 @@ static void cut_nl(u64 lo, u64 hi, ResList* rel) {
             right.res_off += hi - o->lo;
             right.pool += hi - o->lo;
             right.lo = hi;
-            cover_nl(o, (u32)-1);
-            o->hi = lo;
-            cover_nl(o, 1);
+            Own was = *o;
             if (right.res) g_own.hooks.retain(right.res);
-            insert_nl(i + 1, &right);
+            insert_nl(i + 1, &right); /* counts right's regions, and may move g_own.ent */
+            o = &g_own.ent[i];
+            o->hi = lo;
+            recover_nl(&was, o);
             break; /* the range is cut whole: the loop would find the left part again */
         }
         if (o->lo < lo) { /* its end goes */
-            cover_nl(o, (u32)-1);
+            Own was = *o;
             o->hi = lo;
-            cover_nl(o, 1);
+            recover_nl(&was, o);
             i++;
         } else if (o->hi > hi) { /* its start goes */
+            Own was = *o;
             o->res_off += hi - o->lo;
             o->pool += hi - o->lo;
-            cover_nl(o, (u32)-1);
             o->lo = hi;
-            cover_nl(o, 1);
+            recover_nl(&was, o);
             break; /* the entry starts at hi now, so the range is cut whole */
         } else { /* all of it */
             /* Entries are sorted and apart, so all fully covered entries form one run. Move the suffix only once:
@@ -340,26 +348,27 @@ static void own_replace(u64 lo, u64 hi, const Own* nw, u32 n, ResList* rel) {
         up.res_off += hi - o->lo;
         up.pool += hi - o->lo;
         up.lo = hi;
-        cover_nl(o, (u32)-1);
+        Own was = *o;
         o->hi = lo;
-        cover_nl(o, 1);
+        cover_nl(&up, 1); /* before the whole entry's counts go: up's regions keep an owner throughout */
+        recover_nl(&was, o);
         if (up.res) g_own.hooks.retain(up.res); /* the upper part keeps the resource beside the lower one */
         from = to = i + 1;      /* nothing removed: the new entries follow the lower part */
         added = n + 1;
     } else {
         if (left) {
-            cover_nl(&g_own.ent[i], (u32)-1);
+            Own was = g_own.ent[i];
             g_own.ent[i].hi = lo;
-            cover_nl(&g_own.ent[i], 1);
+            recover_nl(&was, &g_own.ent[i]);
             from = i + 1;
         }
         if (right) {
             Own* o = &g_own.ent[past - 1];
+            Own was = *o;
             o->res_off += hi - o->lo;
             o->pool += hi - o->lo;
-            cover_nl(o, (u32)-1);
             o->lo = hi;
-            cover_nl(o, 1);
+            recover_nl(&was, o);
             to = past - 1;
         }
     }
@@ -373,6 +382,8 @@ static void own_replace(u64 lo, u64 hi, const Own* nw, u32 n, ResList* rel) {
         g_own.ent = grown;
         g_own.capown = cap;
     }
+    /* the new entries' regions counted before the replaced ones' go, as recover_nl does for one entry */
+    for (u32 k = 0; k < n; k++) cover_nl(&nw[k], 1);
     for (u32 k = from; k < to; k++) {
         res_push(rel, g_own.ent[k].res);
         cover_nl(&g_own.ent[k], (u32)-1);
@@ -384,14 +395,8 @@ static void own_replace(u64 lo, u64 hi, const Own* nw, u32 n, ResList* rel) {
     atomic_store_explicit(&g_own.nown, atomic_load_explicit(&g_own.nown, memory_order_relaxed) - removed + added,
                           memory_order_release);
     if (added) atomic_fetch_add_explicit(&g_own_adds, 1, memory_order_release);
-    for (u32 k = 0; k < n; k++) {
-        g_own.ent[from + k] = nw[k];
-        cover_nl(&nw[k], 1);
-    }
-    if (split) {
-        g_own.ent[from + n] = up;
-        cover_nl(&up, 1);
-    }
+    for (u32 k = 0; k < n; k++) g_own.ent[from + k] = nw[k];
+    if (split) g_own.ent[from + n] = up;
     own_bytes_plot_nl();
 }
 
@@ -596,7 +601,12 @@ static void land_pages(u64 lo, u64 hi, int by) {
     int any, real = 0;
     ResList rel = {0};
     u64 kept[2] = {~0ull, 0}; /* the pages of the watches it dropped, let go of at its end */
-    if (!region_owned(lo, hi)) return;
+    /* A fault (own_fault) found an owner on its page under g_own.lk, and its thread waits until the page is let go:
+       it looks under the lock alone. The region counts, read without the lock, only spare the runtime's own accesses
+       a lock: a count read in the middle of another thread's change must not send a fault back with its page still
+       trapped and nothing to let it go */
+    const int fault = by == OWN_BY_READ || by == OWN_BY_WRITE;
+    if (!fault && !region_owned(lo, hi)) return;
     /* asked before the producer's lock is taken: after it, every thread holds it */
     int busy = g_own.hooks.busy_tid && g_own.hooks.busy_tid() == plat_tid();
     pm_lock(&g_own.lk);
@@ -620,7 +630,7 @@ static void land_pages(u64 lo, u64 hi, int by) {
         u64 waited = plat_ns() - t0;
         atomic_fetch_add_explicit(&g_own.wait_ns[by], waited, memory_order_relaxed);
         if (waited < OWN_READY_NS) atomic_fetch_add_explicit(&g_own.ready[by], 1, memory_order_relaxed);
-        if (!region_owned(lo, hi)) return;
+        if (!fault && !region_owned(lo, hi)) return;
         pm_lock(&g_own.lk);
         any = owned_nl(lo, hi);
         pm_unlock(&g_own.lk);
