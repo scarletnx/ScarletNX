@@ -32,6 +32,7 @@
    getter gives none in SDK 3.5 to 20.5), and the game crashes in it. No game of the dumps read calls one: they are the
    storage, the statistics, the upload history, the user agreement check, the operation mode and the system's reports */
 #include "nx/nn/prepo.h"
+#include <stdatomic.h>
 #include "nx/nn/hook.h"
 #include "nn/hooks.hook.h"
 #include "nx/hle/hle.h"
@@ -43,6 +44,9 @@
 
 #define PREPO_SEND_LIMIT       0xc81u /* the play report module (129), description 6 */
 #define PREPO_SYM_SEND         "_ZN2nn5prepo10PlayReport4SendERKNS_7account3UidE"
+#define PREPO_SYM_SAVE         "_ZN2nn5prepo10PlayReport4SaveEv"
+#define PREPO_SYM_SAVE_USER    "_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE"
+#define PREPO_SAVE_SCAN        64 /* the instructions of Save read for its load of the report's used bytes */
 #define PREPO_SYM_ADD_ID       "_ZN2nn5prepo10PlayReport3AddEPKcRKNS0_10Any64BitIdE"
 #define PREPO_EVENT_ID_INVALID 0xa81u                      /* the play report module (129), description 5 */
 #define PREPO_LIMIT_NS         (5400ull * 1000000000ull)    /* 90 minutes */
@@ -51,6 +55,9 @@
 /* the host's side, which a save state never holds */
 static struct {
     PMutex lock; /* the limit's ring */
+    /* where the game's own Save reads the report's used bytes, read from its code at the first save: 0 not read
+       yet, 1 read and found nowhere (the declaration's layout holds), else the offset + 2 */
+    _Atomic u32 used_at;
 } g_nnprepo;
 
 void nnprepo_init(void) { pm_init(&g_nnprepo.lock); }
@@ -94,8 +101,63 @@ static int over_ring(u64* count, u64* at) {
 }
 static int over_limit(void) { return over_ring(&g_hle.prepo.saved, g_hle.prepo.at); }
 
+/* The offset of a 64-bit load with pre-index writeback, ldr Xt, [Xn, #imm]!, from the report in Save's first
+   instructions at at: the report's used bytes, which Save loads that way before it hands the report to the session
+   (0x30 in the SDKs read through 14.3.0, 0x38 from 15.3.2). The report is x0 at the entry and whichever registers a
+   mov copies it to; a call leaves it only in the callee-saved ones (x19 to x28). 0 when no such load is there */
+static u32 save_used_offset(CPU* c, u64 at) {
+    u32 report = 1u; /* the registers that hold the report: x0 */
+    if (!at) return 0;
+    for (u32 i = 0; i < PREPO_SAVE_SCAN; i++) {
+        u32 insn = snx_ld_le32(hook_host(c, at + 4 * i));
+        if ((insn & 0xffe0ffe0u) == 0xaa0003e0u) { /* mov Xd, Xm (orr Xd, xzr, Xm) */
+            u32 d = insn & 31, m = insn >> 16 & 31;
+            if (d != 31) report = (report & ~(1u << d)) | ((report >> m & 1u) << d);
+        } else if ((insn & 0xfc000000u) == 0x94000000u || (insn & 0xfffffc1fu) == 0xd63f0000u) { /* bl, blr */
+            report &= 0x1ff80000u; /* x19 to x28 kept across the call */
+        } else if ((insn & 0xffe00c00u) == 0xf8400c00u && (report >> (insn >> 5 & 31) & 1u)) {
+            int imm = (int)(insn >> 12 & 0x1ff); /* LDR (immediate), 64-bit, pre-index, from the report */
+            if (imm & 0x100) imm -= 0x200;
+            if (imm == 0x30 || imm == 0x38) return (u32)imm;
+        }
+    }
+    return 0;
+}
+
+/* The report's layout as the game's own Save code has it. The declarations choose it by the version of the module
+   that exports Save, and a module can carry a version label older than its code: one game's sdk module says 10.4.8
+   while its Save reads the used bytes at 0x38, the layout the declarations give only from 15.0.0. Where the code
+   says another offset than L's, every field moves by the difference (the two layouts differ by 8 throughout) */
+static const HookLayout_nn_prepo_PlayReport* layout(CPU* c, const HookLayout_nn_prepo_PlayReport* L,
+                                                    HookLayout_nn_prepo_PlayReport* moved) {
+    u32 at = atomic_load_explicit(&g_nnprepo.used_at, memory_order_acquire);
+    if (!at) {
+        u32 used = save_used_offset(c, hook_site(PREPO_SYM_SAVE));
+        if (!used) used = save_used_offset(c, hook_site(PREPO_SYM_SAVE_USER));
+        at = used ? used + 2 : 1;
+        if (used && used != L->used.offset)
+            LOG("prepo: Save's own code reads the report's used bytes at 0x%x, its declaration's layout at 0x%x: the "
+                "code's layout is taken\n",
+                (unsigned)used, (unsigned)L->used.offset);
+        else if (!used)
+            LOGV("prepo: no load of the report's used bytes in Save's first %u instructions: the declaration's layout "
+                 "holds\n",
+                 (unsigned)PREPO_SAVE_SCAN);
+        atomic_store_explicit(&g_nnprepo.used_at, at, memory_order_release);
+    }
+    if (at == 1 || at - 2 == L->used.offset) return L;
+    *moved = *L;
+    u32 d = at - 2 - L->used.offset;
+    moved->buffer.offset += d;
+    moved->capacity.offset += d;
+    moved->used.offset += d;
+    return moved;
+}
+
 static u32 save(CPU* c, const HookLayout_nn_prepo_PlayReport* L, u64 report) {
+    HookLayout_nn_prepo_PlayReport moved;
     if (!event_id_ok(c, report)) return PREPO_EVENT_ID_INVALID;
+    L = layout(c, L, &moved);
     LOGV("prepo: the report %.31s (%llu bytes) is kept nowhere\n", (const char*)hook_host(c, report),
          (unsigned long long)hook_get_u64(c, L->used, report));
     clear(c, L, report);
@@ -159,7 +221,9 @@ static void context(CPU* c, const HookLayout_nn_prepo_AsyncContext* A, u64 out, 
 void nnprepo_send(CPU* c, const HookLayout_nn_prepo_PlayReport* L, const HookLayout_nn_prepo_AsyncContext* A,
                   u64 report, u64 uid) {
     u64 out = c->x[8];
+    HookLayout_nn_prepo_PlayReport moved;
     (void)uid;
+    L = layout(c, L, &moved);
     if (over_ring(&g_hle.prepo.sent, g_hle.prepo.sent_at)) {
         context(c, A, out, PREPO_SEND_LIMIT);
         return;
