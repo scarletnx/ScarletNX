@@ -35,7 +35,12 @@ void logf_(int lvl, const char* fmt, ...) {
 /* hook.c's: where Send is hooked, and the SDK's own code run in a handler's place, counted */
 #define SEND_AT 0x7000u
 static unsigned own_runs;
-u64 hook_site(const char* symbol) { return !strcmp(symbol, PREPO_SYM_SEND) ? SEND_AT : 0; }
+/* and where Save is, 0 (not hooked) unless a test puts its code in the game's memory */
+static u64 save_at;
+u64 hook_site(const char* symbol) {
+    if (!strcmp(symbol, PREPO_SYM_SAVE)) return save_at;
+    return !strcmp(symbol, PREPO_SYM_SEND) ? SEND_AT : 0;
+}
 void hook_run_original(CPU* c, u64 addr) {
     (void)c;
     if (addr == SEND_AT) own_runs++;
@@ -121,6 +126,31 @@ int main(void) {
         report(L, "event_1", 2);
         CHECK(save(c, L, REPORT) == 0 && mem[BUFFER] == 0xee && hook_get_u64(c, L->used, REPORT) == 0);
     }
+    /* the layout Save's own code reads: its load of the used bytes, ldr x8, [x19, #imm]!, after a few other
+       instructions. A module whose version label gives the other layout gets the code's (each case read again) */
+#define SAVE_AT 0x800u
+    static const struct {
+        u32 load; /* 0: no such load in Save's code */
+        const HookLayout_nn_prepo_PlayReport *declared, *laid;
+    } code[] = {{0x38, &v7, &v20}, {0x30, &v20, &v7}, {0x30, &v7, &v7}, {0x38, &v20, &v20}, {0, &v7, &v7}};
+    for (unsigned i = 0; i < sizeof code / sizeof code[0]; i++) {
+        /* a decoy first: another object's load with the other offsets (x20, not the report), and a call, after
+           which the report is only in x19 */
+        static const u32 before[] = {0xaa0003f3u /* mov x19, x0 */, 0xf8438e88u /* ldr x8, [x20, #0x38]! */,
+                                     0xf8430e88u /* ldr x8, [x20, #0x30]! */, 0x94000010u /* bl */};
+        memset(mem + SAVE_AT, 0, 4 * PREPO_SAVE_SCAN);
+        for (unsigned k = 0; k < 4; k++) snx_st_le32(mem + SAVE_AT + 4 * k, before[k]);
+        /* the same load from x0, which the call has taken over, before the report's own from x19 */
+        snx_st_le32(mem + SAVE_AT + 16, 0xf8400c00u | (code[i].load ^ 0x08u) << 12 | 0u << 5 | 8u);
+        if (code[i].load) snx_st_le32(mem + SAVE_AT + 20, 0xf8400c00u | code[i].load << 12 | 19u << 5 | 8u);
+        save_at = SAVE_AT;
+        atomic_store(&g_nnprepo.used_at, 0);
+        report(code[i].laid, "event_2", 0x100);
+        CHECK(nnprepo_save(c, code[i].declared, REPORT) == 0 && cleared(code[i].laid));
+    }
+    save_at = 0;
+    atomic_store(&g_nnprepo.used_at, 0);
+
     CHECK(nnprepo_request_immediate_transmission(c) == 0);
     memset(mem + 0x200, 0xee, 8); /* the status of an empty queue, in its 4 bytes */
     CHECK(nnprepo_get_transmission_status(c, 0x200) == 0 && snx_ld_le32(mem + 0x200) == 0 && mem[0x204] == 0xee);
