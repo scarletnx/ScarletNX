@@ -2485,7 +2485,8 @@ if(TARGET OpenSSL::Crypto AND NOT SNX_TOOLS_ONLY)
     snx_hookgen(snx-test-nn-prepo SPEC "${PROJECT_SOURCE_DIR}/src/nx/nn/prepo.hook" A32_MARKED)
     add_test(NAME nn_prepo COMMAND snx-test-nn-prepo)
     # the native audio outs (nn/audio.c): what OpenAudioOut writes into the game's AudioOut, the buffers' play and
-    # release on the clock, the buffer event, and audio.hook's table
+    # release on the clock, the buffer event, the host's queue under a device slower than the clock, and audio.hook's
+    # table
     add_executable(snx-test-nn-audio nn_audio.c "${PROJECT_SOURCE_DIR}/src/nx/nn/version.c")
     snx_test_target(snx-test-nn-audio gnu23)
     snx_service_swipc(snx-test-nn-audio)
@@ -2518,6 +2519,17 @@ if(TARGET OpenSSL::Crypto AND NOT SNX_TOOLS_ONLY)
         target_link_libraries(snx-test-audio-mic PRIVATE m)
     endif()
     add_test(NAME audio_mic COMMAND snx-test-audio-mic)
+    # an output stream of the Ounce's SDK (nn/audio_stream.c) on a host device slower than the clock: what the host
+    # holds, kept near the renderers' target (hle/services/audio_host.c)
+    add_executable(snx-test-audio-out-stream audio_out_stream.c)
+    snx_test_target(snx-test-audio-out-stream gnu23)
+    snx_service_swipc(snx-test-audio-out-stream)
+    snx_hookgen(snx-test-audio-out-stream SPEC "${PROJECT_SOURCE_DIR}/src/nx/nn/hooks.hook")
+    target_link_libraries(snx-test-audio-out-stream PRIVATE scarletnx-common)
+    if(NOT WIN32)
+        target_link_libraries(snx-test-audio-out-stream PRIVATE m)
+    endif()
+    add_test(NAME audio_out_stream COMMAND snx-test-audio-out-stream)
 endif()
 
 # Inline software keyboard protocol and applet completion events.

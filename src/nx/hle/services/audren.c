@@ -27,21 +27,8 @@
    and the parameters it reads back (nn/audio_renderer.c sets them). g_host.audren.lk guards the renderers and every
    renderer's state (an update and a frame never run at once) */
 
-/* a frame is dropped while the host holds more than this many ms: past what playing frames shorter takes back */
-#define AUDREN_MAX_QUEUED_MS    200
-/* the log says what each playing renderer's host queue was once in this many seconds of frames */
-#define AUDREN_QUEUED_LINE_S 10
-/* the sound the host is left holding when a frame comes, once it held more through a whole window with no frame
-   finding it empty for the calm time: four frames, what a late turn of the clock's thread may take without silence */
-#define AUDREN_TARGET_QUEUED_MS 20
-#define AUDREN_TARGET_WINDOW_S  1
-#define AUDREN_TARGET_CALM_S    10
-/* the sound is brought to the target by playing frames shorter, never by dropping one: at most this many millionths
-   of a frame's samples left out (0.5%, a pitch change under a tenth of a semitone), the most once the window held
-   AUDREN_RATE_SPAN_MS over the target, and at once while the host holds more than AUDREN_FAST_QUEUED_MS */
-#define AUDREN_RATE_MAX_PPM     5000
-#define AUDREN_RATE_SPAN_MS     20
-#define AUDREN_FAST_QUEUED_MS   100
+/* a renderer's frame is the console's sound at once: all its host holds is past it */
+static const AudioHostWords audren_words = {"frames", "", "found it empty"};
 
 ARRen* audren_at(u32 id) {
     ARRen* r = id && id <= SNX_AUDREN_MAX ? &g_hle.audren.rens[id - 1] : NULL;
@@ -82,7 +69,7 @@ u32 audren_open(const u8* params, int manual) {
         r->manual = (u32)manual;
         r->rendering_device = params[0x22];
         r->s = s;
-        g_host.audren.queued[POOL_INDEX(g_hle.audren.rens, r)] = (AudrenQueued){0};
+        g_host.audren.queued[POOL_INDEX(g_hle.audren.rens, r)] = (AudioHostQueue){0};
     } else
         audren_state_free(s);
     id = r ? POOL_INDEX(g_hle.audren.rens, r) + 1 : 0;
@@ -117,83 +104,6 @@ int audren_update(u32 id, u64 in, u64 in_size, u64 out, u64 out_size) {
     rev = snx_ld_le32(GP(in));
     LOG_LIMIT(1, "audren: the first update, revision REV%d\n", audren_revision(rev));
     R_SUCCEED();
-}
-
-/* stereo s16 bytes of r's output as whole milliseconds of sound, the nearest */
-static u32 audren_queued_ms(const ARRen* r, u64 bytes) {
-    u64 ms_bytes = (u64)r->s->rate * 4;
-    return (u32)((bytes * 1000 + ms_bytes / 2) / ms_bytes);
-}
-
-/* whether frames of r's are seconds of sound, or more */
-static int audren_frames_last(const ARRen* r, u32 frames, u32 seconds) {
-    return (u64)frames * r->s->frame >= (u64)seconds * r->s->rate;
-}
-
-/* A frame of the clock that found r's output playing with queued bytes left: -1 when it is dropped, not given to the
-   host, which happens above AUDREN_MAX_QUEUED_MS; else how many of its samples to leave out. The bytes the host holds
-   when a frame comes are how far the sound trails the clock, which a stall of the clock's thread leaves higher (the host
-   ran out, then got the stall's frames at once) for good: so once no frame found the host empty for
-   AUDREN_TARGET_CALM_S, the bytes over AUDREN_TARGET_QUEUED_MS that the host held through the whole last
-   AUDREN_TARGET_WINDOW_S are played away by shortening frames, by up to AUDREN_RATE_MAX_PPM, so a host that keeps
-   stalling keeps the sound its stalls need and one that stopped comes back to the target with no click. Every
-   AUDREN_QUEUED_LINE_S seconds of frames the log says what the queue was. Only sums on the clock's thread between two
-   lines */
-static int audren_queued_frame(const ARRen* r, u32 queued) {
-    u32 id = POOL_INDEX(g_hle.audren.rens, r) + 1, ms_bytes = r->s->rate * 4 / 1000, cut = 0;
-    AudrenQueued* q = &g_host.audren.queued[id - 1];
-    u32 span = ms_bytes * AUDREN_RATE_SPAN_MS, target = ms_bytes * AUDREN_TARGET_QUEUED_MS;
-    int drop = queued > ms_bytes * AUDREN_MAX_QUEUED_MS;
-    if (!q->window || queued < q->floor) q->floor = queued;
-    if (!queued) {
-        q->calm = 0;
-        q->over = 0; /* found empty: what it held is what the stalls need */
-    } else if (!audren_frames_last(r, q->calm, AUDREN_TARGET_CALM_S))
-        q->calm++;
-    if (audren_frames_last(r, ++q->window, AUDREN_TARGET_WINDOW_S)) {
-        q->over = audren_frames_last(r, q->calm, AUDREN_TARGET_CALM_S) && q->floor > target ? q->floor - target : 0;
-        q->window = 0;
-    }
-    if (!drop) {
-        u32 over = queued > ms_bytes * AUDREN_FAST_QUEUED_MS ? span : q->over;
-        u32 ppm = over >= span ? AUDREN_RATE_MAX_PPM : (u32)((u64)AUDREN_RATE_MAX_PPM * over / span);
-        q->owed += (u32)((u64)r->s->frame * ppm * 65536 / 1000000);
-        cut = q->owed >> 16;
-        q->owed &= 0xffff;
-        if (cut > r->s->frame / 2) cut = r->s->frame / 2; /* a short frame keeps half, and two samples at least */
-        if (r->s->frame < 4) cut = 0;
-    }
-    if (!q->frames || queued < q->least) q->least = queued;
-    if (queued > q->most) q->most = queued;
-    q->sum += queued;
-    q->empty += !queued;
-    q->dropped += (u32)drop;
-    q->shortened += cut > 0;
-    q->cut += cut;
-    if (audren_frames_last(r, ++q->frames, AUDREN_QUEUED_LINE_S)) {
-        u32 tenths = (u32)(((u64)q->cut * 10000 + r->s->rate / 2) / r->s->rate);
-        LOG("audren %u: the host held %u to %u ms of sound over the last %d s, %u ms on average; %u frames found it "
-            "empty, %u found more than %d ms and were dropped, and %u were played shorter, %u.%u ms of sound in all, to "
-            "bring it back to %d ms\n",
-            id, audren_queued_ms(r, q->least), audren_queued_ms(r, q->most), AUDREN_QUEUED_LINE_S,
-            audren_queued_ms(r, q->sum / q->frames), q->empty, q->dropped, AUDREN_MAX_QUEUED_MS, q->shortened,
-            tenths / 10, tenths % 10, AUDREN_TARGET_QUEUED_MS);
-        *q = (AudrenQueued){.window = q->window, .floor = q->floor, .calm = q->calm, .over = q->over, .owed = q->owed};
-    }
-    return drop ? -1 : (int)cut;
-}
-
-/* n stereo samples of in played as m (1 < m < n): each at its place on in's time, between the two samples around it,
-   the first and the last kept, so a frame still meets the next where it did */
-static void audren_shorten(const i16* in, u32 n, i16* out, u32 m) {
-    for (u32 j = 0; j < m; j++) {
-        u64 at = ((u64)j * (n - 1) << 16) / (m - 1);
-        u32 k = (u32)(at >> 16), f = (u32)(at & 0xffff);
-        for (u32 c = 0; c < 2; c++) {
-            i64 a = in[2 * k + c], b = k + 1 < n ? in[2 * (k + 1) + c] : a;
-            out[2 * j + c] = (i16)(a + (b - a) * f / 65536);
-        }
-    }
 }
 
 void audren_tick(void) {
@@ -236,7 +146,11 @@ void audren_tick(void) {
         if (underrun) { /* a rare decision: the device had nothing to play at this tick, so queued is always 0 */
             SNX_ZONE_T(z_underrun, "audio sink underrun", "renderer %u: the device was empty", i + 1);
         }
-        int cut = r->out_started ? audren_queued_frame(r, queued) : 0;
+        char line[SNX_AUDIO_HOST_LINE] = "";
+        int cut = r->out_started ? snx_audio_host_frame(&g_host.audren.queued[i], r->s->rate, r->s->frame, queued / 4,
+                                                        &audren_words, line, sizeof line)
+                                 : 0;
+        if (line[0]) LOG("audren %u: %s", i + 1, line);
         if (cut < 0) {
             /* too much held: the frame is dropped to keep latency bounded, so the sink would need a bigger queue */
             SNX_ZONE_T(z_sink_full, "audio sink full", "renderer %u: %.1f ms queued", i + 1, ms);
@@ -247,13 +161,13 @@ void audren_tick(void) {
         }
         i16* play = stereo;
         u32 n = r->s->frame;
+        snx_le16_array(stereo, (size_t)n * 2); /* the host plays little-endian samples, as audout's are */
         if (cut) {
             play = g_host.audren.shorter;
-            audren_shorten(stereo, n, play, n - (u32)cut);
+            snx_audio_host_shorten((const u8*)stereo, n, 2, n - (u32)cut, 0, n - (u32)cut, (u8*)play);
             n -= (u32)cut;
             bytes = n * 4;
         }
-        snx_le16_array(play, (size_t)n * 2); /* the host plays little-endian samples, as audout's are */
         plat_audio_queue(r->out, play, bytes);
         if (!r->out_started) {
             r->out_started = 1;
