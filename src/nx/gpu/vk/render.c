@@ -1185,10 +1185,10 @@ static int clear_rect(const DsState* ds, const DrawClear* c, VkExtent2D ext, VkR
     *r = (VkRect2D){{0, 0}, ext};
     if (!c->scissored) return ext.width && ext.height;
     u32 xs = ds->vp.scissor_x[0], ys = ds->vp.scissor_y[0];
-    i32 x0 = (i32)vk_scf(xs & 0xFFFF), x1 = (i32)vk_scf(xs >> 16), y0 = (i32)vk_scf(ys & 0xFFFF),
-        y1 = (i32)vk_scf(ys >> 16);
+    i32 x0 = (i32)(vk_scf(xs & 0xFFFF) + 0.5f), x1 = (i32)(vk_scf(xs >> 16) + 0.5f),
+        y0 = (i32)(vk_scf(ys & 0xFFFF) + 0.5f), y1 = (i32)(vk_scf(ys >> 16) + 0.5f);
     if (ds->dyn.window_origin & DS_ORIGIN_LOWER_LEFT) {
-        i32 clip_height = (i32)vk_scf((float)ds->dyn.clip_height);
+        i32 clip_height = (i32)(vk_scf((float)ds->dyn.clip_height) + 0.5f);
         i32 old_y0 = y0;
         y0 = clip_height - y1;
         y1 = clip_height - old_y0;
