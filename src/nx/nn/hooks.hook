@@ -345,6 +345,7 @@ hook _ZNK2nn2os6detail26ThreadManagerImplByHorizon20GetCurrentCoreNumberEv(addr 
 # it, then its own code, which stops the game as it would
 family diag
 hook _ZN2nn4diag6detail10VAbortImplEPKcS3_S3_iPKNS_6ResultEPKNS_2os17UserExceptionInfoES3_RSt9__va_list(const char* condition, const char* function, const char* file, i32 line, const u32* result, addr exception, const char* format, addr args) = diag_abort
+hook _ZN2nn4diag6detail5AbortEPKNS_6ResultE(const u32* result) = diag_result_abort
 
 # nn::gs's image reads of the Ounce's SDK (gs.c): a video image's rectangle into the caller's buffers, which a movie
 # player calls for every picture. The rectangle's four 16-bit numbers come on the stack: the handler reads them there
