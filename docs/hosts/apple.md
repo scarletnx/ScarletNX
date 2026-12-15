@@ -60,7 +60,7 @@ loader and SDL took the bundle's library.
 [KosmicKrisp](https://docs.mesa3d.org/drivers/kosmickrisp.html) is Mesa's Vulkan driver on Metal, and a game runs on
 it where the Mac has it. `vulkan_driver = auto`, the default, takes KosmicKrisp where the Mac has it and runs it, else
 the MoltenVK the app carries, else the system's Vulkan loader. `vulkan_driver = moltenvk` in the game's `.ini`, or
-`--vulkan-driver=moltenvk`, keeps MoltenVK, and `kosmickrisp` asks for KosmicKrisp alone. The option is in Graphics in
+`--vulkan_driver=moltenvk`, keeps MoltenVK, and `kosmickrisp` asks for KosmicKrisp alone. The option is in Graphics in
 the launcher's Settings and in the game's menu. The first `vulkan:` line of the log names the driver that runs and why.
 
 The support is experimental: a game may draw wrong or stop on KosmicKrisp. Nor is one driver the faster everywhere. On
@@ -74,6 +74,38 @@ driver without it, as it does for the features MoltenVK lacks. The game keeps ru
 change driver half way. What that costs today: transform feedback is not captured, a sampler with a border colour of its
 own takes the nearest of black and white, wireframe draws solid, and the frame pacing falls back to its timer. One game's
 title screen has run on it, at the frames a second the game caps itself to.
+
+Two costs come from Metal and not from the runtime, and neither has a fix that the runtime can make.
+
+**Denormal numbers.** Metal keeps them in every math mode. A kernel that multiplies the smallest denormal 1.4e-45 by
+one, and 1e-30 by 1e-10, returns the denormals on an M5 with `MTLMathModeFast`, with `MTLMathModeRelaxed` and with
+`MTLMathModeSafe`. The console flushes such a value to zero where the instruction says so, so where a driver cannot do
+it the runtime writes the flush itself, four instructions for each operand and each result. KosmicKrisp states no flush
+in its float controls, which is the truth for Metal, and the runtime takes that fallback. In the largest compute program
+of game-6f172f55 the flush is 19,029 of the module's 136,097 instructions, about a seventh. A driver that claimed
+`shaderDenormFlushToZeroFloat32` would remove them and would also silently change the result of every such instruction,
+so the claim must not be made.
+
+**Compile time.** Metal took 25 to 100 seconds to compile one compute program of that game, from 68,880 bytes of guest
+code to 2,646,252 bytes of SPIR-V, 38 times its size. Each of the 24 frames over 10 seconds in the logs measured so far
+followed a pipeline creation. The runtime can shrink the module, and the two parts that are its own are the bindless
+descriptor arithmetic, 29 per cent of the module, and the flush above, 14 per cent.
+
+The compile time is a cost of its own and not the cause of a lost device. With the shader cache of that game warm, two
+runs of the same replay made no frame over 120 ms and lost the device at frames 660 and 644, the same place as the runs
+that compiled.
+
+A related defect is in the driver's own advert and not in the runtime: KosmicKrisp compiles every library with
+`MTLMathModeFast` and also reports `shaderSignedZeroInfNanPreserveFloat32 = true`, which fast math does not honour. A
+module that declares the preserve mode relies on the report.
+
+**Tensor work.** Metal 4 has a tensor API (`MTLTensor`, `MTLTensorDescriptor`, `MTLTensorExtents`, and the
+`MTLTensorUsage` options for compute, render and machine learning) from macOS 26.0, with 4-bit data types from 26.4.
+KosmicKrisp does not use it: a search of its sources finds no tensor path at all. Work that a game does with a
+tensor shape therefore runs as ordinary shader arithmetic, which is correct and far slower than the hardware path. That
+costs nothing today, because no game that runs here has been measured needing it, and it is not the cause of the lost
+device above. When a title with a learned upscaler or a learned denoiser arrives, mapping its matrix-shaped compute onto
+`MTLTensor` is the change that avoids the slowdown, and it is work in the driver and not in the runtime.
 
 KosmicKrisp runs through the Vulkan loader: the runtime gives SDL the loader and sets `VK_DRIVER_FILES` to the ICD, and
 SDL and volk take that one library. MoltenVK loads directly. `auto` leaves a driver the environment already names: with
@@ -244,9 +276,25 @@ games from running:
 
 - **A game's frame on a Mac.** The recompiler links an arm64 Mach-O dylib
   (`src/common/cpu/recompiler/object/link_macho.c`) from ELF objects, the arm64 back end's and the runtime library's,
-  with the ad hoc signature ld64 gives one, which Apple silicon needs to run it. A Mac loads
-  one and a game runs; MoltenVK still loses the GPU in some scenes (see
-  [A GPU lockup on MoltenVK](#a-gpu-lockup-on-moltenvk)).
+  with the ad hoc signature ld64 gives one, which Apple silicon needs to run it. A Mac loads one and a game runs.
+  MoltenVK still loses the GPU in some scenes (see [A GPU lockup on MoltenVK](#a-gpu-lockup-on-moltenvk)).
+- **One game on KosmicKrisp.** game-6f172f55 loads its interior and then loses the GPU device at frames 642 to 719, in
+  every configuration tried: shadows off, half resolution textures, workaround 2 of the driver disabled, shaders
+  prepared before the first frame, and its compute programs skipped in groups. With compute off the same replay runs
+  6,632 frames and draws a black frame, so the loss is not the only defect there. Two runs with a warm shader cache
+  made no frame over 120 ms and lost the device at the same frames, thus the compile time is not the cause. Runs that
+  skipped four of the twelve compute programs lost the device, and runs that kept six, seven or eight of them ran
+  1,701 to 2,021 frames without a loss, so the fault depends on how much compute runs and not on one program.
+  KosmicKrisp gives compute no queue of its own, thus its dispatches and the frame's drawing share one queue, and the
+  device is lost there all the same. Its frame also draws with vertical stripes on KosmicKrisp.
+
+  The driver attributes the loss: Metal returns `MTL4CommandQueueErrorTimeout` for the command queue, so a submission
+  whose GPU work overruns the time that Metal allows loses the device, and not a bad access or memory. That
+  submission is the one that reads a result that the GPU owns, and it waits for the work queued before it. A load
+  that queues two thousand texture swizzles in one frame leaves eight seconds of GPU work behind them, and the
+  readback that drains it is the commit that Metal kills. Its cause is the size of the burst, and not any one shader.
+  MoltenVK has not been measured on this game, because the fork that the app carries has no build with the pipeline
+  fixes yet.
 - **Game modules on iOS, one game checked.** iOS loads no code it did not ship with, so a game's code is a pack of
   objects (`scarletnx -r Game --target ios` writes `<id>_code.snxobj`, 64-bit games only) that the app loads into
   memory a debugger made executable (`load_pack` in `src/nx/runtime/main.c`, the JIT loader's iOS arena in

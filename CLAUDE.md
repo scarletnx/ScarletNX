@@ -185,6 +185,10 @@ The skills in `.claude/skills/`:
   for C in `src/`.
 - `snx-gpu-shader`: how to write and optimize our compute shaders (constant tables, bit operations, uniform branches,
   fewer fetches, workgroup structure). It also tells how to prove that they give the bytes of the CPU reference.
+- `snx-gpu-driver`: the drivers of each host, the way that the runtime picks one, and the layer that owns a refused
+  shader or a lost device.
+- `snx-kosmickrisp`: Mesa's Vulkan driver on macOS: the build, the deploy, the experimental extensions, and the
+  Metal 4 facts.
 - `snx-manual`: the published manuals of the ARM instruction sets, the Maxwell and Ampere GPUs and the NVN API. They
   come from the Sail files in the tree, which hold the operation of each instruction. Read a page before you write a
   decoder, an emitter, a translator or an NVN handler.
@@ -212,6 +216,9 @@ the agent can build and run. Only one agent at a time can build and run.
 - `snx-emu-expert`: how Ryujinx, the yuzu family, Citra, Cemu and others solved a problem, with the license of the
   code.
 - `snx-vulkan-expert`: Vulkan 1.3 and SPIR-V, synchronization, lifetimes, and how Maxwell state maps onto Vulkan.
+- `snx-gpu-driver-expert`: a Vulkan driver over a host's API: its extensions and features, and the layer that owns a
+  refusal.
+- `snx-metal-expert`: Metal, the MTL4 classes, and which Metal limit is a driver defect (macOS and iOS).
 - `snx-perf-expert`: how to profile and judge optimizations with perf, bpftrace, heaptrack and llvm-mca.
 - `snx-gamemath-expert`: math, algorithms and physics in the runtime, the HLE services, the shader translator and
   the renderer. Examples are numerics, linear algebra, DSP, sensors, color and time. It also knows the poor
