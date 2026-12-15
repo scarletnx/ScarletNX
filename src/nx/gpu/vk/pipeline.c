@@ -3245,8 +3245,30 @@ VkPipeline vk_pipeline_now(VkPipeline h, int* pending) {
     *pending = p && !atomic_load_explicit(&p->ready, memory_order_acquire);
     return *pending ? VK_NULL_HANDLE : p ? standin_made(p, h) : h;
 }
+/* a signpost that names the programs of the pipeline, for the encoders of a lost device in MoltenVK's debug mode */
+static void pipeline_signpost(VkCommandBuffer cb, const Pipe* p, VkPipeline h) {
+    char name[160];
+    if (!p) {
+        u64 bits = 0;
+        memcpy(&bits, &h, sizeof h);
+        snprintf(name, sizeof name, "pipeline %llx", (unsigned long long)bits);
+    } else {
+        const VkShaderModule m[5] = {p->k.vs, p->k.tcs, p->k.tes, p->k.gs, p->k.fs};
+        u64 prog[5] = {0};
+        for (int i = 0; i < 5; i++) {
+            ModInfo mi;
+            if (m[i] && modinfo_get(m[i], &mi)) prog[i] = mi.hash;
+        }
+        snprintf(name, sizeof name, "key %016llx vs %016llx tcs %llx tes %llx gs %llx fs %016llx",
+                 (unsigned long long)p->h, (unsigned long long)prog[0], (unsigned long long)prog[1],
+                 (unsigned long long)prog[2], (unsigned long long)prog[3], (unsigned long long)prog[4]);
+    }
+    vkCmdInsertDebugUtilsLabelEXT(cb, &(VkDebugUtilsLabelEXT){.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT,
+                                                              .pLabelName = name});
+}
 void vk_pipeline_bind(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline h) {
     Pipe* p = standin_pipe(h);
+    if (g_vk.driver_debug) pipeline_signpost(cb, p, h);
     if (p && atomic_load_explicit(&p->so, memory_order_relaxed))
         vk_so_bind(cb, &p->k, p->sh);
     else
