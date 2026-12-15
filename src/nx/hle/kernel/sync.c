@@ -47,7 +47,7 @@ void arb_notes_dump(u64 addr) {
     for (u32 k = n > 4096u ? n - 4096u : 0; k < n; k++) {
         const ArbNote* e = &arb_ring[k % 4096u];
         if (e->addr != addr) continue;
-        LOG("    arb %llu ms ago: thread %llu op %u word %x res %x\n", (unsigned long long)((now - e->ns) / 1000000u),
+        LOG("    arb %llu us ago: thread %llu op %u word %x res %x\n", (unsigned long long)((now - e->ns) / 1000u),
             (unsigned long long)e->tid, e->op, e->word, e->res);
     }
 }

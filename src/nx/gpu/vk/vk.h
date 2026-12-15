@@ -60,6 +60,7 @@
 typedef struct {
     VkInstance instance;
     VkDebugUtilsMessengerEXT debug;
+    int driver_debug; /* MoltenVK's debug mode in place of the layer: each pipeline bind adds a signpost */
     VkSurfaceKHR surface;
     VkPhysicalDevice phys;
     VkPhysicalDeviceProperties props;
