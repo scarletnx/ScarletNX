@@ -419,6 +419,10 @@ static int lw_retry(u32 rc) { return RC_DESC(rc) == RC_DESC(SNX_RC_SVC_INVALID_S
    SignalAndModifyByWaitingCountIfEqual, as the SDK's manual and automatic clears signal */
 static void lw_signal(CPU* c, u64 a, int all) {
     _Atomic u32* p = word(c, a);
+    /* The early out below reads the word once. The game's unlock wrote its owner byte, and a waiter wrote the word
+       and then reads that byte: without a full barrier on each side, the waiter can read the old owner and sleep
+       while this signal sees the word signaled and does nothing (store buffering) */
+    atomic_thread_fence(memory_order_seq_cst);
     for (;;) {
         u32 v = ld(p);
         if (v == LW_SIGNALED) return;
@@ -495,9 +499,17 @@ void os_light_event_wait(CPU* c, LightEventLayout* L, u64 e) {
     }
     for (;;) {
         u32 v = LW_SIGNALED;
-        if (cas(p, &v, 0)) return;
+        if (cas(p, &v, 0)) {
+            /* the game reads its lock's owner byte next: that read must not pass the write of the word above (the
+               other side of lw_signal's barrier) */
+            atomic_thread_fence(memory_order_seq_cst);
+            return;
+        }
         /* woken: SignalAndModifyByWaitingCountIfEqual handed the signal to this thread */
-        if (lw_wait(c, a) == 1) return;
+        if (lw_wait(c, a) == 1) {
+            atomic_thread_fence(memory_order_seq_cst);
+            return;
+        }
     }
 }
 int os_light_event_try_wait(CPU* c, LightEventLayout* L, u64 e) {
