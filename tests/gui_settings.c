@@ -300,7 +300,7 @@ int main(int argc, char** argv) {
                                      "Debug/Passes\tpass_b\t1\tint\t0\t1\tA pass\tB\t0=Off|1=On\n";
         static const char own[] = "Debug/Passes\tpass_a\t1\tint\t0\t1\tA pass\tA\t0=Off|1=On\n"
                                   "Debug/Passes\tpass_b\t1\tint\t0\t1\tA pass\tB\t0=Off|1=On\n"
-                                  "Debug/Passes\tother\t\tint\t0\t1\tLLVM's own value\tC\t0=Off|1=On\n";
+                                  "Debug/Passes\tother\t\tint\t0\t1\tA value of its own\tC\t0=Off|1=On\n";
         int passes_all;
         assert(!gui_settings_read(&s, passes));
         passes_all = at(&s, "pass_a") - 1;
