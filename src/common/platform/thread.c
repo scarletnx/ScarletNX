@@ -247,6 +247,24 @@ static struct {
 } g_pm_pending[PM_PENDING];
 static _Atomic unsigned g_pm_npending;
 
+/* every announced lock, kept so a report can name one. The pending table above is emptied when a reporter registers,
+   and the name is wanted long after that: the runtime announces seven locks or so, once each */
+#define PM_NAMED_MAX 32
+static struct {
+    const char* name;
+    const PMutex* _Atomic m;
+} g_pm_named[PM_NAMED_MAX];
+static _Atomic unsigned g_pm_named_n;
+
+/* the name a lock was announced with, or NULL. A report reads it: every slot is written once, name before the pointer,
+   so a lock that is visible has its name as well */
+const char* pm_lock_name(const PMutex* m) {
+    unsigned n = atomic_load_explicit(&g_pm_named_n, memory_order_acquire);
+    for (unsigned i = 0; i < n && i < PM_NAMED_MAX; i++)
+        if (atomic_load_explicit(&g_pm_named[i].m, memory_order_acquire) == m) return g_pm_named[i].name;
+    return NULL;
+}
+
 /* 1 when this thread may report on the lock: its id is in the table, or a slot took it. The table is read and
    filled without a lock (each slot alone is atomic; a duplicate of one thread's id only wastes a slot). */
 static int pm_named_admit(PmNamed* c) {
@@ -289,6 +307,14 @@ void pm_lock_announce(PMutex* m, const char* name) {
     const PmTracy* t = atomic_load_explicit(&g_pm_tracy, memory_order_acquire);
     unsigned n;
     if (atomic_load_explicit(&m->tracy, memory_order_acquire)) return; /* once-only: one context a lock */
+    /* kept for a report, which names a lock that has stopped: the pending table below is emptied at register */
+    n = atomic_fetch_add_explicit(&g_pm_named_n, 1, memory_order_acq_rel);
+    if (n < PM_NAMED_MAX) {
+        g_pm_named[n].name = name;
+        atomic_store_explicit(&g_pm_named[n].m, m, memory_order_release);
+    } else {
+        atomic_store_explicit(&g_pm_named_n, PM_NAMED_MAX, memory_order_release);
+    }
     if (t) {
         pm_named_attach(m, name, t);
         return;
