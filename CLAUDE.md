@@ -1,7 +1,7 @@
 # ScarletNX
 
-ScarletNX is a static recompiler for Switch games, for Linux first. It translates ARM64 code to LLVM IR and compiles
-it into a game module (`recompiled/<id>/<id>_code.so`, by title ID). The runtime in `src/nx/` emulates the OS (kernel,
+ScarletNX is a static recompiler for Switch games, for Linux first. It translates ARM64 code with the native back end
+of the host and writes it into a game module (`recompiled/<id>/<id>_code.so`, by title ID). The runtime in `src/nx/` emulates the OS (kernel,
 IPC, services) and the GPU (NVN calls and Maxwell shaders, drawn with Vulkan).
 
 Check a change against the games that it affects. `README.md` gives the setup and the commands. `docs/dev/roadmap.md`
@@ -111,20 +111,19 @@ rules that sessions get wrong, and it points to the skills that hold the procedu
 | Summarize a log (also the log of a player), or the game reports on GitHub | `build/scarletnx --scan-log LOG [--format markdown]` / `scripts/game-reports.py index [--title-id ID]`. The `scarletnx` MCP server (`build/scarletnx --mcp`, `.mcp.json`) has both, and the code of the game. Its GDB tools (`mcp_gdb.c`) debug a game that starts with `-S` or `-s`. |
 | Run the tests | `ctest --test-dir build` (`-R swipc` for the IPC generator) |
 
-Clang is the only compiler. The configure step stops on any other compiler. The recompiler builds game code with LLVM,
-its only backend, and the build must have LLVM. The third-party libraries are CPM packages, with their versions in
+Clang is the only compiler. The configure step stops on any other compiler. The recompiler builds game code with the
+native back end of the host, and the build has no LLVM. The third-party libraries are CPM packages, with their versions in
 `cmake/dependencies.cmake`. The build downloads them one time into `.cache/cpm`, and builds them in the same tree as
 the runtime.
 
 The runtime finds its game module by its own file name. For this reason, each game has its own copy of the runtime,
 with the name of the game. The deploy step of the build makes these copies. `tools/decodetree` generates the A64 decoder
-from `a64.decode` of QEMU and `a64.profile` of ScarletNX (`src/common/cpu/aarch64/decode/`). The LLVM emitters
-(`src/common/cpu/recompiler/llvm/ir_int.c`, `ir_ldst.c`, `ir_fpu.c`, `ir_vec*.c`) come from `translate-a64.c` of
-QEMU.
+from `a64.decode` of QEMU and `a64.profile` of ScarletNX (`src/common/cpu/aarch64/decode/`). `tools/sailgen` generates
+the emitters of the native back ends from the ARM Sail (`src/common/cpu/aarch64/sail/`, `src/common/cpu/arm/sail/`).
 
 Check a change to the decoder or the emitters against `qemu-aarch64` with
-`ctest --test-dir build -R llvm_qemu_differential`. Give `--sweep` to the binary for more words and states.
-`tests/llvm_qemu_expected.txt` lists the groups that still differ. A new group that differs makes the test fail. A
+`ctest --test-dir build -R native_qemu_differential`. Give `--sweep` to the binary for more words and states.
+`tests/native_qemu_expected.txt` lists the groups that still differ. A new group that differs makes the test fail. A
 group in the list that no longer differs also makes the test fail.
 
 Recompile the game code (`_code.so`) only when one of these changes. Together they make the ABI between the generated
@@ -133,7 +132,7 @@ code and the runtime:
 - `src/common/cpu/recompiler/codegen.c`
 - the decoder (`src/common/cpu/aarch64/decode/`, `a64_decoder.c`)
 - `loader.c`
-- the backend (`src/common/cpu/recompiler/llvm/`, `src/nx/loader/module_*.c`)
+- the backend (`src/common/cpu/recompiler/mach/`, a folder for each machine, `src/nx/loader/module_*.c`)
 - anything in `src/common/cpu/aarch64/`.
 
 If a change there keeps `SNX_ABI` (`cpu.h`), the runtime loads and runs the old code and gives no warning. If you
@@ -144,11 +143,11 @@ each game.
 
 | Area | Files |
 | --- | --- |
-| C23 host driver (`src/nx/runtime/driver/`) | `driver.c` (dispatch), `extract.c` (XCI and NSP), `recompile.c` (the AOT workflow and data), `toolchain.c` (the build that deploys the runtime). `src/nx/loader/loader.c` (NSO and NRO, metadata). `src/common/cpu/recompiler/codegen.c` (functions) and `src/common/cpu/aarch64/a64_decoder.c` (the generated decoder, from `decode/`). `src/common/utilities/common.c` (host APIs). The LLVM backend is `src/common/cpu/recompiler/llvm/` and `src/nx/loader/module_llvm.c`. In `llvm/`: the IR emitters from QEMU, the ELF, COFF and Mach-O linkers, and `rtlib.c`. `code_loader.c` loads objects into a code arena in the process. `gdb_jit.c` gives them to GDB when the `gdb_jit` setting is on. `jit_service.c` compiles the guest code that the AOT build missed, at run time. |
+| C23 host driver (`src/nx/runtime/driver/`) | `driver.c` (dispatch), `extract.c` (XCI and NSP), `recompile.c` (the AOT workflow and data), `toolchain.c` (the build that deploys the runtime). `src/nx/loader/loader.c` (NSO and NRO, metadata). `src/common/cpu/recompiler/codegen.c` (functions) and `src/common/cpu/aarch64/a64_decoder.c` (the generated decoder, from `decode/`). `src/common/utilities/common.c` (host APIs). The back end is the native one of the host: `src/common/cpu/recompiler/mach/` and the folder of the machine, and `src/nx/loader/module_a64.c` or `module_x64.c`. In `object/`: the ELF, COFF and Mach-O linkers, and `rtlib/rtlib.c` compiles the runtime library. `code_loader.c` loads objects into a code arena in the process. `gdb_jit.c` gives them to GDB when the `gdb_jit` setting is on. `jit_service.c` compiles the guest code that the AOT build missed, at run time. |
 | Generated-code ABI | `src/common/cpu/aarch64/`: `cpu.h` (with `SNX_ABI`) and `cpu_helpers.c`. Each game module compiles `cpu_helpers.c`, with the topic files that it includes from `helpers/`: `fp.c`, `fp_arithmetic.c`, `integer.c`, `crypto.c`, `vector.c`. |
-| The recompiler as a library (`docs/dev/library.md`, #171) | `src/common/cpu/recompiler/snx_recompiler.h` (the interface). `library.c` compiles code in memory through the LLVM backend and `object/link.c`. It makes a small descriptor in place of the NX `SnxModule`, and loads it from memory. `CMakeLists.txt` makes `scarletnx-recompiler`, one archive of the objects of the backend, and installs it with a CMake package. The test is `tests/recompiler_library.c`. |
+| The recompiler as a library (`docs/dev/library.md`, #171) | `src/common/cpu/recompiler/snx_recompiler.h` (the interface). `library.c` compiles code in memory with the native back end and `object/link.c`. It makes a small descriptor in place of the NX `SnxModule`, and loads it from memory. `CMakeLists.txt` makes `scarletnx-recompiler`, one archive of the objects of the backend, and installs it with a CMake package. The test is `tests/recompiler_library.c`. |
 | 32-bit games (A32 and Thumb) | `src/common/cpu/arm/`: the block compiler (`README.md`). `rt_helpers.c` has what the blocks leave to the backend. `src/nx/loader/module_arm.c`: block discovery and the `SnxArmModule`. `src/nx/runtime/arm.c`: the thread loop, the block tables, the compiles and hints at run time, and the NX `SnxArmRt`. `snx_svc32` in `hle/svc/svc.c`: the 32-bit SVC registers, which the build generates from `hos.svc`. `mem_layout32` in `memory/mem.c`. `tests/nx_arm32_smoke.py` runs a synthetic 32-bit game. |
-| Startup | In `src/nx/runtime/`: `main.c` has the startup, the load of the game module, and the shader screen before the first thread of the game (`prepare_wait`). `options.c` reads the .ini file. `settings.txt` lists each setting of the game, the launcher and the recompiler. From it, `tools/settingsgen` generates `snx_settings.h`, `struct Settings` and `g_settings`, with member names from the setting names, and their tables. It fills in the passes and options of the LLVM that the build uses (`cmake/settings.cmake`). `ini.c` reads and writes the settings of a table. `clock.c`: guest time. `rtapi.c`: what the game module calls. `crash.c`. `present.c`: the present of vi, and the frame pace. `loader.c`: with `loader_segments`, the segments of the executables for the shader pass. `entry.c`. `startup.c`: the switches that the runtime reads before the load. `gdbstub.c`. `guest_jit.c`: the NX side of the runtime JIT. `src/multicall/` is the program itself, with its only `main`. It holds each driver of the build, each a library with no `main`. It runs the driver by the name that started it (links on Linux and macOS: `scarletnx-switch`, `scarletnx-3ds`, `scarletnx-vita`, `scarletnx-gnuabi`, `scarletnx-agb`). On Windows and in its launcher, the name is the first argument. |
+| Startup | In `src/nx/runtime/`: `main.c` has the startup, the load of the game module, and the shader screen before the first thread of the game (`prepare_wait`). `options.c` reads the .ini file. `settings.txt` lists each setting of the game, the launcher and the recompiler. From it, `tools/settingsgen` generates `snx_settings.h`, `struct Settings` and `g_settings`, with member names from the setting names, and their tables. `ini.c` reads and writes the settings of a table. `clock.c`: guest time. `rtapi.c`: what the game module calls. `crash.c`. `present.c`: the present of vi, and the frame pace. `loader.c`: with `loader_segments`, the segments of the executables for the shader pass. `entry.c`. `startup.c`: the switches that the runtime reads before the load. `gdbstub.c`. `guest_jit.c`: the NX side of the runtime JIT. `src/multicall/` is the program itself, with its only `main`. It holds each driver of the build, each a library with no `main`. It runs the driver by the name that started it (links on Linux and macOS: `scarletnx-switch`, `scarletnx-3ds`, `scarletnx-vita`, `scarletnx-gnuabi`, `scarletnx-agb`). On Windows and in its launcher, the name is the first argument. |
 | Kernel and memory | `src/nx/hle/kernel/`: `kernel.c` (handles, waits, events) and `thread.c` (threads, the lock for each core). `sync.c`: mutexes, condition variables, address arbitration and WaitSynchronization. `debug.c`: backtraces and dumps. `ipc.c`: the HIPC and CMIF parser, replies, sessions, domains and the service registry. `src/nx/hle/svc/`: `svc.c` (the SVC handlers, `svc_<Name>`) and `svc_mem.c` (the memory SVCs, GetInfo). `hos.svc` has the SVC declarations of Eden. From it, `tools/svcgen` generates the registers of each SVC in the two ABIs, and the tables by number. The NX modules call them through `RtAPI.svcs`. `src/nx/memory/mem.c`, and `own.c` for the guest memory that the GPU owns. The runtime traps that memory until the CPU touches it (`docs/layers/gpu/ownership.md`). |
 | IPC interfaces | A `.swipc` file beside its C file declares each service interface, in the language of SwIPC (`docs/platforms/nx/ipc.md`). `tools/swipc/swipc.c` (ISO C23) generates the dispatchers into the build folder (`snx_swipc` in `cmake/swipc.cmake`, the list in `src/nx/CMakeLists.txt`). The C file of a service includes its generated `.swipc.inc`. It defines one static handler for each command that is not a `@stub`: `nn_ns_IFoo_Command(SvcObj* self, args..., outs...)`. Put a new command in the `.swipc` file first. |
 | Services | `src/nx/hle/services/` has one file for each service family: `sm.c`, `am.c`, `set.c`, `acc.c`, `audio.c` (hwopus decodes with FFmpeg), and `misc.c` for the small services. `services.c` registers them. `audren.c`: the update of the audio renderer. `hid.c`, `vi.c`, `ldr.c`. `network/`: bsd, nifm, dns. `nvdrv.c`: the nvhost devices and syncpoints. The storage back end of the file system is in `src/nx/hle/filesystem/` (`fs.c`). It has no IPC service. Its tree is `src/common/filesystem/tree.c`, which `fs_tree.h` includes. |
