@@ -225,6 +225,37 @@ function(snx_test_target target dialect)
     endif()
     snx_test_sanitize(${target})
 endfunction()
+
+# The random generator a save state can carry (nx/hle/rng.c): a state put back must draw the same continuation
+add_executable(snx-test-nx-rng nx_rng.c ${PROJECT_SOURCE_DIR}/src/nx/hle/rng.c)
+snx_test_target(snx-test-nx-rng c23)
+add_test(NAME nx_rng COMMAND snx-test-nx-rng)
+
+# A state a run writes is a state a later run loads back, end to end (tests/nx_state_resume.py): a synthetic NRO counts in
+# its heap, a state is saved while it counts, and the load has to go on past the half instead of starting over. It also
+# reads back a page the state holds as zero, which a host with no pool keeps from the loading run unless it is zeroed.
+# alias_pool=0 puts a 4 KiB host on that copy path, the only one a host with larger pages has, which nothing else covers.
+# The NRO needs the project's own clang as an aarch64 assembler; the object's bytes are read in the script
+if(Python3_Interpreter_FOUND AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    find_program(SNX_TEST_CLANG clang)
+    if(SNX_TEST_CLANG)
+        add_test(NAME nx_state_resume
+                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/nx_state_resume.py"
+                         --runtime $<TARGET_FILE:scarletnx> --clang "${SNX_TEST_CLANG}"
+                         --save-arg alias_pool=0 --load-arg alias_pool=0)
+        set_tests_properties(nx_state_resume PROPERTIES TIMEOUT 900)
+        # the same, for the one class of memory the memory section cannot reach: a shared memory's pages on a host with
+        # no pool. alias_pool=0 is what puts the host on that path
+        add_test(NAME nx_state_resume_shm
+                 COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/nx_state_resume.py"
+                         --runtime $<TARGET_FILE:scarletnx> --clang "${SNX_TEST_CLANG}" --shm
+                         --save-arg alias_pool=0 --load-arg alias_pool=0)
+        set_tests_properties(nx_state_resume_shm PROPERTIES TIMEOUT 900)
+    else()
+        message(STATUS "nx_state_resume: left out, no clang to assemble the test's NRO")
+    endif()
+endif()
+
 # the tests' reference values, recorded where the build had LLVM (scarletnx/test-references, pinned in cpmfile.json): an
 # input of the tests, which the configure stops without. A local copy comes in by -DCPM_test-references_SOURCE=<folder>
 AddJsonPackage(NAME test-references DOWNLOAD_ONLY FORCE_BUNDLED_PACKAGE ON)
@@ -2059,7 +2090,7 @@ snx_hookgen(snx-test-nvn-versions SPEC "${CMAKE_CURRENT_SOURCE_DIR}/hook/nvn_ver
 add_test(NAME nvn_versions COMMAND snx-test-nvn-versions)
 # nvn's command buffers: recordings across segments, and CopyCommands' copies of them
 add_executable(snx-test-nvn-commands nvn_commands.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_cmd.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c" "${PROJECT_SOURCE_DIR}/tests/support/gpu_coop_stub.c")
 snx_test_target(snx-test-nvn-commands gnu23)
 target_include_directories(snx-test-nvn-commands PRIVATE "${PROJECT_SOURCE_DIR}/src")
 snx_hookgen(snx-test-nvn-commands SPEC "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn.hook" PREFIX nvn NAME gpu/nvn/nvn.hook A32)
@@ -2067,7 +2098,7 @@ add_test(NAME nvn_commands COMMAND snx-test-nvn-commands)
 # nvn's constant banks and sprite origin against the game's driver: nvn_draw_init, a program's bind
 # and a draw's dynamic state, through the public records
 add_executable(snx-test-nvn-draw-banks nvn_draw_banks.c "${PROJECT_SOURCE_DIR}/tests/support/gpu_front_stub.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_draw.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c" "${PROJECT_SOURCE_DIR}/tests/support/gpu_coop_stub.c")
 snx_test_target(snx-test-nvn-draw-banks gnu23)
 target_include_directories(snx-test-nvn-draw-banks PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(snx-test-nvn-draw-banks PRIVATE m)
@@ -2080,7 +2111,7 @@ target_link_libraries(snx-test-nvn-advanced-blend PRIVATE m)
 add_test(NAME nvn_advanced_blend COMMAND snx-test-nvn-advanced-blend)
 # nvn's copies between textures of two formats: the 2D engine's converting blit, as the game's driver copies
 add_executable(snx-test-nvn-copy-formats nvn_copy_formats.c "${PROJECT_SOURCE_DIR}/tests/support/gpu_front_stub.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_copy.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c" "${PROJECT_SOURCE_DIR}/tests/support/gpu_coop_stub.c")
 snx_test_target(snx-test-nvn-copy-formats gnu23)
 target_include_directories(snx-test-nvn-copy-formats PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(snx-test-nvn-copy-formats PRIVATE m)
@@ -2088,7 +2119,7 @@ snx_hookgen(snx-test-nvn-copy-formats SPEC "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn
 add_test(NAME nvn_copy_formats COMMAND snx-test-nvn-copy-formats)
 # a window's present transform against the game's driver: lower left is queued to vi flipped
 add_executable(snx-test-nvn-present-flip nvn_present_flip.c "${PROJECT_SOURCE_DIR}/tests/support/gpu_front_stub.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_queue.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c" "${PROJECT_SOURCE_DIR}/tests/support/gpu_coop_stub.c")
 snx_test_target(snx-test-nvn-present-flip gnu23)
 target_include_directories(snx-test-nvn-present-flip PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(snx-test-nvn-present-flip PRIVATE m)
@@ -2096,7 +2127,7 @@ snx_hookgen(snx-test-nvn-present-flip SPEC "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn
 add_test(NAME nvn_present_flip COMMAND snx-test-nvn-present-flip)
 # the NvRm sync conversions against the driver's sync layout: what they hand its code and take back
 add_executable(snx-test-nvn-nvrm-sync nvn_nvrm_sync.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_object.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/shader/sm86_decode.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/shader/sm86_decode.c" "${PROJECT_SOURCE_DIR}/tests/support/gpu_coop_stub.c")
 snx_test_target(snx-test-nvn-nvrm-sync gnu23)
 target_include_directories(snx-test-nvn-nvrm-sync PRIVATE "${PROJECT_SOURCE_DIR}/src")
 # sm86_decode.c's decoder, which tools/decodetree makes from sm86.decode
@@ -2109,7 +2140,7 @@ add_test(NAME nvn_nvrm_sync COMMAND snx-test-nvn-nvrm-sync)
 add_executable(snx-test-nvn-queue-lifetime nvn_queue_lifetime.c
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_replay.c"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c" "${PROJECT_SOURCE_DIR}/src/nx/hle/hle.c"
-    own_stub.c "${PROJECT_SOURCE_DIR}/tests/support/gpu_front_stub.c")
+    own_stub.c "${PROJECT_SOURCE_DIR}/tests/support/gpu_front_stub.c" "${PROJECT_SOURCE_DIR}/tests/support/gpu_coop_stub.c")
 snx_test_target(snx-test-nvn-queue-lifetime gnu23)
 add_dependencies(snx-test-nvn-queue-lifetime snx_settings)
 target_include_directories(snx-test-nvn-queue-lifetime PRIVATE "${PROJECT_SOURCE_DIR}/src" "${PROJECT_BINARY_DIR}/settingsgen")
@@ -2118,7 +2149,7 @@ add_test(NAME nvn_queue_lifetime COMMAND snx-test-nvn-queue-lifetime)
 # stand-ins are pthreads)
 add_executable(snx-test-nvn-replay-split nvn_replay_split.c "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_replay.c"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c" "${PROJECT_SOURCE_DIR}/src/nx/hle/hle.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/renderer.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/gpu_queue.c" own_stub.c)
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/renderer.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/gpu_queue.c" own_stub.c "${PROJECT_SOURCE_DIR}/tests/support/gpu_coop_stub.c")
 snx_test_target(snx-test-nvn-replay-split gnu23)
 target_compile_options(snx-test-nvn-replay-split PRIVATE -Wno-missing-field-initializers) # renderer.c's records
 add_dependencies(snx-test-nvn-replay-split snx_settings)
@@ -2132,7 +2163,7 @@ add_executable(snx-test-nvn-names nvn_names.c "${PROJECT_SOURCE_DIR}/tests/suppo
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_draw.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_object.c"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_queue.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_tex.c"
     "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_tic.c" "${PROJECT_SOURCE_DIR}/src/nx/gpu/nvn/nvn_state.c"
-    "${PROJECT_SOURCE_DIR}/src/nx/gpu/shader/sm86_decode.c")
+    "${PROJECT_SOURCE_DIR}/src/nx/gpu/shader/sm86_decode.c" "${PROJECT_SOURCE_DIR}/tests/support/gpu_coop_stub.c")
 snx_test_target(snx-test-nvn-names gnu23)
 target_include_directories(snx-test-nvn-names PRIVATE "${PROJECT_SOURCE_DIR}/src")
 # sm86_decode.c's decoder, which tools/decodetree makes from sm86.decode
@@ -2393,7 +2424,7 @@ endif()
 # with the kernel objects stubbed
 if(TARGET OpenSSL::Crypto AND NOT SNX_TOOLS_ONLY)
     add_executable(snx-test-misc-service misc_service.c "${PROJECT_SOURCE_DIR}/src/nx/hle/services/hid_touch.c"
-        "${PROJECT_SOURCE_DIR}/src/nx/hle/services/hid_motion.c")
+        "${PROJECT_SOURCE_DIR}/src/nx/hle/services/hid_motion.c" "${PROJECT_SOURCE_DIR}/src/nx/hle/rng.c")
     snx_test_target(snx-test-misc-service gnu23)
         snx_service_swipc(snx-test-misc-service hle/services/hid.swipc hle/services/misc.swipc hle/services/acc.swipc)
     target_link_libraries(snx-test-misc-service PRIVATE OpenSSL::Crypto snx_splash scarletnx-common)

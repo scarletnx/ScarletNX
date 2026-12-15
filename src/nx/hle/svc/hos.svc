@@ -126,7 +126,7 @@ type SecureMonitorArguments 32 64 -
 0x4D stub void SleepSystem();
 0x4E stub Result ReadWriteRegister(uint32_t* out_value, PhysicalAddress address, uint32_t mask, uint32_t value);
 0x4F stub Result SetProcessActivity(Handle process_handle, ProcessActivity process_activity);
-0x50 stub Result CreateSharedMemory(Handle* out_handle, Size size, MemoryPermission owner_perm, MemoryPermission remote_perm);
+0x50 Result CreateSharedMemory(Handle* out_handle, Size size, MemoryPermission owner_perm, MemoryPermission remote_perm);
 0x51 stub Result MapTransferMemory(Handle trmem_handle, Address address, Size size, MemoryPermission owner_perm);
 0x52 stub Result UnmapTransferMemory(Handle trmem_handle, Address address, Size size);
 0x53 stub Result CreateInterruptEvent(Handle* out_read_handle, int32_t interrupt_id, InterruptType interrupt_type);
