@@ -14,6 +14,10 @@
 /* Registration on, for the rest of the process: once, before the first load and the threads that load. Nothing on
    Windows, where the GDB stub is not (nx/runtime/gdbstub.c) and the loader takes COFF */
 void snx_gdb_jit_enable(void);
+/* The folder the in-memory objects are also written to, one file each, so a debugger without GDB's JIT interface (lldb
+   on macOS) can 'target symbols add' them. Their addresses are the runtime's own, fixed from run to run, so a file stays
+   valid for later runs. NULL or "" writes nothing */
+void snx_gdb_jit_set_dump_dir(const char* dir);
 /* A copy of the size bytes at object, a load's object file, for owner (a loader): the caller writes into it where the
    load put the object's parts (an ELF object's sh_addr), then hands it to snx_gdb_jit_add. NULL when both GDB
    registration and the perf map are off, or out of memory */
