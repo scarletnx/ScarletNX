@@ -86,16 +86,18 @@ ctest --test-dir build --output-on-failure
 ```
 
 The first build downloads the third-party libraries once into `.cache/cpm`. Every build deploys the runtime into each
-game in the data folder (`~/.local/share/scarletnx/recompiled/` on Linux), so do not build while a timing-sensitive test
+game in the data folder's `recompiled/`, so do not build while a timing-sensitive test
 or game run is going.
 
-The commands you will use most, from the table in `CLAUDE.md`:
+The commands you will use most, from the table in `CLAUDE.md`. Here `<data>` is the data folder:
+`~/.local/share/scarletnx` on Linux, `~/Library/Application Support/scarletnx` on macOS, and `%APPDATA%\scarletnx` on
+Windows ([Usage](../../user/usage.md#folders)).
 
 | Task | Command |
 | --- | --- |
 | Extract a dump | `build/scarletnx -x "Game.xci" --name Game` |
 | Recompile a game | `build/scarletnx -r work/Game` |
-| Run a game unattended | `cd ~/.local/share/scarletnx/recompiled/<id> && ./<id> --seconds=60 --shot=/path/out --script=...` |
+| Run a game unattended | `cd "<data>/recompiled/<id>" && ./<id> --seconds=60 --shot=/path/out --script=...` |
 | Name addresses, disassemble one function | `tools/symbols.py work/Game ADDR...`, `tools/disasm.py work/Game FUNC` |
 | All tests | `ctest --test-dir build --output-on-failure` |
 | The QEMU differential test of the host's native back end | `ctest --test-dir build -R native_qemu_differential` |

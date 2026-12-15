@@ -3,9 +3,12 @@
 # Copyright 2026 the ScarletNX contributors
 """Runs a recompiled game unattended, one or more times, and summarizes each run.
 
+`<data>` is the user's data folder: `~/.local/share/scarletnx` on Linux,
+`~/Library/Application Support/scarletnx` on macOS, and `%APPDATA%\scarletnx` on Windows.
+
     tools/run_game.py 0100F00D00042000                        # one 60 s run of the New Game script
     tools/run_game.py 0100F00D00042000 --runs 5 --seconds 45  # five runs, for an intermittent bug
-    tools/run_game.py ~/.local/share/scarletnx/recompiled/0100F00D00042000 --script 15000:400 --out /tmp/x
+    tools/run_game.py "<data>/recompiled/0100F00D00042000" --script 15000:400 --out /tmp/x
     tools/run_game.py Game --fps-limit=0                      # options it doesn't know go to the runtime
 
 The game is its folder in the user's data folder's recompiled/ (where the driver puts it when no --data names
