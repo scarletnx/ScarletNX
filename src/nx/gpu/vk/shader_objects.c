@@ -297,11 +297,15 @@ static VkShaderEXT stage_create(const SoStage* st, const u32* words, size_t coun
         if (atomic_load_explicit(&g_so.bin_open, memory_order_acquire) &&
             vkGetShaderBinaryDataEXT(g_vk.dev, obj, &got, NULL) == VK_SUCCESS && got && (data = malloc(got)) != NULL &&
             vkGetShaderBinaryDataEXT(g_vk.dev, obj, &got, data) == VK_SUCCESS) {
+            int stored = 0;
             pm_lock(&g_so.bin_lock);
             size_t had;
             if (refused || !snx_vk_shader_binary(&g_so.bin, key, &had))
-                (void)snx_vk_shader_binaries_put(&g_so.bin, key, data, got);
+                stored = snx_vk_shader_binaries_put(&g_so.bin, key, data, got);
             pm_unlock(&g_so.bin_lock);
+            /* a new binary for the file: the periodic save waits for the quiet that follows, as it does for pipelines,
+               and does not write the whole file again for each object while a new scene's are being made */
+            if (stored) vk_pipeline_note_work();
         }
         free(data);
     }

@@ -202,7 +202,7 @@ static struct {
     char driver_tag[SNX_VK_DRIVER_TAG]; /* the driver's, whose files of the cache these are (snx_vk_driver_tag) */
     _Atomic int
         pcache_dirty;        /* pipelines made since the cache was last written (atomic: it is saved outside vk_lock) */
-    _Atomic u64 pcache_used; /* plat_ns when a pipeline last went into the cache (atomic) */
+    _Atomic u64 pcache_used; /* plat_ns when a pipeline last went into the cache, or a shader object was made */
     /* by independent sets ([0], with pipeline libraries) or not ([1], for shader objects, playout), and by the sets
        with texture arrays: made when first used */
     _Atomic VkPipelineLayout playouts[2][1u << 5];

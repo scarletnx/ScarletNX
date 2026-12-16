@@ -3802,6 +3802,8 @@ void vk_tex_check_counts(u64* checks, u64* quiet, u64* quiet_wrong);
    and the presents a texture stayed quiet over */
 void vk_tex_full_counts(u64 out[6]);
 void vk_pipeline_save(int at_exit);
+/* a shader object made anew: the periodic save waits PCACHE_QUIET_NS after it too, as after a new pipeline */
+void vk_pipeline_note_work(void);
 /* the shaders and pipelines this session made, held in memory while the game ran, written to the shader cache's file
    (pipeline_file.h's pf_save): when the game closes. Any thread */
 void vk_pipeline_file_save(void);
