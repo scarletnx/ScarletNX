@@ -1473,6 +1473,22 @@ setting CPU extensions
     help Experimental: decode LSE atomics, RCpc loads and PAuth branches and signing instructions with authentication disabled by the
     help emulated system controls. No pointer authentication protection is provided. This is not a complete
     help newer-console CPU profile. Set the same value for recompilation and each run.
+setting Fast floating point
+    key fp_fast
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    recompile
+    help x86-64 hosts. 0 = the game's Advanced SIMD FADD, FSUB, FMUL, FMULX, FDIV, FABD, FMLA, FMLS, FADDP and FSQRT keep the
+    help console's results and FPSR's flags exactly: each tests its result and goes to an exact helper where the host's
+    help could differ. 1 = those take the host's result wherever FPCR rounds to nearest and no lane of it is a NaN,
+    help without the test of the rest and without FPSR's flags: a game that sets FPCR.FZ gets tiny values (below
+    help about 1e-38 in single precision) unflushed, and a tiny operand times an infinity gives an infinity where the
+    help console, flushing it to zero, gives a NaN. FPSR's cumulative flags are not raised for those. Faster in games
+    help heavy on vector floating point. Scalar floating point, FRECPS, FRSQRTS, the estimates, minimum, maximum,
+    help compares and conversions stay exact.
+    help Set the same value for recompilation and each run.
 setting GDB JIT symbols
     key gdb_jit
     int 0 1

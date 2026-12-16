@@ -208,6 +208,7 @@ const SnxConsoleSetting g_console_settings[] = {
     {"native_etc2", OTHERS(NA(SWITCH_GPU))},
     {"bcn_astc", OTHERS(NA(SWITCH_GPU))},
     {"cpu_extensions", OTHERS(NA(SWITCH_CODE))},
+    {"fp_fast", OTHERS(NA(SWITCH_CODE))},
     {.key = "gdb_jit"},
     {"alias_pool", OTHERS(NA(SWITCH_OS))},
     {"guest_files", OTHERS(NA(SWITCH_OS))},

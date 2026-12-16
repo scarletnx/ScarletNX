@@ -1323,6 +1323,8 @@ add_test(NAME nvn_dlss_sizes COMMAND snx-test-nvn-dlss-sizes)
 # the vector FP instructions with fast paths through the native steps against the soft-float helpers, lane by lane,
 # with lanes the host's arithmetic can and can't take in one vector
 snx_native_steps(native_vfp_lanes native_vfp_lanes)
+# the same with fp_fast on: what it may change (FPSR's flags, FZ's tiny values) and what it must not
+snx_native_steps(native_vfp_fast native_vfp_fast)
 snx_native_steps(native_vfp_batch native_vfp_batch)
 # exact vector comparisons, including NaN and flushed-denormal lanes
 snx_native_steps(native_vfp_compare native_vfp_compare)

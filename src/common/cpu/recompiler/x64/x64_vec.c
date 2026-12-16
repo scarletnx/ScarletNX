@@ -451,6 +451,8 @@ static SgB fflushed(SgCtx* g, unsigned sz, int n, int a, int b, int c) {
     if (c) m = vor(g, m, fdenormal(g, sz, c));
     return sg_b_and(g, fstate(g, SGX_FPCR_FZ, 0), vany(g, m, sz, n));
 }
+/* the setting fp_fast: 1 where the code made from here on takes fwarm_fast (x64_codegen.c's snx_x64_fp_fast) */
+static int fp_fast(void);
 static int fcold(SgCtx* g, SgB bad, int fast, int a, int b, int d, SnxU32 desc) {
     return sgx_vcold(X, bad, fast, "snx_x64_fp_vec", a, b, d, desc);
 }
@@ -470,6 +472,14 @@ static int fwarm(SgCtx* g, int r, int nr, unsigned sz, int n, int a, int b, int 
     SgB hot = sg_b_not(g, sg_d_is_zero(g, sg_d_or(g, lanes, sgx_val(32, g->fp_any_bits))));
     return sgx_vcold_warm(X, hot, r, "snx_x64_fp_vec", a, b, d, desc, 0x80 | 0x20 | zacc, (int)offsetof(CPU, fpcr),
                           (int)offsetof(CPU, fpsr), 0);
+}
+/* fwarm under the setting fp_fast (snx_x64_fp_fast): the host's lanes r wherever FPCR rounds to nearest (once a
+   region) and none of the first n is a NaN; else all of them through the exact helper, a, b and d its arguments. No
+   test of FZ, of tiny or infinite results, nor of FPSR's IXC: FPSR's flags are the helper's alone. For the callers
+   whose host result is the console's in round to nearest wherever it is a number and FZ flushes nothing (fbinary,
+   ffma, fsqrt); fstep's infinity by a zero is a number on the console, so it keeps fwarm */
+static int fwarm_fast(SgCtx* g, int r, unsigned sz, int n, int a, int b, int d, SnxU32 desc) {
+    return fcold(g, sg_b_or(g, fstate(g, SGX_FPCR_RMODE, 0), vany(g, fnan(g, sz, r), sz, n)), r, a, b, d, desc);
 }
 /* the same where the lanes of bad (a NaN, an integer out of range) are the call's: the hot code tests FZ (and where
    ixc, an operation that may be inexact, IXC; the mode with them, as the region has that test already) once a region
@@ -497,8 +507,11 @@ static int fbinary(SgCtx* g, unsigned op, unsigned sz, int n, int a, int b) {
     /* a quiet NaN of a or b (neither signalling, FPCR.DN clear): the first one, the host's and FPProcessNaNs' alike
        (sgx_cold_vqnan). FABD and FMULX keep the call for them */
     if (op == SNX_FP_ADD || op == SNX_FP_SUB || op == SNX_FP_MUL || op == SNX_FP_DIV) zacc |= 0x100;
-    r = fwarm(g, r, fnot_roomy(g, sz, r), sz, n, a, b, 0, FDESC(0, sz, n) | (op == SNX_FP_ABD ? SNX_FP_SUB : op) << 12,
-              zacc | 2u << 3);
+    if (fp_fast())
+        r = fwarm_fast(g, r, sz, n, a, b, 0, FDESC(0, sz, n) | (op == SNX_FP_ABD ? SNX_FP_SUB : op) << 12);
+    else
+        r = fwarm(g, r, fnot_roomy(g, sz, r), sz, n, a, b, 0,
+                  FDESC(0, sz, n) | (op == SNX_FP_ABD ? SNX_FP_SUB : op) << 12, zacc | 2u << 3);
     if (op == SNX_FP_ABD) r = vandn(g, fsplat(g, sz, 1ull << (sz ? 63 : 31)), r);
     return r;
 }
@@ -509,6 +522,7 @@ static int ffma(SgCtx* g, unsigned sz, int n_, int d, int a, int b, int sub) {
     int in[4] = {d, a, b, 0};
     int r = sgx_vins(X, sz ? &sgx_v_vfmadd231pd : &sgx_v_vfmadd231ps, 0, 1, in, 0, 0, SGX_VM_NONE, 0, 0, 0, 0, 0);
     /* exact zeros where a or b (arguments 2 and 3) is one; d, a and b FZ may flush */
+    if (fp_fast()) return fwarm_fast(g, r, sz, n_, d, a, b, FDESC(1, sz, n_));
     return fwarm(g, r, fnot_roomy(g, sz, r), sz, n_, d, a, b, FDESC(1, sz, n_), 2 | 4 | 3u << 3);
 }
 /* FMAX, FMIN (numeric: FMAXNM, FMINNM): MAXPx's lanes, equal ones ANDed (ORed for the minimum); a NaN goes cold */
@@ -522,6 +536,7 @@ static int fminmax(SgCtx* g, unsigned sz, int n, int a, int b, int minimum, int 
 static int fsqrt(SgCtx* g, unsigned sz, int n, int a) {
     int r = sgx_v1(X, k_fsqrt[sz], a, 0);
     /* exact zeros where a is one; a FZ may flush */
+    if (fp_fast()) return fwarm_fast(g, r, sz, n, a, 0, 0, FDESC(2, sz, n) | SNX_FP_SQRT << 12);
     return fwarm(g, r, fnot_roomy(g, sz, r), sz, n, a, 0, 0, FDESC(2, sz, n) | SNX_FP_SQRT << 12, 3 | 1u << 3);
 }
 /* FCMEQ (cmp 0), FCMGE (1), FCMGT (2) of a and b (abs: FACGE, FACGT): CMPPx's EQ, LE and LT the other way; an

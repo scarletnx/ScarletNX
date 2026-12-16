@@ -853,6 +853,10 @@ static int make_program(const MakeArgs* a, int index) {
         job.triple = ios ? SNX_IOS_TRIPLE : NULL;
         job.opt = compile.opt[0];
         snx_x64_cache_ceiling((SnxU64)g_settings.unit_cache_ceiling * 1000000ull);
+        snx_x64_fp_fast(g_settings.fast_floating_point);
+        if (g_settings.fast_floating_point && !compile.quiet)
+            printf("fp_fast=1: the vector FADD, FSUB, FMUL, FDIV, FMLA and FSQRT take the host's results where no lane "
+                   "is a NaN, without FPSR's flags\n");
         old_branch_profile();
         job.jobs = compile.jobs;
         job.jobs_open = compile.jobs_open;
