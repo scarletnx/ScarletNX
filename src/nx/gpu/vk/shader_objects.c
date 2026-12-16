@@ -544,15 +544,32 @@ void vk_so_open(const char* dir, const char* tag) {
     pm_unlock(&g_so.bin_lock);
     if (loaded) LOG("vulkan: shader object binaries loaded (%zu KB)\n", loaded >> 10);
 }
+/* The file is written outside bin_lock: a draw that makes an object takes that lock for its binary, and the write of
+   every binary (tens of MB once a game has played a while) took 0.6 s and more on one host, with the draws and, when
+   the frontend loop was the caller, the pads and the vsync signal standing still behind it. Under the lock only the
+   copy of the file is made; one save at a time is the caller's (vk_pipeline_save's lock) */
 void vk_so_save(void) {
+    unsigned char* image = NULL;
+    size_t total = 0;
     pm_lock(&g_so.bin_lock);
     if (atomic_load_explicit(&g_so.bin_open, memory_order_relaxed) && g_so.bin.dirty) {
-        size_t saved;
-        char why[512];
-        if (snx_vk_shader_binaries_save(&g_so.bin, g_so.bin_path, &saved, why, sizeof why))
-            WARN("vulkan: the shader object binaries could not be written to %s: %s\n", g_so.bin_path, why);
+        image = snx_vk_shader_binaries_image(&g_so.bin, &total);
+        if (image)
+            g_so.bin.dirty = false; /* a binary kept from here on is the next save's */
+        else
+            WARN("vulkan: the shader object binaries are not written: %zu bytes cannot be allocated\n", total);
     }
     pm_unlock(&g_so.bin_lock);
+    if (!image) return;
+    char why[512];
+    int failed = snx_vk_write_replace(g_so.bin_path, image, total, why, sizeof why);
+    free(image);
+    if (failed) {
+        WARN("vulkan: the shader object binaries could not be written to %s: %s\n", g_so.bin_path, why);
+        pm_lock(&g_so.bin_lock);
+        g_so.bin.dirty = true; /* written again at the next save */
+        pm_unlock(&g_so.bin_lock);
+    }
 }
 
 void vk_so_stats(u64* made, u64* from_binary, u64* ms, u64* spirv_mb) {

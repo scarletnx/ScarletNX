@@ -49,6 +49,10 @@ bool snx_vk_shader_binaries_keep(SnxVkShaderBinaries* b, VkDevice dev, uint64_t 
    False when the host is out of memory. The caller gets data from the driver itself, outside a lock of its own */
 bool snx_vk_shader_binaries_put(SnxVkShaderBinaries* b, uint64_t key, const void* data, size_t size);
 int snx_vk_shader_binaries_save(SnxVkShaderBinaries* b, const char* path, size_t* saved, char* why, size_t n);
+/* b's file as snx_vk_shader_binaries_save writes it, for a caller that writes it itself once it has let go of the
+   lock b is under (snx_vk_write_replace): a copy the caller frees, *size its bytes; NULL when the host has no memory
+   for it */
+unsigned char* snx_vk_shader_binaries_image(const SnxVkShaderBinaries* b, size_t* size);
 void snx_vk_shader_binaries_free(SnxVkShaderBinaries* b);
 
 /* A shader object of info, whose code is SPIR-V: from b's binary of key where b has one the driver takes (*compiled

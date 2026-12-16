@@ -155,15 +155,12 @@ bool snx_vk_shader_binaries_keep(SnxVkShaderBinaries* b, VkDevice dev, uint64_t 
     return kept;
 }
 
-int snx_vk_shader_binaries_save(SnxVkShaderBinaries* b, const char* path, size_t* saved, char* why, size_t n) {
-    *saved = 0;
+unsigned char* snx_vk_shader_binaries_image(const SnxVkShaderBinaries* b, size_t* size) {
     size_t total = HEAD;
     for (size_t i = 0; i < b->count; ++i) total = snx_align_up(total + ENTRY + b->entries[i].size, 8);
+    *size = total;
     unsigned char* out = calloc(1, total);
-    if (!out) {
-        snprintf(why, n, "%zu bytes for the binaries cannot be allocated", total);
-        return -1;
-    }
+    if (!out) return NULL;
     memcpy(out, magic, sizeof magic);
     memcpy(out + 8, b->uuid, VK_UUID_SIZE);
     snx_st_le32(out + 8 + VK_UUID_SIZE, b->version);
@@ -175,6 +172,16 @@ int snx_vk_shader_binaries_save(SnxVkShaderBinaries* b, const char* path, size_t
         snx_st_le32(out + at + 8, (uint32_t)e->size);
         memcpy(out + at + ENTRY, b->blob + e->at, e->size);
         at = snx_align_up(at + ENTRY + e->size, 8);
+    }
+    return out;
+}
+int snx_vk_shader_binaries_save(SnxVkShaderBinaries* b, const char* path, size_t* saved, char* why, size_t n) {
+    *saved = 0;
+    size_t total;
+    unsigned char* out = snx_vk_shader_binaries_image(b, &total);
+    if (!out) {
+        snprintf(why, n, "%zu bytes for the binaries cannot be allocated", total);
+        return -1;
     }
     int failed = snx_vk_write_replace(path, out, total, why, n);
     free(out);
