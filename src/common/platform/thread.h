@@ -125,6 +125,15 @@ int plat_thread_idle(void);
 /* the calling thread's timed waits end as near to their time as the system can: Linux's timer slack of 1 ns, where
    the default lets one end 50 us late. Nothing elsewhere: 0, or -1 with errno */
 int plat_thread_exact_timers(void);
+/* thread Quality of Service / scheduling classes: 0, or -1 with errno */
+enum {
+    PLAT_QOS_BACKGROUND,
+    PLAT_QOS_UTILITY,
+    PLAT_QOS_DEFAULT,
+    PLAT_QOS_USER_INITIATED,
+    PLAT_QOS_USER_INTERACTIVE
+};
+int plat_thread_set_qos(int qos);
 /* the calling thread's id, as the system numbers threads (Linux's gettid, kept per thread). Safe in a signal handler
    once the thread has called it one time */
 uint32_t plat_tid(void);

@@ -100,7 +100,7 @@ endif()
 # a word, thread ids; the clocks and sleep (platform/time.h); the files (platform/file.h); the address space
 # (platform/vm.h); and shared libraries (platform/dl.h). No guest type, setting or SDL enters this target. The clocks,
 # the address space and a file's replace are snx_recompiler_base's, which the recompiler's core calls too
-add_library(scarletnx-platform STATIC platform/thread.c platform/thread_spawn.c platform/sleep.c platform/file.c
+add_library(scarletnx-platform STATIC platform/thread.c platform/thread_spawn.c platform/thread_qos.c platform/sleep.c platform/file.c
     platform/file_map.c platform/file_share.c platform/dl.c)
 set_target_properties(scarletnx-platform PROPERTIES C_STANDARD 23 C_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON)
 target_compile_definitions(scarletnx-platform PRIVATE _FILE_OFFSET_BITS=64 _CRT_SECURE_NO_WARNINGS)

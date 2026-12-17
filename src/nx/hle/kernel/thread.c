@@ -798,6 +798,7 @@ static void thread_run(KThread* t, u64 pc) {
 typedef char snx_check_guest_stats_slots[KTHREAD_MAX < GSTAT_SLOTS ? 1 : -1];
 static void thread_main(void* p) {
     KThread* t = (KThread*)p;
+    plat_thread_set_qos(PLAT_QOS_USER_INITIATED);
     t_hle.thread.cur = t;
     atomic_store_explicit(&g_host.thread.host_tid[kt_ix(t) - 1], plat_tid(), memory_order_relaxed);
 #if defined(SNX_TRACY)

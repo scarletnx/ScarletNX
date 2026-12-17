@@ -97,6 +97,7 @@ void audio_clock(void* arg) {
 #endif
     (void)arg;
     SNX_THREAD_NAME("audio");
+    plat_thread_set_qos(PLAT_QOS_USER_INTERACTIVE);
     for (;;) {
         pm_lock(&g_host.audio.lk);
         if (g_hle.audio.hold) {
