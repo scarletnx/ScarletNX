@@ -23,6 +23,16 @@
 
 /* the most blocks one block goes on to, a branch's target and the code after it */
 #define SUCCESSORS   2u
+/* A chunk's object stays under this: half the back end's call reach (snx_native_reach, 128 MiB on AArch64, as
+   nx/loader/module_a64.c's unit_ceiling), so every call inside it, wherever it falls, still reaches the island its
+   veneers to the rest of the module go in. A game of enough blocks (one of 1223564) once put them all in one
+   object past that reach (R_AARCH64_JUMP26, R_AARCH64_CALL26); a call inside it had no veneer of its own to fall
+   back on (link_elf.c only gives one a call between two objects), so the link failed */
+static SnxU64 chunk_ceiling(void) { return snx_native_reach(NULL) / 2; }
+/* instructions a chunk's object is guessed at no more than this many bytes of, before it is compiled and so its
+   real size known: conservative (a Thumb instruction's 2 bytes may become several of the back end's own), so a
+   first cut rarely comes out over chunk_ceiling, though split_chunks corrects it where one does */
+#define CHUNK_BYTES_AN_INSTRUCTION 24u
 
 typedef struct {
     uint32_t key, units;
@@ -249,6 +259,137 @@ static void find_worker(void* arg) {
         }
     }
 }
+/* one chunk: the sorted blocks from first to last, its object once made (data/size, as SnxLinkInput, though it's not
+   one until split_chunks is done with it and the caller builds the real objects[] from these), and whether it's
+   been compiled yet (made) */
+typedef struct {
+    size_t first, last;
+    unsigned char* data;
+    size_t size;
+    bool made;
+} Chunk;
+/* a chunk recompiled into its own native back end so its object stays its own: 3ds/aot/compiler.c's chunk, by
+   native_block instead of snx_arm_aot_block. False with why in error for a block the back end refuses (a block
+   discovery already made once into a chunk's object can't be refused the second time by the same back end, so this
+   is discover()'s failure path, not a new one) */
+static bool compile_chunk(const Discovery* d, const Block* blocks, Chunk* c, char* error, size_t error_size) {
+    Finder f = {.native = snx_native_arm_new()};
+    if (!f.native) {
+        snprintf(error, error_size, "%s back end: out of memory for a chunk's blocks", snx_native_name());
+        return false;
+    }
+    for (size_t i = c->first; i < c->last; ++i) {
+        Found k = {.key = blocks[i].key, .units = blocks[i].units};
+        const char* why = native_block(&f, d, &k);
+        if (why) {
+            snprintf(error, error_size, "the %s back end made no %s block at 0x%08x: %s", snx_native_name(),
+                     k.key & 1 ? "Thumb" : "ARM", (unsigned)(k.key & ~1u), why);
+            snx_native_arm_free(f.native);
+            return false;
+        }
+    }
+    const int rc = snx_native_arm_object(f.native, &c->data, &c->size, NULL);
+    if (rc) snprintf(error, error_size, "%s back end: out of memory for the object of %zu blocks", snx_native_name(),
+                     c->last - c->first);
+    else c->made = true;
+    snx_native_arm_free(f.native);
+    return !rc;
+}
+/* the chunks shared out to a worker per host core, each recompiling its blocks into an object of its own: a title of
+   a million blocks or so took some minutes on a few threads. chunks grows (split_chunks) when one's
+   object comes out over ceiling, so this runs more than once: next/made (not made's own count) decide what's left
+   to do on a later run, as nx/loader/module_a64.c's q->next and q->units[i].made do for its Queue */
+typedef struct {
+    const Discovery* d;
+    const Block* blocks;
+    Chunk* chunks;
+    size_t count, next, done; /* chunks still to compile: done, against count, not against each one's own made, so a
+                                 resplit's fresh halves (not made yet) get counted in again */
+    bool quiet, failed;
+    char error[512];
+    SnxWorkLock lock;
+} Chunked;
+static void chunk_worker(void* arg) {
+    Chunked* w = arg;
+    char error[512];
+    for (;;) {
+        snx_work_lock(&w->lock);
+        while (!w->failed && w->next < w->count && w->chunks[w->next].made) ++w->next;
+        size_t i = w->failed || w->next == w->count ? w->count : w->next++;
+        snx_work_unlock(&w->lock);
+        if (i >= w->count) return;
+        double start = snx_seconds();
+        bool ok = compile_chunk(w->d, w->blocks, &w->chunks[i], error, sizeof error);
+        double seconds = snx_seconds() - start;
+        snx_work_lock(&w->lock);
+        if (ok) {
+            ++w->done;
+            /* the progress line the launcher reads (gui/steps.c): the chunks done of those there are now */
+            if (!w->quiet) printf("Compiled %zu/%zu chunks of blocks (%.1f s)\n", w->done, w->count, seconds);
+        } else if (!w->failed) {
+            w->failed = true;
+            snprintf(w->error, sizeof w->error, "%s", error);
+        }
+        snx_work_unlock(&w->lock);
+    }
+}
+/* on jobs threads (discover()'s own count, the settings aot_threads and aot_threads_most give: its note already said
+   so once, so this doesn't ask again), whatever of w->chunks isn't made yet */
+static bool compile_chunks(Chunked* w, unsigned jobs) {
+    size_t left = w->count - w->done;
+    if (jobs > left) jobs = (unsigned)left;
+    if (jobs < 1) jobs = 1;
+    if (!w->quiet) printf("Recompiling %zu chunk%s of blocks on %u thread%s\n", left, left == 1 ? "" : "s", jobs,
+                          jobs == 1 ? "" : "s");
+    snx_work_lock_init(&w->lock);
+    snx_run_workers(jobs, chunk_worker, w);
+    snx_work_lock_destroy(&w->lock);
+    return !w->failed;
+}
+/* the chunks whose object came out over ceiling, each put back as two of about half its blocks (by units, the
+   instructions a block compiles, as nx's split_units splits a unit by its functions' instruction counts), to be
+   made by the next run of compile_chunks: w->chunks grows to fit. 1 when any was, 0 for none, or -1 with the reason
+   in w->error: a block that alone makes more than a chunk holds, which only --chunk sized too small could cause
+   (a cut by chunk_ceiling never puts one block alone over it, since a block's own size already bounded the cut) */
+static int split_chunks(Chunked* w, SnxU64 ceiling) {
+    size_t over = 0;
+    for (size_t i = 0; i < w->count; ++i) over += w->chunks[i].made && w->chunks[i].size > ceiling;
+    if (!over) return 0;
+    Chunk* chunks = calloc(w->count + over, sizeof *chunks);
+    if (!chunks) {
+        snprintf(w->error, sizeof w->error, "out of memory to split chunks");
+        return -1;
+    }
+    size_t n = 0;
+    for (size_t i = 0; i < w->count; ++i) {
+        Chunk* c = &w->chunks[i];
+        if (!c->made || c->size <= ceiling) {
+            chunks[n++] = *c;
+            continue;
+        }
+        if (c->last - c->first < 2) {
+            snprintf(w->error, sizeof w->error,
+                     "the block at 0x%08x alone makes an object of %.1f MiB, more than the %.1f MiB a chunk holds",
+                     (unsigned)(w->blocks[c->first].key & ~1u), (double)c->size / 1048576.0,
+                     (double)ceiling / 1048576.0);
+            free(chunks);
+            return -1;
+        }
+        size_t units = 0, half = 0, mid = c->first;
+        for (size_t k = c->first; k < c->last; ++k) units += w->blocks[k].units;
+        for (; mid + 1 < c->last && 2 * half < units; ++mid) half += w->blocks[mid].units;
+        if (mid == c->first) mid = c->first + 1;
+        free(c->data);
+        --w->done;
+        chunks[n++] = (Chunk){.first = c->first, .last = mid};
+        chunks[n++] = (Chunk){.first = mid, .last = c->last};
+    }
+    free(w->chunks);
+    w->chunks = chunks;
+    w->count = n;
+    w->next = 0;
+    return 1;
+}
 /* the blocks the image's entries reach, and the hints' (the blocks runs compiled at run time) at the path hints names,
    in rounds: each round's are made on the threads, then what follows them is queued for the next, in their order. The
    blocks are *native's on return (NULL for none), how many in *count */
@@ -338,6 +479,23 @@ static int by_key(const void* a, const void* b) {
     return (x > y) - (x < y);
 }
 
+/* where each chunk of the sorted blocks starts, + count after the last, into starts (count + 1 of them at most):
+   chunk instructions to a chunk (asked->chunk, as 3ds/aot/compiler.c's cut_chunks and nx's --chunk), or, for 0, a
+   chunk's guessed at no more than ceiling bytes (CHUNK_BYTES_AN_INSTRUCTION an instruction, as nx's unit_ceiling and
+   UNIT_BYTES_AN_INSTRUCTION). The chunks' count: split_chunks corrects a first cut that still came out too large */
+static size_t cut_chunks(const Block* blocks, size_t count, int chunk, SnxU64 ceiling, size_t* starts) {
+    const size_t most = chunk ? (size_t)chunk : ceiling / CHUNK_BYTES_AN_INSTRUCTION;
+    size_t chunks = 0, at = 0;
+    while (at < count) {
+        starts[chunks++] = at;
+        size_t units = 0;
+        do units += blocks[at++].units;
+        while (at < count && units < (most ? most : 1));
+    }
+    starts[chunks] = count;
+    return chunks;
+}
+
 /* ---- the index ---- */
 
 /* the descriptor, its tables' addresses the linker's */
@@ -394,13 +552,16 @@ int vita_aot_compile(const char* folder, const VitaImage* image, const SnxCliRec
                      size_t error_size) {
     Discovery d = {.image = image};
     SnxArmAotCount made = {0};
-    SnxNativeArm* native = NULL;
-    SnxLinkInput objects[3] = {{.name = "armlib"}, {.name = "index"}, {.name = "native blocks"}};
+    SnxLinkInput* objects = NULL;
     SnxLinkOutput linked = {NULL, 0};
     char *target = NULL, *staged = NULL, *recorded = NULL, note[160];
     Stub* stubs = NULL;
+    size_t* starts = NULL;
+    size_t chunks = 0, files = 0; /* files: armlib, the index, one for each chunk, once starts is cut */
     const char* exports[1] = {"snx_vita_module_v1"};
     int result = 1;
+    Chunked work = {0};
+    SnxNativeArm* discovered = NULL; /* the back end discovery made every block in */
     bool quiet = asked && asked->quiet;
     if (error_size) error[0] = 0;
     if (!snx_native_arm_available()) {
@@ -428,9 +589,8 @@ int vita_aot_compile(const char* folder, const VitaImage* image, const SnxCliRec
                      asked->jit_cache, VITA_HINTS_SUFFIX);
             goto done;
         }
-        if (!discover(&d, recorded, jobs, quiet, &native, &made, error, error_size)) goto done;
+        if (!discover(&d, recorded, jobs, quiet, &discovered, &made, error, error_size)) goto done;
     }
-    snx_arm_aot_report(&made, quiet ? NULL : stdout);
     if (d.count) qsort(d.blocks, d.count, sizeof *d.blocks, by_key); /* a NULL of none is no argument of it */
     target = vita_game_file(folder, VITA_MODULE_SUFFIX);
     staged = target ? snx_format("%s.tmp", target) : NULL;
@@ -438,30 +598,85 @@ int vita_aot_compile(const char* folder, const VitaImage* image, const SnxCliRec
         snprintf(error, error_size, "out of memory");
         goto done;
     }
-    if (made.native) {
-        unsigned char* object = NULL;
-        if (snx_native_arm_object(native, &object, &objects[2].size, NULL)) {
+    const SnxU64 ceiling = chunk_ceiling();
+    starts = malloc((d.count + 1) * sizeof *starts);
+    chunks = d.count && starts ? cut_chunks(d.blocks, d.count, asked ? asked->chunk : 0, ceiling, starts) : 0;
+    if (!starts) {
+        snprintf(error, error_size, "out of memory for native chunks");
+        goto done;
+    }
+    /* discovery made every block already, in one back end: where its object is no more than a chunk holds and no
+       --chunk asks for a cut, that object is the module's one chunk, and no block is made a second time */
+    Chunk whole = {.first = 0, .last = d.count};
+    if (d.count && !(asked && asked->chunk)) {
+        if (snx_native_arm_object(discovered, &whole.data, &whole.size, NULL)) {
             snprintf(error, error_size, "%s back end: out of memory for the object of %zu blocks", snx_native_name(),
-                     made.native);
+                     d.count);
             goto done;
         }
-        objects[2].data = object;
+        if (whole.size <= ceiling)
+            whole.made = true, chunks = 1;
+        else
+            free(whole.data), whole.data = NULL;
     }
-    if (!quiet) puts("Compiled 1/1 chunks of blocks"); /* the progress line the launcher reads */
+    snx_native_arm_free(discovered);
+    discovered = NULL;
+    work = (Chunked){.d = &d, .blocks = d.blocks, .count = chunks, .quiet = quiet};
+    if (chunks) {
+        work.chunks = calloc(chunks, sizeof *work.chunks);
+        if (!work.chunks) {
+            free(whole.data);
+            snprintf(error, error_size, "out of memory for native chunks");
+            goto done;
+        }
+        for (size_t i = 0; i < chunks; ++i) work.chunks[i] = (Chunk){.first = starts[i], .last = starts[i + 1]};
+        if (whole.made) {
+            work.chunks[0] = whole, work.done = 1;
+            if (!quiet) puts("Compiled 1/1 chunks of blocks"); /* the progress line the launcher reads */
+        }
+    }
+    for (;;) {
+        if (work.count > work.done && !compile_chunks(&work, jobs)) {
+            snprintf(error, error_size, "%s", work.error);
+            goto done;
+        }
+        const int split = split_chunks(&work, ceiling);
+        if (split < 0) {
+            snprintf(error, error_size, "%s", work.error);
+            goto done;
+        }
+        if (split == 0) break;
+    }
+    chunks = work.count; /* split_chunks may have grown it past the first cut */
+    files = 2 + chunks; /* armlib, the index, one for each chunk */
+    objects = calloc(files, sizeof *objects);
+    if (!objects) {
+        snprintf(error, error_size, "out of memory for native chunks");
+        goto done;
+    }
+    objects[0].name = "armlib", objects[1].name = "index";
+    for (size_t i = 0; i < chunks; ++i)
+        objects[2 + i] = (SnxLinkInput){work.chunks[i].data, work.chunks[i].size, "native blocks"};
+    snx_arm_aot_report(&made, quiet ? NULL : stdout); /* discovery counted each block once, where it made it */
     if (!index_object(image, d.blocks, d.count, &objects[1], error, error_size)) goto done;
     objects[0].data = (unsigned char*)snx_armlib_object, objects[0].size = (size_t)snx_armlib_object_size;
-    if (snx_link(objects, objects[2].data ? 3 : 2, exports, 1, snx_path_leaf(target), &linked, error, error_size))
-        goto done;
+    if (snx_link(objects, files, exports, 1, snx_path_leaf(target), &linked, error, error_size)) goto done;
     if (snx_write_file(staged, linked.data, linked.size) || plat_replace_file(staged, target)) {
         char why[256];
         snprintf(error, error_size, "cannot write %s: %s", target, snx_os_error(why, sizeof why));
         (void)remove(staged);
         goto done;
     }
-    if (!quiet) printf("Compiled %zu blocks into %s\n", d.count, target);
+    if (!quiet) printf("Compiled %zu blocks in %zu objects into %s\n", d.count, chunks + 1, target);
     result = 0;
 done:
-    for (unsigned i = 1; i < 3; ++i) free((void*)objects[i].data);
+    if (objects) /* objects[2..]'s data is work.chunks[i].data, freed below; only objects[1] (the index) is its own */
+        free((void*)objects[1].data);
+    free(objects);
+    if (work.chunks)
+        for (size_t i = 0; i < work.count; ++i) free(work.chunks[i].data);
+    free(work.chunks);
+    free(starts);
     free(stubs);
     free(linked.data);
     free(staged);
@@ -470,6 +685,6 @@ done:
     free(d.blocks);
     free(d.set);
     free(d.work);
-    snx_native_arm_free(native);
+    snx_native_arm_free(discovered);
     return result;
 }
