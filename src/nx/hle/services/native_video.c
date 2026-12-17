@@ -224,6 +224,7 @@ static void codec_reset(NativeVideoCodec* s) {
     if (s->tmem) kobj_unref(kobj_at(s->tmem));
     if (s->event) kobj_unref(kobj_at(s->event));
     *s = (NativeVideoCodec){.obj = s->obj, .encoder = s->encoder};
+    if (g_host.native_video.running) pc_broadcast(&g_host.native_video.idle);
 }
 /* signaled while the input ring has room and no packet waits for it */
 static void submission_event(NativeVideoCodec* s) {
@@ -436,8 +437,12 @@ static int codec_step(NativeVideoCodec* s) {
         nvideo_backlog_refill(&HOST(s)->backlog, s, backlog_take, s);
         if (!s->input_count) return 0;
         const NativeVideoInput* in = &s->inputs[s->input_head];
-        av_packet_move_ref(HOST(s)->sending, HOST(s)->packets[s->input_head]);
-        HOST(s)->has_sending = in->eos ? 2 : 1;
+        if (in->size) {
+            av_packet_move_ref(HOST(s)->sending, HOST(s)->packets[s->input_head]);
+            HOST(s)->has_sending = in->eos ? 3 : 1;
+        } else {
+            HOST(s)->has_sending = 2;
+        }
         if (in->eos) {
             s->eos = 1;
             s->eos_timestamp = in->timestamp;
@@ -445,6 +450,7 @@ static int codec_step(NativeVideoCodec* s) {
         nvideo_input_pop(s);
         nvideo_backlog_refill(&HOST(s)->backlog, s, backlog_take, s);
         submission_event(s);
+        pc_broadcast(&g_host.native_video.idle);
     }
     int end = HOST(s)->has_sending == 2;
     unlock_busy(s);
@@ -453,7 +459,7 @@ static int codec_step(NativeVideoCodec* s) {
     if (r == AVERROR(EAGAIN)) return 0; /* it holds pictures first: sent again after them */
     if (r < 0 && r != AVERROR_EOF) WARN_LIMIT(8, "gsv: the video decoder refused a packet (%d)\n", r);
     av_packet_unref(HOST(s)->sending);
-    HOST(s)->has_sending = 0;
+    HOST(s)->has_sending = HOST(s)->has_sending == 3 ? 2 : 0;
     return 1;
 }
 /* The decoder thread: every started codec's steps while one does something, then a wait for a command (kick) or for 2
@@ -505,7 +511,10 @@ void native_video_hold(void) {
     HostNativeVideo* h = &g_host.native_video;
     pm_lock(&h->lock);
     h->hold = 1;
-    if (h->running) pc_broadcast(&h->work);
+    if (h->running) {
+        pc_broadcast(&h->work);
+        pc_broadcast(&h->idle);
+    }
     while (h->running && !h->held) pc_wait(&h->idle, &h->lock, -1);
     pm_unlock(&h->lock);
 }
@@ -698,8 +707,17 @@ static int nn_gsv_INativeVideoCodec_Stop(SvcObj* self) {
     s->started = 0;
     s->eos = 0;
     submission_event(s);
+    if (g_host.native_video.running) pc_broadcast(&g_host.native_video.idle);
     LOG("gsv: video codec %u stopped after %u outputs\n", codec_index(s), s->frames);
     R_SUCCEED();
+}
+/* whether decoder_thread can make progress on codec s without the caller releasing an output image first */
+static int decoder_can_drain(NativeVideoCodec* s) {
+    const HostNativeVideo* h = &g_host.native_video;
+    if (h->hold || s->state != NVIDEO_CONFIGURED || !s->started) return 0;
+    if (HOST(s)->decoder.way == NVIDEO_DECODER_NONE) return 0;
+    if ((HOST(s)->frame->buf[0] || s->eos == 2) && !nvideo_image_next(s)) return 0;
+    return 1;
 }
 static int nn_gsv_INativeVideoCodec_Submit(SvcObj* self, IpcBuf input, u64 timestamp, u8 eos, u64* consumed) {
     NativeVideoCodec* s = self->data;
@@ -712,6 +730,17 @@ static int nn_gsv_INativeVideoCodec_Submit(SvcObj* self, IpcBuf input, u64 times
        movie library sends again until its output comes, is queued once */
     NativeVideoBacklog* b = &HOST(s)->backlog;
     int way = nvideo_submit_way(s, b, (u32)input.size, timestamp, eos);
+    if (way == NVIDEO_REFUSE_KEEP && decoder_can_drain(s)) {
+        kick();
+        u64 deadline = plat_ns() + 200000000ull; /* 200 ms safety bound */
+        while (way == NVIDEO_REFUSE_KEEP && decoder_can_drain(s)) {
+            u64 now = plat_ns();
+            if (now >= deadline) break;
+            pc_wait(&g_host.native_video.idle, &g_host.native_video.lock, (i64)(deadline - now));
+            R_UNLESS(s->state == NVIDEO_CONFIGURED, NVIDEO_BAD_STATE);
+            way = nvideo_submit_way(s, b, (u32)input.size, timestamp, eos);
+        }
+    }
     if (way == NVIDEO_REFUSE_AGAIN || way == NVIDEO_REFUSE_KEEP) kick(); /* the decoder thread takes some on */
     if (way == NVIDEO_TAKE_SAME_END) {
         *consumed = 0;
@@ -736,34 +765,36 @@ static int nn_gsv_INativeVideoCodec_Submit(SvcObj* self, IpcBuf input, u64 times
                        codec_index(s), (unsigned long long)(b->bytes >> 10));
             R_THROW(NVIDEO_INPUT_FULL);
         }
-        AVPacket* pkt = NULL;
-        if (input.size) {
-            if (!(pkt = av_packet_alloc()) || av_new_packet(pkt, (int)input.size) < 0) {
-                av_packet_free(&pkt);
-                R_THROW(NVIDEO_INPUT_FULL);
+        if (input.size || eos) {
+            AVPacket* pkt = NULL;
+            if (input.size) {
+                if (!(pkt = av_packet_alloc()) || av_new_packet(pkt, (int)input.size) < 0) {
+                    av_packet_free(&pkt);
+                    R_THROW(NVIDEO_INPUT_FULL);
+                }
+                memcpy(pkt->data, GP(input.addr), (size_t)input.size);
+                pkt->pts = (i64)timestamp;
             }
-            memcpy(pkt->data, GP(input.addr), (size_t)input.size);
-            pkt->pts = (i64)timestamp;
-            if (nvideo_backlog_push(b, pkt, (u32)input.size, timestamp, 0)) {
+            if (nvideo_backlog_push(b, pkt, (u32)input.size, timestamp, eos != 0)) {
                 av_packet_free(&pkt);
                 R_THROW(NVIDEO_INPUT_FULL);
             }
         }
-        if (eos && nvideo_backlog_push(b, NULL, 0, timestamp, 1)) R_THROW(NVIDEO_INPUT_FULL);
         nvideo_backlog_keep(b, (u32)input.size, timestamp, eos);
         R_THROW(NVIDEO_INPUT_FULL);
     }
-    if (input.size) {
-        int slot = nvideo_input_push(s, (u32)input.size, timestamp, 0);
-        AVPacket* pkt = HOST(s)->packets[slot];
-        if (av_new_packet(pkt, (int)input.size) < 0) {
-            s->input_count--;
-            R_THROW(NVIDEO_NO_ROOM);
+    if (input.size || eos) {
+        int slot = nvideo_input_push(s, (u32)input.size, timestamp, eos != 0);
+        if (input.size) {
+            AVPacket* pkt = HOST(s)->packets[slot];
+            if (av_new_packet(pkt, (int)input.size) < 0) {
+                s->input_count--;
+                R_THROW(NVIDEO_NO_ROOM);
+            }
+            memcpy(pkt->data, GP(input.addr), (size_t)input.size);
+            pkt->pts = (i64)timestamp;
         }
-        memcpy(pkt->data, GP(input.addr), (size_t)input.size);
-        pkt->pts = (i64)timestamp;
     }
-    if (eos) nvideo_input_push(s, 0, timestamp, 1);
     wake_decoder(s);
     *consumed = input.size;
     R_SUCCEED();
