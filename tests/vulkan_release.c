@@ -20,8 +20,10 @@ void vk_release_events(void);
 void vk_compute_land_through(u64);
 void vk_land_through(u64);
 void vk_mirror_publish(void);
-void vk_wait_submit(u64);
-void vk_compute_wait(u64);
+void vk_wait_submit_at(u64, const char*, int);
+void vk_compute_wait_at(u64, const char*, int);
+#define vk_wait_submit(value)  vk_wait_submit_at(value, __FILE__, __LINE__) /* as vk.h does */
+#define vk_compute_wait(value) vk_compute_wait_at(value, __FILE__, __LINE__)
 void vk_submit_progress(u64* submitted, u64* done);
 void vk_compute_progress(u64* submitted, u64* done);
 void vk_gfx_image_land(void);
@@ -61,6 +63,7 @@ void vk_query_pred_drop(u32);
 int vk_query_pred_compare(u64, u32*);
 int vk_render_predicate(u64 a, int equal, u32* pred);
 void vk_render_predicate_drop(u32 pred);
+void vk_render_predicate_log(void);
 enum { VK_CBV_LAND_RELEASE = 1 }; /* vk.h's */
 void vk_cbv_land_all(int why);
 typedef struct {
@@ -230,10 +233,10 @@ void vk_mirror_publish(void) {
     assert(lock_depth);
     mirror_unpublished = 0;
 }
-void vk_wait_submit(u64 gate) {
+void vk_wait_submit_at(u64 gate, [[maybe_unused]] const char* file, [[maybe_unused]] int line) {
     if (gate > waited_graphics) waited_graphics = gate;
 }
-void vk_compute_wait(u64 gate) {
+void vk_compute_wait_at(u64 gate, [[maybe_unused]] const char* file, [[maybe_unused]] int line) {
     if (gate > waited_compute) waited_compute = gate;
 }
 /* the GPU has done every submit up to gpu_done, and every compute batch */

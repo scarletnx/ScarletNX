@@ -166,39 +166,19 @@ static void rp_record(void) {
 /* the passes ended since the last stats, by the call site that ended them (a site is its file's literal and a line),
    under the GPU thread as vk_render_end_at is */
 #define PASS_SITES 64
-static struct {
-    const char* file;
-    int line;
-    u64 n;
-} g_pass_ends[PASS_SITES];
-static void pass_end_count(const char* file, int line) {
-    for (u32 i = 0; i < PASS_SITES; i++) {
-        if (!g_pass_ends[i].file) {
-            g_pass_ends[i].file = file;
-            g_pass_ends[i].line = line;
-        }
-        if (g_pass_ends[i].file == file && g_pass_ends[i].line == line) {
-            g_pass_ends[i].n++;
-            return;
-        }
-    }
-}
+static VkSite g_pass_ends[PASS_SITES];
+static void pass_end_count(const char* file, int line) { vk_site_add(g_pass_ends, PASS_SITES, file, line, 0); }
 void vk_pass_ends_log(void) {
-    u64 total = 0;
+    u64 total = 0, n, ns;
+    const VkSite* p;
     for (u32 i = 0; i < PASS_SITES && g_pass_ends[i].file; i++) total += g_pass_ends[i].n;
     if (!total) return;
-    for (u32 k = 0; k < 8; k++) {
-        u32 best = PASS_SITES;
-        for (u32 i = 0; i < PASS_SITES && g_pass_ends[i].file; i++)
-            if (g_pass_ends[i].n && (best == PASS_SITES || g_pass_ends[i].n > g_pass_ends[best].n)) best = i;
-        if (best == PASS_SITES) break;
-        const char* f = strrchr(g_pass_ends[best].file, '/');
-        LOG("vulkan:   %llu passes (%.0f%%) ended at %s:%d\n", (unsigned long long)g_pass_ends[best].n,
-            100.0 * (double)g_pass_ends[best].n / (double)total, f ? f + 1 : g_pass_ends[best].file,
-            g_pass_ends[best].line);
-        g_pass_ends[best].n = 0;
+    for (u32 k = 0; k < 8 && (p = vk_site_take(g_pass_ends, PASS_SITES, &n, &ns)); k++) {
+        const char* f = strrchr(p->file, '/');
+        LOG("vulkan:   %llu passes (%.0f%%) ended at %s:%d\n", (unsigned long long)n, 100.0 * (double)n / (double)total,
+            f ? f + 1 : p->file, p->line);
     }
-    for (u32 i = 0; i < PASS_SITES && g_pass_ends[i].file; i++) g_pass_ends[i].n = 0;
+    while (vk_site_take(g_pass_ends, PASS_SITES, &n, &ns)) {} /* the rest, zeroed */
 }
 
 int vk_render_begun(void) { return g_rp[t_rc].open && (g_rp[t_rc].begun || g_rp[t_rc].clears); }
@@ -12131,6 +12111,31 @@ retry:
                                        run_plain)
                      : 0;
     if (kept && fs_spec != ke->k.fs_spec) kept = 0;
+    /* async_pipelines: a kept draw whose pipeline a worker still makes is dropped here, before its vertex buffers,
+       storage, sets, per-draw block, indices and pass. The recording thread drops such a draw at its bind
+       (rec_drop_draw), after all of that was made for it. The kept key is this draw's key but for the feedback loop,
+       topology class and polygon mode, which are known only below. So only where those can't differ from the kept
+       key's: feedback is either absent or dynamic state (0 in each key), and the draw isn't made into lines or points
+       (edges, which stays 0 below when it is 0 here). Not a draw that captures transform feedback: its buffers'
+       counters go on from what the draws before it bound */
+    if (kept && !check && g_settings.async_pipelines && (!g_vk.has_feedback || g_vk.has_feedback_dynamic) && !edges &&
+        !xfb_on && targets_skippable(rt, n, zt) &&
+        ke->k.topo_class == (mesh ? 0 : topology_class(topology_vk(topology))) &&
+        ke->k.polygon == polygon_mode(&ds->rkey)) {
+        int pending;
+        (void)vk_pipeline_now(ke->pipe, &pending);
+        if (pending) {
+            g_vk_draw_kept++;
+            ke->used = ++g_draw[t_rc].use;
+            g_draw[t_rc].last = found;
+            g_draw[t_rc].fs = fs;
+            g_vk_skipped++;
+            if (g_vk_async_early++ % 1000 == 0)
+                LOG("vulkan: %llu draws skipped before their setup while their pipelines were made (async_pipelines)\n",
+                    (unsigned long long)g_vk_async_early);
+            return;
+        }
+    }
     if (!kept) pure = 0;
     PipeKey made_k;
     VertexPlan made_pl;
@@ -12465,7 +12470,7 @@ resolved:
         g_mesh_groups = task_groups > g_mesh_cap ? g_mesh_cap : task_groups;
         if (task_groups > g_mesh_cap)
             LOG_LIMIT(4,
-                      "vulkan: a mesh draw of %u task workgroups keeps the first %u, the most the compute-task path's "
+                      "vulkan: a mesh draw of %u task workgroups keeps the first %llu, the most the compute-task path's "
                       "buffer holds for its payload\n",
                       task_groups, g_mesh_cap);
         if (host) {

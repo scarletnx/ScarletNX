@@ -692,6 +692,16 @@ u64 g_rec_seq;  /* under vk_lock too (vk.h) */
 _Thread_local u32 t_rec_neutral;
 static int g_rec_unbound;
 static u64 g_rec_dropped, g_rec_skipped;
+/* the same for the commands made at once (vk_record=0, the GPU thread's): a stand-in whose pipeline failed bound
+   nothing, and the draws after it reached the driver with the last pipeline or none, which a driver may crash on
+   (Lichii fe6a388 saw Mesa's ANV crash in vkCmdDraw) */
+static int g_direct_unbound;
+static u64 g_direct_dropped;
+static int direct_drop_draw(void) {
+    if (!g_direct_unbound) return 0;
+    if (!g_direct_dropped++) WARN("vulkan: a pipeline couldn't be made: its draws are dropped\n");
+    return 1;
+}
 static int g_rec_async; /* render.c's rec_async_pass: async_pipelines may skip the next draws */
 typedef struct {
     VkCommandBuffer cb;
@@ -749,6 +759,7 @@ void rec_CmdBindPipeline(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline 
     }
     if (!rec_on(cb)) {
         VkPipeline pipe = vk_pipeline_resolve(p);
+        if (bp == VK_PIPELINE_BIND_POINT_GRAPHICS) g_direct_unbound = !pipe;
         if (pipe) vk_pipeline_bind(cb, bp, pipe);
         return;
     }
@@ -925,7 +936,7 @@ static void draw_run(const void* p) {
 void rec_CmdDraw(VkCommandBuffer cb, u32 vertices, u32 instances, u32 first_vertex, u32 first_instance) {
     if (!rec_on(cb)) {
         vk_checkpoint(cb, "draw", g_rec_tag[0], g_rec_tag[1], vertices, instances, first_vertex);
-        vkCmdDraw(cb, vertices, instances, first_vertex, first_instance);
+        if (!direct_drop_draw()) vkCmdDraw(cb, vertices, instances, first_vertex, first_instance);
         return;
     }
     const u64 was = g_pending;
@@ -952,7 +963,7 @@ void rec_CmdDrawIndexed(VkCommandBuffer cb, u32 indices, u32 instances, u32 firs
                         u32 first_instance) {
     if (!rec_on(cb)) {
         vk_checkpoint(cb, "draw_indexed", g_rec_tag[0], g_rec_tag[1], indices, instances, first_index);
-        vkCmdDrawIndexed(cb, indices, instances, first_index, vertex_offset, first_instance);
+        if (!direct_drop_draw()) vkCmdDrawIndexed(cb, indices, instances, first_index, vertex_offset, first_instance);
         return;
     }
     const u64 was = g_pending;
@@ -1028,7 +1039,7 @@ void rec_CmdDrawIndirect(VkCommandBuffer cb, int indexed, VkBuffer buf, VkDevice
     DrawIndirectArgs a = {cb, buf, count_buf, off, count_off, (indexed ? 1u : 0u) | (count_buf ? 2u : 0u), max,
                           stride, {g_rec_tag[0], g_rec_tag[1]}};
     if (!rec_on(cb)) {
-        draw_indirect_now(&a);
+        if (!direct_drop_draw()) draw_indirect_now(&a);
         return;
     }
     DrawIndirectArgs* x = rec_push(draw_indirect_run, sizeof *x);
