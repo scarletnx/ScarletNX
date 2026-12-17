@@ -375,6 +375,17 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/clear.frag NAME snx_clear_fs_uint_spv HEADER
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/clear.frag NAME snx_clear_fs_sint_spv HEADER nx/gpu/vk/internal_spv.h
                TARGET vulkan1.2 DEFINES CLEAR_SINT)
 set(components core kernel hle video gpu platform shader vk)
+if(APPLE)
+    snx_component(mtl gpu/mtl/mtl_renderer.m gpu/mtl/mtl_memory.m gpu/mtl/mtl_present.m
+                      gpu/mtl/mtl_shader.m gpu/mtl/mtl_texture.m gpu/mtl/mtl_render.m gpu/mtl/mtl_compute.m)
+    target_compile_options(snx_mtl PRIVATE -fobjc-arc)
+    target_compile_definitions(snx_mtl PUBLIC SNX_WITH_MTL)
+    target_link_libraries(snx_mtl PUBLIC snx_spirv_cross "-framework Metal" "-framework QuartzCore" "-framework Foundation")
+    target_compile_definitions(snx_gpu PUBLIC SNX_WITH_MTL)
+    target_compile_definitions(snx_platform PUBLIC SNX_WITH_MTL)
+    target_compile_definitions(snx_vk PUBLIC SNX_WITH_MTL)
+    list(APPEND components mtl)
+endif()
 # third-party code, cmake/dependencies.cmake
 set_source_files_properties("${volk_SOURCE_DIR}/volk.c" PROPERTIES COMPILE_OPTIONS
                             "${snx_third_party_flags}")

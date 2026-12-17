@@ -746,6 +746,15 @@ setting Thread stack (MB)
     perf
     help The host stack of each of the game's threads, in MB: a game's deep calls take it. Less leaves address space
     help for more threads where a device has little, and a game that calls very deep may then stop
+setting Metal renderer
+    key metal_renderer
+    label Metal renderer
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help Apple only: 1 = draw with the native Metal renderer instead of Vulkan. It is experimental, and the
+    help Vulkan renderer stays the default. Other hosts ignore it
 setting GPU pstate
     label GPU clocks held
     key gpu_pstate

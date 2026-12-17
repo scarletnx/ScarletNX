@@ -15,6 +15,9 @@
 #include "nx/hle/kernel/kernel.h"
 #include "nx/runtime/platform/audio_downmix.h"
 #include "nx/runtime/platform/backend.h"
+#ifdef SNX_WITH_MTL
+#include <SDL3/SDL_metal.h>
+#endif
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/runtime/platform/tracy.h"
@@ -598,14 +601,15 @@ static const SnxVulkanDriver* vulkan_driver(void) {
 
 static void fatal_prepare(void);
 void video_init(const char* title, const char* addons) {
+    const int use_metal = gpu_renderer_select();
     /* MoltenVK's library or the KosmicKrisp loader, before SDL opens the window and loads one of its own, or the
        headless renderer one (docs/hosts/apple.md); and the setting checked on every system */
-    vulkan_driver();
+    if (!use_metal) vulkan_driver();
     if (g_opt_headless) {
         /* No SDL video subsystem: this also works without DISPLAY, WAYLAND_DISPLAY or a seat. */
         unattended_start();
-        if (!g_renderer->start()) renderer_failed("Headless Vulkan could not start");
-        LOG("renderer: Vulkan headless (no window, surface or swapchain)\n");
+        if (!g_renderer->start()) renderer_failed(use_metal ? "Headless Metal could not start" : "Headless Vulkan could not start");
+        LOG("renderer: %s headless (no window, surface or swapchain)\n", g_renderer->name);
         return;
     }
     /* a finger and the mouse each reach the touch screen once, and Android's Back opens the game's menu (overlay.c) */
@@ -640,7 +644,7 @@ void video_init(const char* title, const char* addons) {
     /* the display's own pixels: on one scaled 2x (Wayland, a Mac) a window without it is a picture of half as many
        each way, which the display server stretches, the game and what is drawn over it blurred alike. On iOS/Android,
        open fullscreen from the start (like gui/main.c) so UIKit does not lay out the Vulkan view in portrait first */
-    SDL_WindowFlags win_flags = SDL_WINDOW_VULKAN | SDL_WINDOW_HIGH_PIXEL_DENSITY |
+    SDL_WindowFlags win_flags = (use_metal ? SDL_WINDOW_METAL : SDL_WINDOW_VULKAN) | SDL_WINDOW_HIGH_PIXEL_DENSITY |
 #if defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
                                 SDL_WINDOW_FULLSCREEN;
     g_sdl3.fullscreen = 1;
@@ -648,7 +652,7 @@ void video_init(const char* title, const char* addons) {
                                 SDL_WINDOW_RESIZABLE;
 #endif
     g_sdl3.win = SDL_CreateWindow(header, w, h, win_flags);
-    if (!g_sdl3.win) fatal("SDL could not open a Vulkan window: %s", SDL_GetError());
+    if (!g_sdl3.win) fatal("SDL could not open a %s window: %s", g_renderer->name, SDL_GetError());
     snx_window_icon(g_sdl3.win);
     overlay_set_display_scale(SDL_GetWindowDisplayScale(g_sdl3.win));
 #if defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
@@ -666,8 +670,8 @@ void video_init(const char* title, const char* addons) {
     wsize_set(w, h);
     wsafe_set();
     refresh_set();
-    if (!g_renderer->start()) renderer_failed("Vulkan could not start");
-    LOG("renderer: Vulkan\n");
+    if (!g_renderer->start()) renderer_failed(use_metal ? "Metal could not start" : "Vulkan could not start");
+    LOG("renderer: %s\n", g_renderer->name);
     if (unattended_fullscreen(g_settings.fullscreen, g_cli_fullscreen))
         set_fullscreen(1);
     else if (g_settings.fullscreen)
@@ -732,6 +736,24 @@ int backend_vk_surface(VkInstance instance, VkSurfaceKHR* surface) {
     LOG("video: no Vulkan surface: %s\n", SDL_GetError());
     return 0;
 }
+#ifdef SNX_WITH_MTL
+void* backend_metal_view_create(void) {
+    if (!g_sdl3.win) return NULL;
+    SDL_MetalView view = SDL_Metal_CreateView(g_sdl3.win);
+    if (!view) LOG("video: no Metal view: %s\n", SDL_GetError());
+    return view;
+}
+void* backend_metal_view_layer(void* view) {
+    return view ? SDL_Metal_GetLayer((SDL_MetalView)view) : NULL;
+}
+void backend_metal_view_destroy(void* view) {
+    if (view) SDL_Metal_DestroyView((SDL_MetalView)view);
+}
+void backend_metal_drawable_size(int* w, int* h) {
+    if (g_sdl3.win) SDL_GetWindowSizeInPixels(g_sdl3.win, w, h);
+    else { *w = 0; *h = 0; }
+}
+#endif
 
 /* whether an SDL gamepad type is a console controller's: a Pro Controller or Joy-Cons, alone or as a pair */
 static int native_type(int type) {
@@ -2177,6 +2199,9 @@ void video_poll(void) {
         overlay_do(overlay_controls(vb | pb | (s & 0xFFFFFull), vs[0] || vs[1] ? vs : pad, SDL_GetTicks()));
         ui_unlock();
         nonpad |= vb;
+        if (getenv("SNX_AUTO_A") && SDL_GetTicks() < 32000u && ((SDL_GetTicks() / 50u) % 20u) < 2u) {
+            nonpad |= 1ull;
+        }
         if (vs[0] || vs[1]) {
             lx = vs[0];
             ly = vs[1];

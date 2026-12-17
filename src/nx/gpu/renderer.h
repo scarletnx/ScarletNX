@@ -286,8 +286,14 @@ typedef struct Renderer {
 } Renderer;
 
 extern const Renderer vk_renderer;
-/* the Vulkan renderer, windowed or headless */
+#ifdef SNX_WITH_MTL
+extern const Renderer mtl_renderer;
+#endif
+/* the active renderer (Vulkan by default, or Metal on Apple when the setting metal_renderer is on) */
 extern const Renderer* g_renderer;
+/* selects g_renderer from the setting metal_renderer before start(); returns 1 when Metal is selected */
+int gpu_renderer_select(void);
+int gpu_renderer_is_metal(void);
 
 /* shared state (gpu/renderer.c) */
 extern int g_renderer_up; /* the renderer started */

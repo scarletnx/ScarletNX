@@ -422,6 +422,12 @@
         "url": "https://storage.googleapis.com/downloads.webmproject.org/test_data/libvpx/vp90-2-22-svc_1280x720_3.ivf.md5",
         "version": "1"
     },
+    "spirv-cross": {
+        "hash": "10d1888cc430bb2bf39683d68054ab57e92b9474b3ddddbff4dd171a5c5da4dc332dd65b2d10f1a54dbbb1dd2e01d7c7735cbff97cd9512c2995673362c58cec",
+        "package": "SPIRV-Cross",
+        "repo": "KhronosGroup/SPIRV-Cross",
+        "version": "vulkan-sdk-1.4.363.0"
+    },
     "spirv-headers": {
         "hash": "97271ca47dd397af9a87ee050d88ab81566214e36a4c4f42f95aa61969bf6393dc9a94e5143a07b0b4c1414ccf61ec03884b5ce27ee80e216371733d70dc52bd",
         "package": "SPIRV-Headers",
