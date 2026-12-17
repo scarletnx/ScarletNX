@@ -275,6 +275,18 @@ static const SnxModule* load_pack(const char* path) {
         (double)need[0] / 1048576.0, (double)need[1] / 1048576.0, (double)need[2] / 1048576.0, (double)size / 1e6);
     loader = snx_code_loader_new_regions(need, error, sizeof(error));
     if (!loader) fatal_as(SNX_ERROR_CODE_OLD, "The game's code cannot be loaded: %s", error);
+#if defined(IOS_JIT)
+    /* iOS: prepare the JIT service's arena now, while the debugger is still attached (load_pack runs early in
+       main(), before StikDebug is suspended). jit_init() later reuses it instead of calling ios_jit_prepare again */
+    {
+        char e[256];
+        g_ios_jit_loader = (void*)snx_code_loader_new(0, e, sizeof(e));
+        if (g_ios_jit_loader)
+            LOG("game: pre-prepared 128 MiB for the JIT service while the debugger was attached\n");
+        else
+            LOG("game: could not pre-prepare the JIT service's arena (%s); the JIT may fail to start\n", e);
+    }
+#endif
     names[0] = "snx_module";
     if (snx_code_load(loader, &rtlib, 1, NULL, 0, NULL, error, sizeof(error)) ||
         snx_code_load(loader, inputs, count, names, 1, &address, error, sizeof(error)))
