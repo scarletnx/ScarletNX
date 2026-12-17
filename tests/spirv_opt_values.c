@@ -871,6 +871,82 @@ int main(void) {
     }
 
     /* nothing to do */
+    /* A load of a Function variable after a store of the whole variable in its block is the stored value: the
+       load goes, and what read it reads the value */
+    begin(&m);
+    function(&m);
+    put(&m, VARIABLE, 3, (uint32_t)T, (uint32_t)V0, (uint32_t)FUNCTION_STORAGE);
+    put(&m, LOAD, 3, (uint32_t)T, (uint32_t)A, (uint32_t)IN);
+    put(&m, STORE, 2, (uint32_t)V0, (uint32_t)A);
+    put(&m, LOAD, 3, (uint32_t)T, (uint32_t)B, (uint32_t)V0);
+    put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)B);
+    end(&m);
+    left = run(&m, &o);
+    check(!count(&o, left, LOAD, B) && find(&o, left, STORE, 1)[1] == OUT && find(&o, left, STORE, 1)[2] == A,
+          "a load after a store to its Function variable in the block is the stored value");
+    /* the last of two stores is the one a load reads */
+    begin(&m);
+    function(&m);
+    put(&m, VARIABLE, 3, (uint32_t)T, (uint32_t)V0, (uint32_t)FUNCTION_STORAGE);
+    put(&m, LOAD, 3, (uint32_t)T, (uint32_t)A, (uint32_t)IN);
+    put(&m, LOAD, 3, (uint32_t)T, (uint32_t)C, (uint32_t)PUSH);
+    put(&m, STORE, 2, (uint32_t)V0, (uint32_t)A);
+    put(&m, STORE, 2, (uint32_t)V0, (uint32_t)C);
+    put(&m, LOAD, 3, (uint32_t)T, (uint32_t)B, (uint32_t)V0);
+    put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)B);
+    end(&m);
+    left = run(&m, &o);
+    check(!count(&o, left, LOAD, B) && find(&o, left, STORE, 2)[2] == C, "a load reads the last store before it");
+    /* what may write the variable between the two keeps the load: a store through an access chain into it, a call,
+       a copy, an instruction of no known layout, a store through a pointer of unknown origin; so does a load of
+       another type, and a load in another block */
+    for (int k = 0; k < 7; k++) {
+        static const char* const what[7] = {"a store through an access chain into the variable keeps its load",
+                                            "a call between the store and the load keeps the load",
+                                            "a copy between the store and the load keeps the load",
+                                            "an unknown instruction between the store and the load keeps the load",
+                                            "a store through a parameter between them keeps the load",
+                                            "a load of another type than the stored value's stays",
+                                            "a load in another block than the store stays"};
+        begin(&m);
+        function(&m);
+        put(&m, VARIABLE, 3, (uint32_t)T, (uint32_t)V0, (uint32_t)FUNCTION_STORAGE);
+        put(&m, LOAD, 3, (uint32_t)T, (uint32_t)A, (uint32_t)IN);
+        if (k == 4) put(&m, COPY_OBJECT, 3, (uint32_t)T, (uint32_t)D, (uint32_t)V0);
+        put(&m, STORE, 2, (uint32_t)V0, (uint32_t)A);
+        if (k == 0) {
+            put(&m, ACCESS_CHAIN, 4, (uint32_t)T, (uint32_t)C, (uint32_t)V0, (uint32_t)X);
+            put(&m, STORE, 2, (uint32_t)C, (uint32_t)X);
+        } else if (k == 1)
+            put(&m, FUNCTION_CALL, 3, (uint32_t)T, (uint32_t)C, (uint32_t)F2);
+        else if (k == 2)
+            put(&m, COPY_MEMORY, 2, (uint32_t)V0, (uint32_t)IN);
+        else if (k == 3)
+            put(&m, GROUP_NON_UNIFORM_BALLOT, 4, (uint32_t)T, (uint32_t)C, (uint32_t)X, (uint32_t)X);
+        else if (k == 4)
+            put(&m, STORE, 2, (uint32_t)D, (uint32_t)X);
+        else if (k == 6) {
+            put(&m, BRANCH, 1, (uint32_t)L1);
+            put(&m, LABEL, 1, (uint32_t)L1);
+        }
+        put(&m, LOAD, 3, (uint32_t)(k == 5 ? T2 : T), (uint32_t)B, (uint32_t)V0);
+        put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)B);
+        end(&m);
+        left = run(&m, &o);
+        check(count(&o, left, LOAD, B) == 1, what[k]);
+    }
+    /* a store to a variable declared outside the functions writes no Function variable */
+    begin(&m);
+    function(&m);
+    put(&m, VARIABLE, 3, (uint32_t)T, (uint32_t)V0, (uint32_t)FUNCTION_STORAGE);
+    put(&m, LOAD, 3, (uint32_t)T, (uint32_t)A, (uint32_t)IN);
+    put(&m, STORE, 2, (uint32_t)V0, (uint32_t)A);
+    put(&m, STORE, 2, (uint32_t)SSBO, (uint32_t)X);
+    put(&m, LOAD, 3, (uint32_t)T, (uint32_t)B, (uint32_t)V0);
+    put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)B);
+    end(&m);
+    left = run(&m, &o);
+    check(!count(&o, left, LOAD, B), "a store to a variable outside the functions keeps the stored value");
     begin(&m);
     function(&m);
     put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)X);
