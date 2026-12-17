@@ -1660,7 +1660,7 @@ static int gfx_overlay(u64 gva, u64 len, VkBuffer dst, u64 dst_off, u8* host,
     out_near(&l, gva, len, &q);
     memset(&c, 0, sizeof c);
     c.dst = dst;
-    if (!gap) { /* into a buffer the draws recorded so far read in place: after all of their work, not the writers' alone */
+    if (!gap && l.n > 0) { /* into a buffer the draws recorded so far read in place: after all of their work, not the writers' alone */
         vk_render_end();
         copy_barrier(vk_buffer_stages(), out_access(), VK_PIPELINE_STAGE_2_COPY_BIT,
                      VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
@@ -2196,7 +2196,24 @@ static int gfx_composed_pages(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* o
     if (!g_src_plain || !vk_pages_on() || vk_uma_pending(gva, len) || vk_release_pending(gva, len) ||
         vk_pages_get(gva, len, align, buf, off) <= 0)
         return 0;
+    const u64 sub = vk_submit_number(), adds = vk_buf_adds(), pgen = vk_pages_fill_gen(), ggen = gpu_mem_generation();
+    static struct {
+        u64 gva, len, off, sub, adds, pgen, ggen;
+        VkBuffer buf;
+    } ov_memo[16];
+    static u32 ov_next;
+    for (int k = 0; k < 16; k++) {
+        if (ov_memo[k].sub == sub && ov_memo[k].adds == adds && ov_memo[k].pgen == pgen && ov_memo[k].ggen == ggen &&
+            ov_memo[k].buf == *buf && ov_memo[k].off == *off && ov_memo[k].gva == gva && ov_memo[k].len == len) {
+            if (copy_stats_on()) {
+                g_composed_pages++;
+                g_composed_pages_bytes += len;
+            }
+            return 1;
+        }
+    }
     (void)gfx_overlay(gva, len, *buf, *off, NULL, NULL, NULL);
+    ov_memo[ov_next++ & 15u] = (typeof(ov_memo[0])){gva, len, *off, sub, adds, pgen, ggen, *buf};
     if (copy_stats_on()) {
         g_composed_pages++;
         g_composed_pages_bytes += len;
@@ -4376,6 +4393,12 @@ static int patch_apply(const Vb* e, Patch* pt) {
         at += r[k].size;
     }
     if (copy_stats_on()) g_copy_owned += bytes;
+    if (e->frame != vk_submit_number()) {
+        /* No draw in this submission has read e->buf yet: copy ahead of the submission's passes without breaking them. */
+        rec_CmdCopyBuffer(vk_cmd_upload(0), sb, e->buf, pt->n, r);
+        g_buffer.ahead++;
+        return 1;
+    }
     vk_render_end(); /* copies happen outside rendering passes */
     /* the draws recorded and submitted before read the old bytes, and an earlier patch wrote them: both are done
        before the copy writes */
@@ -4570,31 +4593,41 @@ u64 vk_buf_ahead(void) { return g_buffer.ahead; }
    pass. Draws over the results of the GPU's engines landed them, a wait for the GPU each */
 /* the owners over guest memory [cpu, cpu + len) as a hash: each one's place, resource and write serial. A new owner,
    one landed or let go, and a write to one (vk_own_res_wrote) each change it */
-static u64 owners_sig(u64 cpu, u64 len) {
+static u64 owners_sig_gva(u64 gva, u64 len) {
     OwnRange r[64];
-    u64 h = SNX_FNV_BASIS;
-    for (u64 c = cpu, end = cpu + len; c < end;) {
-        const u32 k = own_lookup(c, end - c, r, 64), n = k < 64 ? k : 64;
-        for (u32 q = 0; q < n; q++) {
-            const VkOwnRes* res = r[q].res;
-            h = snx_fnv_step(h, r[q].addr);
-            h = snx_fnv_step(h, r[q].size);
-            h = snx_fnv_step(h, r[q].res_off);
-            h = snx_fnv_step(h, (u64)(uintptr_t)res);
-            h = snx_fnv_step(h, atomic_load_explicit(&res->serial, memory_order_acquire));
+    u64 h = snx_fnv_step(SNX_FNV_BASIS, vk_buf_map_gen());
+    for (u64 o = 0; o < len;) {
+        u64 cpu = 0, n = gmmu_run(gva + o, len - o, &cpu);
+        if (!n) {
+            n = 0x1000 - ((gva + o) & 0xFFF);
+            if (n > len - o) n = len - o;
+            h = snx_fnv_step(h, 0);
+        } else {
+            for (u64 c = cpu, end = cpu + n; c < end;) {
+                const u32 k = own_lookup(c, end - c, r, 64), m = k < 64 ? k : 64;
+                for (u32 q = 0; q < m; q++) {
+                    const VkOwnRes* res = r[q].res;
+                    h = snx_fnv_step(h, r[q].addr);
+                    h = snx_fnv_step(h, r[q].size);
+                    h = snx_fnv_step(h, r[q].res_off);
+                    h = snx_fnv_step(h, (u64)(uintptr_t)res);
+                    h = snx_fnv_step(h, atomic_load_explicit(&res->serial, memory_order_acquire));
+                }
+                if (k <= 64) break;
+                c = r[63].addr + r[63].size;
+            }
         }
-        if (k <= 64) break;
-        c = r[63].addr + r[63].size;
+        o += n;
     }
     return h;
 }
 /* A big range over GPU-owned bytes that no one owner holds whole, kept in a buffer of its own across submissions: in
    the frame's device ring it was copied again at each submission, and the renderer submits every millisecond it
    records. One game's draws bound a 64 MiB range over 184 owners about 175 times a present, 9 GB of copies, 95% of
-   the GPU's time at 4 frames a second. It is copied again only when its owners changed (owners_sig), a GPU-side write
+   the GPU's time at 4 frames a second. It is copied again only when its owners changed (owners_sig_gva), a GPU-side write
    touched it (gpu_mem_dirty_since) or the CPU wrote its pages. Without write tracking it is copied at each use */
-static int ocopy_get(Vb* e, u64 gva, u64 cpu, u64 len) {
-    const u64 sig = owners_sig(cpu, len);
+static int ocopy_get(Vb* e, u64 gva, u64 len) {
+    const u64 sig = owners_sig_gva(gva, len);
     if (e->obuf && e->osig == sig && !gpu_mem_dirty_since(e->ogw, gva, len) &&
         (e->frame != vk_submit_number() || e->pg_written == vk_pages_written()) &&
         written_since_gva(gva, len, e->owseen) == 0)
@@ -4657,8 +4690,8 @@ static int buf_get_owned(u32 i, Vb* e, u64 gva, u64 len, int strict, u32 epoch, 
         ((VkOwnRes*)o[0].res)->read = ++g_buffer.order.owner_reads;
         ((VkOwnRes*)o[0].res)->used = g_vk_present;
         if (copy_stats_on()) g_owned_bound += len;
-    } else if (len >= PATCH_MIN && gmmu_run(gva, len, &cpu) == len && !vk_uma_pending(gva, len)) {
-        if (!ocopy_get(e, gva, cpu, len)) return 0;
+    } else if (len >= PATCH_MIN && !vk_uma_pending(gva, len)) {
+        if (!ocopy_get(e, gva, len)) return 0;
         sb = e->obuf;
         so = 0;
     } else {
@@ -5236,8 +5269,12 @@ static int win_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
        those pages of its own is bound alone, where the cache keeps its bytes. In one game a 4 MiB vertex range of an
        indirect draw shared a 64 MiB window with a watched target: 125 copies of the window a present, 7.9 GB, and
        1.6 frames a second */
+    /* A queued release's payload (a semaphore, vk_release_pending) keeps the page cache off the whole window too, and
+       the window was then staged and hashed whole: in one game a 64 MiB window of indices, twice a frame on a phone,
+       for the 16 bytes of a semaphore inside it */
     if (range_owned(g_win[slot].start, g_win[slot].end - g_win[slot].start) ||
-        vk_uma_pending(g_win[slot].start, g_win[slot].end - g_win[slot].start))
+        vk_uma_pending(g_win[slot].start, g_win[slot].end - g_win[slot].start) ||
+        vk_release_pending(g_win[slot].start, g_win[slot].end - g_win[slot].start))
         return buf_get(gva, len, buf, off, 0, vk_stage_align(), IN_NO);
     if (!buf_get(g_win[slot].start, g_win[slot].end - g_win[slot].start, buf, &at, 0, vk_stage_align(), IN_NO))
         return 0;
@@ -5277,6 +5314,20 @@ int vk_buf_get_window_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off
        72 KB into a watched target, 8 copies of its 64 MiB window a present */
     u64 first = range_first_owned(gva, len);
     if (first > gva && first < gva + len) len = first - gva;
+    /* and before the first page of a queued release's payload, which keeps the page cache off a range it is in */
+    if (vk_release_pending(gva, len)) {
+        u64 lo = gva, hi = gva + len; /* the first such page is in [lo, hi): halved while the lower half has one */
+        while (hi - lo > 0x1000) {
+            u64 mid = lo + (((hi - lo) / 2 + 0xFFF) & ~0xFFFull);
+            if (mid >= hi) break;
+            if (vk_release_pending(lo, mid - lo))
+                hi = mid;
+            else
+                lo = mid;
+        }
+        u64 page = lo & ~0xFFFull;
+        if (page > gva) len = page - gva;
+    }
     /* On UMA, ranges that can be bound in place already succeeded above. Wrapping a fallback vertex/index range
        (whose len is already the buffer's limit) in a 64 MiB window pulls in unrelated changing pages and stages
        64 MiB per frame. */

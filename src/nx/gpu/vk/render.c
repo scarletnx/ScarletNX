@@ -152,6 +152,20 @@ static void rp_record(void) {
     vk_predraw_pass_begin(cb);
     /* the renderer thread's passes alone are timed: gpuprof holds one open pass (g_in_pass) */
     if (!t_rc) vk_gpuprof_pass_begin(cb, g_rp[t_rc].n ? g_rp[t_rc].rt[0] : NULL, g_rp[t_rc].zt);
+    { /* lab probe: an attachment smaller than the pass, or a view that is no longer its surface's */
+        static _Atomic u32 lab_n;
+        for (u32 i = 0; i <= g_rp[t_rc].n; i++) {
+            const Surf* a = i < g_rp[t_rc].n ? g_rp[t_rc].rt[i] : g_rp[t_rc].zt;
+            if (!a) continue;
+            VkImageView v = i < g_rp[t_rc].n ? g_rp[t_rc].ca[i].imageView : g_rp[t_rc].za.imageView;
+            int small = a->sw < ri.renderArea.extent.width || a->sh < ri.renderArea.extent.height;
+            if ((small || v != a->att) && atomic_fetch_add_explicit(&lab_n, 1, memory_order_relaxed) < 40)
+                LOG("lab: pass %ux%u, attachment %u (%s) at %llx is %ux%u (guest %ux%u, format %d)%s\n",
+                    ri.renderArea.extent.width, ri.renderArea.extent.height, i, i < g_rp[t_rc].n ? "color" : "depth",
+                    (unsigned long long)a->gva, a->sw, a->sh, a->w, a->h, (int)a->f.vk,
+                    v != a->att ? ", and its view is not the surface's own now" : "");
+        }
+    }
     rec_CmdBeginRendering(cb, &ri);
     g_rp[t_rc].begun = 1;
     g_vk_passes++;
@@ -1165,10 +1179,10 @@ static int clear_rect(const DsState* ds, const DrawClear* c, VkExtent2D ext, VkR
     *r = (VkRect2D){{0, 0}, ext};
     if (!c->scissored) return ext.width && ext.height;
     u32 xs = ds->vp.scissor_x[0], ys = ds->vp.scissor_y[0];
-    i32 x0 = (i32)vk_scf(xs & 0xFFFF), x1 = (i32)vk_scf(xs >> 16), y0 = (i32)vk_scf(ys & 0xFFFF),
-        y1 = (i32)vk_scf(ys >> 16);
+    i32 x0 = (i32)(vk_scf(xs & 0xFFFF) + 0.5f), x1 = (i32)(vk_scf(xs >> 16) + 0.5f),
+        y0 = (i32)(vk_scf(ys & 0xFFFF) + 0.5f), y1 = (i32)(vk_scf(ys >> 16) + 0.5f);
     if (ds->dyn.window_origin & DS_ORIGIN_LOWER_LEFT) {
-        i32 clip_height = (i32)vk_scf((float)ds->dyn.clip_height);
+        i32 clip_height = (i32)(vk_scf((float)ds->dyn.clip_height) + 0.5f);
         i32 old_y0 = y0;
         y0 = clip_height - y1;
         y1 = clip_height - old_y0;
@@ -3086,7 +3100,8 @@ VkImageView vk_storage_image_view(Surf* t, const ShaderInfo* si, int i, u64* byt
        NVN's image stores convert no sRGB, so the program's bytes land as it wrote them. One game's upscaler stores
        its already encoded frame into an RGBA8 sRGB image, and refused, its whole frame stayed black */
     if (kind == 1 ? t->f.vk != VK_FORMAT_R32_UINT
-                  : !vk_format_storage_write(vk_srgb_as(t->f.vk, 0)) || kind != (t->f.is_int ? t->f.sint ? 3 : 2 : 0))
+                  : (!vk_format_storage_write(vk_srgb_as(t->f.vk, 0)) && !vk_tex_storage_alias(t->f.vk)) ||
+                        kind != (t->f.is_int ? t->f.sint ? 3 : 2 : 0))
         return VK_NULL_HANDLE;
     /* a 2D array surface sees every layer of the image, a single layer one too */
     return vk_tex_storage_view(t, vk_storage_image_type(si, i));

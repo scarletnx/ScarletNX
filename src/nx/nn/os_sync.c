@@ -251,6 +251,10 @@ int os_cs_mine(CPU* c, u64 cs) { return cs_mine(c, cs); }
 #define CV_SIGNAL  0x10000u
 static void cv_wake(CPU* c, u64 cv, int all) {
     _Atomic u32* p = word(c, cv);
+    /* the guest's own stores that made its predicate true come before this call. The kernel call that the SDK made
+       there was a full barrier, and this early out has to be one too: with an acquire load alone, the store and the
+       read of the waiters swap, and a waiter that tested the predicate just before it joined is never woken */
+    atomic_thread_fence(memory_order_seq_cst);
     if (!(ld(p) & CV_WAITERS)) return;
     add(p, CV_SIGNAL);
     if (all)
@@ -419,11 +423,16 @@ static int lw_retry(u32 rc) { return RC_DESC(rc) == RC_DESC(SNX_RC_SVC_INVALID_S
    SignalAndModifyByWaitingCountIfEqual, as the SDK's manual and automatic clears signal */
 static void lw_signal(CPU* c, u64 a, int all) {
     _Atomic u32* p = word(c, a);
+    /* The early out below reads the word once. The game's unlock wrote its owner byte, and a waiter wrote the word
+       and then reads that byte: without a full barrier on each side, the waiter can read the old owner and sleep
+       while this signal sees the word signaled and does nothing (store buffering) */
+    atomic_thread_fence(memory_order_seq_cst);
     for (;;) {
+        u64 t0 = plat_ns(); /* lab probe: when the word was read, for the ring's order */
         u32 v = ld(p);
-        if (v == LW_SIGNALED) return;
+        if (v == LW_SIGNALED) { arb_note(a, 4, (u32)(plat_ns() - t0), 0x100u | (u32)all); return; }
         if (v == 0) {
-            if (cas(p, &v, LW_SIGNALED)) return;
+            if (cas(p, &v, LW_SIGNALED)) { arb_note(a, 4, 0, (u32)all); return; }
             continue;
         }
         if (v != 1) misuse("a light object's waiter word holds neither 0, 1 nor 2");
@@ -495,9 +504,18 @@ void os_light_event_wait(CPU* c, LightEventLayout* L, u64 e) {
     }
     for (;;) {
         u32 v = LW_SIGNALED;
-        if (cas(p, &v, 0)) return;
+        if (cas(p, &v, 0)) {
+            arb_note(a, 5, LW_SIGNALED, 0);
+            /* the game reads its lock's owner byte next: that read must not pass the write of the word above (the
+               other side of lw_signal's barrier) */
+            atomic_thread_fence(memory_order_seq_cst);
+            return;
+        }
         /* woken: SignalAndModifyByWaitingCountIfEqual handed the signal to this thread */
-        if (lw_wait(c, a) == 1) return;
+        if (lw_wait(c, a) == 1) {
+            atomic_thread_fence(memory_order_seq_cst);
+            return;
+        }
     }
 }
 int os_light_event_try_wait(CPU* c, LightEventLayout* L, u64 e) {
