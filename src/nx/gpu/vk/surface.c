@@ -1947,7 +1947,7 @@ static void run_landed(void* user, u64 at, u8* host, u64 n) {
     u8* mirror = (u8*)user;
     u64 off;
     (void)at;
-    for (u64 cpu = (u64)(host - g_mem), end = cpu + n; cpu < end; cpu += 0x1000)
+    for (u64 cpu = GA(host), end = cpu + n; cpu < end; cpu += 0x1000)
         if (!mem_pool_offset(cpu, &off)) vk_ww_landed(cpu, 0x1000, mirror + off);
 }
 static void flush_note_landed(u64 gva, u64 from, u64 to) {

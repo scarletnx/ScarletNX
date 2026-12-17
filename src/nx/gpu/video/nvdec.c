@@ -389,8 +389,8 @@ static int write_pic(const AVFrame* f, const PicOut* t) {
                    (unsigned long long)t->chroma);
         return 0;
     }
-    p.luma = (u64)(py - g_mem);
-    p.chroma = (u64)(pc - g_mem);
+    p.luma = GA(py);
+    p.chroma = GA(pc);
     p.pitch_y = t->pitch_y;
     p.pitch_c = t->pitch_c;
     p.surf_h = t->h;

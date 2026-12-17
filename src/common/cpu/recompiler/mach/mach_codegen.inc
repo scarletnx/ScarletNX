@@ -611,6 +611,7 @@ static void forget(Unit* u) {
     g->fp_state[0] = g->fp_state[1] = 0, g->fp_bound[0] = g->fp_bound[1] = 0;
     g->fp_dbound[0] = g->fp_dbound[1] = 0, g->fp_fz = g->fp_any = 0, g->fp_any_bits = 0;
     g->mem = 0;
+    for (k = 0; k < 4; ++k) g->seg_addr[k] = g->seg_base[k] = 0;
     g->origin = -1;
     g->x.flags_ins = -1;
 }
@@ -1173,7 +1174,7 @@ static int sys(Unit* u, SnxU32 word) {
                 for (int d = 0; d < 64; d += 8) sg_GuestMemWrite(g, sg_d_add_int(g, block, d), 8, 0, sgx_const(64, 0));
                 return 1;
             }
-            int z = sgx_xconst(x, 0, 0), base = sgx_mem(g), index = sgx_reg(x, &block), k, in[4] = {0, z, 0, 0};
+            int z = sgx_xconst(x, 0, 0), base = sgx_base_for(g, &block), index = sgx_reg(x, &block), k, in[4] = {0, z, 0, 0};
             for (k = 0; k < 4; ++k)
                 sgx_vins(x, SGX_VF_ST16, 0, 0, in, 0, 0, SGX_VM_GUEST, base, index, 16 * k, 0, 0);
             return 1;
@@ -2191,6 +2192,7 @@ static int instruction(Unit* u, size_t index, SnxU64 address, SnxU32 word) {
                    pins once) rather than kept live, and spilled, through the loop's body */
                 for (k = 0; k < 32; ++k) g->gpr[k] = g->vd[k][0] = g->vd[k][1] = g->vx[k] = g->gk_known[k] = 0;
                 g->mem = 0;
+    for (k = 0; k < 4; ++k) g->seg_addr[k] = g->seg_base[k] = 0;
             }
             break;
         }
@@ -3828,6 +3830,7 @@ static int mach_object(SnxCodegen* codegen, size_t first, size_t last, const Snx
     u.a.machine = &u;
     u.a.reloc = unit_reloc;
     u.g->features = snx_a64_features(codegen->features);
+    u.g->mem_seg = options && options->mem_seg;
     u.g->origin = -1;
     u.g->x.features = host;
     u.g->x.flags_ins = -1;

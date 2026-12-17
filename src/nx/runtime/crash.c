@@ -183,7 +183,7 @@ void crash_report(void* host_pc, void* fault, int sig) {
     KThread* t = kthread_cur();
     char memory[256], hint[512];
     int in_guest = g_mem && f >= g_mem && (u64)(f - g_mem) < AS_SIZE;
-    u64 guest = in_guest ? (u64)(f - g_mem) : 0;
+    u64 guest = in_guest ? GA(f) : 0;
 #if defined(_WIN32)
     WARN("\n*** Crash (exception 0x%08lx) at host pc=%p", (unsigned long)sig, host_pc);
 #else

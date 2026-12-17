@@ -45,6 +45,8 @@ typedef struct {
        codegen's functions and one more for the program. A back end that takes it (arm64's) stores the flags at a
        call, a return and a branch out of a function only where they are read there; NULL, at every one */
     const unsigned char* flag_reads;
+    /* translate guest addresses through CPU.mem as a 256-MiB segment table (iOS VAMM) */
+    int mem_seg;
 } SnxNativeOptions;
 /* SnxNativeOptions.flag_reads' bits. A function's: it reads the flags before it writes them, from its start; a call
    of it is followed by a read of them. The program's: some function has the first */
