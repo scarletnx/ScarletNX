@@ -615,24 +615,6 @@ static int mtl_supports_bc(void) {
     if (cached < 0) {
         if (@available(iOS 16.4, *)) {
             cached = (g_mtl.device && [g_mtl.device supportsBCTextureCompression]) ? 1 : 0;
-        } else if (upload_levels > 1u) {
-            for (u32 l = 0; l < layers; l++) {
-                for (u32 m = 0; m < upload_levels; m++) {
-                    const u32 mw = (f.width >> m) ? (f.width >> m) : 1u;
-                    const u32 mh = (f.height >> m) ? (f.height >> m) : 1u;
-                    const u32 mbw = (mw + bw - 1u) / bw;
-                    const u32 mbh = (mh + bh - 1u) / bh;
-                    const u32 mrb = mbw * bpp;
-                    const u8* msrc = src + (size_t)l * layer_stride + mip_offs[m];
-                    unswizzle_tex_bl_3d(tmp, msrc, mrb, mbh, 1u, f.block_h, 0u);
-                    [tex replaceRegion:MTLRegionMake2D(0, 0, mw, mh)
-                           mipmapLevel:m
-                                 slice:l
-                             withBytes:tmp
-                           bytesPerRow:mrb
-                         bytesPerImage:0];
-                }
-            }
         } else {
             cached = 0;
         }
