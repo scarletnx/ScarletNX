@@ -313,6 +313,22 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBi
                                                const VkDebugUtilsMessengerCallbackDataEXT* d, void* user) {
     (void)type;
     (void)user;
+    /* info comes only from MoltenVK's debug mode (driver_debug), which also logs each shader's code there. Keep the
+       encoders of a failed command buffer that did not complete or wait, with the signposts of each kept one */
+    if (sev == VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT) {
+        static int keep_signposts;
+        const char* m = d->pMessage ? d->pMessage : "";
+        if (!strncmp(m, "Encoders for", 12)) {
+            keep_signposts = 0;
+            LOG("vulkan: MoltenVK: %s\n", m);
+        } else if (!strncmp(m, " - ", 3)) {
+            keep_signposts = !strstr(m, ": completed") && !strstr(m, ": pending");
+            if (keep_signposts) LOG("vulkan: MoltenVK: encoder%s\n", m + 2);
+        } else if (keep_signposts && !strncmp(m, "    - ", 6)) {
+            LOG("vulkan: MoltenVK:   signpost %s\n", m + 6);
+        }
+        return VK_FALSE;
+    }
     /* an image whose binds wait in a batch for the next submission (memory.c): the layers check its memory as each
        command is recorded, and the batch goes to the queue after that, ahead of the submission that runs the command */
     if (d->pMessage && strstr(d->pMessage, "vkQueueBindSparse") && validation_unissued(d)) {
@@ -437,11 +453,14 @@ static int create_instance(void) {
                               .debug = debug_cb};
     SnxVkInstance made;
     if (!VK_OK(snx_vk_instance_create(&info, &made))) return 0;
-    if (info.validation && !made.validation)
+    if (made.driver_debug)
+        LOG("vulkan: no validation layer: MoltenVK's debug mode is on, and a lost device logs its Metal encoders\n");
+    else if (info.validation && !made.validation)
         WARN("vulkan: validation was asked for (vk_validation), but "
              "VK_LAYER_KHRONOS_validation is not installed\n");
     g_vk.instance = made.instance;
     g_vk.debug = made.messenger;
+    g_vk.driver_debug = made.driver_debug && made.messenger;
     return 1;
 }
 
