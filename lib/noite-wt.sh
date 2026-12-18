@@ -7,7 +7,7 @@
 # branch noite-<target>. With one worktree for all, the fast-forward of one pass changed the scripts of the pass of
 # another target in the middle of its game.
 #   noite_entra SCRIPT ARGS...   with SNX_EXPLORA: SCRIPT again from the worktree (exec). It makes the worktree one time
-#   noite_avanca [LOG]           in the worktree, before each game: merge --ff-only script, and the links again
+#   noite_avanca [LOG]           in the worktree, before each game: merge --ff-only main, and the links again
 # The files that a pass writes stay in the main tree. The worktree has a link for each file and folder of the main tree
 # that git does not track (rodadas*, testes/, noites/, oc-chamadas.tsv, tempos.tsv, the jogo.log files, bin/ocr). The
 # tracked files that a pass writes (NOITE_FORA) are out of the sparse checkout of the worktree, and a link takes their
@@ -29,13 +29,13 @@ noite_sincroniza() {   # noite_sincroniza [LOG]: the links that stop the fast-fo
         p=${p%/}
         case $p in __pycache__ | */__pycache__ | .DS_Store | */.DS_Store) continue ;; esac
         if [ -L "$w/$p" ]; then
-            [ -n "$(git -C "$w" ls-tree --name-only script -- "$p")" ] && ! noite_fora "$p" && rm "$w/$p"
+            [ -n "$(git -C "$w" ls-tree --name-only main -- "$p")" ] && ! noite_fora "$p" && rm "$w/$p"
         elif [ ! -e "$m/$p" ]; then mkdir -p "$m/$(dirname "$p")" && mv "$w/$p" "$m/$p"
         else echo "== $(date +%H:%M) AVISO: o arquivo $w/$p esconde o $m/$p, a passada nao escreve no main" | tee -a "${1:-/dev/null}"
         fi
     done
-    git -C "$w" merge --ff-only -q script > /dev/null 2>&1 ||
-        echo "== $(date +%H:%M) AVISO: o fast-forward da $w para a branch script falhou, a passada segue no $(git -C "$w" rev-parse --short HEAD)" |
+    git -C "$w" merge --ff-only -q main > /dev/null 2>&1 ||
+        echo "== $(date +%H:%M) AVISO: o fast-forward da $w para o main falhou, a passada segue no $(git -C "$w" rev-parse --short HEAD)" |
         tee -a "${1:-/dev/null}"
     for p in rodadas rodadas-ios rodadas-sim rodadas-switch2 rodadas-ios-switch2 testes noites; do mkdir -p "$m/$p"; done
     [ -e "$m/oc-chamadas.tsv" ] || : > "$m/oc-chamadas.tsv"
@@ -57,7 +57,7 @@ noite_prepara() {   # the worktree on main, made one time, then noite_sincroniza
     if [ ! -e "$NOITE_WT/.git" ]; then
         for p in "${NOITE_FORA[@]}"; do f+=("!$p"); done
         git -C "$m" worktree prune
-        git -C "$m" worktree add -q --no-checkout --detach "$NOITE_WT" script &&
+        git -C "$m" worktree add -q --no-checkout --detach "$NOITE_WT" main &&
             git -C "$NOITE_WT" config extensions.worktreeConfig true &&
             git -C "$NOITE_WT" config --worktree sparse.expectFilesOutsideOfPatterns true &&
             git -C "$NOITE_WT" sparse-checkout set --no-cone '/*' "${f[@]}" &&

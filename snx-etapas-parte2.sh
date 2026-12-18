@@ -37,7 +37,7 @@ plataforma() {
         *) sair ;;
         esac
         if [ ! -x "$HERE/$script" ]; then aviso "Falta o $script."; pausa; continue; fi
-        SNX_ATE_CORRIGIR=$LOOP SNX_EXPLORA=$EXPLORA SNX_MODO=$MODO SNX_MINUTOS=$MINUTOS SNX_IOS_SEM_SENHA=$SEM_SENHA SNX_IOS_SEM_JIT=${SEM_JIT:-} SNX_JOGA=${JOGA:-} bash "$HERE/$script" "$JOGO"
+        SNX_MAX_RODADAS=${RODADAS:-} SNX_ATE_CORRIGIR=$LOOP SNX_EXPLORA=$EXPLORA SNX_MODO=$MODO SNX_MINUTOS=$MINUTOS SNX_IOS_SEM_SENHA=$SEM_SENHA SNX_IOS_SEM_JIT=${SEM_JIT:-} SNX_JOGA=${JOGA:-} bash "$HERE/$script" "$JOGO"
         pausa
     done
 }

@@ -96,9 +96,15 @@ escolhe_loop() {
         "Eu jogo: o script abre o jogo, voce joga, e depois a passada corrige os problemas um por um (ou abre melhorias)" \
         "Voltar"
     [ "$ESCOLHA" = 4 ] && return 1
-    LOOP=1 EXPLORA=1 JOGA=1 MINUTOS=""
+    LOOP=1 EXPLORA=1 JOGA=1 MINUTOS="" RODADAS=""
     case $ESCOLHA in
-    1) MODO=erro; titulo_mais "Until Error" ;;
+    1) MODO=erro
+       while true; do
+           pergunta "Quantas rodadas? (1 a 999)" 50 || continue 2
+           case $REPLY in '' | *[!0-9]*) ;; *) [ "$REPLY" -ge 1 ] && [ "$REPLY" -le 999 ] && break ;; esac
+           erro "Um numero de 1 a 999."
+       done
+       RODADAS=$REPLY; titulo_mais "Until Error x$RODADAS" ;;
     2) MODO=minutos
        while true; do
            pergunta "Quantos minutos? (1 a 120; cada rodada roda a base por esse tempo)" || continue 2

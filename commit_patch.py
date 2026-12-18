@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # commit_patch.py RUN_DIR REPO MODEL RESULT REVIEW TARGET
 # Commits RUN_DIR/patch.diff, after the judge and the opencode reviewer accepted it, to the local branch
-# main of ScarletNX in its tree ~/Documents/ScarletNX/lab/main, or to branch script when REPO is lab/script (Fernando, 2026-12-17). (Fernando, 2026-10-30: "if it works, save it in a commit, and
+# main of ScarletNX in its tree ~/Documents/ScarletNX/lab/main, or to branch main of lab/script when REPO is lab/script (Fernando, 2026-12-17). (Fernando, 2026-10-30: "if it works, save it in a commit, and
 # we open the PR together"). It never pushes. The signing key is in 1Password: when it is locked, the commit fails,
 # and this script does not turn signing off. It undoes the apply and prints PENDENTE; the diff stays in aceitos/.
 # Prints one line: COMMIT <sha> <subject>, or PENDENTE: <reason>.
@@ -23,12 +23,12 @@ if not os.environ.get("SNX_COMMIT_BRANCH") and os.path.exists(_conf):
     _parts = open(_conf).read().split()
     if len(_parts) >= 2:
         BRANCH, WT = _parts[0], os.path.expanduser(os.path.expandvars(_parts[1]))
-# the repo of the pipeline (lab/script) commits on its branch script, never on main (Fernando, 2026-12-17). ScarletNX code
+# the repo of the pipeline (lab/script) commits on its branch main too (Fernando, 2026-12-17). ScarletNX code
 # goes to main of lab/main, as above
 _SCRIPT_GIT = os.path.realpath(os.path.expanduser("~/Documents/ScarletNX/lab/script/.git"))
 if not os.environ.get("SNX_COMMIT_BRANCH") and os.path.realpath(os.path.join(repo, subprocess.run(
         ["git", "-C", repo, "rev-parse", "--git-common-dir"], capture_output=True, text=True).stdout.strip())) == _SCRIPT_GIT:
-    BRANCH, WT = "script", os.path.expanduser("~/Documents/ScarletNX/lab/script")
+    BRANCH, WT = "main", os.path.expanduser("~/Documents/ScarletNX/lab/script")
 # the worktree must belong to REPO: on 2026-10-30 a test with a scratch repo left wt-commits in that repo
 if os.path.exists(os.path.join(WT, ".git")):
     _mine = subprocess.run(["git", "-C", WT, "rev-parse", "--git-common-dir"], capture_output=True, text=True).stdout.strip()
