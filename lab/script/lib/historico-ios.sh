@@ -154,7 +154,9 @@ instala_base_ios() {
     for extra in "$HERE"/probes/_*.patch; do
         [ -f "$extra" ] || continue
         case $(basename "$extra") in
-        _autorun*) git -C "$TESTE" apply "$(probe_patch "$extra")" || { erro "$(basename "$extra") nao aplica na base."; limpa_teste; return 1; } ;;
+        _autorun*) # 2026-12-18: main has the autorun code (886fbd8e4), so a patch that is already in the base is skipped
+           git -C "$TESTE" apply --check -R "$(probe_patch "$extra")" 2> /dev/null ||
+           git -C "$TESTE" apply "$(probe_patch "$extra")" || { erro "$(basename "$extra") nao aplica na base."; limpa_teste; return 1; } ;;
         *) if aplica_lab "$TESTE" "$(probe_patch "$extra")"; then postas="$postas $extra"
            else aviso "$(basename "$extra") nao aplica na base: ficou de fora"; fi ;;
         esac
