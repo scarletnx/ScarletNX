@@ -987,6 +987,13 @@ setting Controller applet
     help What the runtime does when the game asks for its controllers. 0 = a dialog over the game says what the game
     help expects and lets each player take a controller, and the game goes on once it closes. 1 = the game gets its
     help answer at once when the players it needs are connected, and the dialog shows only when they are not
+setting Scripted pad
+    key gamepad_script
+    text 512
+    default ""
+    once
+    help A pad that plays itself, for an unattended run: "<ms>:<Button>[+<Button>][:<hold ms>];..." where a button is
+    help nn::hid's A, B, X, Y, L, R, ZL, ZR, Plus, Minus, StickL, StickR, Left, Up, Right or Down
 setting Joy-Con mouse
     key game_mouse
     int 0 1
