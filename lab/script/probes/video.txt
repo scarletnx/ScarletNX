@@ -1,0 +1,1 @@
+Logs each NVDEC frame (nvdec.c nvdec_execute: codec, decoded or failed, macroblocks, time), the first 3000, and each FFmpeg decode error with its code (ff_warn), the first 300. For GUEST_CRASH, and a NO_FAILURE run where a movie stays black, stops or freezes.

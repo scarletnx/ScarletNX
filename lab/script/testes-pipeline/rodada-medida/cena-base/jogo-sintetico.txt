@@ -1,0 +1,16 @@
+[ 60.00] resources: footprint 2500 MiB, may still take 1596 MiB, Metal 900 of 4096 MiB
+[ 61.00] resources: footprint 2500 MiB, may still take 1596 MiB, Metal 900 of 4096 MiB
+[ 62.00] resources: footprint 2500 MiB, may still take 1596 MiB, Metal 900 of 4096 MiB
+[ 63.00] resources: footprint 2500 MiB, may still take 1596 MiB, Metal 900 of 4096 MiB
+[ 64.00] resources: footprint 2500 MiB, may still take 1596 MiB, Metal 900 of 4096 MiB
+[ 65.00] resources: footprint 2500 MiB, may still take 1596 MiB, Metal 900 of 4096 MiB
+[ 66.00] resources: footprint 2500 MiB, may still take 1596 MiB, Metal 900 of 4096 MiB
+[ 67.00] resources: footprint 2500 MiB, may still take 1596 MiB, Metal 900 of 4096 MiB
+[ 68.00] resources: footprint 2500 MiB, may still take 1596 MiB, Metal 900 of 4096 MiB
+[ 69.00] resources: footprint 2500 MiB, may still take 1596 MiB, Metal 900 of 4096 MiB
+[ 70.00] resources: footprint 2500 MiB, may still take 1596 MiB, Metal 900 of 4096 MiB
+[ 71.00] resources: footprint 2500 MiB, may still take 1596 MiB, Metal 900 of 4096 MiB
+[ 72.00] resources: footprint 3000 MiB, may still take 1096 MiB, Metal 900 of 4096 MiB
+[ 73.00] resources: footprint 3500 MiB, may still take 596 MiB, Metal 900 of 4096 MiB
+[ 74.00] resources: footprint 4000 MiB, may still take 96 MiB, Metal 900 of 4096 MiB
+[ 74.50] perf: 0.1 frames a second

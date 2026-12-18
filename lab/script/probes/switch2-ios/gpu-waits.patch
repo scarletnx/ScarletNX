@@ -1,0 +1,131 @@
+diff --git a/src/nx/gpu/vk/cmd.c b/src/nx/gpu/vk/cmd.c
+index 8a249a683..717df1fdb 100644
+--- a/src/nx/gpu/vk/cmd.c
++++ b/src/nx/gpu/vk/cmd.c
+@@ -241,6 +241,75 @@ static void dead_free(Frame* f) {
+     f->ndead = 0;
+ }
+ 
++/* LAB PROBE (not a fix, never commit): gpu-waits. Each wait of the CPU for the GPU above 5 ms, with the callers
++   (backtrace and dladdr, Apple only), the first 600, and a count of all waits by kind, each second with a wait. The
++   image offset after each name is for atos. compute.c and owned.c call probe_waits_note too */
++#if defined(__APPLE__)
++#include <dlfcn.h>
++#include <execinfo.h>
++#endif
++enum { PROBE_WAITS_RECYCLE, PROBE_WAITS_FINISH, PROBE_WAITS_SUBMIT, PROBE_WAITS_COMPUTE, PROBE_WAITS_OWNED,
++       PROBE_WAITS_N };
++static void probe_waits_where(char* out, size_t n) {
++    out[0] = 0;
++#if defined(__APPLE__)
++    void* bt[24];
++    int got = backtrace(bt, 24), shown = 0;
++    size_t at = 0;
++    for (int i = 1; i < got && shown < 5 && at + 1 < n; i++) {
++        Dl_info di;
++        int r;
++        if (!dladdr(bt[i], &di)) continue;
++        const char* s = di.dli_sname;
++        if (s && (!strncmp(s, "probe_", 6) || !strcmp(s, "timeline_wait") || !strcmp(s, "cs_wait"))) continue;
++        unsigned long long img = (unsigned long long)((uintptr_t)bt[i] - (uintptr_t)di.dli_fbase);
++        if (s)
++            r = snprintf(out + at, n - at, "%s%s+%#llx @%#llx", shown ? " < " : "", s,
++                         (unsigned long long)((uintptr_t)bt[i] - (uintptr_t)di.dli_saddr), img);
++        else
++            r = snprintf(out + at, n - at, "%s? @%#llx", shown ? " < " : "", img);
++        if (r < 0) break;
++        at += (size_t)r;
++        shown++;
++    }
++#endif
++}
++void probe_waits_note(int kind, u64 ns, u64 value);
++void probe_waits_note(int kind, u64 ns, u64 value) {
++    static const char* const name[PROBE_WAITS_N] = {"recycle", "finish", "submit", "compute", "owned readback"};
++    static u64 count[PROBE_WAITS_N], total[PROBE_WAITS_N], slow[PROBE_WAITS_N], next;
++    static u32 said, lines;
++    if (kind < 0 || kind >= PROBE_WAITS_N) return;
++    __atomic_add_fetch(&count[kind], 1, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&total[kind], ns, __ATOMIC_RELAXED);
++    if (ns > 5000000u) {
++        __atomic_add_fetch(&slow[kind], 1, __ATOMIC_RELAXED);
++        if (__atomic_add_fetch(&said, 1, __ATOMIC_RELAXED) <= 600) {
++            char where[512];
++            probe_waits_where(where, sizeof where);
++            LOG("probe: gpu wait %s %.1f ms for %llu at %llu ms, from %s\n", name[kind], (double)ns / 1e6,
++                (unsigned long long)value, (unsigned long long)(probe_ns() / 1000000),
++                where[0] ? where : "(no backtrace)");
++        }
++    }
++    u64 now = probe_ns(), was = __atomic_load_n(&next, __ATOMIC_RELAXED);
++    if (now < was || lines >= 900 || !__atomic_compare_exchange_n(&next, &was, now + 1000000000u, 0,
++                                                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++        return;
++    if (!was) return; /* the first call starts the clock */
++    lines++;
++    char line[512];
++    size_t at = 0;
++    for (int k = 0; k < PROBE_WAITS_N && at < sizeof line; k++) {
++        u64 c = __atomic_exchange_n(&count[k], 0, __ATOMIC_RELAXED), t = __atomic_exchange_n(&total[k], 0, __ATOMIC_RELAXED),
++            sl = __atomic_exchange_n(&slow[k], 0, __ATOMIC_RELAXED);
++        if (c)
++            at += (size_t)snprintf(line + at, sizeof line - at, " %s %llu (%.1f ms, %llu above 5 ms)", name[k],
++                                   (unsigned long long)c, (double)t / 1e6, (unsigned long long)sl);
++    }
++    LOG("probe: gpu waits in about 1 s:%s\n", line);
++}
++
+ void vk_cmd_init(void) {
+     VkCommandPoolCreateInfo pci = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                    .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+@@ -508,6 +577,10 @@ static void timeline_wait(u64 value, int kind, const char* file, int line) {
+     vk_wait_semaphore(g_gsem, value);
+     SNX_ZONE_END(z);
+     gpu_wait_note(NULL, 0);
++    /* LAB PROBE (not a fix, never commit): gpu-waits */
++    probe_waits_note(kind == VK_WAIT_RECYCLE ? PROBE_WAITS_RECYCLE : kind == VK_WAIT_FINISH ? PROBE_WAITS_FINISH
++                                                                                            : PROBE_WAITS_SUBMIT,
++                     plat_ns() - t0, value);
+     if (mine) {
+         u64 ns = plat_ns() - t0;
+         g_vk_wait_ns[kind] += ns;
+diff --git a/src/nx/gpu/vk/compute.c b/src/nx/gpu/vk/compute.c
+index d1ce728ec..6cc99c611 100644
+--- a/src/nx/gpu/vk/compute.c
++++ b/src/nx/gpu/vk/compute.c
+@@ -469,6 +469,7 @@ static void cs_submit(void) {
+     }
+ }
+ /* file and line: the caller's site, for vk_wait_site */
++void probe_waits_note(int kind, u64 ns, u64 value); /* LAB PROBE (not a fix, never commit): gpu-waits, cmd.c */
+ static void cs_wait(u64 value, const char* file, int line) {
+     u64 t0 = plat_ns();
+     SNX_ZONE_C(z, "vk compute wait", 0xb05252);
+@@ -478,6 +479,7 @@ static void cs_wait(u64 value, const char* file, int line) {
+     gpu_wait_note(NULL, 0);
+     u64 ns = plat_ns() - t0;
+     atomic_fetch_add_explicit(&g_vk_cs_wait_ns, ns, memory_order_relaxed);
++    probe_waits_note(3 /* PROBE_WAITS_COMPUTE */, ns, value); /* LAB PROBE (not a fix, never commit) */
+     if (mine) vk_wait_site(file, line, ns);
+ }
+ /* the arena's results into guest memory, after its batch is done: of a logged one the bytes its dispatch wrote, each
+diff --git a/src/nx/gpu/vk/owned.c b/src/nx/gpu/vk/owned.c
+index 504f87f7b..be9c8fe55 100644
+--- a/src/nx/gpu/vk/owned.c
++++ b/src/nx/gpu/vk/owned.c
+@@ -746,12 +746,15 @@ static u64 land_submit(LandSlot* s, const LandCtx* c, const Piece* pc, u32 np, u
+     if (!VK_OK(sr)) fatal("vulkan: could not submit ownership readback");
+     return value;
+ }
++/* LAB PROBE (not a fix, never commit): gpu-waits, in cmd.c */
++void probe_waits_note(int kind, u64 ns, u64 value);
+ /* with vk_lock or without it: the copy done, its bytes where the pieces go */
+ static void land_finish(const LandSlot* s, u64 value, const Piece* pc, u32 np, u64 total) {
+     u64 t0 = plat_ns();
+     int mine = gpu_wait_note("GPU-owned memory readback", 0);
+     int ok = vk_host_wait(&g_owned.done, value);
+     gpu_wait_note(NULL, 0);
++    probe_waits_note(4 /* PROBE_WAITS_OWNED */, plat_ns() - t0, total); /* LAB PROBE (not a fix, never commit): gpu-waits */
+     if (mine) vk_wait_site(__FILE__, __LINE__, plat_ns() - t0);
+     if (!ok) { /* a GPU fault (Xid 109's CTX SWITCH TIMEOUT, say): name the draw that hung, from its checkpoints */
+         vk_checkpoint_dump("device lost");

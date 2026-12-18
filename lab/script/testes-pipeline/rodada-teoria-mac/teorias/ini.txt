@@ -1,0 +1,5 @@
+titulo: Ini no Mac
+tipo: ini
+variantes: resolution=1 | resolution=0.5
+desempenho: 1
+corridas: 3

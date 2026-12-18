@@ -1,0 +1,11 @@
+arquivada: 2026-11-14, M1059. A teoria testava uma causa do loading parado do Pokopia, que o fix do hwopus resolveu em 2026-11-09 (o jogo chega ao menu de idioma). A base sw2 nao existe mais.
+# Switch 2 lead (2026-11-06, nukualofa): the main thread loader loops while 0x9f0e2a4 returns 1. The hook of step 6d
+# logs the registers at its entry, so the run folders show what it polls. This recompiles the game (about 4 min), and
+# the code without the hook comes back at the end. sinal counts the calls.
+titulo: Switch 2: gancho no pump do loader (0x9f0e2a4)
+tipo: runtime
+variantes: base | pcs:9f0e2a4
+segundos: 60
+corridas: 3
+sinal: probe: at pc 9f0e2a4 thread
+base: sw2

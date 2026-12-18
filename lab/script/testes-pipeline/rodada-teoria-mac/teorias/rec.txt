@@ -1,0 +1,4 @@
+titulo: Recompile no Mac
+tipo: recompile
+variantes: opt=2 | opt=s
+corridas: 3

@@ -1,0 +1,73 @@
+diff --git a/src/nx/runtime/platform/backend/sdl3.c b/src/nx/runtime/platform/backend/sdl3.c
+index 6c05bcbaa..af7b79e68 100644
+--- a/src/nx/runtime/platform/backend/sdl3.c
++++ b/src/nx/runtime/platform/backend/sdl3.c
+@@ -505,10 +505,68 @@ static void pressure_watch(void) {
+     dispatch_resume(g_sdl3.pressure);
+ }
+ #endif
++/* LAB PROBE (not a fix, never commit): 1 for an input event, which the probe in lifecycle does not log */
++static int probe_sdl_input(u32 type) {
++    switch (type) {
++        case SDL_EVENT_KEY_DOWN:
++        case SDL_EVENT_KEY_UP:
++        case SDL_EVENT_TEXT_EDITING:
++        case SDL_EVENT_TEXT_INPUT:
++        case SDL_EVENT_TEXT_EDITING_CANDIDATES:
++        case SDL_EVENT_MOUSE_MOTION:
++        case SDL_EVENT_MOUSE_BUTTON_DOWN:
++        case SDL_EVENT_MOUSE_BUTTON_UP:
++        case SDL_EVENT_MOUSE_WHEEL:
++        case SDL_EVENT_JOYSTICK_AXIS_MOTION:
++        case SDL_EVENT_JOYSTICK_BALL_MOTION:
++        case SDL_EVENT_JOYSTICK_HAT_MOTION:
++        case SDL_EVENT_JOYSTICK_BUTTON_DOWN:
++        case SDL_EVENT_JOYSTICK_BUTTON_UP:
++        case SDL_EVENT_JOYSTICK_BATTERY_UPDATED:
++        case SDL_EVENT_JOYSTICK_UPDATE_COMPLETE:
++        case SDL_EVENT_GAMEPAD_AXIS_MOTION:
++        case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
++        case SDL_EVENT_GAMEPAD_BUTTON_UP:
++        case SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN:
++        case SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION:
++        case SDL_EVENT_GAMEPAD_TOUCHPAD_UP:
++        case SDL_EVENT_GAMEPAD_SENSOR_UPDATE:
++        case SDL_EVENT_GAMEPAD_UPDATE_COMPLETE:
++        case SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED:
++        case SDL_EVENT_FINGER_DOWN:
++        case SDL_EVENT_FINGER_UP:
++        case SDL_EVENT_FINGER_MOTION:
++        case SDL_EVENT_FINGER_CANCELED:
++        case SDL_EVENT_PINCH_BEGIN:
++        case SDL_EVENT_PINCH_UPDATE:
++        case SDL_EVENT_PINCH_END:
++        case SDL_EVENT_SENSOR_UPDATE:
++        case SDL_EVENT_PEN_DOWN:
++        case SDL_EVENT_PEN_UP:
++        case SDL_EVENT_PEN_BUTTON_DOWN:
++        case SDL_EVENT_PEN_BUTTON_UP:
++        case SDL_EVENT_PEN_MOTION:
++        case SDL_EVENT_PEN_AXIS:
++        case SDL_EVENT_DROP_POSITION:
++        case SDL_EVENT_POLL_SENTINEL: return 1;
++        default: return 0;
++    }
++}
+ /* as SDL queues each event, from its own thread: on Android the main loop is held while the app is in the
+    background, and presenting must stop before that */
+ static bool SDLCALL lifecycle(void* unused, SDL_Event* e) {
+     (void)unused;
++    if (!probe_sdl_input(e->type)) { /* LAB PROBE (not a fix, never commit): each event that is not input, the
++                                        first 300, with the thread that queued it */
++        static u32 probe_events;
++        if (__atomic_add_fetch(&probe_events, 1, __ATOMIC_RELAXED) <= 300) {
++            char probe_text[192];
++            probe_text[0] = 0;
++            SDL_GetEventDescription(e, probe_text, (int)sizeof probe_text);
++            LOG("probe: sdl event %#x at %llu ms, on the %s thread: %s\n", (unsigned)e->type,
++                (unsigned long long)(SDL_GetTicks()), SDL_IsMainThread() ? "main" : "another", probe_text);
++        }
++    }
+     /* what the system did to the app, in the log: a GPU lost after a minute with nobody touching the screen was the
+        system locking it (the app goes to the background and loses the GPU), and a low memory event comes before a kill */
+     switch (e->type) {

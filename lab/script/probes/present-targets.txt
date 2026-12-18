@@ -1,0 +1,2 @@
+Logs the target that the present shows (renderer.c show) and the color targets that get the most draws, and if the present's target is one of them. Written for M838 (2026-11-11): a Switch 2 game made 4 million draws, skipped none with shadows=1, and showed a white 3D scene.
+Use it for (IMAGE_WRONG).

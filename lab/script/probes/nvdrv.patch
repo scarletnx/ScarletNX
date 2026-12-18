@@ -1,0 +1,53 @@
+diff --git a/src/nx/hle/services/nvdrv.c b/src/nx/hle/services/nvdrv.c
+--- a/src/nx/hle/services/nvdrv.c
++++ b/src/nx/hle/services/nvdrv.c
+@@ -910,6 +910,7 @@ int syncpt_wait(u32 id, u32 thresh, i64 timeout_ns) {
+     if (id >= SYNCPT_IDS) return 0;
+     if (syncpt_reached(id, thresh)) return 1;
+     if (!timeout_ns) return 0;
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit) */
+     deadline = timeout_ns > 0 ? guest_ns() + (u64)timeout_ns : 0;
+     u64 started = plat_ns();
+     /* the increments the renderer queued up to thresh, performed here once their GPU work is done rather than by its
+@@ -943,4 +944,12 @@ int syncpt_wait(u32 id, u32 thresh, i64 timeout_ns) {
+     SNX_ZONE_TV(z_nv_sync, "svc nvdrv syncpt", (u64)(waited_ns / 1000), "sync %u to %u at %u, %s, by %s", id, thresh,
+                 syncpt_read(id), reached ? "reached" : "timed out", causer);
+     if (!reached) atomic_fetch_add_explicit(&g_host.nvdrv.syncpt_timeouts, 1, memory_order_relaxed);
++    { /* LAB PROBE (not a fix, never commit): a syncpoint or fence wait above 100 ms, or one that timed out */
++        u64 took = probe_ns() - probe_t0;
++        if (took > 100000000ull || !reached)
++            LOG_LIMIT(300, "probe: nvdrv syncpoint %u wait for %u (now %u, max %u) took %llu ms, timeout %lld ms: %s\n",
++                      id, thresh, syncpt_read(id), atomic_load_explicit(&g_hle.nvdrv.syncpt_max[id], memory_order_relaxed),
++                      (unsigned long long)(took / 1000000), (long long)(timeout_ns < 0 ? -1 : timeout_ns / 1000000),
++                      reached ? "reached" : "timed out");
++    }
+     if (ms > 1.0 && snx_tracy_attached()) {
+@@ -2174,6 +2183,7 @@ static u32 nv_ioctl(u32 fd, u32 cmd, IpcBuf in, IpcBuf out, IpcBuf extra, int ex
+         x = nv_buffer(extra);
+         nx = x ? (extra.size > UINT32_MAX ? UINT32_MAX : (u32)extra.size) : 0;
+     }
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit) */
+     switch (dev) {
+         case DEV_NVMAP: r = ioctl_nvmap(cmd, d, (u32)n); break;
+         case DEV_AS:
+@@ -2193,8 +2203,20 @@ static u32 nv_ioctl(u32 fd, u32 cmd, IpcBuf in, IpcBuf out, IpcBuf extra, int ex
+         default:
+             WARN_LIMIT(16, "nvdrv: ioctl %08x on a device that has none\n", cmd);
+             r = NV_RESULT_SUCCESS;
+             break;
+     }
++    { /* LAB PROBE (not a fix, never commit): an ioctl above 100 ms, or one that fails. A timeout goes apart, because
++         an event wait that is not ready yet answers it in each frame */
++        u64 took = probe_ns() - probe_t0;
++        if (took > 100000000ull)
++            LOG_LIMIT(300, "probe: nvdrv slow ioctl %08x on device %d (fd %u, command %u) took %llu ms -> %x\n", cmd,
++                      dev, fd, ipc, (unsigned long long)(took / 1000000), r);
++        else if (r == NV_RESULT_TIMEOUT)
++            LOG_LIMIT(50, "probe: nvdrv ioctl %08x on device %d (fd %u) -> timeout\n", cmd, dev, fd);
++        else if (r != NV_RESULT_SUCCESS)
++            LOG_LIMIT(300, "probe: nvdrv ioctl %08x on device %d (fd %u, command %u) failed -> %x, in %llx out %llx\n",
++                      cmd, dev, fd, ipc, r, (unsigned long long)in.size, (unsigned long long)out.size);
++    }
+     if (nout) memcpy(dst, d, (size_t)nout);
+     pm_lock(&g_host.nvdrv.lock);
+     if (kthread_cur()) kthread_cur()->req_nvfd = 0;

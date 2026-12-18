@@ -1,0 +1,12 @@
+arquivada: 2026-11-14, M1059. A teoria testava uma causa do loading parado do Pokopia, que o fix do hwopus resolveu em 2026-11-09 (o jogo chega ao menu de idioma). A base sw2 nao existe mais.
+# Switch 2 lead (2026-11-06, nukualofa, iPhone run rodadas-ios-switch2/2026-11-06_235009): after the Nmouse fix
+# (1c7a187fe) the loading screen shows at 10 fps, but the RomFS reads stop at 147 s. Then the game sends hid 3112
+# (StartJcms) about 42 times a second until the end. Does the game get an answer that it does not expect? The
+# hle-results probe logs the result of each HLE command.
+titulo: Switch 2: StartJcms (hid 3112) em loop no loading
+tipo: runtime
+variantes: base | patch:sw2-hle-results
+segundos: 120
+corridas: 3
+sinal: IHidServer cmd 3112|RomFS: reading
+base: sw2

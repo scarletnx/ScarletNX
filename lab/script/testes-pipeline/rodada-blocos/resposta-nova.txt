@@ -1,0 +1,12 @@
+FILE: src/nx/ring.c
+<<<<<<< OLD
+int ring_count(void)
+=======
+int ring_total(void);
+int ring_count(void)
+>>>>>>> NEW
+FILE: src/nx/ring_total.c
+<<<<<<< OLD
+=======
+int ring_total(void) { return 8; }
+>>>>>>> NEW

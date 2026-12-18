@@ -1,0 +1,12 @@
+diff --git a/src/nx/gpu/vk/cmd.c b/src/nx/gpu/vk/cmd.c
+--- a/src/nx/gpu/vk/cmd.c
++++ b/src/nx/gpu/vk/cmd.c
+@@ -429,7 +429,7 @@
+             dead_push(f, (Dead){.buf = r->buf, .mem = r->mem});
+             f->outgrown += r->cap;
+         }
+-        u64 cap = r->cap ? r->cap * 2 : STAGE_MIN;
++        u64 cap = r->cap ? r->cap : STAGE_MIN;
+         if (r == &f->stage && f->istage) cap = g_vk.alloc_cap;
+         while (cap < size) cap *= 2;
+         /* at the cap a full ring is followed by another of the same size: a frame's big uploads take several */

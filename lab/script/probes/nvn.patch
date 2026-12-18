@@ -1,0 +1,76 @@
+diff --git a/src/nx/gpu/nvn/nvn_loader.c b/src/nx/gpu/nvn/nvn_loader.c
+index 29380fc4..e6b0835c 100644
+--- a/src/nx/gpu/nvn/nvn_loader.c
++++ b/src/nx/gpu/nvn/nvn_loader.c
+@@ -33,8 +33,46 @@
+ #include "nx/runtime/platform/plat.h"
+ #include <string.h>
+ #include <stdatomic.h>
+ 
++/* LAB PROBE (not a fix, never commit): a count of each NVN call that the runtime takes, and a line each second with
++   the calls, the queue submits and the five most called functions */
++static void probe_nvn_call(int i);
++#define HOOK_PROBE_CALL(i) probe_nvn_call(i)
+ #include "gpu/nvn/nvn.hook.inc"
++#undef HOOK_PROBE_CALL
++static u32 g_probe_nvn_n[NVN_COUNT + 1];
++static u64 g_probe_nvn_calls, g_probe_nvn_next;
++static void probe_nvn_call(int i) {
++    if (i < 0 || i > NVN_COUNT) return;
++    __atomic_add_fetch(&g_probe_nvn_n[i], 1, __ATOMIC_RELAXED);
++    if (__atomic_add_fetch(&g_probe_nvn_calls, 1, __ATOMIC_RELAXED) & 255) return;
++    u64 now = probe_ns(), next = __atomic_load_n(&g_probe_nvn_next, __ATOMIC_RELAXED);
++    if (now < next || !__atomic_compare_exchange_n(&g_probe_nvn_next, &next, now + 1000000000ull, 0, __ATOMIC_RELAXED,
++                                                   __ATOMIC_RELAXED))
++        return;
++    if (!next) return; /* the first call starts the second */
++    u32 top[5] = {0}, topn[5] = {0}, total = 0, submits = 0, flushes = 0, presents = 0;
++    for (int k = 0; k <= NVN_COUNT; k++) {
++        u32 n = __atomic_exchange_n(&g_probe_nvn_n[k], 0, __ATOMIC_RELAXED);
++        if (!n) continue;
++        total += n;
++        if (nvn_symbol[k] && !strcmp(nvn_symbol[k], "nvnQueueSubmitCommands")) submits += n;
++        if (nvn_symbol[k] && !strcmp(nvn_symbol[k], "nvnQueueFlush")) flushes += n;
++        if (nvn_symbol[k] && !strcmp(nvn_symbol[k], "nvnQueuePresentTexture")) presents += n;
++        for (int j = 0; j < 5; j++)
++            if (n > topn[j]) {
++                for (int m = 4; m > j; m--) top[m] = top[m - 1], topn[m] = topn[m - 1];
++                top[j] = (u32)k, topn[j] = n;
++                break;
++            }
++    }
++    LOG_LIMIT(900,
++              "probe: nvn in 1 s: %u calls, %u submits, %u flushes, %u presents, most: %s %u, %s %u, %s %u, %s %u, "
++              "%s %u\n",
++              total, submits, flushes, presents, topn[0] ? nvn_symbol[top[0]] : "-", topn[0],
++              topn[1] ? nvn_symbol[top[1]] : "-", topn[1], topn[2] ? nvn_symbol[top[2]] : "-", topn[2],
++              topn[3] ? nvn_symbol[top[3]] : "-", topn[3], topn[4] ? nvn_symbol[top[4]] : "-", topn[4]);
++}
+ 
+ /* a NUL-terminated name of at most 127 characters in guest memory, read a page at a time (memory permissions are per
+    page): its length, or 0 when it is empty, unreadable or longer */
+diff --git a/tools/hookgen/hookgen.c b/tools/hookgen/hookgen.c
+index a5612722..8d1631d3 100644
+--- a/tools/hookgen/hookgen.c
++++ b/tools/hookgen/hookgen.c
+@@ -1503,7 +1503,9 @@ static void adapter(const Entry* e, int index) {
+     out("/* %s, %s */\n", h->symbol, range);
+     out("static void %s_fn_%d(CPU* RESTRICT c, u64 entry) {\n", prefix, index);
+     /* the hooked function's own address, for a handler that hands a case to its own code (hook_run_original) */
+     out("    c->pc = entry;\n");
++    /* LAB PROBE (not a fix, never commit): a count of each call, where the file that includes the table defines it */
++    out("#ifdef HOOK_PROBE_CALL\n    HOOK_PROBE_CALL(%d);\n#endif\n", index);
+     out("    ");
+     switch (h->ret) {
+         case T_VOID: break;
+@@ -1595,7 +1597,9 @@ static void adapter_a32(const Entry* e, int index, const char* stem) {
+     const Hook* h = &hooks[e->hook];
+     int i;
+     out("static void %s%s_%d(SnxArmCPU* RESTRICT arm) {\n", prefix, stem, index);
+-    out("    CPU* c = hook_a32_cpu(arm);\n    ");
++    out("    CPU* c = hook_a32_cpu(arm);\n");
++    /* LAB PROBE (not a fix, never commit): the same count for a 32-bit program */
++    out("#ifdef HOOK_PROBE_CALL\n    HOOK_PROBE_CALL(%d);\n#endif\n    ", index);
+     switch (h->ret) {
+         case T_VOID: break;
+         case T_F32: out("hook_a32_set_s0(arm, "); break;

@@ -1,0 +1,4 @@
+Nov  3 14:39:17.746383 kernel[0] <Notice>: memorystatus: killing_specific_process pid 123 [scarletnx] (per-process-limit 3) 4100000KB
+Nov  3 14:39:17.746999 kernel[0] <Notice>: memorystatus: killing_specific_process pid 123 [scarletnx] (per-process-limit 3) 4100000KB
+Nov  3 14:39:17.800000 runningboardd[33] <Notice>: [app<org.scarletnx.X(123)>] termination reported by launchd (2, 9, 9)
+Nov  3 14:39:18.000000 SpringBoard[40] <Notice>: other line

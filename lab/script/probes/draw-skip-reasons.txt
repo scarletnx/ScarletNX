@@ -1,0 +1,2 @@
+Logs the draws that render.c skips with no log line, by reason (draw_shaders failed with the stage and program address, a texture draw with no fragment shader, a draw with no target), and once in 600 presents the count of each. Written for M824 (2026-11-11): 40% of the draws of a Switch 2 game were skipped with no reason in the log, in a white 3D scene.
+Use it for (IMAGE_WRONG).

@@ -1,0 +1,8 @@
+# lugares-categoria.txt: the code that each category of failure needs, when the log names none (plan.py,
+# category_places). One line: CATEGORY | function | why. The planner gets the body of each function as a kept place, in
+# this order, before the places from log lines. A failure of image prints no line, so without this table the plan of a
+# white 3D scene went to the [undeclared] commands (2026-11-11). melhorias.py and option 8 can add lines here.
+IMAGE_WRONG | vkr_present_buffer | the present: it takes the render target that vi's guest address names, or a copy of guest memory (cpu_frame) when it finds none
+IMAGE_WRONG | vk_rt_for_cpu | the lookup of the render target at the guest address that the present shows
+IMAGE_WRONG | vk_rt_find | the render target at a guest address, also for a texture that samples it (a scene target read by a tonemap or a copy)
+IMAGE_WRONG | vk_tex_bind_sampler | the sampler of a texture fetch (a sampler pool entry that changes under the replay turned a bloom white, #1194)

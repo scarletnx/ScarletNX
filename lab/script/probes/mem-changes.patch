@@ -1,0 +1,18 @@
+diff --git a/src/nx/memory/mem.c b/src/nx/memory/mem.c
+index 505ec369..930ffce6 100644
+--- a/src/nx/memory/mem.c
++++ b/src/nx/memory/mem.c
+@@ -273,6 +273,13 @@ static void blk_change_nl(u64 a, u64 size, const Change* c) {
+ }
+ static void blk_set_nl(u64 a, u64 size, u32 state, u32 perm, u32 attr) {
+     Change c;
++    /* LAB PROBE (not a fix, never commit): each change of a block's state, the first 4000, for ~/snx-lab/logcls */
++    {
++        static int n;
++        if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 4000)
++            LOG("probe: mem set %llx size %llx state %x perm %x\n", (unsigned long long)a, (unsigned long long)size,
++                state, perm);
++    }
+     c.set_state = c.set_perm = c.set_pool = 1;
+     c.pool = 0;
+     c.state = state;

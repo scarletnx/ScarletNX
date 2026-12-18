@@ -1,0 +1,31 @@
+diff --git a/src/nx/runtime/platform/overlay.c b/src/nx/runtime/platform/overlay.c
+index 1d8e1fe83..c0467de50 100644
+--- a/src/nx/runtime/platform/overlay.c
++++ b/src/nx/runtime/platform/overlay.c
+@@ -12,6 +12,7 @@
+ #include "nx/runtime/options.h"
+ #include "nx/gpu/renderer.h"
+ #include "nx/runtime/platform/ui_colors.h"
++#include "nx/runtime/platform/log.h"
+ #include "gui/icons.h"
+ #include "common/utilities/pad_screen.h"
+ #include "common/utilities/users.h"
+@@ -1316,6 +1317,18 @@ void overlay_keyboard_show(const OverlayKeyboard* k) {
+     g_overlay.answer = KB_WAITING;
+     atomic_store_explicit(&g_overlay.kb_shown, 1, memory_order_release);
+     changed();
++    {
++        /* LAB PROBE (not a fix, never commit): the simulator's runs with no person type SNX_LAB_TYPE into the box,
++           as a player does, and press OK (SIMCTL_CHILD_SNX_LAB_TYPE of simctl launch) */
++        const char* typed = getenv("SNX_LAB_TYPE");
++        if (typed && *typed) {
++            overlay_keyboard_type(typed);
++            LOG("probe: lab typed \"%s\" into the keyboard's box (%u to %u characters)\n", g_overlay.kb.text,
++                g_overlay.kb.min, g_overlay.kb.max);
++            if (overlay_keyboard_key(OVERLAY_KEY_ENTER) != OVERLAY_KEYBOARD)
++                LOG("probe: lab OK refused: the box needs %u characters\n", g_overlay.kb.min);
++        }
++    }
+ }
+ void overlay_keyboard_hide(u32 ticket) {
+     if (g_overlay.kb.ticket == ticket) atomic_store_explicit(&g_overlay.kb_shown, 0, memory_order_release);

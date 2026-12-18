@@ -1,0 +1,233 @@
+diff --git a/src/common/cpu/recompiler/loader/code_loader.c b/src/common/cpu/recompiler/loader/code_loader.c
+--- a/src/common/cpu/recompiler/loader/code_loader.c
++++ b/src/common/cpu/recompiler/loader/code_loader.c
+@@ -101,7 +101,72 @@
+ #define DATA    SNX_CODE_DATA
+ #define REGIONS SNX_CODE_REGIONS
+ typedef SnxCodeRegion Region;
+ 
++/* LAB PROBE (not a fix, never commit): each failure of a call that maps the arena (vm_remap, vm_protect, vm_deallocate,
++   vm_allocate, mmap, the commit of data), the first 200, and the size and use of each live arena for the runtime's
++   tick (snx_probe_code_arenas). This file has no LOG: the runtime sets snx_probe_code_log, and without it a line goes
++   to stderr. The table takes at most 4 arenas, in __atomic stores, and the runtime reads it with __atomic loads */
++extern void (*snx_probe_code_log)(const char* line);
++void (*snx_probe_code_log)(const char* line);
++typedef struct {
++    const void* loader;
++    size_t size[REGIONS], used[REGIONS], committed;
++} ProbeArena;
++static ProbeArena probe_arenas[4];
++static unsigned probe_code_fails;
++static void probe_code_fail(const char* what, long code, size_t size) {
++    unsigned n = __atomic_add_fetch(&probe_code_fails, 1u, __ATOMIC_RELAXED);
++    if (n > 200) return;
++    char line[256];
++    snprintf(line, sizeof line, "probe: jit arena: %s of %lu KiB failed (%ld), failure %u\n", what,
++             (unsigned long)(size >> 10), code, n);
++    void (*sink)(const char*) = __atomic_load_n(&snx_probe_code_log, __ATOMIC_ACQUIRE);
++    if (sink)
++        sink(line);
++    else
++        fputs(line, stderr);
++}
++/* the loader's slot after a change of its use, or gone: the slot is free again */
++static void probe_code_publish(const SnxCodeLoader* loader, int gone) {
++    const size_t slots = sizeof probe_arenas / sizeof probe_arenas[0];
++    ProbeArena* slot = NULL;
++    for (size_t i = 0; i < slots && !slot; ++i)
++        if (__atomic_load_n(&probe_arenas[i].loader, __ATOMIC_ACQUIRE) == (const void*)loader) slot = &probe_arenas[i];
++    for (size_t i = 0; i < slots && !slot && !gone; ++i) {
++        const void* none = NULL;
++        if (__atomic_compare_exchange_n(&probe_arenas[i].loader, &none, (const void*)loader, 0, __ATOMIC_ACQ_REL,
++                                        __ATOMIC_ACQUIRE))
++            slot = &probe_arenas[i];
++    }
++    if (!slot) return;
++    if (gone) {
++        __atomic_store_n(&slot->loader, (const void*)NULL, __ATOMIC_RELEASE);
++        return;
++    }
++    for (int i = 0; i < REGIONS; ++i) {
++        __atomic_store_n(&slot->size[i], loader->region[i].size, __ATOMIC_RELAXED);
++        __atomic_store_n(&slot->used[i], loader->region[i].used, __ATOMIC_RELAXED);
++    }
++    __atomic_store_n(&slot->committed, loader->committed, __ATOMIC_RELAXED);
++}
++/* for the runtime: the arenas that live, at most max, as 7 values each (code size and use, read-only data size and
++   use, data size and use, data committed), and the failures so far. The count of arenas */
++extern unsigned snx_probe_code_arenas(unsigned long long* out, unsigned max, unsigned* fails);
++unsigned snx_probe_code_arenas(unsigned long long* out, unsigned max, unsigned* fails) {
++    unsigned n = 0;
++    *fails = __atomic_load_n(&probe_code_fails, __ATOMIC_RELAXED);
++    for (size_t i = 0; i < sizeof probe_arenas / sizeof probe_arenas[0] && n < max; ++i) {
++        if (!__atomic_load_n(&probe_arenas[i].loader, __ATOMIC_ACQUIRE)) continue;
++        unsigned long long* v = out + 7 * n++;
++        for (int r = 0; r < REGIONS; ++r) {
++            v[2 * r] = __atomic_load_n(&probe_arenas[i].size[r], __ATOMIC_RELAXED);
++            v[2 * r + 1] = __atomic_load_n(&probe_arenas[i].used[r], __ATOMIC_RELAXED);
++        }
++        v[6] = __atomic_load_n(&probe_arenas[i].committed, __ATOMIC_RELAXED);
++    }
++    return n;
++}
++
+ #ifdef _WIN32
+ /* Windows 10 1803's placeholder calls, found at run time (memoryapi.h declares them only for newer targets) */
+ typedef void*(WINAPI* VirtualAlloc2Fn)(HANDLE, void*, SIZE_T, ULONG, ULONG, void*, ULONG);
+@@ -183,12 +248,14 @@
+     void* base =
+         mmap(NULL, loader->reserved, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+     if (base == MAP_FAILED) {
++        probe_code_fail("mmap MAP_JIT", (long)errno, loader->reserved); /* LAB PROBE (not a fix, never commit) */
+         snx_code_jit_refused(loader->reserved, errno, error, error_size);
+         return -1;
+     }
+     loader->base = (unsigned char*)base;
+     if (mmap(loader->base + loader->region[DATA].start, loader->region[DATA].size, PROT_NONE,
+              MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) {
++        probe_code_fail("mmap of the data", (long)errno, loader->region[DATA].size); /* LAB PROBE (not a fix) */
+         snprintf(error, error_size, "cannot map the code arena's data: %s", strerror(errno));
+         return -1;
+     }
+@@ -224,6 +291,7 @@
+     vm_address_t alias = 0;
+     vm_prot_t cur, max;
+     if (!debugger_attached()) {
++        probe_code_fail("no debugger: the arena", 0, loader->reserved); /* LAB PROBE (not a fix, never commit) */
+         snprintf(error, error_size,
+                  "iOS makes memory executable only for an attached debugger: enable JIT for this app (StikDebug, with "
+                  "universal.js assigned to it) before opening a game");
+@@ -235,6 +303,7 @@
+     unsigned char* base = (unsigned char*)ios_jit_prepare(NULL, loader->reserved);
+     fprintf(stderr, "jit arena: the debugger answered %p\n", (void*)base);
+     if (!base || base == (unsigned char*)(size_t)-1 || (size_t)base % loader->page) {
++        probe_code_fail("the debugger's prepare", (long)(size_t)base, loader->reserved); /* LAB PROBE (not a fix) */
+         snprintf(error, error_size, "the debugger did not prepare %lu MiB of code memory",
+                  (unsigned long)(loader->reserved >> 20));
+         return -1;
+@@ -243,7 +312,11 @@
+     kern_return_t kr = vm_remap(mach_task_self(), &alias, code, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                                 (vm_address_t)base, FALSE,
+                   &cur, &max, VM_INHERIT_NONE);
+-    if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), alias, code, FALSE, VM_PROT_READ | VM_PROT_WRITE);
++    if (kr != KERN_SUCCESS) probe_code_fail("vm_remap of the write alias", (long)kr, code); /* LAB PROBE */
++    else {
++        kr = vm_protect(mach_task_self(), alias, code, FALSE, VM_PROT_READ | VM_PROT_WRITE);
++        if (kr != KERN_SUCCESS) probe_code_fail("vm_protect of the write alias", (long)kr, code); /* LAB PROBE */
++    }
+     if (kr != KERN_SUCCESS) {
+         snprintf(error, error_size, "cannot map the prepared code memory writable (%d)", (int)kr);
+         return -1;
+@@ -258,8 +331,12 @@
+         memset((void*)data, 0, loader->region[DATA].size);
+         kr = vm_protect(mach_task_self(), data, loader->region[DATA].size, FALSE, VM_PROT_NONE);
+     } else {
++        probe_code_fail("vm_protect of the data in place", (long)kr, loader->region[DATA].size); /* LAB PROBE */
+         kern_return_t freed = vm_deallocate(mach_task_self(), data, loader->region[DATA].size), mapped = freed;
+         if (!freed) mapped = vm_allocate(mach_task_self(), &data, loader->region[DATA].size, VM_FLAGS_FIXED);
++        /* LAB PROBE (not a fix, never commit) */
++        if (freed) probe_code_fail("vm_deallocate of the data", (long)freed, loader->region[DATA].size);
++        else if (mapped) probe_code_fail("vm_allocate of the data", (long)mapped, loader->region[DATA].size);
+         if (!freed && !mapped)
+             kr = vm_protect(mach_task_self(), data, loader->region[DATA].size, FALSE, VM_PROT_NONE);
+         else {
+@@ -271,6 +348,7 @@
+         }
+     }
+     if (kr != KERN_SUCCESS) {
++        probe_code_fail("vm_protect of the data", (long)kr, loader->region[DATA].size); /* LAB PROBE (not a fix) */
+         snprintf(error, error_size, "cannot protect the code arena's data (%d)", (int)kr);
+         return -1;
+     }
+@@ -528,11 +606,13 @@
+        reaches all of it; a shared TOC is the AOT module's, whose functions loads then call directly */
+     loader->toc = toc ? toc : (uint64_t)(size_t)loader->base + reserve / 2;
+     loader->toc_shared = shared;
++    probe_code_publish(loader, 0); /* LAB PROBE (not a fix, never commit) */
+     return loader;
+ }
+ 
+ void snx_code_loader_free(SnxCodeLoader* loader) {
+     if (!loader) return;
++    probe_code_publish(loader, 1); /* LAB PROBE (not a fix, never commit) */
+     snx_gdb_jit_remove(loader);
+ #ifdef _WIN32
+     /* each part of the arena goes as it was made: the views, the data reservation, a placeholder left over */
+@@ -638,11 +718,13 @@
+     if (need <= loader->committed) return 0;
+     if (plat_mem_protect(loader->region[DATA].write + loader->committed, need - loader->committed,
+                          PLAT_MEM_READ | PLAT_MEM_WRITE)) {
++        probe_code_fail("the commit of data", (long)errno, (size_t)(need - loader->committed)); /* LAB PROBE (not a fix) */
+         snprintf(error, error_size, "cannot commit %lu KiB of data memory",
+                  (unsigned long)((need - loader->committed) >> 10));
+         return -1;
+     }
+     loader->committed = (size_t)need;
++    probe_code_publish(loader, 0); /* LAB PROBE (not a fix, never commit) */
+     return 0;
+ }
+ 
+@@ -1223,6 +1305,7 @@
+     /* a region the unit put nothing into keeps its next free byte, so an empty load uses nothing */
+     for (size_t i = 0; i < REGIONS; ++i)
+         if (end[i] > start[i]) loader->region[i].used = (size_t)(end[i] - ld.arena_start - loader->region[i].start);
++    probe_code_publish(loader, 0); /* LAB PROBE (not a fix, never commit) */
+     /* another machine's objects (a test's) run nowhere here, nor does GDB debug them */
+     if (loader->machine == HOST_MACHINE)
+         for (size_t i = 0; i < count; ++i) gdb_register(loader, &ld.objs[i]);
+diff --git a/src/nx/runtime/main.c b/src/nx/runtime/main.c
+--- a/src/nx/runtime/main.c
++++ b/src/nx/runtime/main.c
+@@ -320,6 +320,32 @@
+     LOG("game: its code module, %s\n", said);
+ }
+ 
++#ifdef __APPLE__
++/* LAB PROBE (not a fix, never commit): jit-arena. code_loader.c has no LOG, so its lines come here
++   (snx_probe_code_log). Each 5 s, the size and use of each code arena, the first 180 lines */
++extern void (*snx_probe_code_log)(const char* line);
++unsigned snx_probe_code_arenas(unsigned long long* out, unsigned max, unsigned* fails);
++static void probe_code_log(const char* line) { LOG("%s", line); }
++static void probe_jit_arena_tick(u64 now) {
++    static u64 next;
++    static u32 lines;
++    if (now < next || lines >= 180) return;
++    next = now + 5000000000ull;
++    unsigned long long v[4 * 7];
++    unsigned fails, n = snx_probe_code_arenas(v, 4, &fails);
++    char line[640];
++    int at = snprintf(line, sizeof line, "probe: jit arena: %u arenas, %u failures so far", n, fails);
++    for (unsigned i = 0; i < n && at > 0 && (size_t)at < sizeof line; i++) {
++        const unsigned long long* a = v + 7 * i;
++        at += snprintf(line + at, sizeof line - (size_t)at,
++                       ". Arena %u: code %llu of %llu KiB, read-only data %llu of %llu KiB, data %llu of %llu KiB "
++                       "(%llu KiB committed)",
++                       i, a[1] >> 10, a[0] >> 10, a[3] >> 10, a[2] >> 10, a[5] >> 10, a[4] >> 10, a[6] >> 10);
++    }
++    lines++;
++    LOG("%s\n", line);
++}
++#endif
+ static const SnxModule* load_module(const char* path) {
+     void *lib, *sym;
+     ModuleFn get;
+@@ -1018,6 +1044,9 @@
+         if (tick % 900 == 0 && g_settings.log_level >= 2) write_threads(tick / VI_REFRESH_HZ);
+         now = plat_ns();
+         shown = atomic_load_explicit(&g_frames, memory_order_relaxed);
++#ifdef __APPLE__
++        probe_jit_arena_tick(probe_ns()); /* LAB PROBE (not a fix, never commit) */
++#endif
+         /* the pace the game is shown at, in the log every five seconds: a phone has no overlay to read it from */
+         if (now - rate_at >= 5000000000u) {
+             LOG("perf: %.1f frames a second over %.1f s (%d shown in all)\n",
+@@ -1540,6 +1569,9 @@
+     /* the guest's address space before the game's code, which would take a share of a small one: a pack's arena with its
+        write alias leaves an iOS app's 13 GiB or so no run of the 5 GiB the guest needs */
+     mem_reserve();
++#ifdef __APPLE__
++    __atomic_store_n(&snx_probe_code_log, probe_code_log, __ATOMIC_RELEASE); /* LAB PROBE (not a fix, never commit) */
++#endif
+     /* the code before anything is written: a mistyped --game leaves no .ini and no log behind */
+     mod = load_module(module);
+     if (mod->abi != SNX_ABI) {

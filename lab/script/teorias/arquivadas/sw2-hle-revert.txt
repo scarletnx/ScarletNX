@@ -1,0 +1,10 @@
+arquivada: 2026-11-14, M1059. A teoria testava uma causa do loading parado do Pokopia, que o fix do hwopus resolveu em 2026-11-09 (o jogo chega ao menu de idioma). A base sw2 nao existe mais.
+# Switch 2 lead (2026-11-06, nukualofa): stpl:u 300 and the gsv syncpoint ack are in the base (ounce/pokopia). Did one
+# of them change the load? Each patch removes one of them. Manual runs said no for both.
+titulo: Switch 2: sem o stpl 300 ou sem o ack do syncpoint
+tipo: runtime
+variantes: base | patch:sw2-sem-stpl300 | patch:sw2-sem-sync-ack
+segundos: 120
+corridas: 3
+sinal: nvn: the first texture of format|shaders found|\[undeclared\]
+base: sw2

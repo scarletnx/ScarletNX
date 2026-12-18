@@ -1,0 +1,54 @@
+diff --git a/src/nx/gpu/nvn/nvn_draw.c b/src/nx/gpu/nvn/nvn_draw.c
+index d78cb9f63..2b9b771f8 100644
+--- a/src/nx/gpu/nvn/nvn_draw.c
++++ b/src/nx/gpu/nvn/nvn_draw.c
+@@ -27,7 +27,9 @@
+ #include "nx/gpu/shader/shader.h"
+ #include "nx/hle/services/nvdrv.h"
+ #include "nx/runtime/platform/log.h"
++#include <time.h>
+ #include <math.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ /* the inline banks' layout (above) */
+@@ -902,6 +904,29 @@ static void bind_state(NvnDraw* d, u64 payload) {
+ /* SetRenderEnable (modes 2 and 3: on, off) and SetRenderEnableConditional (0: draw when the counts at address and
+    address + 16 are equal, 1: when they differ), as the 3D engine's render enable (maxwell/engines.c): NVN's occlusion
+    test, a samples-passed count against zero, compared by the GPU when the count isn't known yet */
++/* probe render-enable (lab only, never committed): the CPU comparisons of the render enable each second, and
++   SNX_PROBE_RENDER_ON=1 turns each off result on (everything drawn) */
++static void probe_re(NvnDraw* d, u64 x, u64 y, u32 mode) {
++    static u64 at, n, off, zero_x;
++    static int force = -1;
++    if (force < 0) {
++        const char* e = getenv("SNX_PROBE_RENDER_ON");
++        force = e && *e == '1';
++    }
++    n++;
++    off += d->render_off;
++    zero_x += !x;
++    if (force) d->render_off = 0;
++    struct timespec ts;   /* not plat_ns(): the test snx-test-nvn-draw-banks links nvn_draw.c with no platform */
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    u64 now = (u64)ts.tv_sec * 1000000000u + (u64)ts.tv_nsec;
++    if (!at) at = now;
++    if (now - at >= 1000000000u) {
++        LOG("probe: render-enable %llu CPU compares, %llu off, %llu with count 0 (last mode %u x %llu y %llu)%s\\n",
++            (unsigned long long)n, (unsigned long long)off, (unsigned long long)zero_x, mode, (unsigned long long)x,
++            (unsigned long long)y, force ? " (forced on)" : "");
++        at = now;
++        n = off = zero_x = 0;
++    }
++}
+ static void render_enable(NvnDraw* d, const NvnPRenderCond* r) {
+     u32 pred = 0;
+     int known;
+@@ -929,6 +954,7 @@ static void render_enable(NvnDraw* d, const NvnPRenderCond* r) {
+         gmem_read(r->address, &x, 8);
+         gmem_read(r->address + 16, &y, 8);
+         d->render_off = (x == y) != (r->mode == 0);
++        probe_re(d, x, y, r->mode);
+     }
+ }
+ int nvn_draw_samples(NvnDraw* d, u64 address, u64 ticks) {

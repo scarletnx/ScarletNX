@@ -1,0 +1,3 @@
+src/nx/gpu/vk/cmd.c ring_take()
+src/nx/gpu/vk/cmd.c frame_recycle()
+src/nx/gpu/vk/cmd.c vk_frame_check()

@@ -1,0 +1,11 @@
+arquivada: 2026-11-14, M1059. A teoria testava uma causa do loading parado do Pokopia, que o fix do hwopus resolveu em 2026-11-09 (o jogo chega ao menu de idioma). A base sw2 nao existe mais.
+# Switch 2 lead (2026-11-06, nukualofa, iPhone run rodadas-ios-switch2/2026-11-06_235009): in the loading screen the
+# game sends hid 214 (SendVibrationValuesWithMode) about 210 times a second. Does the rumble of the host gamepad
+# change it, or the load?
+titulo: Switch 2: hid 214 (vibracao) 210 vezes por segundo no loading
+tipo: runtime
+variantes: base | gamepad_rumble=0
+segundos: 120
+corridas: 3
+sinal: IHidServer cmd 214|RomFS: reading
+base: sw2

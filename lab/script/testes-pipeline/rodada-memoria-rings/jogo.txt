@@ -1,0 +1,5 @@
+[  70.00] probe: vk alloc 64 MiB ring (usage 0x1ff); device memory of VMA 1200 MiB, images alive 600 MiB; made since the start: images 1
+[  72.34] probe: vk ring output of slot 0 from 16 to 32 MiB for 64 KiB at 1 ms (frame 7); the slot keeps 9 dead objects, 96 MiB of memory, and 0 MiB of evicted cache entries; rings of all slots 272 MiB, 0 full-size spares
+[  74.57] probe: vk alloc 64 MiB ring (usage 0x1ff); device memory of VMA 1830 MiB, images alive 655 MiB; made since the start: images 2
+[  74.58] probe: vk ring stage of slot 1 from 16 to 64 MiB for 35840 KiB at 2 ms (frame 8); the slot keeps 3 dead objects, 16 MiB of memory, and 0 MiB of evicted cache entries; rings of all slots 480 MiB, 0 full-size spares
+[  97.13] perf: 0.1 frames a second

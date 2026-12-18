@@ -1,0 +1,11 @@
+# Switch 2 lead (2026-11-06, nukualofa): origin/feat/ns2-nvn2 (Jucan Andrei Daniel, 81 commits) is a different Switch 2
+# effort, with its own NVN2 and SM86 code and a syncpoint mirror. Does its runtime get past the loading screen? Both
+# variants build on that branch. The game code stays the one of the sw2 recompile (SNX_ABI 17 on both branches).
+# Compare the sinal with the report of sw2-docked.txt, which is the same theory on the sw2 base.
+titulo: Switch 2: a branch feat/ns2-nvn2 no loading (docked 0, 1)
+tipo: runtime
+variantes: docked=0 | docked=1
+segundos: 120
+corridas: 3
+sinal: nvn: the first texture of format|shaders found|\[undeclared\]
+base: origin/feat/ns2-nvn2

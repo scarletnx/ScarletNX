@@ -1,0 +1,46 @@
+== sem o registro do app da base
+erro: Teoria: nao sei qual app e o da base (here/rodadas-ios/.app-ios-pasta). Uma passada do iPhone escreve o arquivo. Se o app do iPhone e o de JIT mais novo, rode:
+== 3 modos x 4 corridas
+corrida 1: lc [] sem_jit [] sem_senha [1]
+  put Documents/autorun.txt (snx.bundle)
+corrida 2: lc [] sem_jit [1] sem_senha [1]
+  put Documents/autorun.txt (snx.bundle)
+corrida 3: lc [1] sem_jit [1] sem_senha [1]
+  put Documents/Data/Application/0A1B2C3D-0000-1111-2222-333344445555/Documents/autorun.txt (lc.bundle)
+corrida 4: lc [1] sem_jit [1] sem_senha [1]
+  put Documents/Data/Application/0A1B2C3D-0000-1111-2222-333344445555/Documents/autorun.txt (lc.bundle)
+corrida 5: lc [] sem_jit [1] sem_senha [1]
+  put Documents/autorun.txt (snx.bundle)
+corrida 6: lc [] sem_jit [] sem_senha [1]
+  put Documents/autorun.txt (snx.bundle)
+corrida 7: lc [] sem_jit [] sem_senha [1]
+  put Documents/autorun.txt (snx.bundle)
+corrida 8: lc [] sem_jit [1] sem_senha [1]
+  put Documents/autorun.txt (snx.bundle)
+corrida 9: lc [1] sem_jit [1] sem_senha [1]
+  put Documents/Data/Application/0A1B2C3D-0000-1111-2222-333344445555/Documents/autorun.txt (lc.bundle)
+corrida 10: lc [1] sem_jit [1] sem_senha [1]
+  put Documents/Data/Application/0A1B2C3D-0000-1111-2222-333344445555/Documents/autorun.txt (lc.bundle)
+corrida 11: lc [] sem_jit [1] sem_senha [1]
+  put Documents/autorun.txt (snx.bundle)
+corrida 12: lc [] sem_jit [] sem_senha [1]
+  put Documents/autorun.txt (snx.bundle)
+res/RELATORIO.md
+no fim: .app-ios base, marca: nao
+instalacoes:
+  instala ios-signed-static/d2/scarletnx.app
+  instala ios-signed/d1/scarletnx.app
+  instala ios-signed-static/d2/scarletnx.app
+  instala ios-signed/d1/scarletnx.app
+| `modo=jit` | 4 (fps em 4) | 30.0 (30.0-30.0) | base | sem valor | base | 0/4 | - | - | - | B1 | 4088.0 (4088.0-4088.0) |
+| `modo=estatico` | 4 (fps em 4) | 30.0 (30.0-30.0) | dentro do ruido | sem valor | - | 0/4 | - | - | - | B1 | 4088.0 (4088.0-4088.0) |
+| `modo=livecontainer` | 4 (fps em 4) | 30.0 (30.0-30.0) | dentro do ruido | sem valor | - | 0/4 | - | - | - | B1 | 4088.0 (4088.0-4088.0) |
+== kill -9 na primeira instalacao
+corrida 1: lc [] sem_jit [] sem_senha [1]
+  put Documents/autorun.txt (snx.bundle)
+depois do kill: .app-ios teste, marca: ios-signed/d1/scarletnx.app ? 
+instalacoes:
+  instala ios-signed-static/d2/scarletnx.app
+  instala ios-signed/d1/scarletnx.app
+depois de teo_restaura (pendencias): .app-ios base, marca: nao
+redirecao desligada: sim

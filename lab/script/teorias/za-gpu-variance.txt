@@ -1,0 +1,12 @@
+# Idea 2: the same build and settings 6 times, to measure the run-to-run spread of the cutscene on KosmicKrisp
+# (11.6 ms against 22.2 ms of GPU time for the same work on 2026-11-06). The report's carga column has the load and
+# the GPU's use of each run. The two variants are the same on purpose.
+titulo: Z-A: variacao entre corridas iguais (GPU), KosmicKrisp
+tipo: runtime
+variantes: patch:pr1206 vulkan_driver=kosmickrisp | patch:pr1206 vulkan_driver=kosmickrisp env:SNX_TEO_REPETE=1
+desempenho: 1
+corridas: 6
+segundos: 240
+roteiro: za-cutscene
+save: novo
+base: macos

@@ -1,0 +1,29 @@
+diff --git a/src/nx/runtime/crash.c b/src/nx/runtime/crash.c
+index e2152665..bd4289ae 100644
+--- a/src/nx/runtime/crash.c
++++ b/src/nx/runtime/crash.c
+@@ -214,2 +214,24 @@ void crash_report(void* host_pc, void* fault, int sig) {
+         kernel_dump_regs(&t->cpu);
++        /* LAB PROBE (not a fix, never commit): the bytes at each register that points at mapped, readable game memory,
++           for ~/snx-lab/logcls. The investigation asks for fields of the crashing function's arguments ("the byte at
++           x0+0x56"), which x19 to x28 keep: 128 bytes there, 32 at the others, 16 bytes a line with the offset */
++        for (int k = 0; k < 31; k++) {
++            u64 v = t->cpu.x[k], len = k >= 19 && k <= 28 ? 128 : 32;
++            MemBlock b;
++            if (v < 0x1000 || v + len > AS_SIZE)
++                continue;
++            mem_query(v, &b);
++            if (b.state == MS_FREE || !(b.perm & PERM_R))
++                continue;
++            if (v + len > b.addr + b.size)
++                len = (b.addr + b.size - v) & ~(u64)15;
++            for (u64 off = 0; off < len; off += 16) {
++                unsigned char q[16];
++                char hex[16 * 3 + 1];
++                memcpy(q, GP(v + off), sizeof q);
++                for (int i = 0; i < 16; i++)
++                    snprintf(hex + 3 * i, 4, "%02x ", q[i]);
++                LOG("probe: reg x%d=%llx +0x%02llx: %s\n", k, (unsigned long long)v, (unsigned long long)off, hex);
++            }
++        }
+     } else {

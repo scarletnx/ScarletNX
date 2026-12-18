@@ -1,0 +1,10 @@
+# iPhone memory (survey 2026-11-06, cancun): the staging rings grow one 256 MiB VMA block at a time before iOS kills
+# the game. eden-nx2 ed9262e6 uses VMA blocks of 64 MiB on UMA GPUs, and Eglantine 39b9892 caps the budget at the GPU
+# share of memory. The patch sets preferredLargeHeapBlockSize to 64 MiB (device.c).
+titulo: Z-A no iPhone: blocos VMA de 64 MiB, nao 256 (eden-nx2 ed9262e6)
+tipo: runtime
+variantes: base | patch:vma-block-64
+desempenho: 1
+corridas: 4
+segundos: 120
+roteiro: za-cutscene
