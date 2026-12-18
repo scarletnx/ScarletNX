@@ -256,12 +256,20 @@ static void write_part(State* s, const VkGraphicsPipelineCreateInfo* gi, unsigne
         }
     }
 }
-/* the state written out of the part being made on this thread */
-static thread_local State t_gpl;
+/* The state written out of the part being made on this thread, made on the heap the first time the thread makes one: a
+   thread's stack pays for every thread_local of the program, and a game makes threads of 64 KiB (tests/runtime_tls.py).
+   It stays with its thread for the thread's life, as the struct did, and is not freed: a part is made once per thread
+   that makes pipelines, and the GPU thread makes them all. */
+static thread_local State* t_gpl;
+static State* gpl_state(void) {
+    if (!t_gpl) t_gpl = calloc(1, sizeof *t_gpl);
+    return t_gpl;
+}
 /* part i of whole's split, made where parts has it not: kept in parts either way, which destroys it at its end */
 static VkResult part_get(SnxVkGplParts* parts, VkDevice device, VkPipelineCache cache, VkGraphicsPipelineCreateInfo* gi,
                          unsigned i, VkPipeline* out) {
-    State* s = &t_gpl;
+    State* s = gpl_state();
+    if (!s) return VK_ERROR_OUT_OF_HOST_MEMORY;
     s->n = 0, s->full = false;
     write_part(s, gi, i);
     const uint64_t hash = s->full ? 0 : snx_fnv1a(SNX_FNV_BASIS, s->bytes, s->n);
