@@ -124,27 +124,32 @@ typedef struct {
 /* the record's groups, chunks and ranges into the copy c, which holds the slot's state from before the record: the
    bytes after them (the inline indices) */
 static const u8* ds_apply(DsState* c, const DsRecord* rp, const u8* p) {
-    const DsRecord r = *rp;
-    for (u32 g = 0; g < DS_GENS; g++)
-        if (r.groups >> g & 1) {
-            size_t n = g_ds_group_at[g + 1] - g_ds_group_at[g];
-            memcpy((u8*)c + g_ds_group_at[g], p, n);
-            p += n;
+    for (u32 m = rp->groups; m; m &= m - 1) {
+        const u32 g = (u32)snx_ctz32(m);
+        const size_t n = g_ds_group_at[g + 1] - g_ds_group_at[g];
+        memcpy((u8*)c + g_ds_group_at[g], p, n);
+        p += n;
+    }
+    for (u32 m = rp->chunked; m; m &= m - 1) {
+        const u32 g = (u32)snx_ctz32(m);
+        const size_t n = g_ds_group_at[g + 1] - g_ds_group_at[g];
+        u64 mask;
+        memcpy(&mask, p, sizeof mask);
+        p += sizeof mask;
+        while (mask) {
+            const u32 s = (u32)snx_ctz64(mask);
+            const u64 run = mask >> s;
+            const u32 cnt = run == ~0ull >> s ? 64u - s : (u32)snx_ctz64(~run);
+            const size_t k = (size_t)s * DS_CHUNK;
+            if (k >= n) fatal("gpu: a draw record's chunk is out of range\n");
+            const size_t want = (size_t)cnt * DS_CHUNK;
+            const size_t len = n - k < want ? n - k : want;
+            memcpy((u8*)c + g_ds_group_at[g] + k, p, len);
+            p += len;
+            mask = s + cnt >= 64u ? 0 : mask & ~(((1ull << cnt) - 1) << s);
         }
-    for (u32 g = 0; g < DS_GENS; g++)
-        if (r.chunked >> g & 1) {
-            size_t n = g_ds_group_at[g + 1] - g_ds_group_at[g];
-            u64 mask;
-            memcpy(&mask, p, sizeof mask);
-            p += sizeof mask;
-            for (; mask; mask &= mask - 1) {
-                size_t k = (size_t)snx_ctz64(mask) * DS_CHUNK, len = n - k < DS_CHUNK ? n - k : DS_CHUNK;
-                if (k >= n) fatal("gpu: a draw record's chunk is out of range\n");
-                memcpy((u8*)c + g_ds_group_at[g] + k, p, len);
-                p += len;
-            }
-        }
-    for (u32 i = 0; i < r.npatch; i++) {
+    }
+    for (u32 i = 0; i < rp->npatch; i++) {
         DsPatch pt;
         memcpy(&pt, p, sizeof pt);
         p += sizeof pt;
@@ -152,12 +157,12 @@ static const u8* ds_apply(DsState* c, const DsRecord* rp, const u8* p) {
         memcpy((u8*)&c->inl + pt.off, p, pt.len);
         p += pt.len;
     }
-    if (r.npatch) { /* the blocks' generations, which the group's own bytes would have brought */
+    if (rp->npatch) { /* the blocks' generations, which the group's own bytes would have brought */
         memcpy((u8*)&c->inl + sizeof c->inl, p, DS_INLINE_GENS);
         p += DS_INLINE_GENS;
     }
-    c->owner = r.owner;
-    memcpy(c->gen, r.gen, sizeof c->gen);
+    c->owner = rp->owner;
+    memcpy(c->gen, rp->gen, sizeof c->gen);
     return p;
 }
 u64 g_draw_marks[DM_N];
@@ -179,7 +184,8 @@ static struct {
     u32 slot;
     int drew, adjacent;
 } g_ds_adj;
-int gpu_ds_adjacent(void) { return g_ds_adj.adjacent; }
+int g_gpu_ds_adjacent;
+int gpu_ds_adjacent(void) { return g_gpu_ds_adjacent; }
 /* A call that changes nothing that a continuation draw keeps. A reset of the samples-passed
    counter ends the open query segment, and the continuation begins its own (vk_query_draw after cont_pass_same). A
    render enable changes only the owner's predicate or whether its draws are off: a continuation is neither kept nor
@@ -193,41 +199,46 @@ static void ds_run_record(const void* arg, u64 bytes) {
         memset(g_draw_marks, 0, sizeof g_draw_marks);
         g_draw_marks[DM_START] = __builtin_readcyclecounter();
     }
-    DsRecord r;
-    memcpy(&r, arg, sizeof r);
-    DsState* c = &g_ds_copy[r.slot].copy;
-    DrawOwner* own = &g_ds_copy[r.slot].own;
-    if (r.fresh) *own = (DrawOwner){0};
-    const u8* p = ds_apply(c, &r, (const u8*)arg + sizeof r);
+    const DsRecord* const rp = (const DsRecord*)arg;
+    DsState* c = &g_ds_copy[rp->slot].copy;
+    DrawOwner* own = &g_ds_copy[rp->slot].own;
+    if (rp->fresh) *own = (DrawOwner){0};
+    const u8* p = ds_apply(c, rp, (const u8*)arg + sizeof *rp);
     if (g_settings.draw_timing) g_draw_marks[DM_APPLIED] = __builtin_readcyclecounter();
     /* a render enable of the 3D engine is decided on this side (maxwell/engines.c): its draws and clears are skipped
        while it turns them off, and they take its predicate */
-    u32 pred = r.pred;
-    int off = gpu_render_state(r.owner, &pred);
+    u32 pred = rp->pred;
+    int off = g_gpu_render_used ? gpu_render_state(rp->owner, &pred) : -1;
     own->pred = pred;
-    own->xfb_reload = (u8)(own->xfb_reload | r.reload);
-    if ((u64)(p - (const u8*)arg) + (u64)r.indices * 4 > bytes) fatal("gpu: a draw record is short\n");
+    own->xfb_reload = (u8)(own->xfb_reload | rp->reload);
+    if ((u64)(p - (const u8*)arg) + (u64)rp->indices * 4 > bytes) fatal("gpu: a draw record is short\n");
     /* an owner's draws off: its draws, clears, textures and discards are skipped, as the front ends skipped them
        when they decided. A discard waits for no predicate: the draws it would keep may run */
-    if (off == 1 && r.kind != DR_XFB) return;
-    if (r.kind == DR_DISCARD && pred) return;
-    switch (r.kind) {
+    if (off == 1 && rp->kind != DR_XFB) return;
+    if (rp->kind == DR_DISCARD && pred) return;
+    switch (rp->kind) {
         case DR_DRAW: {
-            DrawCall dc = r.call.dc;
-            if (dc.shading_rate == GPU_RATE_LAST) dc.shading_rate = g_rate_last;
-            /* the words after the groups: their offset is a multiple of 4, which a u32 needs */
-            if (dc.indexed == 3) dc.inline_indices = r.indices ? (const u32*)(const void*)p : NULL;
+            DrawCall dc_copy;
+            const DrawCall* dc = &rp->call.dc;
+            if (dc->shading_rate == GPU_RATE_LAST || dc->indexed == 3) {
+                dc_copy = *dc;
+                if (dc_copy.shading_rate == GPU_RATE_LAST) dc_copy.shading_rate = g_rate_last;
+                /* the words after the groups: their offset is a multiple of 4, which a u32 needs */
+                if (dc_copy.indexed == 3) dc_copy.inline_indices = rp->indices ? (const u32*)(const void*)p : NULL;
+                dc = &dc_copy;
+            }
             g_draw_marks[DM_CALL] = DRAW_MARK();
             u64 all_seq, cb_seq;
-            gq_seq(&all_seq, &cb_seq);
-            g_ds_adj.adjacent = g_ds_adj.drew && all_seq - cb_seq - g_ds_adj.passed == g_ds_adj.seq + 1 &&
-                                r.slot == g_ds_adj.slot && !r.fresh;
-            g_renderer->draw(c, &dc, own);
-            gq_seq(&all_seq, &cb_seq);
+            gq_seq_fast(&all_seq, &cb_seq);
+            g_gpu_ds_adjacent = g_ds_adj.adjacent =
+                g_ds_adj.drew && all_seq - cb_seq - g_ds_adj.passed == g_ds_adj.seq + 1 && rp->slot == g_ds_adj.slot &&
+                !rp->fresh;
+            g_renderer->draw(c, dc, own);
+            gq_seq_fast(&all_seq, &cb_seq);
             g_ds_adj.seq = all_seq - cb_seq - g_ds_adj.passed;
-            g_ds_adj.slot = r.slot;
+            g_ds_adj.slot = rp->slot;
             g_ds_adj.drew = 1;
-            g_ds_adj.adjacent = 0;
+            g_gpu_ds_adjacent = g_ds_adj.adjacent = 0;
             if (g_settings.draw_timing) {
                 const u64 end = __builtin_readcyclecounter();
                 int all = 1;
@@ -240,19 +251,19 @@ static void ds_run_record(const void* arg, u64 bytes) {
             }
             break;
         }
-        case DR_CLEAR: g_renderer->clear(c, &r.call.c, own); break;
+        case DR_CLEAR: g_renderer->clear(c, &rp->call.c, own); break;
         case DR_TEXTURE: {
-            DrawTexture t = r.call.t;
+            DrawTexture t = rp->call.t;
             if (off >= 0) t.owner.pred = pred;
             if (t.state.shading_rate == GPU_RATE_LAST) t.state.shading_rate = g_rate_last;
             g_renderer->draw_texture(c, &t);
             break;
         }
         case DR_XFB:
-            if (!g_renderer->xfb_control(c->owner, r.call.xfb.control, r.call.xfb.what, r.call.xfb.stride, own))
-                LOG_LIMIT(4, "gpu: transform-feedback control operation %u could not run\n", r.call.xfb.what);
+            if (!g_renderer->xfb_control(c->owner, rp->call.xfb.control, rp->call.xfb.what, rp->call.xfb.stride, own))
+                LOG_LIMIT(4, "gpu: transform-feedback control operation %u could not run\n", rp->call.xfb.what);
             break;
-        default: g_renderer->discard(c, r.call.targets); break;
+        default: g_renderer->discard(c, rp->call.targets); break;
     }
 }
 /* a draw record: the renderer keeps what it holds for the next one when the renderer thread runs that next */
@@ -262,6 +273,9 @@ static void ds_run(const void* arg, u64 bytes) {
 }
 static void ds_run_end(void) {
     if (g_renderer && g_renderer->record_end) g_renderer->record_end(0);
+}
+static void ds_cb_end(void) {
+    if (g_renderer && g_renderer->record_end) g_renderer->record_end(gq_next_is_call(ds_run));
 }
 /* the front end's side: a record of a call with ds, o's predicate and its new capture starts, and the inline indices,
    with the call's own bytes at call */
@@ -476,6 +490,7 @@ static void call_run(const void* arg, u64 bytes) {
                for a moment (a wait as before) */
             if (c.a < RC_SYNCPTS) atomic_fetch_add_explicit(&g_incr_taken[c.a], 1, memory_order_seq_cst);
             g_renderer->stream_incr(c.a);
+            gpu_ds_adjacent_pass();
             break;
         case RC_STREAM_END: g_renderer->stream_end(); break;
         case RC_READY: g_renderer->ready(); break;
@@ -484,10 +499,16 @@ static void call_run(const void* arg, u64 bytes) {
             g_renderer->samples_reset(c.a);
             gpu_ds_adjacent_pass();
             break;
-        case RC_SAMPLES_ENABLE: g_renderer->samples_enable(c.a, (int)c.b); break;
+        case RC_SAMPLES_ENABLE:
+            g_renderer->samples_enable(c.a, (int)c.b);
+            gpu_ds_adjacent_pass();
+            break;
         case RC_MEM_SEEN: g_renderer->mem_seen(); break;
         case RC_MEM_CHANGED: g_renderer->mem_may_have_changed(); break;
-        default: g_renderer->render_predicate_drop(c.a); break;
+        default:
+            g_renderer->render_predicate_drop(c.a);
+            gpu_ds_adjacent_pass();
+            break;
     }
 }
 /* the names of this file's queued calls, for the stats line of the records' time (gq_name) */
@@ -501,6 +522,7 @@ static void calls_named(void) {
                                         "predicate drop"};
     gq_name(ds_run, "draw state", draws, 5);
     gq_on_run_end(ds_run_end);
+    gq_on_cb_end(ds_cb_end);
     gq_name(call_run, "renderer call", calls, 10);
 }
 static void call_queue(u32 op, u32 a, u32 b) {

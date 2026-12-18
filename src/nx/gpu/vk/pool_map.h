@@ -26,7 +26,56 @@ typedef struct {
     u64 why[VK_POOL_GPU_WHY_N];
     u64 learned, conflicts, forgotten, pages_written, words_written, versions, full, switches, gpu_bytes;
 } VkPoolGpuCounts;
+typedef struct {
+    VkImageView view[SH_MAP_CLASSES];
+    u16 slot[SH_MAP_CLASSES];
+    u8 any;
+} VkPoolGpuTic;
+typedef struct {
+    VkSampler smp[2];
+    u16 slot[2];
+} VkPoolGpuTsc;
+typedef struct {
+    int made, null_written, stale;
+    _Atomic u32 gone_any;
+    u64 frame, full_frame, gen;
+    u64 address[VK_FRAMES];
+    u32 slot, header;
+    VkPoolGpuTic* const* tic;
+    VkPoolGpuTsc* const* tsc;
+    const u8* tic_dirty;
+    const u8* tsc_dirty;
+    VkPoolGpuCounts n;
+} VkPoolGpuPub;
+extern VkPoolGpuPub g_vk_pg_pub;
+static inline int vk_pool_gpu_same_fast(u64 frame, u64 address, u32 header) {
+    return g_vk_pg_pub.made > 0 && g_vk_pg_pub.null_written && !g_vk_pg_pub.stale &&
+           !atomic_load_explicit(&g_vk_pg_pub.gone_any, memory_order_acquire) && g_vk_pg_pub.frame == frame &&
+           g_vk_pg_pub.full_frame != frame + 1 && g_vk_pg_pub.address[g_vk_pg_pub.slot] == address &&
+           g_vk_pg_pub.header == header;
+}
+static inline int vk_pool_gpu_take_fast(u32 handle, u32 cls, int shadow, VkImageView view, VkSampler smp,
+                                        u32* image_slot) {
+    if (atomic_load_explicit(&g_vk_pg_pub.gone_any, memory_order_acquire) || !g_vk_pg_pub.tic) return 0;
+    const u32 tic = handle & 0xFFFFFu, tsc = (handle >> 20) & 0xFFFu;
+    const u32 tp = tic >> SH_MAP_PAGE_SHIFT, sp = tsc >> SH_MAP_PAGE_SHIFT;
+    const VkPoolGpuTic* page = g_vk_pg_pub.tic[tp];
+    const VkPoolGpuTsc* spage = g_vk_pg_pub.tsc[sp];
+    if (!page || !spage || g_vk_pg_pub.tic_dirty[tp] || g_vk_pg_pub.tsc_dirty[sp]) return 0;
+    const VkPoolGpuTic* r = &page[tic & ((1u << SH_MAP_PAGE_SHIFT) - 1)];
+    const VkPoolGpuTsc* s = &spage[tsc & ((1u << SH_MAP_PAGE_SHIFT) - 1)];
+    if (r->view[cls] != view || !r->slot[cls] || s->smp[shadow] != smp || !s->slot[shadow]) return 0;
+    *image_slot = r->slot[cls];
+    return 1;
+}
+static inline u64 vk_pool_gpu_gen_fast(void) {
+    return atomic_load_explicit(&g_vk_pg_pub.gone_any, memory_order_acquire) ? 0 : g_vk_pg_pub.gen + 1;
+}
+static inline void vk_pool_gpu_count_fast(int why) {
+    if (why >= 0 && why < VK_POOL_GPU_WHY_N) g_vk_pg_pub.n.why[why]++;
+}
 int vk_pool_gpu_draw(u64 tex_pool, u32 tex_max, u64 smp_pool, u32 smp_max, u64* address, u32* header);
+int vk_pool_gpu_same(u64 frame, u64 address, u32 header);
 int vk_pool_gpu_take(u32 handle, u32 cls, int shadow, VkImageView view, VkSampler smp, u32* image_slot);
 void vk_pool_gpu_learn(u32 handle, u32 cls, int shadow, VkImageView view, VkSampler smp, u32 image_slot,
                        u32 sampler_slot);

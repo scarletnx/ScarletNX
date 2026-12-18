@@ -2238,6 +2238,7 @@ static int tex_upload_(Surf* t) {
     if (t->upload_valid || !t->bc7_wrote) later_wrote(t); /* the first load, or a write: not a failed one tried again */
     t->upload_valid = 0;
     t->wgen = vk_surf_gen(); /* even a new texture at a reused address invalidates an old target's copy */
+    g_vk_tex_wgen_gen++;
     tex_drawn(t, 0);         /* memory's own texels again, until tex_take_drawn copies targets in */
     vk_surf_relist(t);
     vk_render_end();                                     /* copies and clears happen outside rendering passes */
@@ -2450,6 +2451,7 @@ static int tex_copy_pending(Surf* t) {
                 VK_ACCESS_2_TRANSFER_WRITE_BIT);
     rec_CmdCopyBufferToImage(cb, ib, t->img, VK_LAYOUT(TRANSFER_DST_OPTIMAL), 1, &r);
     t->wgen = vk_surf_gen();
+    g_vk_tex_wgen_gen++;
     tex_drawn(t, 0);
     vk_surf_relist(t);
     t->upload_valid = 1;
@@ -3635,6 +3637,7 @@ static int tex_patch(Surf* t, const TexPieces* p) {
     g_tex_loads.uploads++;
     later_wrote(t);
     t->wgen = vk_surf_gen(); /* an image that changed, as an upload's */
+    g_vk_tex_wgen_gen++;
     t->hash = 0;             /* no longer the image's: a check by contents loads all of it */
     VkCommandBuffer cb = vk_cmd();
     vk_surf_use(cb, t, VK_LAYOUT(TRANSFER_DST_OPTIMAL), VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
@@ -3718,6 +3721,7 @@ static int tex_load_pieces_(Surf* t) {
     if (p.all || sum > t->size / 2) return tex_upload(t);
     t->upload_valid = 0;
     t->wgen = vk_surf_gen(); /* even a new texture at a reused address invalidates an old target's copy */
+    g_vk_tex_wgen_gen++;
     tex_drawn(t, 0);
     vk_surf_relist(t);
     if (!t->bricks && !tex_zero(t)) return 0; /* a resident image's unbound bricks read as zeros already */

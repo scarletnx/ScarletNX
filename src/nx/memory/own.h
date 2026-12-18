@@ -118,7 +118,9 @@ u64 own_first_trapped(u64 addr, u64 size);
    than max when they didn't all fit). With the producer's lock held, as the resources live while it is */
 u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max);
 /* the changes that added owners so far: a cache of lookups that found no owner holds while the count stays */
+extern _Atomic u64 g_own_adds;
 u64 own_adds(void);
+#define own_adds_fast() atomic_load_explicit(&g_own_adds, memory_order_acquire)
 /* the CPU's bytes of [addr, addr + size) copied to dst without touching a trapped page (read through the pool's
    mirror), and its owned parts (clipped, in address order) in out, whose bytes in dst are left as they were: the
    caller copies them from their resources over dst there. How many owned parts there are; more than max when they didn't fit, and
@@ -252,5 +254,6 @@ extern OwnState g_own;
 static inline int own_any(void) { return atomic_load_explicit(&g_own.nown, memory_order_acquire) != 0; }
 /* whether a span is owed (own_owed_take): the test of each outermost vk_unlock, without a lock */
 static inline int own_owed_any(void) { return atomic_load_explicit(&g_own.nowed, memory_order_acquire) != 0; }
+static inline u64 own_gen_fast(void) { return atomic_load_explicit(&g_own.gen, memory_order_acquire); }
 
 #endif

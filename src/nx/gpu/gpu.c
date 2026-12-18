@@ -213,9 +213,17 @@ int gmem_write_cb_run(u32 n, const u64* gva, const u8* const* src, const u64* si
     int all = 1;
     /* the renderer keeps them as versions of their pages, out of guest memory until they land (G2, vk/cbver.c) */
     if (g_gpu_cb_write && g_gpu_cb_write(n, gva, src, size, 0)) return 0;
-    gmem_before_write(lo, hi - lo, whole);
-    for (u32 i = 0; i < n; i++) all &= copy_runs(gva[i], NULL, src[i], size[i]);
-    gpu_mem_written_cb(lo, hi - lo);
+    if (whole < 0) {
+        for (u32 i = 0; i < n; i++) {
+            gmem_before_write(gva[i], size[i], 1);
+            all &= copy_runs(gva[i], NULL, src[i], size[i]);
+            gpu_mem_written_cb(gva[i], size[i]);
+        }
+    } else {
+        gmem_before_write(lo, hi - lo, whole);
+        for (u32 i = 0; i < n; i++) all &= copy_runs(gva[i], NULL, src[i], size[i]);
+        gpu_mem_written_cb(lo, hi - lo);
+    }
     if (g_gpu_cb_write) g_gpu_cb_write(n, gva, src, size, 1);
     return all ? 0 : -1;
 }
@@ -306,7 +314,7 @@ const u8* gmem_cpu_bytes(u64 gva, u64 size) {
          atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) &&
         mem_pending(gva, size))
         return NULL;
-    if (!size || gmmu_run(gva, size, &cpu) != size || own_hash(cpu, size, &owners)) return NULL;
+    if (!size || gmmu_run(gva, size, &cpu) != size || (own_any() && own_hash(cpu, size, &owners))) return NULL;
     return GP(cpu);
 }
 void gmem_w32(u64 gva, u32 v) {

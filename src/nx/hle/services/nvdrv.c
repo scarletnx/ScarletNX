@@ -74,9 +74,9 @@ u64 nvmap_addr_by_id(u32 id) {
    The GPU thread reads it while ioctl_as changes it on others: a second-level table is installed with a CAS and loaded
    with acquire, entries are relaxed atomics */
 /* the first-level index of a GPU page. Bits past the 40 the table covers are dropped, as the GPU's MMU does */
-static u32 gmmu_l1_index(u64 page) { return (u32)(page >> GMMU_L2_BITS) & (NV_GMMU_L1 - 1); }
+static inline u32 gmmu_l1_index(u64 page) { return (u32)(page >> GMMU_L2_BITS) & (NV_GMMU_L1 - 1); }
 /* a GPU page's entry within its second-level table */
-static u32 gmmu_l2_index(u64 page) { return (u32)(page & (GMMU_L2_ENTRIES - 1)); }
+static inline u32 gmmu_l2_index(u64 page) { return (u32)(page & (GMMU_L2_ENTRIES - 1)); }
 /* A page entry: the guest address of the page (bits 12 to 55, page aligned), its PTE kind in bits 56 to 63, a run hint
    in bits 1 to 11, and bit 0 set when the page is mapped; 0 when it isn't. The hint counts the pages after the entry, in its table, that are mapped
    and follow on in guest memory: a lower bound, so gmmu_run steps over a run of them in one load instead of one per
@@ -90,7 +90,7 @@ static u32 gmmu_l2_index(u64 page) { return (u32)(page & (GMMU_L2_ENTRIES - 1));
 #define GMMU_PTE_ADDR_MASK  (~GMMU_PAGE_MASK & ~GMMU_PTE_KIND_MASK)
 #define GHINT_MAX           ((1u << (GMMU_PAGE_BITS - GMMU_PTE_HINT_SHIFT)) - 1)
 #define GHINT_MASK          ((u64)GHINT_MAX << GMMU_PTE_HINT_SHIFT)
-static u64 gmmu_pte_hint(u64 e) { return (e & GHINT_MASK) >> GMMU_PTE_HINT_SHIFT; }
+static inline u64 gmmu_pte_hint(u64 e) { return (e & GHINT_MASK) >> GMMU_PTE_HINT_SHIFT; }
 /* ---- changes of the page table that the GPU thread makes later (gmmu_later), in the ring g_host.nvdrv.later */
 /* a queued map's pages, as gmmu_space_map rounds them */
 static u64 later_size(u64 size) { return (size + GMMU_PAGE_MASK) & ~(u64)GMMU_PAGE_MASK; }
@@ -207,38 +207,122 @@ u64 gmmu_translate(u64 gva) {
 }
 /* the bytes from gva on, at most max, whose pages map to consecutive guest pages, and in *cpu the guest address of gva:
    0 when gva's page isn't mapped. One walk of the table for a range, where gmmu_translate per page walks it again */
+#define GRUN_SLOTS 256u
+#define GRUN_SLOT(a) (((u32)((a) >> 15) * 2654435761u) >> 24)
+#define GRUN_MRU 8u
+_Atomic u64 g_nv_gmmu_changes = 1;
+#define g_gmmu_changes g_nv_gmmu_changes
+static _Atomic u32 g_gmmu_active;
+static _Thread_local struct {
+    u32 lo[GRUN_SLOTS], hi[GRUN_SLOTS], cpu[GRUN_SLOTS];
+    u8 exact[GRUN_SLOTS];
+    u8 mru_exact[GRUN_MRU];
+    u32 mru_next;
+    u64 mru_lo[GRUN_MRU], mru_hi[GRUN_MRU], mru_cpu[GRUN_MRU], chg, ugen;
+} t_grun;
 u64 gmmu_run(u64 gva, u64 max, u64* cpu) {
-    u64 page = gva >> GMMU_PAGE_BITS, n, e, want;
-    _Atomic u64* t = atomic_load_explicit(&g_hle.nvdrv.gmmu[gmmu_l1_index(page)], memory_order_acquire);
     if (!max) return 0;
+    const u64 chg = atomic_load_explicit(&g_gmmu_changes, memory_order_acquire);
+    const u64 ugen = mem_unmap_gen();
+    const u32 active = atomic_load_explicit(&g_gmmu_active, memory_order_acquire);
+    if (!active && gva < (1ull << 40) && max <= (1ull << 40) - gva && chg == t_grun.chg && ugen == t_grun.ugen) {
+        for (u32 k = 0; k < GRUN_MRU; k++) {
+            const u64 mlo = t_grun.mru_lo[k], mhi = t_grun.mru_hi[k];
+            if (gva >= mlo && gva < mhi) {
+                const u64 avail = mhi - gva;
+                if (max <= avail || t_grun.mru_exact[k]) {
+                    *cpu = t_grun.mru_cpu[k] + (gva - mlo);
+                    return max <= avail ? max : avail;
+                }
+            }
+        }
+        const u32 slot = GRUN_SLOT(gva);
+        const u64 slo = (u64)t_grun.lo[slot] << GMMU_PAGE_BITS;
+        const u64 shi = (u64)t_grun.hi[slot] << GMMU_PAGE_BITS;
+        if (gva >= slo && gva < shi) {
+            const u64 avail = shi - gva;
+            const u8 ex = t_grun.exact[slot];
+            if (max <= avail || ex) {
+                const u64 scpu = (u64)t_grun.cpu[slot] << GMMU_PAGE_BITS;
+                const u32 h = t_grun.mru_next++ & (GRUN_MRU - 1);
+                t_grun.mru_lo[h] = slo;
+                t_grun.mru_hi[h] = shi;
+                t_grun.mru_cpu[h] = scpu;
+                t_grun.mru_exact[h] = ex;
+                *cpu = scpu + (gva - slo);
+                return max <= avail ? max : avail;
+            }
+        }
+    }
+    u64 page = gva >> GMMU_PAGE_BITS, e;
+    _Atomic u64* t = atomic_load_explicit(&g_hle.nvdrv.gmmu[gmmu_l1_index(page)], memory_order_acquire);
     /* a page with no entry: a queued map's run, which keeps its guest memory contiguous */
     if (!t || !((e = atomic_load_explicit(&t[gmmu_l2_index(page)], memory_order_relaxed)) & GMMU_PTE_VALID))
         return later_run(gva, max, cpu);
-    *cpu = (e & GMMU_PTE_ADDR_MASK) | (gva & GMMU_PAGE_MASK);
-    n = GMMU_PAGE_SIZE - (gva & GMMU_PAGE_MASK);
-    want = (e & GMMU_PTE_ADDR_MASK) + GMMU_PAGE_SIZE;
-    while (n < max) {
-        u64 h = gmmu_pte_hint(e);
-        if (h) { /* the next h pages follow on: to the last of them, whose entry tells what follows it */
-            page += h;
-            n += h << GMMU_PAGE_BITS;
-            want += h << GMMU_PAGE_BITS;
-            if (n >= max) break;
+    const u64 off = gva & GMMU_PAGE_MASK;
+    const u64 gva_pg = gva - off;
+    const u64 cpu_pg = e & GMMU_PTE_ADDR_MASK;
+    *cpu = cpu_pg | off;
+    const u64 h0 = gmmu_pte_hint(e);
+    u64 n_pg = (1ull + h0) << GMMU_PAGE_BITS;
+    if (n_pg - off < max) {
+        u64 want = cpu_pg + n_pg;
+        if (h0) {
+            page += h0;
             e = atomic_load_explicit(&t[gmmu_l2_index(page)], memory_order_relaxed);
-            continue;
         }
-        page++;
-        if (!gmmu_l2_index(page)) /* into the next second-level table */
-            t = atomic_load_explicit(&g_hle.nvdrv.gmmu[gmmu_l1_index(page)], memory_order_acquire);
-        if (!t) break;
-        e = atomic_load_explicit(&t[gmmu_l2_index(page)], memory_order_relaxed);
-        if (!(e & GMMU_PTE_VALID) || (e & GMMU_PTE_ADDR_MASK) != want) break;
-        n += GMMU_PAGE_SIZE;
-        want += GMMU_PAGE_SIZE;
+        while (n_pg - off < max) {
+            u64 h = gmmu_pte_hint(e);
+            if (h) { /* the next h pages follow on: to the last of them, whose entry tells what follows it */
+                page += h;
+                n_pg += h << GMMU_PAGE_BITS;
+                want += h << GMMU_PAGE_BITS;
+                if (n_pg - off >= max) break;
+                e = atomic_load_explicit(&t[gmmu_l2_index(page)], memory_order_relaxed);
+                continue;
+            }
+            page++;
+            if (!gmmu_l2_index(page)) /* into the next second-level table */
+                t = atomic_load_explicit(&g_hle.nvdrv.gmmu[gmmu_l1_index(page)], memory_order_acquire);
+            if (!t) break;
+            e = atomic_load_explicit(&t[gmmu_l2_index(page)], memory_order_relaxed);
+            if (!(e & GMMU_PTE_VALID) || (e & GMMU_PTE_ADDR_MASK) != want) break;
+            n_pg += GMMU_PAGE_SIZE;
+            want += GMMU_PAGE_SIZE;
+        }
     }
     /* a game's GPU mappings can outlive the guest memory behind them, which has no host memory left: the run stops
        there, as at a page with no entry */
-    return mem_mapped_run(*cpu, n < max ? n : max);
+    const u64 n = n_pg - off;
+    const u64 want_n = n < max ? n : max;
+    u64 probe = off + want_n;
+    if (probe < (16u << 20)) probe = (16u << 20);
+    if (probe > n_pg) probe = n_pg;
+    const u64 m = mem_mapped_run_max(cpu_pg, off + want_n, probe);
+    if (m <= off) return 0;
+    const u8 is_exact = (u8)((n < max && m == n_pg) || m < off + want_n);
+    if (!active && gva < (1ull << 40) && m <= (1ull << 40) - gva_pg &&
+        chg == atomic_load_explicit(&g_gmmu_changes, memory_order_acquire) &&
+        !atomic_load_explicit(&g_gmmu_active, memory_order_acquire) && ugen == mem_unmap_gen()) {
+        if (t_grun.chg != chg || t_grun.ugen != ugen) {
+            memset(&t_grun, 0, sizeof t_grun);
+            t_grun.chg = chg;
+            t_grun.ugen = ugen;
+        }
+        const u32 h = t_grun.mru_next++ & (GRUN_MRU - 1);
+        t_grun.mru_lo[h] = gva_pg;
+        t_grun.mru_hi[h] = gva_pg + m;
+        t_grun.mru_cpu[h] = cpu_pg;
+        t_grun.mru_exact[h] = is_exact;
+        if (!(m & GMMU_PAGE_MASK) && cpu_pg <= (0xFFFFFFFFull << GMMU_PAGE_BITS) - m) {
+            const u32 slot = GRUN_SLOT(gva);
+            t_grun.lo[slot] = (u32)(gva_pg >> GMMU_PAGE_BITS);
+            t_grun.hi[slot] = (u32)((gva_pg + m) >> GMMU_PAGE_BITS);
+            t_grun.cpu[slot] = (u32)(cpu_pg >> GMMU_PAGE_BITS);
+            t_grun.exact[slot] = is_exact;
+        }
+    }
+    return (m - off) < want_n ? (m - off) : want_n;
 }
 u32 gmmu_kind(u64 gva) {
     u64 page = gva >> GMMU_PAGE_BITS, e;
@@ -261,14 +345,15 @@ static _Atomic u64* gmmu_l2(u32 i) {
 /* the renderer's caches may describe what was mapped at [gva, gva+size) before: they hear of every change */
 /* the table's changes so far, at the start and at the end of each: a cache of translations made between the two sees
    another count after them (gmmu_changes) */
-static _Atomic u64 g_gmmu_changes;
 u64 gmmu_changes(void) { return atomic_load_explicit(&g_gmmu_changes, memory_order_acquire); }
 static void gmmu_change_begin(u64 gva, u64 size) {
+    atomic_fetch_add_explicit(&g_gmmu_active, 1, memory_order_acq_rel);
     atomic_fetch_add_explicit(&g_gmmu_changes, 1, memory_order_acq_rel);
     if (g_gpu_mapping_begin) g_gpu_mapping_begin(gva, size, GPU_MAPPING_GMMU);
 }
 static void gmmu_change_end(u64 gva, u64 size) {
     atomic_fetch_add_explicit(&g_gmmu_changes, 1, memory_order_acq_rel);
+    atomic_fetch_sub_explicit(&g_gmmu_active, 1, memory_order_acq_rel);
     gpu_mem_remapped(gva, size);
     if (g_gpu_mapping_end) g_gpu_mapping_end();
 }
@@ -874,14 +959,19 @@ void syncpt_add(u32 id, u32 n) {
     gsv_syncpt_changed(); /* the Ounce syncpoint supervisor's armed waits */
     gpu_kick(); /* a GPU channel's stream may wait for it */
 }
+_Atomic u32 g_syncpt_events_due_any;
 void syncpt_add_quiet(u32 id, u32 n) {
     if (!syncpt_bump(id, n)) return;
-    t_hle.nvdrv.events_due = 1;
+    if (!t_hle.nvdrv.events_due) {
+        t_hle.nvdrv.events_due = 1;
+        atomic_fetch_add_explicit(&g_syncpt_events_due_any, 1, memory_order_release);
+    }
     gpu_kick();
 }
 void syncpt_events(void) {
     if (!t_hle.nvdrv.events_due) return;
     t_hle.nvdrv.events_due = 0;
+    atomic_fetch_sub_explicit(&g_syncpt_events_due_any, 1, memory_order_release);
     if (atomic_load_explicit(&g_hle.nvdrv.armed_tables, memory_order_seq_cst)) nv_events_check();
     gsv_syncpt_changed(); /* the Ounce syncpoint supervisor's armed waits */
 }

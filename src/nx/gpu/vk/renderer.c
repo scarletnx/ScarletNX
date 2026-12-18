@@ -18,6 +18,7 @@
 #include "nx/runtime/main.h"
 #include "nx/runtime/options.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/renderer.h"
 #include "nx/hle/kernel/kernel.h"
 #include "nx/hle/services/nvdrv.h"
 #include "nx/runtime/platform/backend.h"
@@ -304,6 +305,11 @@ static void vkr_record_end(int more) {
     t_rec_held = 0;
     vk_unlock();
 }
+void vk_rec_release(void) {
+    if (!t_rec_held) return;
+    t_rec_held = 0;
+    vk_unlock();
+}
 static void vkr_draw_texture(const DsState* ds, const DrawTexture* t) {
     rec_lock();
     vk_render_draw_texture(ds, t);
@@ -410,22 +416,27 @@ static void vkr_method_barrier(int kind)
 		if ((kind == 0 && (g_vk.has_descriptor_buffers || g_vk.has_descriptor_heap_support)) ||
 		    !(vk_buf_order_pending(0) || vk_pages_order_pending() ||
 		      vk_gfx_image_adds() != g_full_barrier.images)) {
+			const int adj = !vk_buf_order_pending(0);
 			vk_render_fragment_barrier();
 			/* the storage writes before it, which later draws' writes no longer order (render.c stage_set_) */
 			vk_buf_order_request(0);
 			g_vk_barriers_in_pass++;
 			vk_unlock();
+			if (adj) gpu_ds_adjacent_pass();
 			return;
 		}
 		vk_unlock();
 	}
-	if (kind == 1 || kind == 3)
+	if (kind == 1 || kind == 3) {
+		gpu_ds_adjacent_pass();
 		return;
+	}
 
 	vk_lock();
 	if ((kind == 6 || kind == 7) && g_settings.nvn_storage_ordering == 2) {
 		vk_buf_order_request(kind == 7);
 		vk_unlock();
+		gpu_ds_adjacent_pass();
 		return;
 	}
 	/* Surface and copy consumers retain their own dependencies. NVN's points need an additional buffer
@@ -433,6 +444,7 @@ static void vkr_method_barrier(int kind)
 	if ((kind == 6 || kind == 7) && !vk_buf_order_pending(kind == 7)) {
 		vk_uma_order_request(); /* the writes in place: at the next write over them (uma.c's order) */
 		vk_unlock();
+		gpu_ds_adjacent_pass();
 		return;
 	}
 	if (kind == 5) {

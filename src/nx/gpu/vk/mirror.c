@@ -123,6 +123,7 @@ int vk_mirror_on(void) {
                               .pQueueFamilyIndices = fam};
     VkMemoryRequirements req[2];
     if (!VK_OK(vkCreateBuffer(g_vk.dev, &bci, NULL, &g_mir.buf))) return 0;
+    g_vk_mir_buf = g_mir.buf;
     bci.size = AS_SIZE / 8;
     /* the mask: what the programs wrote, set by the folds (vk_mirror_fold) and read by the harvest; a copy source for
        the tests that check it */
@@ -130,6 +131,7 @@ int vk_mirror_on(void) {
         VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     if (!VK_OK(vkCreateBuffer(g_vk.dev, &bci, NULL, &g_mir.mask))) {
         vkDestroyBuffer(g_vk.dev, g_mir.buf, NULL);
+        g_vk_mir_buf = VK_NULL_HANDLE;
         return 0;
     }
     vkGetBufferMemoryRequirements(g_vk.dev, g_mir.buf, &req[0]);
@@ -139,6 +141,7 @@ int vk_mirror_on(void) {
             "of %llu bytes)\n",
             (unsigned long long)req[0].alignment);
         vkDestroyBuffer(g_vk.dev, g_mir.buf, NULL);
+        g_vk_mir_buf = VK_NULL_HANDLE;
         vkDestroyBuffer(g_vk.dev, g_mir.mask, NULL);
         return 0;
     }
@@ -152,6 +155,7 @@ int vk_mirror_on(void) {
     g_mir.on = 1;
     return 1;
 }
+VkBuffer g_vk_mir_buf;
 VkBuffer vk_mirror_buffer(void) { return g_mir.buf; }
 VkBuffer vk_mirror_mask(void) { return g_mir.mask; }
 
@@ -780,7 +784,8 @@ static int harvest_record(VkCommandBuffer cb, const MirRange* r, u32 n, VkBuffer
 static u64 out_bytes(u32 room, u64 pages, u32 entry) { return ((u64)MIR_HEAD + (u64)room * entry + pages) * 4; }
 
 /* the programs' writes of the mirror recorded so far, a count: the GPU thread's */
-static u64 g_mir_gen;
+u64 g_vk_mir_gen;
+#define g_mir_gen g_vk_mir_gen
 u64 vk_mirror_write_gen(void) { return g_mir_gen; }
 u32 vk_mirror_fold(VkCommandBuffer cb, VkBuffer log, u64 log_size, const VkMirFold* f, u32 n) {
     u64 salign = g_vk.props.limits.minStorageBufferOffsetAlignment, mask_size = AS_SIZE / 8;
@@ -1612,7 +1617,8 @@ static struct {
     u64 banks; /* the constant banks served since the start (vk_mirror_banks_served): st's count starts at each report */
 } g_sync = {.on = -1};
 static _Atomic(SyncG* _Atomic*) g_sync_pub; /* g_sync.leaf once made, for the write watch on any thread */
-static _Atomic u64 g_sync_wrote;            /* the runtime's writes over held pages, any thread */
+_Atomic u64 g_vk_sync_wrote; /* the runtime's writes over held pages, any thread */
+#define g_sync_wrote g_vk_sync_wrote
 /* The granules that a binding, a runtime write, a twin write, a landing of inline writes or a pending result touched
    since the last sync: a bit a granule, and a bit a word of those (top). A sync with the tracking quiet visits only
    these (vk_mirror_submit_sync). Made before g_sync_pub is published, so the write watch on any thread finds them. A
@@ -1631,8 +1637,12 @@ u64 vk_mirror_address(void) { return g_sync.mirror_addr; }
 u64 vk_mirror_sync_wrote(void) { return atomic_load_explicit(&g_sync_wrote, memory_order_relaxed); }
 /* the events after which the mirror may answer a range otherwise: each sync (its clocks, its bits), each granule that
    goes, and each drop of pages from the copies. The draws' kept answers end at each (render.c's C1) */
-static _Atomic u64 g_sync_events;
-u64 vk_mirror_events(void) { return atomic_load_explicit(&g_sync_events, memory_order_acquire); }
+_Atomic u64 g_vk_sync_events;
+#define g_sync_events g_vk_sync_events
+_Atomic u64 g_vk_srv_events; /* moves on non-quiet syncs, granule release, and page drops */
+#define g_srv_events g_vk_srv_events
+static u64 srv_events_now(void) { return atomic_load_explicit(&g_srv_events, memory_order_acquire); }
+u64 vk_mirror_events(void) { return atomic_load_explicit(&g_vk_sync_events, memory_order_acquire); }
 
 /* S1c-2 of the G2 design: the servable bits. One bit for each 4 KiB GPU page that a constant bank was served over:
    the mirror holds its guest page, synced, with no writer since but the game's CPU (copied before the draws, S1c-1)
@@ -1649,15 +1659,16 @@ u64 vk_mirror_events(void) { return atomic_load_explicit(&g_sync_events, memory_
 /* D2b: span, the pages that an ask in the same span served, or refused for inline words alone (its entries, or pages
    dirty only from landed inline words): the mirror's bytes and the submission's word log give the bank, so the GPU
    composes it (gmmu_resolve.comp). Cleared as the bits are, not by inline words */
-typedef struct {
-    _Atomic u64 bits[MIR_PAGES / 64];
-    _Atomic u64 cur[MIR_PAGES / 64];
-    _Atomic u64 span[MIR_PAGES / 64];
-    u64 events;
-    u32 gen, epoch, reset;
-} SrvLeaf;
-static _Atomic u32 g_srv_reset; /* vk_mirror_srv_new: the inline words copied into the mirror went with a granule */
-static SrvLeaf* _Atomic* _Atomic g_srv; /* SRV_TOP leaves, made at the first served ask */
+typedef VkSrvLeaf SrvLeaf;
+_Atomic u32 g_vk_srv_reset; /* vk_mirror_srv_new: the inline words copied into the mirror went with a granule */
+#define g_srv_reset g_vk_srv_reset
+_Atomic u64 g_vk_srv_cur_clears;
+#define g_srv_cur_clears g_vk_srv_cur_clears
+int g_vk_srv_ready, g_vk_mir_sync_on;
+u64 g_vk_mir_memo_gmmu, g_vk_mir_memo_own, g_vk_srv_blind_extra, g_vk_srv_compose_extra, g_vk_srv_asked_extra;
+u32 g_vk_mir_memo_gen;
+VkSrvLeaf* _Atomic* _Atomic g_vk_srv; /* SRV_TOP leaves, made at the first served ask */
+#define g_srv g_vk_srv
 static struct {
     u64 same, miss, unsafe[8];
     u64 landed; /* the ask refused for landed inline words alone, which D2 takes from the word log */
@@ -1676,6 +1687,7 @@ static SrvLeaf* srv_leaf(u64 gva, u32 gen, int make) {
         top = calloc(SRV_TOP, sizeof *top);
         if (!top) fatal("Out of memory for the GPU mirror's servable bits");
         atomic_store_explicit(&g_srv, top, memory_order_release);
+        g_vk_srv_ready = 1;
     }
     SrvLeaf* l = atomic_load_explicit(&top[gva >> 21], memory_order_acquire);
     if (!l) {
@@ -1693,6 +1705,8 @@ static SrvLeaf* srv_leaf(u64 gva, u32 gen, int make) {
         }
         l->gen = gen;
         l->events = 0;
+        l->run_gva = l->run_end = l->run_delta = 0;
+        l->run_partial = 0;
     }
     return l;
 }
@@ -1709,10 +1723,11 @@ static int srv_test(u64 gva, u64 len, u32 gen) {
     return 1;
 }
 /* whether leaf l's cur bits are of now: no mirror event, epoch or reset since they were set */
-static int srv_cur_now(const SrvLeaf* l) {
-    return l->events == vk_mirror_events() && l->epoch == vk_ww_epoch() &&
+static int srv_cur_now_epoch(const SrvLeaf* l, u32 epoch) {
+    return l->events == srv_events_now() && l->epoch == epoch &&
            l->reset == atomic_load_explicit(&g_srv_reset, memory_order_relaxed);
 }
+static int srv_cur_now(const SrvLeaf* l) { return srv_cur_now_epoch(l, vk_ww_epoch()); }
 /* leaf l's cur and span bits of now: cleared where their stamp is old */
 static void srv_stamp(SrvLeaf* l) {
     if (srv_cur_now(l)) return;
@@ -1720,7 +1735,7 @@ static void srv_stamp(SrvLeaf* l) {
         atomic_store_explicit(&l->cur[w], 0, memory_order_relaxed);
         atomic_store_explicit(&l->span[w], 0, memory_order_relaxed);
     }
-    l->events = vk_mirror_events();
+    l->events = srv_events_now();
     l->epoch = vk_ww_epoch();
     l->reset = atomic_load_explicit(&g_srv_reset, memory_order_relaxed);
 }
@@ -1730,6 +1745,7 @@ static void srv_set_span(u64 gva, u64 len, u32 gen) {
     SrvLeaf* l = srv_leaf(gva, gen, 1);
     if (!l) return;
     srv_stamp(l);
+    l->used_present = g_vk_present;
     const u64 lo = (gva >> 12) % MIR_PAGES, hi = ((gva + len - 1) >> 12) % MIR_PAGES + 1;
     for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
         const u64 want = span_bits(w, lo, hi);
@@ -1737,11 +1753,12 @@ static void srv_set_span(u64 gva, u64 len, u32 gen) {
             atomic_fetch_or_explicit(&l->span[w], want, memory_order_relaxed);
     }
 }
-static void srv_set(u64 gva, u64 len, u32 gen) {
+static void srv_set_run(u64 gva, u64 len, u64 cpu, u32 gen) {
     if (!len || (gva >> 21) != ((gva + len - 1) >> 21)) return;
     SrvLeaf* l = srv_leaf(gva, gen, 1);
     if (!l) return;
     srv_stamp(l);
+    l->used_present = g_vk_present;
     const u64 lo = (gva >> 12) % MIR_PAGES, hi = ((gva + len - 1) >> 12) % MIR_PAGES + 1;
     for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
         const u64 want = span_bits(w, lo, hi);
@@ -1752,6 +1769,49 @@ static void srv_set(u64 gva, u64 len, u32 gen) {
         if ((atomic_load_explicit(&l->span[w], memory_order_relaxed) & want) != want)
             atomic_fetch_or_explicit(&l->span[w], want, memory_order_relaxed);
     }
+    if (!(gva >= l->run_gva && gva + len <= l->run_end)) {
+        const u64 gbase = gva & ~(u64)(MIR_G - 1);
+        u64 cbase = 0;
+        if (!l->run_partial && gmmu_run(gbase, MIR_G, &cbase) == MIR_G && cbase + MIR_G <= AS_SIZE) {
+            l->run_gva = gbase;
+            l->run_end = gbase + MIR_G;
+            l->run_delta = cbase - gbase;
+        } else {
+            l->run_partial = 1;
+            const u64 gp = gva & ~4095ull;
+            u64 cp = 0;
+            const u64 r = gmmu_run(gp, gbase + MIR_G - gp, &cp);
+            if (r && gp + r >= gva + len && cp + r <= AS_SIZE) {
+                l->run_gva = gp;
+                l->run_end = gp + r;
+                l->run_delta = cp - gp;
+            } else {
+                l->run_gva = gva;
+                l->run_end = gva + len;
+                l->run_delta = cpu - gva;
+            }
+        }
+    }
+}
+static int srv_cur_cpu(u64 gva, u64 len, u64 align, u32 gen, u32 epoch, u64* cpu, SrvLeaf** out_l) {
+    if (!len || (gva & (align - 1)) || (gva >> 21) != ((gva + len - 1) >> 21)) return 0;
+    SrvLeaf* const l = srv_leaf(gva, gen, 0);
+    if (!l || !srv_cur_now_epoch(l, epoch) || gva < l->run_gva || gva + len > l->run_end) return 0;
+    const u64 lo = (gva >> 12) & (MIR_PAGES - 1), hi = ((gva + len - 1) >> 12) & (MIR_PAGES - 1);
+    const u64 w0 = lo >> 6, w1 = hi >> 6;
+    if (w0 == w1) {
+        const u64 n = hi - lo + 1;
+        const u64 want = (n == 64 ? ~0ull : ((1ull << n) - 1)) << (lo & 63);
+        if ((atomic_load_explicit(&l->cur[w0], memory_order_relaxed) & want) != want) return 0;
+    } else {
+        for (u64 w = w0; w <= w1; w++) {
+            const u64 want = span_bits(w, lo, hi + 1);
+            if ((atomic_load_explicit(&l->cur[w], memory_order_relaxed) & want) != want) return 0;
+        }
+    }
+    *cpu = gva + l->run_delta;
+    if (out_l) *out_l = l;
+    return 1;
 }
 /* the bits of [gva, gva + len) in one leaf, of now: 1 where all its cur bits are set, 2 where all its span bits are,
    else 0 */
@@ -1759,10 +1819,17 @@ static int srv_cur(u64 gva, u64 len, u32 gen) {
     if (!len || (gva >> 21) != ((gva + len - 1) >> 21)) return 0;
     const SrvLeaf* l = srv_leaf(gva, gen, 0);
     if (!l || !srv_cur_now(l)) return 0;
-    const u64 lo = (gva >> 12) % MIR_PAGES, hi = ((gva + len - 1) >> 12) % MIR_PAGES + 1;
+    const u64 lo = (gva >> 12) & (MIR_PAGES - 1), hi = ((gva + len - 1) >> 12) & (MIR_PAGES - 1);
+    const u64 w0 = lo >> 6, w1 = hi >> 6;
+    if (w0 == w1) {
+        const u64 n = hi - lo + 1;
+        const u64 want = (n == 64 ? ~0ull : ((1ull << n) - 1)) << (lo & 63);
+        if ((atomic_load_explicit(&l->cur[w0], memory_order_relaxed) & want) == want) return 1;
+        return (atomic_load_explicit(&l->span[w0], memory_order_relaxed) & want) == want ? 2 : 0;
+    }
     int cur = 1;
-    for (u64 w = lo / 64; w < (hi + 63) / 64; w++) {
-        const u64 want = span_bits(w, lo, hi);
+    for (u64 w = w0; w <= w1; w++) {
+        const u64 want = span_bits(w, lo, hi + 1);
         if (cur && (atomic_load_explicit(&l->cur[w], memory_order_relaxed) & want) != want) cur = 0;
         if (!cur && (atomic_load_explicit(&l->span[w], memory_order_relaxed) & want) != want) return 0;
     }
@@ -1785,8 +1852,10 @@ static void srv_clear_run(void* ctx, u64 gva, u64 n) {
                 atomic_fetch_and_explicit(&l->bits[w], ~want, memory_order_relaxed);
             if (!ctx && atomic_load_explicit(&l->span[w], memory_order_relaxed) & want)
                 atomic_fetch_and_explicit(&l->span[w], ~want, memory_order_relaxed);
-            if (atomic_load_explicit(&l->cur[w], memory_order_relaxed) & want)
+            if (atomic_load_explicit(&l->cur[w], memory_order_relaxed) & want) {
                 atomic_fetch_and_explicit(&l->cur[w], ~want, memory_order_relaxed);
+                atomic_fetch_add_explicit(&g_srv_cur_clears, 1, memory_order_release);
+            }
         }
         pg = gend;
     }
@@ -1804,6 +1873,7 @@ static void srv_clear_cur(u64 cpu, u64 n) {
 }
 void vk_mirror_srv_inline(u64 cpu) { srv_clear_cur(cpu & ~4095ull, 4096); }
 void vk_mirror_srv_new(void) { atomic_fetch_add_explicit(&g_srv_reset, 1, memory_order_relaxed); }
+void vk_mirror_srv_clear(u64 cpu, u64 n) { srv_clear(cpu, n); }
 /* the pages bits of word w of granule g, the same */
 static void srv_clear_bits(u64 g, u64 w, u64 bits) {
     const u64 base = g * MIR_G + w * 64 * 4096;
@@ -1852,7 +1922,7 @@ static int sync_on(void) {
     g_sync_touch = calloc((size_t)g_sync_touch_tops * 64, sizeof *g_sync_touch);
     g_sync_touch_top = calloc(g_sync_touch_tops, sizeof *g_sync_touch_top);
     if (!g_sync.leaf || !g_sync_touch || !g_sync_touch_top) fatal("Out of memory for the GPU mirror's sync table");
-    g_sync.mirror_addr = vk_buffer_address(g_mir.buf);
+    g_vk_mir_addr = g_sync.mirror_addr = vk_buffer_address(g_mir.buf);
     if (g_settings.draw_state_check) {
         const VkBufferCreateInfo bi = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
                                        .size = sizeof(SyncCounts),
@@ -1873,7 +1943,7 @@ static int sync_on(void) {
         "submit%s\n",
         g_settings.draw_state_check ? ", the bindings it serves compared with their lookups (draw_state_check=1)"
                                     : ", and the draws bind it where it serves them");
-    g_sync.on = 1;
+    g_vk_mir_sync_on = g_sync.on = 1;
     atomic_store_explicit(&g_sync_pub, g_sync.leaf, memory_order_release);
     /* the runtime's writes: through uma.c's watch where guest memory has its page model, which calls this one */
     if (!vk_uma()) gpu_set_write_watch(vk_mirror_runtime_wrote);
@@ -1908,6 +1978,7 @@ static void sync_granule_gone(u64 g) {
     SyncG* s = g_sync.leaf ? atomic_load_explicit(&g_sync.leaf[g], memory_order_relaxed) : NULL;
     if (!s) return;
     atomic_fetch_add_explicit(&g_sync_events, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_srv_events, 1, memory_order_release);
     srv_clear(g * MIR_G, MIR_G);
     for (u32 w = 0; w < MIR_PAGES / 64; w++) {
         atomic_store_explicit(&s->held[w], 0, memory_order_relaxed);
@@ -1954,6 +2025,7 @@ static void sync_bits(u64 g, SyncG* s, u32 w, u64 bits) {
    are not mapped */
 static void sync_drop(u64 cpu, u64 n, int unmapped) {
     atomic_fetch_add_explicit(&g_sync_events, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_srv_events, 1, memory_order_release);
     srv_clear(cpu, n);
     for (u64 pg = cpu >> 12; pg < (cpu + n) >> 12; pg++) {
         SyncG* s = atomic_load_explicit(&g_sync.leaf[pg / MIR_PAGES], memory_order_relaxed);
@@ -2333,26 +2405,27 @@ static int sync_gran(u64 g, u64 lo, u64 hi, u64 cpu, u64 len, int serve, SyncSer
    of one granule's bits is kept. The renderer thread alone asks */
 #define MEMO_BITS 14
 typedef struct {
-    u64 gva, cpu, mask;
+    u64 gva, cpu, mask, uma;
     u32 len, gen, epoch, clock;
     u32 g, w;
 } BankMemo;
 static struct {
     BankMemo e[1u << MEMO_BITS];
-    u64 gmmu, own, uma;
+    u64 gmmu, own;
     u32 gen;
     u64 hits, misses, stale, wrong, kept, wide;
 } g_memo;
-static u32 memo_gen(void) {
-    const u64 a = gmmu_changes(), b = own_adds(), c = vk_uma_writes();
-    if (a != g_memo.gmmu || b != g_memo.own || c != g_memo.uma || !g_memo.gen) {
-        g_memo.gmmu = a;
-        g_memo.own = b;
-        g_memo.uma = c;
+static u32 memo_gen_at(u64 a) {
+    const u64 b = own_adds();
+    if (a != g_memo.gmmu || b != g_memo.own || !g_memo.gen) {
+        g_vk_mir_memo_gmmu = g_memo.gmmu = a;
+        g_vk_mir_memo_own = g_memo.own = b;
         if (!++g_memo.gen) g_memo.gen = 1; /* 0 is an empty entry's */
+        g_vk_mir_memo_gen = g_memo.gen;
     }
     return g_memo.gen;
 }
+static u32 memo_gen(void) { return memo_gen_at(gmmu_changes()); }
 static int memo_valid(const BankMemo* m, u32 epoch) {
     const SyncG* s = atomic_load_explicit(&g_sync.leaf[m->g], memory_order_relaxed);
     return s && m->epoch == epoch && s->clock == m->clock && (s->synced[m->w] & m->mask) == m->mask &&
@@ -2361,7 +2434,7 @@ static int memo_valid(const BankMemo* m, u32 epoch) {
              m->mask);
 }
 int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu);
-static int served_ask(u64 gva, u64 len, int kind, u64* cpu);
+static int served_ask(u64 gva, u64 len, u64 align, int kind, u64* cpu);
 /* the dirty pages of the guest runs under [gva, gva + len) are all ldirty: dirty from landed inline words alone, which
    the word log holds, so D2 may bind the bank there */
 static int srv_ldirty_only(u64 gva, u64 len) {
@@ -2382,12 +2455,12 @@ static int srv_ldirty_only(u64 gva, u64 len) {
     return 1;
 }
 int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
-    if (kind || !sync_on()) return served_ask(gva, len, kind, cpu);
+    if (kind || !sync_on()) return served_ask(gva, len, 4, kind, cpu);
     const u32 gen = memo_gen();
     const int bit = srv_test(gva, len, gen);
     const int st = g_settings.draw_state_check ? srv_cur(gva, len, gen) : 0, cur = st == 1;
     const SyncServe was = g_sync.st.serve[0];
-    const int r = served_ask(gva, len, kind, cpu);
+    const int r = served_ask(gva, len, 4, kind, cpu);
     const SyncServe* v = &g_sync.st.serve[0];
     if (cur) { /* draw_state_check: D2 would have bound it with no ask */
         if (r)
@@ -2419,7 +2492,7 @@ int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
     if (r) {
         g_srv_st.same += bit;
         g_srv_st.miss += !bit;
-        srv_set(gva, len, gen);
+        srv_set_run(gva, len, *cpu, gen);
     } else if (bit) {
         /* the causes D2 takes on the GPU (inline writes, landed words: the word log) aside */
         const u64 d[8] = {v->pending - was.pending, v->align - was.align,     v->fresh - was.fresh,
@@ -2441,15 +2514,39 @@ int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu) {
     }
     return r;
 }
-static int served_ask(u64 gva, u64 len, int kind, u64* cpu) {
+static int served_ask(u64 gva, u64 len, u64 align, int kind, u64* cpu) {
     const int memo = g_settings.draw_state_check ? 2 : 1; /* 2: the memo's answer checked against the full one */
     if (!sync_on() || !len || len > (64u << 20)) return 0;
     const u32 gen = memo_gen(), epoch = vk_ww_epoch();
+    SrvLeaf* srv_l = NULL;
+    if (memo == 1 && srv_cur_cpu(gva, len, align, gen, epoch, cpu, &srv_l)) {
+        const u64 g0 = *cpu / MIR_G, g1 = (*cpu + len - 1) / MIR_G;
+        for (u64 g = g0; g <= g1; g++) {
+            Gran* r = atomic_load_explicit(&g_mir.gran[g], memory_order_relaxed);
+            if (r && r->used != g_vk_present) r->used = g_vk_present;
+        }
+        if (srv_l && srv_l->used_present != g_vk_present) srv_l->used_present = g_vk_present;
+        g_memo.hits++;
+        g_sync.st.tracks++;
+        g_sync.st.serve[kind].asked++;
+        g_sync.st.serve[kind].served++;
+        g_sync.banks += !kind;
+        return 1;
+    }
     BankMemo* m = &g_memo.e[(u32)(((gva ^ (u64)len << 44) * 0x9E3779B97F4A7C15ull) >> (64 - MEMO_BITS))];
     int hit = 0;
     int ent = 1; /* vk_cbv_mirror_ready's answer for the memo's range */
     if (m->gva == gva && m->len == len && m->gen == gen) {
         hit = memo_valid(m, epoch);
+        if (hit) {
+            const u64 uma_w = vk_uma_writes();
+            if (m->uma != uma_w) {
+                if (vk_uma_pending_cpu(m->cpu, len))
+                    hit = 0;
+                else
+                    m->uma = uma_w;
+            }
+        }
         if (hit && atomic_load_explicit(&g_cbv_any, memory_order_relaxed)) hit = (ent = vk_cbv_mirror_ready(m->cpu, len)) != 0;
         if (!hit) g_memo.stale++;
         /* Only the inline writes over its pages are newer than the mirror's copy: the full read finds the same run, the
@@ -2470,11 +2567,11 @@ static int served_ask(u64 gva, u64 len, int kind, u64* cpu) {
         g_sync.st.serve[kind].served++;
         g_sync.banks += !kind;
         Gran* r = atomic_load_explicit(&g_mir.gran[m->g], memory_order_relaxed);
-        if (r) r->used = g_vk_present;
+        if (r && r->used != g_vk_present) r->used = g_vk_present;
         *cpu = m->cpu;
         return 1;
     }
-    int ok = vk_mirror_read(gva, len, 4, kind, 1, cpu);
+    int ok = vk_mirror_read(gva, len, align, kind, 1, cpu);
     if (ok && vk_uma_pending(gva, len)) {
         vk_mirror_read_pending(kind);
         ok = 0;
@@ -2499,6 +2596,7 @@ static int served_ask(u64 gva, u64 len, int kind, u64* cpu) {
         if (hit) m->gen = 0;
         return 0;
     }
+    if (kind) srv_set_run(gva, len, *cpu, gen);
     if (hit) return 1;
     const u64 g = *cpu / MIR_G, p0 = *cpu % MIR_G >> 12, p1 = (*cpu + len - 1) % MIR_G >> 12;
     if ((*cpu + len - 1) / MIR_G != g || p0 / 64 != p1 / 64) {
@@ -2511,6 +2609,7 @@ static int served_ask(u64 gva, u64 len, int kind, u64* cpu) {
     *m = (BankMemo){.gva = gva,
                     .cpu = *cpu,
                     .mask = hi & ~((1ull << (p0 % 64)) - 1),
+                    .uma = vk_uma_writes(),
                     .len = (u32)len,
                     .gen = gen,
                     .epoch = epoch,
@@ -2519,6 +2618,10 @@ static int served_ask(u64 gva, u64 len, int kind, u64* cpu) {
                     .w = (u32)(p0 / 64)};
     g_memo.kept++;
     return 1;
+}
+int vk_mirror_served_align(u64 gva, u64 len, u64 align, int kind, u64* cpu) {
+    if (kind || !sync_on()) return served_ask(gva, len, align, kind, cpu);
+    return vk_mirror_served(gva, len, kind, cpu);
 }
 int vk_mirror_bank(u64 gva, u64 len, u64* cpu) { return vk_mirror_served(gva, len, 0, cpu); }
 int vk_mirror_blind(u64 gva, u64 len) {
@@ -2532,6 +2635,121 @@ int vk_mirror_blind(u64 gva, u64 len) {
     else
         g_srv_st.asked++;
     return st;
+}
+u64 g_vk_mir_addr;
+static void srv_blind_many_at(SrvLeaf* _Atomic* const top, const u64* gva, const u32* len, int* out, u32 n, u32 gen,
+                              u32 epoch, u32 reset, u64 events) {
+    u64 last_g = ~0ull;
+    const SrvLeaf* last_l = NULL;
+    u64 n_blind = 0, n_compose = 0, n_asked = 0;
+    for (u32 k = 0; k < n; k++) {
+        const u64 a = gva[k], lsz = len[k];
+        int st = 0;
+        if (lsz && !(a >> 40)) {
+            const u64 g = a >> 21;
+            if (g == ((a + lsz - 1) >> 21)) {
+                const SrvLeaf* l;
+                if (g == last_g)
+                    l = last_l;
+                else {
+                    l = atomic_load_explicit(&top[g], memory_order_acquire);
+                    if (l && (l->gen != gen || l->events != events || l->epoch != epoch || l->reset != reset))
+                        l = NULL;
+                    last_g = g;
+                    last_l = l;
+                }
+                if (l) {
+                    const u64 lo = (a >> 12) & (MIR_PAGES - 1), hi = ((a + lsz - 1) >> 12) & (MIR_PAGES - 1);
+                    const u64 w0 = lo >> 6, w1 = hi >> 6;
+                    if (w0 == w1) {
+                        const u64 cnt = hi - lo + 1;
+                        const u64 want = (cnt == 64 ? ~0ull : ((1ull << cnt) - 1)) << (lo & 63);
+                        if ((atomic_load_explicit(&l->cur[w0], memory_order_relaxed) & want) == want)
+                            st = 1;
+                        else if ((atomic_load_explicit(&l->span[w0], memory_order_relaxed) & want) == want)
+                            st = 2;
+                    } else {
+                        int cur = 1, ok = 1;
+                        for (u64 w = w0; w <= w1; w++) {
+                            const u64 want = span_bits(w, lo, hi + 1);
+                            if (cur && (atomic_load_explicit(&l->cur[w], memory_order_relaxed) & want) != want)
+                                cur = 0;
+                            if (!cur && (atomic_load_explicit(&l->span[w], memory_order_relaxed) & want) != want) {
+                                ok = 0;
+                                break;
+                            }
+                        }
+                        if (ok) st = cur ? 1 : 2;
+                    }
+                }
+            }
+        }
+        out[k] = st;
+        if (st == 1)
+            n_blind++;
+        else if (st == 2)
+            n_compose++;
+        else
+            n_asked++;
+    }
+    g_srv_st.blind += n_blind;
+    g_sync.banks += n_blind;
+    g_srv_st.compose += n_compose;
+    g_srv_st.asked += n_asked;
+}
+void vk_mirror_blind_many(const u64* gva, const u32* len, int* out, u32 n) {
+    if (!n) return;
+    if (g_settings.draw_state_check || !sync_on()) {
+        memset(out, 0, n * sizeof *out);
+        return;
+    }
+    SrvLeaf* _Atomic* const top = atomic_load_explicit(&g_srv, memory_order_acquire);
+    if (!top) {
+        memset(out, 0, n * sizeof *out);
+        g_srv_st.asked += n;
+        return;
+    }
+    const u32 gen = memo_gen(), epoch = vk_ww_epoch(), reset = atomic_load_explicit(&g_srv_reset, memory_order_relaxed);
+    const u64 events = srv_events_now();
+    srv_blind_many_at(top, gva, len, out, n, gen, epoch, reset, events);
+}
+int vk_mirror_blind_stamp(VkMirrorBlindStamp* out) {
+    if (g_settings.draw_state_check || !sync_on() || !atomic_load_explicit(&g_srv, memory_order_acquire)) return 0;
+    out->gen = memo_gen();
+    out->epoch = vk_ww_epoch();
+    out->reset = atomic_load_explicit(&g_srv_reset, memory_order_relaxed);
+    out->events = srv_events_now();
+    out->clears = atomic_load_explicit(&g_srv_cur_clears, memory_order_acquire);
+    return 1;
+}
+int vk_mirror_blind_stamp_same_at(const VkMirrorBlindStamp* s, u32 count, u32 epoch, u64 gmmu) {
+    if (g_settings.draw_state_check || !sync_on() || !atomic_load_explicit(&g_srv, memory_order_acquire)) return 0;
+    if (atomic_load_explicit(&g_srv_cur_clears, memory_order_acquire) != s->clears ||
+        atomic_load_explicit(&g_srv_reset, memory_order_relaxed) != s->reset || srv_events_now() != s->events ||
+        epoch != s->epoch || memo_gen_at(gmmu) != s->gen)
+        return 0;
+    g_srv_st.blind += count;
+    return 1;
+}
+int vk_mirror_blind_stamp_same(const VkMirrorBlindStamp* s, u32 count) {
+    return vk_mirror_blind_stamp_same_at(s, count, vk_ww_epoch(), gmmu_changes());
+}
+int vk_mirror_blind_update_many_at(const VkMirrorBlindStamp* s, const u64* gva, const u32* len, int* out, u32 n,
+                                   u32 epoch, u64 gmmu) {
+    if (g_settings.draw_state_check || !sync_on()) return 0;
+    SrvLeaf* _Atomic* const top = atomic_load_explicit(&g_srv, memory_order_acquire);
+    if (!top) return 0;
+    const u64 clears = atomic_load_explicit(&g_srv_cur_clears, memory_order_acquire);
+    const u32 reset = atomic_load_explicit(&g_srv_reset, memory_order_relaxed);
+    const u64 events = srv_events_now();
+    if (clears != s->clears || reset != s->reset || events != s->events || epoch != s->epoch) return 0;
+    const u32 gen = memo_gen_at(gmmu);
+    if (gen != s->gen) return 0;
+    if (n) srv_blind_many_at(top, gva, len, out, n, gen, epoch, reset, events);
+    return 1;
+}
+int vk_mirror_blind_update_many(const VkMirrorBlindStamp* s, const u64* gva, const u32* len, int* out, u32 n) {
+    return vk_mirror_blind_update_many_at(s, gva, len, out, n, vk_ww_epoch(), gmmu_changes());
 }
 u64 vk_mirror_banks_served(void) { return g_sync.banks; }
 int vk_mirror_read(u64 gva, u64 len, u64 align, int kind, int ask, u64* cpu) {
@@ -2967,8 +3185,12 @@ void vk_mirror_submit_sync(void) {
             g_sync.list_clock = now;
         }
         /* a scan of pages held anew that marked pages: the next sync scans every granule */
-        if (vk_ww_now() != g_sync.full_clock) g_sync.full_made = 0;
+        if (vk_ww_now() != g_sync.full_clock) {
+            g_sync.full_made = 0;
+            atomic_fetch_add_explicit(&g_srv_events, 1, memory_order_release);
+        }
     } else {
+        atomic_fetch_add_explicit(&g_srv_events, 1, memory_order_release);
         for (u32 i = 0; i < g_sync.nlist;) {
             const u64 g = g_sync.list[i];
             SyncG* s = atomic_load_explicit(&g_sync.leaf[g], memory_order_relaxed);
@@ -3100,10 +3322,14 @@ void vk_mirror_sync_log(void) {
             (double)g_srv_st.unsafe[1] / P, (double)g_srv_st.unsafe[2] / P, (double)g_srv_st.unsafe[3] / P,
             (double)g_srv_st.unsafe[4] / P, (double)g_srv_st.unsafe[5] / P, (double)g_srv_st.unsafe[7] / P,
             (double)g_srv_st.landed / P);
-        if (g_srv_st.blind || g_srv_st.asked)
+        if (g_srv_st.blind || g_vk_srv_blind_extra || g_srv_st.compose || g_vk_srv_compose_extra || g_srv_st.asked ||
+            g_vk_srv_asked_extra)
             LOG("vulkan: mirror binds with no ask (D2): a present: %.0f banks bound with no ask, %.0f composed on "
                 "the GPU (D2b), %.0f asked\n",
-                (double)g_srv_st.blind / P, (double)g_srv_st.compose / P, (double)g_srv_st.asked / P);
+                (double)(g_srv_st.blind + g_vk_srv_blind_extra) / P,
+                (double)(g_srv_st.compose + g_vk_srv_compose_extra) / P,
+                (double)(g_srv_st.asked + g_vk_srv_asked_extra) / P);
+        g_vk_srv_blind_extra = g_vk_srv_compose_extra = g_vk_srv_asked_extra = 0;
         if (g_settings.draw_state_check)
             LOG("vulkan: mirror banks composed on the GPU (D2b) checked: a present: %.1f with the span bits set where "
                 "the ask refused for another cause than inline words\n",

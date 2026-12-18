@@ -14,6 +14,7 @@
    sleeps on a word (plat_wait_word), and the other side wakes it only when it said so: the sleeper sets its flag, then
    looks again before it sleeps, and the waker publishes its position before it reads the flag */
 #include "nx/gpu/gpu_queue.h"
+#include "nx/gpu/gpu.h"
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,6 +83,7 @@ static struct {
     _Atomic int split;
     _Atomic u32 off, parked;
     u64 next_at;          /* the taker's: where the record after the one it runs starts (gq_next_is_call) */
+    u64 cached_head;      /* the taker's cached copy of g_gq.head, refreshed only when caught up */
     _Atomic u64 presents; /* the renderer's presents (gq_present), for gq_auto */
     _Atomic u64 run_ns;   /* the renderer thread's time in records, for gq_auto */
 } g_gq;
@@ -123,6 +125,7 @@ static void gq_recent_add(u64 gva, u64 size, u64 fence, u64 at, u32 fwd) {
 }
 static _Thread_local int t_gq_taker;       /* this is the renderer thread (gq_thread) */
 static void (*_Atomic g_gq_run_end)(void); /* gq_on_run_end's */
+static void (*_Atomic g_gq_cb_end)(void);  /* gq_on_cb_end's */
 static _Thread_local int t_gq_run;    /* this thread runs a record: its writes are the record's own */
 static _Thread_local int t_gq_direct; /* this thread holds the renderer's lock (gq_direct): it runs renderer code */
 
@@ -230,7 +233,7 @@ static void gq_timed_log(u64 presents) {
     memset(g_gq_timed.e, 0, sizeof g_gq_timed.e);
 }
 /* the records run, and the constant buffer writes of them, for the batch probe (vk/render.c) */
-static u64 g_gq_seq_all, g_gq_seq_cb;
+u64 g_gq_seq_all, g_gq_seq_cb;
 void gq_seq(u64* all, u64* cb) {
     *all = g_gq_seq_all;
     *cb = g_gq_seq_cb;
@@ -336,6 +339,8 @@ static u64 gq_join_cb(const GqRecord* r, u64 tail, u64 head, u64* fence) {
     const u8* src[GQ_JOIN];
     u32 n = 0;
     u64 at = tail, lo = r->gva, hi = r->gva + r->size, covered = 1;
+    int adjacent = 1;
+    const int allow_disjoint = g_gpu_cb_write != NULL && !g_settings.draw_state_check;
     for (const GqRecord* x = r;;) {
         gva[n] = x->gva;
         size[n] = x->size;
@@ -345,10 +350,11 @@ static u64 gq_join_cb(const GqRecord* r, u64 tail, u64 head, u64* fence) {
         const GqRecord* y = (const GqRecord*)(g_gq.ring + at % GQ_RING);
         if (y->kind != GQ_WRITE_CB || !y->size || y->gva + y->size < y->gva) break;
         const u64 ylo = y->gva, yhi = y->gva + y->size;
-        /* its pages touch the run's: none between them without a write */
-        if (ylo >> 12 > ((hi - 1) >> 12) + 1 || ((yhi - 1) >> 12) + 1 < lo >> 12) break;
         const u64 nlo = ylo < lo ? ylo : lo, nhi = yhi > hi ? yhi : hi;
-        if (((nhi - 1) >> 12) - (nlo >> 12) >= GQ_JOIN_PAGES) break;
+        const int adj = !(ylo >> 12 > ((hi - 1) >> 12) + 1 || ((yhi - 1) >> 12) + 1 < lo >> 12) &&
+                        ((nhi - 1) >> 12) - (nlo >> 12) < GQ_JOIN_PAGES;
+        if (!adj && !allow_disjoint) break;
+        if (!adj) adjacent = 0;
         if (ylo > hi || yhi < lo) covered = 0; /* a gap: [lo, hi) is not written whole */
         lo = nlo;
         hi = nhi;
@@ -357,7 +363,7 @@ static u64 gq_join_cb(const GqRecord* r, u64 tail, u64 head, u64* fence) {
     }
     if (n == 1) return 0;
     t_gq_run = 1;
-    gmem_write_cb_run(n, gva, src, size, lo, hi, (int)covered);
+    gmem_write_cb_run(n, gva, src, size, lo, hi, adjacent ? (int)covered : -1);
     t_gq_run = 0;
     g_gq_seq_all += n - 1;
     g_gq_seq_cb += n - 1;
@@ -366,8 +372,12 @@ static u64 gq_join_cb(const GqRecord* r, u64 tail, u64 head, u64* fence) {
 /* the next record run, and the taker's position and the fence published: its bytes, 0 when there was none */
 static u32 gq_take_one(void) {
     u64 tail = atomic_load_explicit(&g_gq.tail, memory_order_relaxed);
-    const u64 head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
-    if (tail == head) return 0;
+    u64 head = g_gq.cached_head;
+    if (tail >= head) {
+        head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
+        g_gq.cached_head = head;
+        if (tail == head) return 0;
+    }
     const GqRecord* r = (const GqRecord*)(g_gq.ring + tail % GQ_RING);
     u64 fence = r->fence;
     u32 bytes = r->bytes;
@@ -377,12 +387,18 @@ static u32 gq_take_one(void) {
         if (joined) {
             if (g_settings.draw_timing) gq_timed_add(r, __builtin_readcyclecounter() - t0);
             g_gq.next_at = tail + joined;
+            if (atomic_load_explicit(&g_gq_cb_end, memory_order_relaxed)) {
+                void (*cb_end)(void) = atomic_load_explicit(&g_gq_cb_end, memory_order_acquire);
+                if (cb_end) cb_end();
+            }
             g_gq_seq_all++;
             g_gq_seq_cb++;
             atomic_store_explicit(&g_gq.tail, tail + joined, memory_order_release);
             atomic_store_explicit(&g_gq.done, fence, memory_order_release);
-            atomic_fetch_add_explicit(&g_gq.progress, 1, memory_order_seq_cst);
-            if (atomic_load_explicit(&g_gq.putter_sleeps, memory_order_seq_cst)) plat_wake_word(&g_gq.progress);
+            if (atomic_load_explicit(&g_gq.putter_sleeps, memory_order_relaxed)) {
+                atomic_fetch_add_explicit(&g_gq.progress, 1, memory_order_seq_cst);
+                if (atomic_load_explicit(&g_gq.putter_sleeps, memory_order_seq_cst)) plat_wake_word(&g_gq.progress);
+            }
             return (u32)joined;
         }
     }
@@ -395,10 +411,16 @@ static u32 gq_take_one(void) {
         gq_timed_add(r, __builtin_readcyclecounter() - t0);
     } else
         gq_run(r);
+    if (r->kind == GQ_WRITE_CB && atomic_load_explicit(&g_gq_cb_end, memory_order_relaxed)) {
+        void (*cb_end)(void) = atomic_load_explicit(&g_gq_cb_end, memory_order_acquire);
+        if (cb_end) cb_end();
+    }
     atomic_store_explicit(&g_gq.tail, tail + bytes, memory_order_release);
     atomic_store_explicit(&g_gq.done, fence, memory_order_release);
-    atomic_fetch_add_explicit(&g_gq.progress, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&g_gq.putter_sleeps, memory_order_seq_cst)) plat_wake_word(&g_gq.progress);
+    if (atomic_load_explicit(&g_gq.putter_sleeps, memory_order_relaxed)) {
+        atomic_fetch_add_explicit(&g_gq.progress, 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&g_gq.putter_sleeps, memory_order_seq_cst)) plat_wake_word(&g_gq.progress);
+    }
     return bytes;
 }
 static void gq_thread(void* arg) {
@@ -427,6 +449,9 @@ static void gq_thread(void* arg) {
             u64 t0 = plat_ns(), n = 0, all = 0;
             for (u32 b; atomic_load_explicit(&g_gq.split, memory_order_relaxed) && (b = gq_take_one()) != 0; n++)
                 all += b;
+            /* seq_cst fence before returning to idle/park so a waiting putter never misses the final tail/done */
+            atomic_fetch_add_explicit(&g_gq.progress, 1, memory_order_seq_cst);
+            if (atomic_load_explicit(&g_gq.putter_sleeps, memory_order_seq_cst)) plat_wake_word(&g_gq.progress);
             void (*const run_end)(void) = atomic_load_explicit(&g_gq_run_end, memory_order_acquire);
             if (run_end) run_end();
             u64 ns = plat_ns() - t0;
@@ -498,8 +523,10 @@ void gq_drain_at(const char* file, int line) {
 static void gq_publish(u64 head) {
     atomic_store_explicit(&g_gq.head, head, memory_order_seq_cst);
     if (!g_gq.on) return;
-    atomic_fetch_add_explicit(&g_gq.work, 1, memory_order_seq_cst);
-    if (atomic_load_explicit(&g_gq.taker_sleeps, memory_order_seq_cst)) plat_wake_word(&g_gq.work);
+    if (atomic_load_explicit(&g_gq.taker_sleeps, memory_order_seq_cst)) {
+        atomic_fetch_add_explicit(&g_gq.work, 1, memory_order_seq_cst);
+        plat_wake_word(&g_gq.work);
+    }
 }
 /* the front end's: the renderer thread takes the records (on), or this thread runs them as they are queued. A change
    off waits for the renderer thread's record to end, then runs the rest here */
@@ -818,16 +845,27 @@ static int gq_read(u64 gva, void* dst, u64 size) {
 }
 void gq_read_wait(u64 gva, u64 size) { gq_read(gva, NULL, size); }
 void gq_on_run_end(void (*fn)(void)) { atomic_store_explicit(&g_gq_run_end, fn, memory_order_release); }
+void gq_on_cb_end(void (*fn)(void)) { atomic_store_explicit(&g_gq_cb_end, fn, memory_order_release); }
 int gq_next_is_call(GqFn fn) {
     /* the renderer thread's alone, which goes on to the next record: the front end runs a record and goes back to work
        of its own */
     if (!t_gq_taker || !atomic_load_explicit(&g_gq.split, memory_order_relaxed)) return 0;
     u64 at = g_gq.next_at;
-    const u64 head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
-    if (at != head && ((const GqRecord*)(const void*)(g_gq.ring + at % GQ_RING))->kind == GQ_SKIP)
+    u64 head = g_gq.cached_head;
+    if (at >= head) {
+        head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
+        g_gq.cached_head = head;
+    }
+    if (at != head && ((const GqRecord*)(const void*)(g_gq.ring + at % GQ_RING))->kind == GQ_SKIP) {
         at += ((const GqRecord*)(const void*)(g_gq.ring + at % GQ_RING))->bytes; /* the filler at the ring's end */
+        if (at >= head) {
+            head = atomic_load_explicit(&g_gq.head, memory_order_acquire);
+            g_gq.cached_head = head;
+        }
+    }
     if (at == head) return 0;
     const GqRecord* r = (const GqRecord*)(const void*)(g_gq.ring + at % GQ_RING);
+    if (r->kind == GQ_WRITE_CB && g_gpu_cb_write && !g_settings.draw_state_check) return 1;
     GqFn f;
     memcpy(&f, &r->gva, sizeof f);
     return r->kind == GQ_CALL && f == fn;

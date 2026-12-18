@@ -416,6 +416,11 @@ static u64 g_defer_n; /* for the statistics: the results deferred */
 /* the results of the draw or dispatch being set up, for each thread */
 static _Thread_local GfxOut *g_prep, *g_prep_tail;
 static _Thread_local int t_reused_write; /* the draw being set up reuses an output it writes */
+static u64 g_out_gen;                    /* incremented whenever any GfxOut is freed/landed/absorbed */
+enum { CONT_WR_MAX = 8 };
+static _Thread_local GfxOut* t_reused_out[CONT_WR_MAX];
+static _Thread_local u32 t_reused_n;
+static _Thread_local int t_reused_overflow;
 /* The writers being bound that log their writes (vk_buf_copy_writable_logged): each result they write gets a
    reference to their log at vk_buf_writable_commit, once their work is recorded, and none when it is abandoned. The
    GPU thread's */
@@ -466,7 +471,8 @@ static struct {
    them: each adds its own translated pages when it is committed and removes them when it lands. A range that meets a
    result only at the same GPU address through an unmapped page skips it too: nothing is read or written there. A GMMU
    change (WB_MAP) still checks every result, so one over a page about to be mapped lands first */
-static PendPages g_out_pages = {.also = &g_pend_blk};
+PendPages g_vk_out_pages = {.also = &g_pend_blk};
+#define g_out_pages g_vk_out_pages
 static void out_pages(const GfxOut* o, int delta) {
     for (u32 i = 0, j; i < o->npages && o->pages[i] != ~0ull; i = j) { /* in runs of consecutive pages, sorted */
         for (j = i + 1; j < o->npages && o->pages[j] == o->pages[j - 1] + 1; j++) continue;
@@ -744,6 +750,8 @@ void vk_buf_writable_abort(void) {
     g_npw = 0;
     vk_uma_writes_abort();
     t_reused_write = 0;
+    t_reused_n = 0;
+    t_reused_overflow = 0;
     while (g_prep) {
         GfxOut* o = g_prep;
         g_prep = o->next;
@@ -785,6 +793,8 @@ void vk_buf_writable_commit(void) {
        too, but only after the draw or dispatch was recorded. An abandoned setup must not invent writes. */
     if (g_prep || t_reused_write) g_buffer.order.writes++;
     t_reused_write = 0;
+    t_reused_n = 0;
+    t_reused_overflow = 0;
     /* the results written back on the GPU after the work just recorded go, never pending; one that can't be is
        pending as any other */
     for (GfxOut **pp = &g_prep, *o; (o = *pp) != NULL;) {
@@ -814,6 +824,54 @@ void vk_buf_writable_commit(void) {
     atomic_store_explicit(&g_gfx_any, 1, memory_order_relaxed);
 }
 u64 vk_buf_commits_staged(void) { return g_buffer.order.writes; }
+int vk_buf_cont_writable_capture(VkContWritable* dst, u32 expected) {
+    if (vk_buf_writable_none()) {
+        if (expected) return 0;
+        *dst = (VkContWritable){0};
+        return 1;
+    }
+    if (!g_settings.nvn_storage_ordering || g_npw || g_prep || vk_uma_prep_mark() || !t_reused_write ||
+        t_reused_overflow || t_reused_n != expected || !expected || g_buffer.order.submit != vk_submit_number() ||
+        g_buffer.order.required)
+        return 0;
+    dst->out_gen = g_out_gen;
+    dst->n = t_reused_n;
+    for (u32 i = 0; i < t_reused_n; i++) dst->out[i] = t_reused_out[i];
+    return 1;
+}
+int vk_buf_cont_writable_holds(const VkContWritable* w) {
+    if (!w->n) return 1;
+    const u64 sub = vk_submit_number();
+    if (!g_settings.nvn_storage_ordering || w->out_gen != g_out_gen || g_buffer.order.submit != sub ||
+        g_buffer.order.required)
+        return 0;
+    for (u32 i = 0; i < w->n; i++) {
+        const GfxOut* o = (const GfxOut*)w->out[i];
+        if (o->frame != sub) return 0;
+    }
+    return 1;
+}
+void vk_buf_cont_writable_commit(const VkContWritable* w) {
+    if (!w->n) return;
+    const u64 next = ++g_buffer.order.writes;
+    const u64 work = vk_work_id();
+    if (copy_stats_on()) {
+        g_wb_reuses += w->n;
+        if (g_buffer.order.counted_work != work) {
+            g_buffer.order.parallel_writes++;
+            g_buffer.order.counted_work = work;
+        }
+    }
+    for (u32 i = 0; i < w->n; i++) {
+        GfxOut* o = (GfxOut*)w->out[i];
+        o->written = next;
+        if (o->keep) {
+            vk_own_res_wrote(o->keep);
+            o->keep->read = ++g_buffer.order.owner_reads;
+            o->keep->used = g_vk_present;
+        }
+    }
+}
 /* whether two sorted page lists share a page */
 static int pages_meet(const GfxOut* a, const GfxOut* b) {
     u32 i = 0, j = 0;
@@ -974,6 +1032,7 @@ static void land_logged(GfxOut* o) {
 }
 /* an output's block back to the heap, and out of the ledger with the original bytes it took apart from the block */
 static void out_block_free(GfxOut* o) {
+    g_out_gen++;
     vk_ledger_heap(VK_OWN_RESULT, -(i64)(o->block + (o->org_alloc ? o->size : 0)));
     if (o->org_alloc) free(o->org);
     free(o);
@@ -2133,6 +2192,10 @@ static int gfx_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off, int writable, 
         if (writable) {
             match->written = g_buffer.order.writes + 1;
             t_reused_write = 1;
+            if (t_reused_n < CONT_WR_MAX)
+                t_reused_out[t_reused_n++] = match;
+            else
+                t_reused_overflow = 1;
             g_src_match = match;
             if (match->keep) vk_own_res_wrote(match->keep); /* a landing waits for this submission's draw */
         } else {
@@ -2229,7 +2292,8 @@ static u32 wstamp(_Atomic u32* t, u64 pg) {
 }
 static _Atomic u32 g_ww_epoch; /* atomic */
 /* the write clock: written under the renderer's locks, read with no lock by vk_ww_now */
-static _Atomic u32 g_wclock = 1;
+_Atomic u32 g_vk_wclock = 1;
+#define g_wclock g_vk_wclock
 static _Atomic int g_ww = -1; /* -1 not tried yet, 0 not available, 1 on: written under vk_lock */
 static int ww_state(void) { return atomic_load_explicit(&g_ww, memory_order_acquire); }
 /* the pages the stamps above marked since the page cache last took their bytes (vk_ww_dirty_clear): a bit a 4 KiB page

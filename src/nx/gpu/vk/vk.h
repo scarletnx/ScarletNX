@@ -401,6 +401,7 @@ int vk_lock_held(void);  /* this thread holds vk_lock */
    inside another, a thread that waits for the lock, or events that vk_release_events must signal with no lock held.
    The caller then lets go with vk_unlock */
 int vk_lock_keep(void);
+void vk_rec_release(void);
 int vk_query_open(void); /* a samples-passed query segment is open (query.c) */
 struct Surf;
 /* a surface's layout */
@@ -551,6 +552,7 @@ int vk_uma_way(int want, int how, int model, int has_import, int has_ahb, int ha
                int capture);
 void vk_uma_init(void); /* after it */
 int vk_uma(void);       /* guest ranges are read in place where they can be */
+#define vk_uma_fast() (g_vk.mem_path == VK_MEM_PATH_UMA)
 int vk_uma_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
 /* 1 where the driver takes every import's pages again at each submission (amdgpu's user pointers): an import costs
    every submission, and vertices, indices and constant buffers are copied instead (buffer.c) */
@@ -775,6 +777,8 @@ u32 vk_present_before(u64 ago_ns, u32 presents);
 /* cmd.c */
 void vk_cmd_init(void);
 VkCommandBuffer vk_cmd(void); /* the current frame's command buffer, begun on first use */
+extern VkCommandBuffer g_vk_rec_cb;
+#define vk_cmd_fast() (g_vk_rec_cb ? g_vk_rec_cb : vk_cmd())
 /* the calls of vk_cmd so far. Each command in the frame's command buffer comes after one of them: when the count and
    vk_submit_number did not change, no command was recorded there */
 u64 vk_cmd_uses(void);
@@ -920,6 +924,11 @@ void vk_defer_call(void (*fn)(void*), void* arg); /* fn(arg) then */
 /* the submission being recorded (a number that grows at every submit: what a submit may have changed, results landed,
    is checked against it), and the frame (grows at vk_frame_next: frame f's work is done once f + VK_FRAMES started) */
 u64 vk_submit_number(void);
+extern _Atomic u64 g_vk_gval, g_vk_frame_id;
+extern u32 g_vk_cb_begun;
+#define vk_submit_number_fast() (atomic_load_explicit(&g_vk_gval, memory_order_relaxed) + 1)
+#define vk_frame_id_fast()      atomic_load_explicit(&g_vk_frame_id, memory_order_relaxed)
+#define vk_cb_begun_fast()      g_vk_cb_begun
 /* iOS takes the GPU from an app in the background: a submit then loses the device ("Insufficient Permission (to submit
    GPU work from background)"). Holds the caller until the app is shown again, or the game is leaving. Returns at once
    everywhere else */
@@ -1007,7 +1016,9 @@ u32 vk_texture_array_elements(void); /* each texture array's elements, 0 where t
    Vulkan */
 void vk_memory_text(char* out, size_t size);
 u64 vk_memory_blocks(void);              /* the bytes of devmem.c's blocks in all heaps, any thread */
+extern u32 g_vk_cur_slot;
 u32 vk_frame_slot(void);                 /* the frame slot being recorded */
+#define vk_frame_slot_fast() g_vk_cur_slot
 u32 vk_frame_cbs(void);                  /* the command buffers the slot being recorded has */
 /* A descriptor pool's sizes (VK_POOL_TYPES entries) for `sets` stage or auxiliary sets, array_sets of them with the
    texture arrays (gpu/vk/pipeline.c). The count of them the pool takes: the last, the dynamic uniform buffers
@@ -1048,7 +1059,9 @@ int vk_buffer_image(const u32* tic, int kind, VkBufImg* out);
    every component (RGBA32 float, unsigned or signed; an atomic's R32_UINT). gva 0 marks it */
 void vk_null_buffer_image(int kind, VkBufImg* out);
 /* the staging alignment that suits every use: uniform, storage, vertex and index buffers */
+extern u64 g_vk_stage_align;
 u64 vk_stage_align(void);
+static inline u64 vk_stage_align_fast(void) { return g_vk_stage_align ? g_vk_stage_align : vk_stage_align(); }
 u64 vk_hash(const void* p, u64 size);
 void vk_hash128(const void* p, u64 size, u64 hash[2]);
 u64 vk_hash_copy(void* dst, const void* src, u64 size); /* vk_hash(src, size), with src copied into dst on the way */
@@ -1115,6 +1128,8 @@ VkDescriptorSet vk_rec_new_set(VkDescriptorSetLayout layout, u32 n, const VkWrit
 VkDescriptorSet vk_rec_lasting_find(VkDescriptorSetLayout layout, const u64 hash[2]);
 VkDescriptorSet vk_rec_lasting_make(VkDescriptorSetLayout layout, u32 n, const VkWriteDescriptorSet* w,
                                     const u64 hash[2]);
+int vk_rec_lasting_info(VkDescriptorSet s, u64 h[2]);
+int vk_rec_lasting_hold(VkDescriptorSet s, const u64 h[2]);
 /* the counts of the sets that last since the last call: found again, made, ended by a forget, no free entry, and the
    finds that looked at the objects (one went since the entry's last look) */
 void vk_rec_lasting_stats(u64 out[5]);
@@ -1746,7 +1761,9 @@ int vk_gfx_image_pending(u64 gva, u64 size);
 /* the same, but for the entries of self: its own writes are in self, which a texture of self samples as they are */
 int vk_gfx_image_pending_besides(u64 gva, u64 size, const Surf* self);
 /* the entries added so far, and pages they gained by a GMMU change: unchanged, no entry is pending where none was */
+extern u64 g_vk_img_adds_unused;
 u64 vk_gfx_image_adds(void);
+#define vk_gfx_image_adds_fast() atomic_load_explicit(&g_vk_img_pages.adds, memory_order_acquire)
 void vk_gfx_image_land(void);
 /* at a release: the storage images' write-backs recorded, to land once their submit is done (vk_lock). A kept one
    whose span the CPU hasn't touched stays kept, its image published when something needs its bytes */
@@ -1812,7 +1829,11 @@ typedef struct {
     u64 by[VK_PUB_N], bytes[VK_PUB_N], ns[VK_PUB_N];
 } VkRtWatchStats;
 extern VkRtWatchStats g_vk_rt_watch;
+extern u64 g_vk_surf_wseq;
+extern u32 g_vk_surf_gen;
+extern u64 g_vk_tex_wgen_gen;
 void vk_surf_wrote(Surf* s); /* its image changed: its copies are out of date (wgen), and it is the newest (wseq) */
+void vk_surf_wrote_cont(Surf* s); /* fast vk_surf_wrote + vk_rt_drawn for a continuation draw in the same pass */
 u32 vk_surf_gen(void);       /* a write generation no image has held yet */
 u32 vk_surf_gen_now(void);   /* the last write generation vk_surf_gen gave */
 /* vk_surf_flush in two halves, the GPU not waited for: the bytes a write-back of s copies (0 for none), its copy
@@ -1863,6 +1884,8 @@ void vk_surf_stored(Surf* s);
 int vk_rt_drawn_in(u64 lo, u64 hi, Surf** out, int max); /* count drawn in [lo, hi), write up to max */
 /* a count that moves whenever what vk_rt_drawn_in returns, or the pixels of a target it returned, can have changed */
 u64 vk_rt_take_gen(void);
+extern u64 g_vk_take_gen;
+#define vk_rt_take_gen_fast() g_vk_take_gen
 void vk_rt_reload(u64 gva);
 /* the reloads asked for between the two wait (a clear's lookup of its targets): at the end, those of the targets in
    covered (the clear writes them whole) are left out, their contents undefined, and the others made. The count of
@@ -2155,11 +2178,19 @@ typedef struct VkOwnRes {
     VkDeviceAddress addr;
 } VkOwnRes;
 /* owned.c: the resources released while another thread held vk_lock, freed by the next outermost vk_unlock */
+extern _Atomic u32 g_vk_own_later_n;
+extern _Atomic u32 g_vk_own_held_any;
 int vk_own_later_any(void);
+static inline int vk_own_later_any_fast(void) {
+    return atomic_load_explicit(&g_vk_own_later_n, memory_order_acquire) != 0;
+}
 void vk_own_release_later(void); /* under vk_lock */
 /* this thread's results held while commands not recorded yet read them by address (owned.c res_hold): let go at
    the end of its hold of vk_lock (not at vk_lock_pause), under it */
 int vk_own_held_any(void);
+static inline int vk_own_held_any_fast(void) {
+    return atomic_load_explicit(&g_vk_own_held_any, memory_order_acquire) && vk_own_held_any();
+}
 void vk_own_release_held(void);
 /* what makes a kept result: a dispatch, a draw that writes guest memory, a copy engine, the video engines, a render
    target written back */
@@ -2756,7 +2787,13 @@ void vk_table_forget_view(VkImageView view);
    frames in flight read it (vk_table_touch) */
 void vk_table_reserve_null(void);
 int vk_table_null(VkImageView view, VkSampler sampler);
+extern u64 g_vk_table_slot_frame[];
 void vk_table_touch(u32 image_slot);
+#define vk_table_touch_fast(slot)                                                                                      \
+    do {                                                                                                               \
+        const u32 s_ = (slot);                                                                                         \
+        if (s_ < SNX_TABLE_IMAGES) g_vk_table_slot_frame[s_] = vk_frame_id_fast();                                     \
+    } while (0)
 /* An image slot a program declares whose header is empty (word 0 zero: no format, nothing bound there): a 1x1 storage
    image of zeros, its format by the slot's kind (ShaderInfo.img[].kind), viewed as type (2D, 2D array or 3D) in
    *view. The caller makes it ready for its stage (vk_surf_use, layout GENERAL) and writes nothing of it back. NULL
@@ -2957,7 +2994,9 @@ void vk_wlog_clear_stats(u64* unrefs, u64* scanned, u64* cleared);
 void vk_wlog_trim(void); /* the logs the pool hasn't given out for a while go */
 /* The GPU mirror of guest memory (mirror.c): whether it is on, its buffer and its mask (a bit a byte) */
 int vk_mirror_on(void);
+extern VkBuffer g_vk_mir_buf;
 VkBuffer vk_mirror_buffer(void);
+static inline VkBuffer vk_mirror_buffer_fast(void) { return g_vk_mir_buf; }
 VkBuffer vk_mirror_mask(void);
 /* [gva, gva + len), one run of guest memory, up to date in the mirror for the work recorded next: the mirror in *buf,
    at *off, which is the guest address of gva. 0 when it can't be (not one run, the mirror off) */
@@ -2979,6 +3018,8 @@ u32 vk_mirror_fold(VkCommandBuffer cb, VkBuffer log, u64 log_size, const VkMirFo
 /* a count of the programs' writes of the mirror recorded so far (each vk_mirror_fold): a read of the mirror in place
    needs a barrier only after it moved */
 u64 vk_mirror_write_gen(void);
+extern u64 g_vk_mir_gen;
+#define vk_mirror_write_gen_fast() g_vk_mir_gen
 /* whether pending writes of the mirror are behind [gva, gva + len); a read of guest memory there lands them first */
 int vk_mirror_pending(u64 gva, u64 len);
 /* whether the mirror owns a part of [gva, gva + len), one run of guest memory: written by its programs and landed
@@ -3021,10 +3062,51 @@ int vk_mirror_bank(u64 gva, u64 len, u64* cpu);
    at the mirror with no ask, its address from the GPU resolve. 0 under draw_state_check, which compares the same test
    with each ask */
 int vk_mirror_blind(u64 gva, u64 len);
+/* batched vk_mirror_blind for up to n constant banks of one draw (hoists stamps and caches the 2 MiB leaf) */
+void vk_mirror_blind_many(const u64* gva, const u32* len, int* out, u32 n);
+#define VK_MIR_PAGES 512
+typedef struct {
+    _Atomic u64 bits[VK_MIR_PAGES / 64];
+    _Atomic u64 cur[VK_MIR_PAGES / 64];
+    _Atomic u64 span[VK_MIR_PAGES / 64];
+    u64 events;
+    u64 run_gva, run_end, run_delta; /* contiguous GPU->CPU run verified at l->gen: cpu = gva + run_delta */
+    u64 used_present;                /* g_vk_present when granules covering this leaf were last marked used */
+    u32 gen, epoch, reset;
+    u8 run_partial;
+} VkSrvLeaf;
+typedef struct {
+    u32 gen, epoch, reset;
+    u64 events, clears;
+} VkMirrorBlindStamp;
+extern _Atomic u64 g_vk_srv_events, g_vk_srv_cur_clears;
+extern _Atomic u32 g_vk_srv_reset;
+extern VkSrvLeaf* _Atomic* _Atomic g_vk_srv;
+extern int g_vk_srv_ready, g_vk_mir_sync_on;
+extern u64 g_vk_mir_memo_gmmu, g_vk_mir_memo_own, g_vk_srv_blind_extra, g_vk_srv_compose_extra, g_vk_srv_asked_extra;
+extern u32 g_vk_mir_memo_gen;
+int vk_mirror_blind_stamp(VkMirrorBlindStamp* out);
+int vk_mirror_blind_stamp_same(const VkMirrorBlindStamp* s, u32 count);
+int vk_mirror_blind_stamp_same_at(const VkMirrorBlindStamp* s, u32 count, u32 epoch, u64 gmmu);
+int vk_mirror_blind_update_many(const VkMirrorBlindStamp* s, const u64* gva, const u32* len, int* out, u32 n);
+int vk_mirror_blind_update_many_at(const VkMirrorBlindStamp* s, const u64* gva, const u32* len, int* out, u32 n,
+                                   u32 epoch, u64 gmmu);
 /* (vk_mirror_blind's 2: no ask either, but the GPU composes the bank from the mirror and the word log, D2b.) A slot of
    size bytes for such a bank in this submission: its offset, and the word log's length at its place. 0 where there is
    no room, and the bank asks */
+extern u64 g_vk_comp_bytes;
+extern u32 g_vk_comp_n, g_vk_ring_nlog;
+extern int g_vk_ring_pipe_on, g_vk_devmem_coherent;
+#define vk_devmem_coherent_fast() g_vk_devmem_coherent
 int vk_cbv_compose_slot(u32 size, u64* off, u32* seq);
+static inline int vk_cbv_compose_slot_fast(u32 size, u64* off, u32* seq) {
+    if (g_vk_ring_pipe_on < 0 || !g_vk_devmem_coherent || g_vk_comp_bytes + size > (8u << 20)) return 0;
+    *off = g_vk_comp_bytes;
+    *seq = g_vk_ring_nlog;
+    g_vk_comp_bytes += (size + 255u) & ~255u;
+    g_vk_comp_n++;
+    return 1;
+}
 /* the composed banks' slots and the word log, staged at the ring's flush, for the resolve's block pass: 0 where none */
 void vk_cbv_compose_params(u64* slots, u64* log, u64* bytes);
 /* a record for the resolve's block pass of a bank that it composes into its slot (gmmu_resolve.comp) */
@@ -3033,20 +3115,37 @@ void vk_gmmu_rec_compose(u64 gva, u32 size, u64 slot, u32 seq, u64 block);
    (the inline words copied into the mirror went with a granule) */
 void vk_mirror_srv_inline(u64 cpu);
 void vk_mirror_srv_new(void);
+void vk_mirror_srv_clear(u64 cpu, u64 n);
 u64 vk_mirror_banks_served(void); /* tests: the constant banks the mirror served so far, by whichever path asked */
 /* whether the mirror serves len bytes at gva for a read of kind (0 a constant bank, 1 vertices or indices, 2 storage)
    at its CPU address *cpu, a multiple of 4, with no write in place pending over it: the memo's answer where it holds
    */
 int vk_mirror_served(u64 gva, u64 len, int kind, u64* cpu);
+int vk_mirror_served_align(u64 gva, u64 len, u64 align, int kind, u64* cpu);
+extern u64 g_vk_mir_addr;
 u64 vk_mirror_address(void);
 /* gmmu_table.c (docs/dev/gpu-draw-path.md step 7f, A1 and A2): the GPU's copy of the GPU MMU's table, made again over
    a change of a mapping (under vk_lock); with draw_state_check=1, a bank's record of the CPU's answer (the mirror's
    address it served, or its copy's), each submission's resolve and compare of them, and its line in the log */
 void vk_gmmu_table_changed(u64 gva, u64 size);
+typedef struct {
+    u64 gva, expect;
+    u64 block; /* the GPU resolve: the device address of the bank's word in its draw's block */
+    u32 size, log, served, flags;
+    u64 cpu;          /* a copied bank's guest CPU address, where its GPU range is one run, else 0 */
+    u32 clock, epoch; /* the write tracking's clock and its newest epoch (vk_ww_epoch_newest) at the record */
+} VkGtRec;
+extern VkGtRec* g_vk_gt_rec;
+extern u32 g_vk_gt_nrec, g_vk_gt_caprec;
+void vk_gmmu_rec_grow(u32 need);
 void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block);
+/* batched vk_gmmu_rec for blind mirror-served banks (when !draw_state_check && vk_gmmu_resolve_on()) */
+void vk_gmmu_rec_blind_many(const u64* gva, const u32* size, const u64* block, u64 mirror_addr, u32 n);
 /* 1 where the GPU resolve runs: the mirror sync is on (it sends the records at each submission) and the table is made.
    A draw leaves a bank's word in its block for the GPU only then, or the program reads the bank at address 0 */
 int vk_gmmu_resolve_on(void);
+extern int g_vk_gmmu_on;
+#define vk_gmmu_resolve_on_fast() (g_vk_gmmu_on > 0 ? 1 : vk_gmmu_resolve_on())
 int vk_mirror_sync_on(void); /* mirror.c: the mirror sync is on, made at the first ask */
 /* the GPU resolve: the dispatch that writes the banks' addresses into the draws' blocks, in the upload command buffer up */
 void vk_gmmu_resolve_blocks(VkCommandBuffer up);
@@ -3062,8 +3161,12 @@ void vk_gmmu_resolve_submit(void);
 void vk_gmmu_log(double presents);
 void vk_gmmu_log_exit(void); /* the check's last report, as the game closes */
 void vk_mirror_read_pending(int kind);
+extern _Atomic u64 g_vk_sync_wrote;
+extern _Atomic u64 g_vk_sync_events;
 u64 vk_mirror_sync_wrote(void);
 u64 vk_mirror_events(void); /* moves at each sync, each granule that goes and each drop of pages from the copies */
+#define vk_mirror_sync_wrote_fast() atomic_load_explicit(&g_vk_sync_wrote, memory_order_relaxed)
+#define vk_mirror_events_fast()     atomic_load_explicit(&g_vk_sync_events, memory_order_acquire)
 void vk_mirror_compare(u64 cpu, u64 len, VkBuffer b, u64 o, int kind);
 void vk_mirror_runtime_wrote(u64 cpu, u64 n);
 void vk_mirror_submit_sync(void);
@@ -3109,7 +3212,12 @@ int vk_cbv_landed_any(void); /* a page is landed on since the ring's last flush 
 int vk_cbv_landed_page(u64 page);
 u64 vk_cbv_wgen(void);  /* moves at each write into an entry */
 u64 vk_cbv_lands(void); /* moves at each landing */
+extern u64 g_vk_cbv_wgen, g_vk_cbv_lands;
+#define vk_cbv_wgen_fast()  g_vk_cbv_wgen
+#define vk_cbv_lands_fast() g_vk_cbv_lands
+#define vk_cbv_pend_table_fast() (&g_vk_cbv_pend)
 int vk_cbv_since(u64 cpu, u64 len, u64 wgen); /* an entry on a page of the range was written after wgen */
+int vk_cbv_word_masked(u64 cpu); /* 1 if the 4-byte word at guest CPU address cpu is present in a CbvPage mask */
 void vk_cbv_patch(u64 cpu, u64 len, u8* dst); /* the entries' words over [cpu, cpu + len) into dst, its copy */
 /* a bank taken from a version, made now or from the memo; with draw_state_check, bytes compared with guest memory */
 void vk_cbv_version_made(int made, u64 cpu, u64 len, const u8* bytes);
@@ -3242,6 +3350,15 @@ void vk_buf_alias_counts(u64* atlas, u64* pages, u64* inplace, u64 why[VK_ALIAS_
 void vk_buf_writable_abort(void);
 int vk_buf_writable_none(void); /* the draw being set up has no write waiting for its commit */
 void vk_buf_writable_commit(void);
+/* Continuation draws reusing existing writable storage outputs in the same submission (nvn_storage_ordering=1). */
+typedef struct {
+    u64 out_gen;
+    u32 n;
+    void* out[8];
+} VkContWritable;
+int vk_buf_cont_writable_capture(VkContWritable* dst, u32 expected);
+int vk_buf_cont_writable_holds(const VkContWritable* w);
+void vk_buf_cont_writable_commit(const VkContWritable* w);
 /* the commits that left the host a result to read so far (pending in staging, or an output reused): a dispatch whose
    commit moved it staged one */
 u64 vk_buf_commits_staged(void);
@@ -3268,7 +3385,9 @@ int vk_buf_owned(u64 gva, u64 len);
 u32 vk_buf_sources(void);             /* where the ranges bound since the last call came from (buffer.c) */
 u32 vk_buf_kind(void);                /* where the last range buf_get bound came from: one bit of vk_buf_sources' */
 u32 vk_tex_tags(void);                /* and what the textures looked up since then were (texture.c) */
+#define vk_tex_tags_fast() (g_vk.has_nv_checkpoints ? vk_tex_tags() : 0u)
 u64 vk_buf_adds(void);                /* graphics results committed so far: as vk_compute_adds */
+#define vk_buf_adds_fast() atomic_load_explicit(&g_vk_out_pages.adds, memory_order_acquire)
 int vk_buf_pending_any(void);         /* any graphics result is pending */
 int vk_buf_pending_unsubmitted(void); /* one is in the commands recorded since the last submit */
 /* graphics results that searches for the ones over a range gave their callers to compare so far: each search looks at
@@ -3344,7 +3463,12 @@ void vk_release_drain_gpu(u64 gva, u64 size);
 /* query.c: the samples-passed counter with occlusion queries (renderer.h samples_*), under vk_lock. vk_query_draw before
    a game's draw in a rendering pass, vk_query_pass_end before the pass ends or a draw of the renderer's own in it
    (render.c), vk_query_flush outside a pass before a submit (cmd.c), where the reports' copies are recorded */
+extern int g_vk_query_any;
 void vk_query_draw(VkCommandBuffer cb, u32 owner); /* counted as the targets' samples, the guest's */
+#define vk_query_draw_fast(cb, owner)                                                                                  \
+    do {                                                                                                               \
+        if (g_vk_query_any) vk_query_draw((cb), (owner));                                                              \
+    } while (0)
 void vk_query_pass_end(VkCommandBuffer cb);
 void vk_query_flush(VkCommandBuffer cb);
 void vk_query_reset(u32 owner);
@@ -3407,6 +3531,8 @@ int vk_written_quick(const u8* host, u64 len, u32 since);
    a range vk_written_since(host, len, since) has just found written, so its pages are marked */
 void vk_written_runs(const u8* host, u64 len, u32 since, void (*fn)(void*, u64, u64), void* user);
 u32 vk_ww_now(void);
+extern _Atomic u32 g_vk_wclock;
+#define vk_ww_now_fast() atomic_load_explicit(&g_vk_wclock, memory_order_acquire)
 /* nonzero when the tracking can mark nothing new since a query that left the clock at clock in epoch epoch: the same
    epoch (its leaves taken in stay taken in), the same clock (no page stamped since), and no change waiting to be
    taken in. A query of a range whose leaves that query took in then finds no page written after clock */
@@ -3619,8 +3745,12 @@ int vk_shader_code_quiet(const VkSh* s, u64 gva, u64 gva_a, u32 wseen, u64 gw);
 /* counts the translations put in the shader table: after a new one, vk_shader_get can give another translation of
    a program than it gave before */
 u32 vk_shader_fold_gen(void);
+extern _Atomic u32 g_vk_fold_gen;
+#define vk_shader_fold_gen_fast() atomic_load_explicit(&g_vk_fold_gen, memory_order_acquire)
 /* draw_slots=3's fold seals (render.c): a sum of what binds the banks whose words a translation read. With chosen, of
    each translation of its program, and with the inline blocks' generations */
+u32 vk_shader_cb_banks(const VkSh* s, int chosen);
+u64 vk_shader_cb_bind_sum_mask(const DsState* ds, int stage, u32 seen, int chosen);
 u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s, int chosen);
 /* whether the words a translation read or folded from ds's inline blocks are still those it read */
 int vk_shader_cb_inline_hold(const DsState* ds, const VkSh* s);
@@ -3867,6 +3997,9 @@ void vk_compute_mem_need_map(u64 a, u64 n);          /* the GMMU changes [a, a +
 int vk_compute_pending(u64 a, u64 n);                /* a pending result covers a guest page of [a, a + n) */
 /* compute results recorded so far (pending_pages adds): a check without a hit holds while this is unchanged */
 u64 vk_compute_adds(void);
+#define vk_compute_adds_fast() atomic_load_explicit(&g_vk_cs_pages.adds, memory_order_acquire)
+extern u64 g_vk_pages_writes;
+#define vk_pages_written_fast() g_vk_pages_writes
 /* a pending compute result covering [gva, gva + len): the arena buffer and offset to read it from on the GPU */
 int vk_compute_gpu_src(u64 gva, u64 len, VkBuffer* buf, u64* off);
 /* The windows of a pointer table (SH_GBUF_TABLE), base[w] and len[w] for each of windows, from the n words at v (which

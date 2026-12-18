@@ -170,6 +170,7 @@ static void fold_done(void) {
         c->reported = c->sum_end;
     }
 }
+int g_vk_query_any;
 static void query_draw_locked(VkCommandBuffer cb, u32 owner);
 void vk_query_draw(VkCommandBuffer cb, u32 owner) {
     t_rec_neutral++; /* a segment's end and begin keep the draw before's bindings (g_rec_seq) */
@@ -262,6 +263,7 @@ void vk_query_reset(u32 owner) {
     copy_if_full();
     if (!c->started) LOG("vulkan: draw owner %#x counts samples passed, with occlusion queries\n", owner);
     c->started = 1;
+    g_vk_query_any = 1;
     c->bad = 0;
     c->first = c->reported = g_q.next;
 }

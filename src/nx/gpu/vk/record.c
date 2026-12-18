@@ -2500,6 +2500,33 @@ VkDescriptorSet vk_rec_lasting_make(VkDescriptorSetLayout layout, u32 n, const V
 static VkDescriptorSet rec_lasting_real(VkDescriptorSet s) {
     return g_rlast_set[(u64)(uintptr_t)s & (REC_LASTING - 1)].set;
 }
+int vk_rec_lasting_info(VkDescriptorSet s, u64 h[2]) {
+    if (!rec_set_lasting(s)) return 0;
+    const u32 k = (u32)((uintptr_t)s & (REC_LASTING - 1));
+    const RecLasting* const e = &g_rlast[k];
+    if (!e->n) return 0;
+    h[0] = e->h0;
+    h[1] = e->h1;
+    return 1;
+}
+int vk_rec_lasting_hold(VkDescriptorSet s, const u64 h[2]) {
+    if (g_rec <= 0 || !rec_set_lasting(s)) return 0;
+    const u32 k = (u32)((uintptr_t)s & (REC_LASTING - 1));
+    RecLasting* const e = &g_rlast[k];
+    if (!e->n || e->h0 != h[0] || e->h1 != h[1]) return 0;
+    const u64 forgets = vk_descriptor_heaps_forgets();
+    const u32 m = e->n > REC_LASTING_OBJECTS || e->forgets == forgets ? 0 : e->n;
+    u32 j = 0;
+    while (j < m && vk_descriptor_object_gen(g_rlast_obj[k].obj[j]) == g_rlast_obj[k].gen[j]) j++;
+    e->forgets = forgets;
+    if (j < m || atomic_load_explicit(&g_rlast_bad[k], memory_order_acquire)) {
+        e->n = 0;
+        return 0;
+    }
+    e->used = vk_frame_id() + 1;
+    e->slot = vk_frame_slot();
+    return 1;
+}
 void vk_rec_lasting_stats(u64 out[5]) {
     memcpy(out, g_rlast_stats, sizeof g_rlast_stats);
     memset(g_rlast_stats, 0, sizeof g_rlast_stats);

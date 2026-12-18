@@ -28,7 +28,8 @@
    translating the range, warning when only that way finds a write */
 static PMutex g_wlk = PMUTEX_INIT;
 static WritePages g_wgpu, g_wcpu;
-static _Atomic u64 g_wgen;
+_Atomic u64 g_gpu_wgen;
+#define g_wgen g_gpu_wgen
 static _Atomic u64 g_wgen_other; /* the last generation of a write other than a constant buffer upload */
 static _Atomic int g_wcheck = -1; /* gpu_page_check, -1 until read */
 static int wcheck_on(void) {

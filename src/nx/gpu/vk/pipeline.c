@@ -43,6 +43,10 @@
 #include "nx/gpu/vk/texture_arrays.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/shader/shipped.h"
+#include "nx/gpu/vk/pending_pages.h"
+#include "nx/memory/mem.h"
+#include "nx/memory/own.h"
+#include "nx/hle/services/nvdrv.h"
 #include "nx/gpu/shipped_pass.h"
 #include "nx/runtime/platform/tracy.h"
 #include "common/utilities/build_info.h"
@@ -417,7 +421,19 @@ static const u8* sh_cb_bytes(u32 idx, u32 off, u32 size) {
     u32 sz = g_pipeline.sh_ds->bind.cb_size[g_pipeline.sh_bind][idx];
     u32 limit = in.bytes ? in.size : sz ? sz : 65536;
     if ((!a && !in.bytes) || limit < size || off > limit - size) return NULL;
-    return in.bytes ? in.bytes + off : gmem_cpu_bytes(a + off, size);
+    if (in.bytes) return in.bytes + off;
+    const u64 gva = a + off;
+    if (size && vk_lock_held()) {
+        u64 cpu = 0, owners = 0;
+        if (gmmu_run(gva, size, &cpu) != size) return NULL;
+        if (atomic_load_explicit(&g_cbv_any, memory_order_relaxed) &&
+            pend_hit_guest(&g_vk_cbv_pend, cpu, size))
+            return gmem_cpu_bytes(gva, size);
+        if (pend_hit_guest(&g_pend_any, cpu, size)) return NULL;
+        if (own_any() && own_hash(cpu, size, &owners)) return NULL;
+        return GP(cpu);
+    }
+    return gmem_cpu_bytes(gva, size);
 }
 static int rec_read(u32 idx, u32 off, u32* out) {
     int ok = g_pipeline.rec_read(idx, off, out);
@@ -1541,9 +1557,11 @@ VkSh* vk_shader_get(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int_ma
 }
 /* a shader put in shh: render.c reads the count with no lock (vk_shader_fold_gen), and a new count makes the new
    shader's place in its chain visible to it */
+_Atomic u32 g_vk_fold_gen;
 static void fold_gen_bump(void) {
-    atomic_store_explicit(&g_pipeline.fold_gen, atomic_load_explicit(&g_pipeline.fold_gen, memory_order_relaxed) + 1,
-                          memory_order_release);
+    const u32 n = atomic_load_explicit(&g_pipeline.fold_gen, memory_order_relaxed) + 1;
+    atomic_store_explicit(&g_pipeline.fold_gen, n, memory_order_release);
+    atomic_store_explicit(&g_vk_fold_gen, n, memory_order_release);
 }
 VkSh* vk_shader_get_ex(const DsState* ds, u64 gva, u64 gva_a, int stage, u64 int_mask, u64 sint_mask, u32 rt_int,
                        u32 rt_sint, u32 clip, u64 dc_color, u32 dc_funcs, u32 unfed, u64 rect, const ShXfb* xfb,
@@ -1815,16 +1833,20 @@ static u32 sh_cb_banks(const VkSh* q) {
         if (q->cbr.r[k].idx < 18) seen |= 1u << q->cbr.r[k].idx;
     return seen;
 }
-/* draw_slots=3 (render.c's fold seals): a sum of what binds each bank whose words s's translation read (its guest
-   address and size, or its inline block). With chosen, the banks that any translation of its program read, and the
-   inline blocks' generations: the chooser (sh_holder) reads them all. Another binding is another sum */
-u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s, int chosen) {
-    const int st = sh_bind_stage(s->stage);
+/* the banks (a bit for each) that s's translation (or all translations of its program if chosen) read words of */
+u32 vk_shader_cb_banks(const VkSh* s, int chosen) {
     u32 seen = 0;
-    if (!chosen) seen = sh_cb_banks(s);
+    if (!chosen)
+        seen = sh_cb_banks(s);
     else /* as sh_holder walks them */
         for (const VkSh* q = atomic_load_explicit(&g_pipeline.shh[s->hash & 1023], memory_order_acquire); q; q = q->next)
             if (sh_same_program(q, s->hash, s->stage, s->mask, s->clen, s->qh, s->clen_a, s->qh_a)) seen |= sh_cb_banks(q);
+    return seen;
+}
+/* draw_slots=3 (render.c's fold seals): a sum of what binds each bank in seen. With chosen, includes inline blocks'
+   generations: the chooser (sh_holder) reads them all. Another binding is another sum */
+u64 vk_shader_cb_bind_sum_mask(const DsState* ds, int stage, u32 seen, int chosen) {
+    const int st = sh_bind_stage(stage);
     u64 h = VK_FIB_MULT;
     for (u32 m = seen; m; m &= m - 1) {
         const u32 i = snx_ctz32(m);
@@ -1835,6 +1857,9 @@ u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s, int chosen) {
         for (u32 j = 0; j < 3; j++) h = (h ^ w[j]) * VK_FIB_MULT;
     }
     return h;
+}
+u64 vk_shader_cb_bind_sum(const DsState* ds, const VkSh* s, int chosen) {
+    return vk_shader_cb_bind_sum_mask(ds, s->stage, vk_shader_cb_banks(s, chosen), chosen);
 }
 /* whether the words that s's translation read or folded from ds's inline blocks (bank 0 and bank 2) are still those it
    read: sh_cb_read's answer, from the block's bytes. The fold seals check those banks so, as bank 0's generation moves

@@ -33,47 +33,35 @@
 #define ARENA_BYTES (8u << 20)
 #define VIEWS_GONE  1024
 
-typedef struct {
-    VkImageView view[SH_MAP_CLASSES];
-    u16 slot[SH_MAP_CLASSES];
-    u8 any;
-} GpuTic;
-typedef struct {
-    VkSampler smp[2];
-    u16 slot[2];
-} GpuTsc;
+typedef VkPoolGpuTic GpuTic;
+typedef VkPoolGpuTsc GpuTsc;
+VkPoolGpuPub g_vk_pg_pub;
 static struct {
     /* the records of the pools of the draws */
     u64 tex_pool, smp_pool;
     GpuTic* tic[TIC_PAGES];
     GpuTsc* tsc[TSC_PAGES];
+    u16 tic_live[TIC_PAGES];
+    u32 ntic_live;
+    u64 view_bloom[64];
     /* the arenas, and the frame's use of its slot's */
     VkBuffer buf[VK_FRAMES];
     DevMem mem[VK_FRAMES];
     u8* mapped[VK_FRAMES];
-    u64 address[VK_FRAMES];
-    int made; /* 1 made, -1 could not be */
-    u64 frame;
-    u32 slot, used, words; /* the arena's words */
-    u64 full_frame;        /* the frame whose arena ran out, +1 */
+    u32 used, words; /* the arena's words */
     u32 tic_at[TIC_PAGES], tsc_at[TSC_PAGES]; /* where each page is in this frame's arena, 0 for not written */
     u8 tic_dirty[TIC_PAGES], tsc_dirty[TSC_PAGES];
     u32 zero_tic, zero_tsc; /* the empty pages in this frame's arena, 0 for not written */
-    u32 tic_pages, tsc_pages, header;
-    int stale;
-    u64 gen; /* moves with each change of a record, a page's dirty mark or the frame's map (vk_pool_gpu_gen) */
+    u32 tic_pages, tsc_pages;
     /* the permanent empty map */
     VkBuffer empty_buf;
     DevMem empty_mem;
     u64 empty_address;
-    int null_written;
     /* views that went, for the next lookup to forget (vk_pool_gpu_view_gone) */
     PMutex lk;
     VkImageView gone[VIEWS_GONE];
     u32 ngone;
     int gone_over;
-    _Atomic u32 gone_any;
-    VkPoolGpuCounts n;
 } g_pg = {.lk = PMUTEX_INIT};
 
 static int arena_make(u32 k, u64 bytes, VkBuffer* buf, DevMem* mem, u8** mapped, u64* address) {
@@ -108,17 +96,21 @@ static int empty_make(void) {
     return 1;
 }
 static int made(void) {
-    if (g_pg.made) return g_pg.made > 0;
-    g_pg.made = -1;
+    if (g_vk_pg_pub.made) return g_vk_pg_pub.made > 0;
+    g_vk_pg_pub.made = -1;
     g_pg.words = ARENA_BYTES / 4;
     for (u32 k = 0; k < VK_FRAMES; k++)
-        if (!arena_make(k, ARENA_BYTES, &g_pg.buf[k], &g_pg.mem[k], &g_pg.mapped[k], &g_pg.address[k])) {
+        if (!arena_make(k, ARENA_BYTES, &g_pg.buf[k], &g_pg.mem[k], &g_pg.mapped[k], &g_vk_pg_pub.address[k])) {
             LOG("vulkan: no host memory with a device address for the pool map: textures take their words\n");
             return 0;
         }
     if (!empty_make()) return 0;
-    g_pg.n.gpu_bytes = (u64)VK_FRAMES * ARENA_BYTES;
-    g_pg.made = 1;
+    g_vk_pg_pub.tic = g_pg.tic;
+    g_vk_pg_pub.tsc = g_pg.tsc;
+    g_vk_pg_pub.tic_dirty = g_pg.tic_dirty;
+    g_vk_pg_pub.tsc_dirty = g_pg.tsc_dirty;
+    g_vk_pg_pub.n.gpu_bytes = (u64)VK_FRAMES * ARENA_BYTES;
+    g_vk_pg_pub.made = 1;
     return 1;
 }
 u64 vk_pool_gpu_empty(u32* header) {
@@ -128,23 +120,41 @@ u64 vk_pool_gpu_empty(u32* header) {
 /* n words into this frame's arena: their word index, 0 when there is no room */
 static u32 put(const u32* words, u32 n) {
     if (g_pg.used + n > g_pg.words) return 0;
-    u8* p = g_pg.mapped[g_pg.slot] + (size_t)g_pg.used * 4;
+    u8* p = g_pg.mapped[g_vk_pg_pub.slot] + (size_t)g_pg.used * 4;
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    memcpy(p, words, (size_t)n * 4);
+#else
     for (u32 i = 0; i < n; i++) snx_st_le32(p + 4 * i, words[i]);
+#endif
     const u32 at = g_pg.used;
     g_pg.used += n;
-    g_pg.n.words_written += n;
+    g_vk_pg_pub.n.words_written += n;
     return at;
+}
+static u32 view_bloom_bit(VkImageView v) {
+    u64 h = (u64)(uintptr_t)v * 0x9E3779B97F4A7C15ull;
+    return (u32)(h >> 52) & 4095u;
+}
+static void view_bloom_add(VkImageView v) {
+    const u32 b = view_bloom_bit(v);
+    g_pg.view_bloom[b >> 6] |= 1ull << (b & 63);
+}
+static int view_bloom_has(VkImageView v) {
+    const u32 b = view_bloom_bit(v);
+    return (g_pg.view_bloom[b >> 6] >> (b & 63) & 1) != 0;
 }
 static void records_free(void) {
     for (u32 p = 0; p < TIC_PAGES; p++) free(g_pg.tic[p]), g_pg.tic[p] = NULL;
     for (u32 p = 0; p < TSC_PAGES; p++) free(g_pg.tsc[p]), g_pg.tsc[p] = NULL;
+    g_pg.ntic_live = 0;
+    memset(g_pg.view_bloom, 0, sizeof g_pg.view_bloom);
     memset(g_pg.tic_dirty, 1, sizeof g_pg.tic_dirty);
     memset(g_pg.tsc_dirty, 1, sizeof g_pg.tsc_dirty);
-    g_pg.stale = 1, g_pg.gen++;
+    g_vk_pg_pub.stale = 1, g_vk_pg_pub.gen++;
 }
 /* the views that went: each record that holds one forgets it */
 static void take_gone(void) {
-    if (!atomic_load_explicit(&g_pg.gone_any, memory_order_acquire)) return;
+    if (!atomic_load_explicit(&g_vk_pg_pub.gone_any, memory_order_acquire)) return;
     static VkImageView gone[VIEWS_GONE];
     pm_lock(&g_pg.lk);
     const u32 n = g_pg.ngone;
@@ -152,9 +162,19 @@ static void take_gone(void) {
     memcpy(gone, g_pg.gone, n * sizeof *gone);
     g_pg.ngone = 0;
     g_pg.gone_over = 0;
-    atomic_store_explicit(&g_pg.gone_any, 0, memory_order_release);
+    atomic_store_explicit(&g_vk_pg_pub.gone_any, 0, memory_order_release);
     pm_unlock(&g_pg.lk);
-    for (u32 p = 0; p < TIC_PAGES; p++) {
+    if (!over) {
+        int any = 0;
+        for (u32 k = 0; k < n; k++)
+            if (view_bloom_has(gone[k])) {
+                any = 1;
+                break;
+            }
+        if (!any) return;
+    }
+    for (u32 li = 0; li < g_pg.ntic_live; li++) {
+        const u32 p = g_pg.tic_live[li];
         GpuTic* page = g_pg.tic[p];
         if (!page) continue;
         for (u32 i = 0; i < PAGE; i++) {
@@ -167,8 +187,8 @@ static void take_gone(void) {
                 page[i].view[c] = VK_NULL_HANDLE;
                 page[i].slot[c] = 0;
                 g_pg.tic_dirty[p] = 1;
-                g_pg.stale = 1, g_pg.gen++;
-                g_pg.n.forgotten++;
+                g_vk_pg_pub.stale = 1, g_vk_pg_pub.gen++;
+                g_vk_pg_pub.n.forgotten++;
             }
         }
     }
@@ -180,42 +200,55 @@ void vk_pool_gpu_view_gone(VkImageView v) {
         g_pg.gone[g_pg.ngone++] = v;
     else
         g_pg.gone_over = 1;
-    atomic_store_explicit(&g_pg.gone_any, 1, memory_order_release);
+    atomic_store_explicit(&g_vk_pg_pub.gone_any, 1, memory_order_release);
     pm_unlock(&g_pg.lk);
 }
 /* the null texture and the default sampler at slot 0 of the table, once */
 static int null_slots(void) {
-    if (g_pg.null_written) return 1;
+    if (g_vk_pg_pub.null_written) return 1;
     const u32 tsc[8] = {0};
-    g_pg.null_written = vk_table_null(vk_null_view(VK_IMAGE_VIEW_TYPE_2D, 0, 0), vk_sampler(tsc, 0, 0));
-    return g_pg.null_written;
+    g_vk_pg_pub.null_written = vk_table_null(vk_null_view(VK_IMAGE_VIEW_TYPE_2D, 0, 0), vk_sampler(tsc, 0, 0));
+    return g_vk_pg_pub.null_written;
 }
+int vk_pool_gpu_same(u64 frame, u64 address, u32 header) { return vk_pool_gpu_same_fast(frame, address, header); }
 int vk_pool_gpu_draw(u64 tex_pool, u32 tex_max, u64 smp_pool, u32 smp_max, u64* address, u32* header) {
+    if (g_vk_pg_pub.made > 0 && g_vk_pg_pub.null_written && !g_vk_pg_pub.stale &&
+        !atomic_load_explicit(&g_vk_pg_pub.gone_any, memory_order_acquire) &&
+        tex_pool == g_pg.tex_pool && smp_pool == g_pg.smp_pool && vk_frame_id() == g_vk_pg_pub.frame &&
+        g_vk_pg_pub.full_frame != g_vk_pg_pub.frame + 1) {
+        const u32 tic_pages = ((tex_max > 0xFFFFF ? 0xFFFFF : tex_max) >> SH_MAP_PAGE_SHIFT) + 1,
+                  tsc_pages = ((smp_max > 0xFFF ? 0xFFF : smp_max) >> SH_MAP_PAGE_SHIFT) + 1;
+        if (tic_pages == g_pg.tic_pages && tsc_pages == g_pg.tsc_pages) {
+            *address = g_vk_pg_pub.address[g_vk_pg_pub.slot];
+            *header = g_vk_pg_pub.header;
+            return 1;
+        }
+    }
     if (!made() || !null_slots()) return 0;
     take_gone();
     if (tex_pool != g_pg.tex_pool || smp_pool != g_pg.smp_pool) {
         records_free();
         g_pg.tex_pool = tex_pool;
         g_pg.smp_pool = smp_pool;
-        g_pg.n.switches++;
+        g_vk_pg_pub.n.switches++;
     }
     const u64 frame = vk_frame_id();
-    if (frame != g_pg.frame) {
-        g_pg.frame = frame;
-        g_pg.slot = vk_frame_slot() % VK_FRAMES;
+    if (frame != g_vk_pg_pub.frame) {
+        g_vk_pg_pub.frame = frame;
+        g_vk_pg_pub.slot = vk_frame_slot() % VK_FRAMES;
         g_pg.used = 4; /* word 0 is no place: 0 stands for none */
         memset(g_pg.tic_at, 0, sizeof g_pg.tic_at);
         memset(g_pg.tsc_at, 0, sizeof g_pg.tsc_at);
         g_pg.zero_tic = g_pg.zero_tsc = 0;
-        g_pg.stale = 1, g_pg.gen++;
+        g_vk_pg_pub.stale = 1, g_vk_pg_pub.gen++;
     }
-    if (g_pg.full_frame == frame + 1) return 0;
+    if (g_vk_pg_pub.full_frame == frame + 1) return 0;
     const u32 tic_pages = ((tex_max > 0xFFFFF ? 0xFFFFF : tex_max) >> SH_MAP_PAGE_SHIFT) + 1,
               tsc_pages = ((smp_max > 0xFFF ? 0xFFF : smp_max) >> SH_MAP_PAGE_SHIFT) + 1;
-    if (tic_pages != g_pg.tic_pages || tsc_pages != g_pg.tsc_pages) g_pg.stale = 1, g_pg.gen++;
-    if (!g_pg.stale) {
-        *address = g_pg.address[g_pg.slot];
-        *header = g_pg.header;
+    if (tic_pages != g_pg.tic_pages || tsc_pages != g_pg.tsc_pages) g_vk_pg_pub.stale = 1, g_vk_pg_pub.gen++;
+    if (!g_vk_pg_pub.stale) {
+        *address = g_vk_pg_pub.address[g_vk_pg_pub.slot];
+        *header = g_vk_pg_pub.header;
         return 1;
     }
     static u32 words[PAGE * SH_MAP_TIC_WORDS];
@@ -235,7 +268,7 @@ int vk_pool_gpu_draw(u64 tex_pool, u32 tex_max, u64 smp_pool, u32 smp_max, u64* 
                 for (u32 c = 0; c < SH_MAP_CLASSES; c++)
                     words[i * SH_MAP_TIC_WORDS + c / 2] |= (u32)page[i].slot[c] << (16 * (c & 1));
             ok = (g_pg.tic_at[p] = put(words, PAGE * SH_MAP_TIC_WORDS)) != 0;
-            g_pg.n.pages_written++;
+            g_vk_pg_pub.n.pages_written++;
         }
         g_pg.tic_dirty[p] = 0;
     }
@@ -254,7 +287,7 @@ int vk_pool_gpu_draw(u64 tex_pool, u32 tex_max, u64 smp_pool, u32 smp_max, u64* 
                 words[i * SH_MAP_TSC_WORDS + 1] = 0;
             }
             ok = (g_pg.tsc_at[p] = put(words, PAGE * SH_MAP_TSC_WORDS)) != 0;
-            g_pg.n.pages_written++;
+            g_vk_pg_pub.n.pages_written++;
         }
         g_pg.tsc_dirty[p] = 0;
     }
@@ -262,25 +295,25 @@ int vk_pool_gpu_draw(u64 tex_pool, u32 tex_max, u64 smp_pool, u32 smp_max, u64* 
     const u32 head[2] = {tic_dir, tsc_dir};
     const u32 h = tsc_dir ? put(head, 2) : 0;
     if (!h) { /* no room until the next frame: the pages not written stay dirty */
-        g_pg.full_frame = frame + 1;
-        g_pg.n.full++;
+        g_vk_pg_pub.full_frame = frame + 1;
+        g_vk_pg_pub.n.full++;
         memset(g_pg.tic_at, 0, sizeof g_pg.tic_at);
         memset(g_pg.tsc_at, 0, sizeof g_pg.tsc_at);
-        g_pg.stale = 1, g_pg.gen++;
+        g_vk_pg_pub.stale = 1, g_vk_pg_pub.gen++;
         return 0;
     }
     g_pg.tic_pages = tic_pages;
     g_pg.tsc_pages = tsc_pages;
-    g_pg.header = h;
-    g_pg.stale = 0;
-    g_pg.n.versions++;
-    g_pg.gen++;
-    *address = g_pg.address[g_pg.slot];
+    g_vk_pg_pub.header = h;
+    g_vk_pg_pub.stale = 0;
+    g_vk_pg_pub.n.versions++;
+    g_vk_pg_pub.gen++;
+    *address = g_vk_pg_pub.address[g_vk_pg_pub.slot];
     *header = h;
     return 1;
 }
 int vk_pool_gpu_take(u32 handle, u32 cls, int shadow, VkImageView view, VkSampler smp, u32* image_slot) {
-    if (atomic_load_explicit(&g_pg.gone_any, memory_order_acquire)) return 0; /* the next draw takes them in */
+    if (atomic_load_explicit(&g_vk_pg_pub.gone_any, memory_order_acquire)) return 0; /* the next draw takes them in */
     const u32 tic = handle & 0xFFFFFu, tsc = (handle >> 20) & 0xFFFu;
     const GpuTic* page = g_pg.tic[tic >> SH_MAP_PAGE_SHIFT];
     const GpuTsc* spage = g_pg.tsc[tsc >> SH_MAP_PAGE_SHIFT];
@@ -299,11 +332,14 @@ void vk_pool_gpu_learn(u32 handle, u32 cls, int shadow, VkImageView view, VkSamp
     if (!image_slot || image_slot > 0xFFFF || !sampler_slot || sampler_slot > 0xFFFF) return;
     GpuTic** tp = &g_pg.tic[tic >> SH_MAP_PAGE_SHIFT];
     GpuTsc** sp = &g_pg.tsc[tsc >> SH_MAP_PAGE_SHIFT];
-    if (!*tp && !(*tp = calloc(PAGE, sizeof **tp))) return;
+    if (!*tp) {
+        if (!(*tp = calloc(PAGE, sizeof **tp))) return;
+        g_pg.tic_live[g_pg.ntic_live++] = (u16)(tic >> SH_MAP_PAGE_SHIFT);
+    }
     if (!*sp && !(*sp = calloc(PAGE, sizeof **sp))) return;
     GpuTsc* s = &(*sp)[tsc & (PAGE - 1)];
     if (s->smp[shadow] && s->smp[shadow] != smp) { /* the index's other sampler stays: this slot takes its word */
-        g_pg.n.conflicts++;
+        g_vk_pg_pub.n.conflicts++;
         return;
     }
     if (!s->smp[shadow]) {
@@ -313,19 +349,16 @@ void vk_pool_gpu_learn(u32 handle, u32 cls, int shadow, VkImageView view, VkSamp
     }
     GpuTic* r = &(*tp)[tic & (PAGE - 1)];
     r->view[cls] = view;
+    view_bloom_add(view);
     r->slot[cls] = (u16)image_slot;
     r->any = 1;
     g_pg.tic_dirty[tic >> SH_MAP_PAGE_SHIFT] = 1;
-    g_pg.stale = 1, g_pg.gen++;
-    g_pg.n.learned++;
+    g_vk_pg_pub.stale = 1, g_vk_pg_pub.gen++;
+    g_vk_pg_pub.n.learned++;
 }
-u64 vk_pool_gpu_gen(void) {
-    return atomic_load_explicit(&g_pg.gone_any, memory_order_acquire) ? 0 : g_pg.gen + 1;
-}
-void vk_pool_gpu_count(int why) {
-    if (why >= 0 && why < VK_POOL_GPU_WHY_N) g_pg.n.why[why]++;
-}
-void vk_pool_gpu_counts(VkPoolGpuCounts* c) { *c = g_pg.n; }
+u64 vk_pool_gpu_gen(void) { return vk_pool_gpu_gen_fast(); }
+void vk_pool_gpu_count(int why) { vk_pool_gpu_count_fast(why); }
+void vk_pool_gpu_counts(VkPoolGpuCounts* c) { *c = g_vk_pg_pub.n; }
 void vk_pool_gpu_forget(void) {
     records_free();
     g_pg.tex_pool = g_pg.smp_pool = 0;
@@ -333,7 +366,7 @@ void vk_pool_gpu_forget(void) {
 void vk_pool_gpu_log(u64 presents) {
     if (!g_spirv_translate.pool_map) return;
     static VkPoolGpuCounts was;
-    const VkPoolGpuCounts* n = &g_pg.n;
+    const VkPoolGpuCounts* n = &g_vk_pg_pub.n;
     const double p = presents ? (double)presents : 1.0;
     LOG("vulkan: pool map, a present: %.1f slots through the map; their own words for %.1f a record the draw could not "
         "use, %.1f memory or indexed handles, %.1f a view of another surface or layout, %.1f handles past the pools, "

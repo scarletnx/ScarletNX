@@ -164,6 +164,13 @@ static void leaves_add(_Atomic(PendLeaf*)* leaf, u64 first, u64 last, int delta)
    including partial groups: a sparse group used to scan up to 64 individual counters merely to find no overlap.
    Counts still retain every reference; only transitions between zero and nonzero change a bit. */
 static int leaves_hit(_Atomic(PendLeaf*) const* leaf, u64 first, u64 last) {
+    if ((first >> 6) == (last >> 6)) {
+        const PendLeaf* const l = PEND_LEAF(leaf[first >> 12]);
+        if (!l || !PEND_LOAD(l->pages)) return 0;
+        const u32 i = (u32)(first & (LEAF_PAGES - 1)), e = (u32)(last & (LEAF_PAGES - 1));
+        const u64 mask = (~0ull << (i & 63u)) & (~0ull >> (63u - (e & 63u)));
+        return (PEND_LOAD(l->group[i >> 6]) & mask) != 0;
+    }
     for (u64 p = first; p <= last;) {
         u64 li = p / LEAF_PAGES, leaf_end = (li + 1) * LEAF_PAGES - 1, stop = last < leaf_end ? last : leaf_end;
         const PendLeaf* l = PEND_LEAF(leaf[li]);

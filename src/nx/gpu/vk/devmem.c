@@ -260,6 +260,7 @@ int vk_devmem_init(int bda) {
         if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
             g_devmem.coherent = 0;
     }
+    g_vk_devmem_coherent = g_devmem.coherent;
     budgets_fetch();
     if (!g_devmem.ahead.on) {
         pc_init(&g_devmem.ahead.cv);
@@ -1493,6 +1494,7 @@ VkResult vk_devmem_flush(DevMem m, u64 off, u64 size) {
     if (!m || g_devmem.coherent || !atoms(m, off, size, &range)) return VK_SUCCESS;
     return vkFlushMappedMemoryRanges(g_vk.dev, 1, &range);
 }
+int g_vk_devmem_coherent;
 int vk_devmem_coherent(void) { return g_devmem.coherent; }
 VkResult vk_devmem_invalidate(DevMem m, u64 off, u64 size) {
     VkMappedMemoryRange range;

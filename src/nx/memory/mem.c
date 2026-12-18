@@ -236,18 +236,21 @@ static u32 g_nblk, g_capblk;
    t_mem 16 KiB alone, past the 16 KiB of thread-local storage that each thread's stack gives (runtime_tls), so 256
    slots (256 MB apart) */
 static _Atomic u64 g_unmap_gen = 1;
-#define MEM_RUNS 256
-#define MEM_RUN_SLOT(a) (((a) >> 20) & (MEM_RUNS - 1))
+#define MEM_RUNS 512
+#define MEM_RUN_SLOT(a) (((u32)((a) >> 20) * 2654435761u) >> 23)
 /* this thread's state */
 static _Thread_local struct {
     /* whether this thread holds g_mem_lk: a crash inside mem.c is reported by the thread that holds it, and the
        report's queries (mem_query) read the list without taking the lock again */
     int held;
     struct {
-        u64 lo[MEM_RUNS], hi[MEM_RUNS], gen;
+        u32 lo[MEM_RUNS], hi[MEM_RUNS];
+        u64 hot_lo[4], hot_hi[4], gen;
+        u32 hot_next;
     } runs;
 } t_mem;
 static void runs_stale_nl(void) { atomic_fetch_add_explicit(&g_unmap_gen, 1, memory_order_release); }
+u64 mem_unmap_gen(void) { return atomic_load_explicit(&g_unmap_gen, memory_order_acquire); }
 static void mem_lock(void) {
     pm_lock(&g_mem_lk);
     SNX_LOCK_MARK(mem_lock_context()); /* held here, every other thread's read or write waits */
@@ -1290,14 +1293,25 @@ void mem_query(u64 addr, MemBlock* out) {
     mem_unlock();
 }
 u64 mem_mapped_run(u64 addr, u64 size) {
-    u64 end, lo, lim = addr, run, gen;
+    u64 end, lo, lim = addr, run, gen, cur_gen;
     u32 i;
     int mine = !t_mem.held; /* a crash report's queries come from the thread that holds the lock */
     if (!size) return 0;
+    cur_gen = atomic_load_explicit(&g_unmap_gen, memory_order_acquire);
     i = MEM_RUN_SLOT(addr);
-    if (atomic_load_explicit(&g_unmap_gen, memory_order_acquire) == t_mem.runs.gen && addr >= t_mem.runs.lo[i] &&
-        addr < t_mem.runs.hi[i] && size <= t_mem.runs.hi[i] - addr)
-        return size;
+    if (cur_gen == t_mem.runs.gen) {
+        for (u32 k = 0; k < 4; k++) {
+            const u64 hlo = t_mem.runs.hot_lo[k], hhi = t_mem.runs.hot_hi[k];
+            if (addr >= hlo && addr < hhi && size <= hhi - addr) return size;
+        }
+        u64 rlo = (u64)t_mem.runs.lo[i] << 12, rhi = (u64)t_mem.runs.hi[i] << 12;
+        if (addr >= rlo && addr < rhi && size <= rhi - addr) {
+            const u32 h = t_mem.runs.hot_next++ & 3u;
+            t_mem.runs.hot_lo[h] = rlo;
+            t_mem.runs.hot_hi[h] = rhi;
+            return size;
+        }
+    }
     if (mine) mem_lock();
     gen = atomic_load_explicit(&g_unmap_gen, memory_order_relaxed);
     if (!g_nblk)
@@ -1306,9 +1320,9 @@ u64 mem_mapped_run(u64 addr, u64 size) {
         run = 0;
     else {
         end = size < AS_END - addr ? addr + size : AS_END;
-        /* the run kept goes on past the request over the mapped blocks after it (up to 16 MB more), where the next
+        /* the run kept goes on past the request over the mapped blocks after it (up to 512 MB more), where the next
            lookups of this granule usually land */
-        u64 reach = end < AS_END - (16u << 20) ? end + (16u << 20) : AS_END;
+        u64 reach = end < AS_END - (512u << 20) ? end + (512u << 20) : AS_END;
         u32 b = blk_index_nl(addr);
         lo = g_blk[b].addr;
         for (; b < g_nblk && lim < reach; b++) {
@@ -1321,12 +1335,52 @@ u64 mem_mapped_run(u64 addr, u64 size) {
                 memset(&t_mem.runs, 0, sizeof t_mem.runs);
                 t_mem.runs.gen = gen;
             }
-            t_mem.runs.lo[i] = lo;
-            t_mem.runs.hi[i] = lim;
+            const u32 h = t_mem.runs.hot_next++ & 3u;
+            t_mem.runs.hot_lo[h] = lo;
+            t_mem.runs.hot_hi[h] = lim;
+            if (!(lo & 0xFFFull) && !(lim & 0xFFFull) && lim <= (0xFFFFFFFFull << 12)) {
+                t_mem.runs.lo[i] = (u32)(lo >> 12);
+                t_mem.runs.hi[i] = (u32)(lim >> 12);
+            }
         }
     }
     if (mine) mem_unlock();
     return run;
+}
+u64 mem_mapped_run_max(u64 addr, u64 min_size, u64 max_size) {
+    if (!max_size) return 0;
+    if (min_size > max_size) min_size = max_size;
+    const u64 cur_gen = atomic_load_explicit(&g_unmap_gen, memory_order_acquire);
+    if (cur_gen == t_mem.runs.gen) {
+        for (u32 k = 0; k < 4; k++) {
+            const u64 hlo = t_mem.runs.hot_lo[k], hhi = t_mem.runs.hot_hi[k];
+            if (addr >= hlo && addr < hhi) {
+                const u64 avail = hhi - addr;
+                if (avail >= min_size) return avail < max_size ? avail : max_size;
+            }
+        }
+        const u32 i = MEM_RUN_SLOT(addr);
+        const u64 rlo = (u64)t_mem.runs.lo[i] << 12, rhi = (u64)t_mem.runs.hi[i] << 12;
+        if (addr >= rlo && addr < rhi) {
+            const u64 avail = rhi - addr;
+            if (avail >= min_size) {
+                const u32 h = t_mem.runs.hot_next++ & 3u;
+                t_mem.runs.hot_lo[h] = rlo;
+                t_mem.runs.hot_hi[h] = rhi;
+                return avail < max_size ? avail : max_size;
+            }
+        }
+    }
+    const u64 r = mem_mapped_run(addr, min_size);
+    if (r < min_size) return r;
+    if (atomic_load_explicit(&g_unmap_gen, memory_order_relaxed) == t_mem.runs.gen) {
+        const u32 last = (t_mem.runs.hot_next - 1u) & 3u;
+        if (addr >= t_mem.runs.hot_lo[last] && addr < t_mem.runs.hot_hi[last]) {
+            const u64 avail = t_mem.runs.hot_hi[last] - addr;
+            return avail < max_size ? avail : max_size;
+        }
+    }
+    return r;
 }
 int mem_user_mapped(u64 addr, u64 size) { return !size || mem_mapped_run(addr, size) == size; }
 int mem_user_string(char* dst, u64 addr, u64 cap) {
