@@ -105,6 +105,7 @@ atualiza_main() {
 porta_probes_de() {
     local log=$1 w=$2 d c out m L=$HOME/Documents/ScarletNX/lab/script par
     [ "$(basename "$w")" = main ] || return 0
+    [ -z "${SNX_SEM_PORTA_PROBES:-}" ] || return 0   # 2026-12-18: the pass lost entries between runs and wrote them again
     for par in probes:Script probes/ios:iOS probes/switch2:SW2 probes/switch2-ios:SW2; do
         d=$L/${par%%:*} c=${par#*:} m=""
         [ "${par%%:*}" = probes/switch2 ] && m=$L/probes

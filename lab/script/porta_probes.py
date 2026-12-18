@@ -53,9 +53,9 @@ def port(tree, patch):
 
 
 def entry(md, tree, d, name, bad, categoria):
-    """An open entry for one probe with a conflict, once for each probe and HEAD (its chave). -> its id, or None."""
+    """An open entry for one probe with a conflict, once for each probe (its chave). -> its id, or None."""
     head = git(tree, "rev-parse", "--short=9", "HEAD").stdout.strip()
-    chave = "porta:%s:%s:%s" % (os.path.basename(d), name, head)
+    chave = "porta:%s:%s" % (os.path.basename(d), name)   # no HEAD: HEAD moves with each pipeline commit, and a key with it added an entry each pass
     rel = os.path.relpath(os.path.join(d, name + ".patch"), os.path.dirname(md))
     ideia = ("Portar a probe %s para a %s (%s), porque ela nao aplica mais e o merge de 3 vias deu conflito." % (
         name, os.path.basename(tree), head))
@@ -174,8 +174,9 @@ def self_test():
     main(repo, d, "Script", md)
     ok = applies(repo, os.path.join(d, "ok.patch"))
     t = open(md).read()
+    marca = "  - chave: porta:probes:conflito\n"   # the chave is porta:<dir>:<probe>, with no HEAD (see entry)
     print("porta_probes self-test: ok aplica: %s, entrada do conflito: %s, uma vez so: %s" % (
-        ok, "porta:probes:conflito:" in t, (main(repo, d, "Script", md), open(md).read().count("porta:probes:conflito:"))[1] == 1))
+        ok, marca in t, (main(repo, d, "Script", md), open(md).read().count(marca))[1] == 1))
 
 
 if __name__ == "__main__":
