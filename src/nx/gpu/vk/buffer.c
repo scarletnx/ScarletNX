@@ -4440,6 +4440,12 @@ static int patch_apply(const Vb* e, Patch* pt) {
         at += r[k].size;
     }
     if (copy_stats_on()) g_copy_owned += bytes;
+    if (e->frame != vk_submit_number()) {
+        /* No draw in this submission has read e->buf yet: copy ahead of the submission's passes without breaking them. */
+        rec_CmdCopyBuffer(vk_cmd_upload(0), sb, e->buf, pt->n, r);
+        g_buffer.ahead++;
+        return 1;
+    }
     vk_render_end(); /* copies happen outside rendering passes */
     /* the draws recorded and submitted before read the old bytes, and an earlier patch wrote them: both are done
        before the copy writes */
@@ -5298,7 +5304,12 @@ static int win_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
        those pages of its own is bound alone, where the cache keeps its bytes. In one game a 4 MiB vertex range of an
        indirect draw shared a 64 MiB window with a watched target: 125 copies of the window a present, 7.9 GB, and
        1.6 frames a second */
+    /* A queued release's payload (a semaphore, vk_release_pending) keeps the page cache off the whole window too, and
+       the window was then staged and hashed whole: in one game a 64 MiB window of indices, twice a frame on a phone,
+       for the 16 bytes of a semaphore inside it */
     if (!range_owned(gva, len) && range_owned(g_win[slot].start, g_win[slot].end - g_win[slot].start))
+        return buf_get(gva, len, buf, off, 0, vk_stage_align(), IN_NO);
+    if (!vk_release_pending(gva, len) && vk_release_pending(g_win[slot].start, g_win[slot].end - g_win[slot].start))
         return buf_get(gva, len, buf, off, 0, vk_stage_align(), IN_NO);
     if (!buf_get(g_win[slot].start, g_win[slot].end - g_win[slot].start, buf, &at, 0, vk_stage_align(), IN_NO))
         return 0;
@@ -5338,6 +5349,20 @@ int vk_buf_get_window_input(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off
        72 KB into a watched target, 8 copies of its 64 MiB window a present */
     u64 first = range_first_owned(gva, len);
     if (first > gva && first < gva + len) len = first - gva;
+    /* and before the first page of a queued release's payload, which keeps the page cache off a range it is in */
+    if (vk_release_pending(gva, len)) {
+        u64 lo = gva, hi = gva + len; /* the first such page is in [lo, hi): halved while the lower half has one */
+        while (hi - lo > 0x1000) {
+            u64 mid = lo + (((hi - lo) / 2 + 0xFFF) & ~0xFFFull);
+            if (mid >= hi) break;
+            if (vk_release_pending(lo, mid - lo))
+                hi = mid;
+            else
+                lo = mid;
+        }
+        u64 page = lo & ~0xFFFull;
+        if (page > gva) len = page - gva;
+    }
     const int got = win_get(gva, len, align, buf, off);
     t_lookup.lk = LK_OTHER;
     return got;
