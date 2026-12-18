@@ -17,6 +17,9 @@ NOITE_WT=${SNX_NOITE_WT:-$HOME/Documents/ScarletNX/lab/script-noite}-$NOITE_ALVO
 NOITE_FORA=(/MELHORIAS.md /MELHORIAS-DECIDIR.md /MELHORIAS-DESCARTADAS.md /MELHORIAS-FEITAS.md /PATCHES.md /probes/)
 noite_fora() { local q; for q in "${NOITE_FORA[@]}"; do q=${q#/}; [ "$1" = "${q%/}" ] && return 0; done; return 1; }
 noite_principal() { git -C "$HERE" worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p'; }
+# 2026-12-18: the pipeline lives in the ScarletNX checkout (lab/script is tracked by main). When HERE is in that
+# checkout, a pass runs in place, with no worktree: its aplicador commits go to main of the checkout.
+noite_no_lugar() { [ "$(git -C "$HERE" rev-parse --show-toplevel 2>/dev/null)" = "$(noite_principal)" ]; }
 noite_aqui() { [ "$(cd "$HERE" && pwd -P)" = "$(cd "$NOITE_WT" 2>/dev/null && pwd -P)" ]; }
 noite_sincroniza() {   # noite_sincroniza [LOG]: the links that stop the fast-forward out, merge --ff-only main, the links again
     local m w=$NOITE_WT p
@@ -67,6 +70,7 @@ noite_prepara() {   # the worktree on main, made one time, then noite_sincroniza
 }
 noite_entra() {
     [ -n "${SNX_EXPLORA:-}" ] || return 0
+    noite_no_lugar && return 0
     noite_aqui && return 0
     local s
     s=$(basename "$1"); shift
@@ -76,4 +80,4 @@ noite_entra() {
     fi
     echo "== $(date +%H:%M) AVISO: a worktree $NOITE_WT falhou: a passada roda do $HERE, e um commit do aplicador muda os scripts dela"
 }
-noite_avanca() { noite_aqui || return 0; noite_sincroniza "${1:-}"; }
+noite_avanca() { noite_no_lugar && return 0; noite_aqui || return 0; noite_sincroniza "${1:-}"; }
