@@ -562,8 +562,10 @@ static void lasting_forget(u64 object) {
     queue_unlock();
 }
 /* the forgets so far, of any mode's objects: render.c's descriptor sets of the frame name the objects by handle too */
-static _Atomic u64 g_forgets;
-u64 vk_descriptor_heaps_forgets(void) { return atomic_load_explicit(&g_forgets, memory_order_acquire); }
+_Atomic u64 g_vk_descriptor_heaps_forgets;
+u64 vk_descriptor_heaps_forgets(void) {
+    return atomic_load_explicit(&g_vk_descriptor_heaps_forgets, memory_order_acquire);
+}
 /* ---------------------------------------------------------------- the texture table's runs */
 int vk_descriptor_heaps_table(void) { return g_heaps.table; }
 u32 vk_descriptor_heaps_table_samplers(void) { return g_heaps.table ? g_heaps.table_samplers : 0; }
@@ -632,11 +634,11 @@ void vk_descriptor_forget_buffer_view(VkBufferView view) {
 #else
     object_forget((u64)view);
 #endif
-    atomic_fetch_add_explicit(&g_forgets, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_vk_descriptor_heaps_forgets, 1, memory_order_release);
 }
 void vk_descriptor_heaps_forget_buffer(VkBuffer buffer) {
     object_forget(handle_key(buffer));
-    atomic_fetch_add_explicit(&g_forgets, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_vk_descriptor_heaps_forgets, 1, memory_order_release);
     lasting_forget(handle_key(buffer));
 }
 void vk_descriptor_heaps_forget_view(VkImageView view) {
@@ -646,7 +648,7 @@ void vk_descriptor_heaps_forget_view(VkImageView view) {
     const u64 key = (u64)view;
 #endif
     object_forget(key);
-    atomic_fetch_add_explicit(&g_forgets, 1, memory_order_release);
+    atomic_fetch_add_explicit(&g_vk_descriptor_heaps_forgets, 1, memory_order_release);
     lasting_forget(key);
 }
 /* without vk_lock the buffer is not named: its descriptors are then made in each frame */

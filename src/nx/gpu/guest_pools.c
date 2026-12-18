@@ -12,7 +12,7 @@ static struct {
     u32 n, cap;
     _Atomic u32 changes; /* moves at each pool made or gone */
 } g_guest_pools = {.lock = PMUTEX_INIT};
-static _Atomic u32 g_gpu_map_gen = 1;
+_Atomic u32 g_gpu_map_gen = 1;
 
 void gpu_pool_add(u64 gva, u64 size, int virtual) {
     if (!gva || !size) return;

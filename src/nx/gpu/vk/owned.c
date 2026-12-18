@@ -605,6 +605,7 @@ static void res_release(void* res) {
        (vk_own_release_later). A landing lets its resources go after it let go of vk_lock (own.c's land_start), and a
        wait for the lock there held the faulting game thread behind the renderer's draws: 6.2 s in 83 s of one game */
     if (!vk_trylock()) {
+        atomic_fetch_add_explicit(&g_vk_own_later_n, 1, memory_order_release);
         VkOwnRes* head = atomic_load_explicit(&g_owned.later, memory_order_relaxed);
         do r->later = head;
         while (!atomic_compare_exchange_weak_explicit(&g_owned.later, &head, r, memory_order_release,
@@ -637,14 +638,19 @@ static void res_free_buffer(VkOwnRes* r) {
     }
     free(r);
 }
+_Atomic u32 g_vk_own_later_n;
+_Atomic u32 g_vk_own_held_any;
 int vk_own_later_any(void) { return atomic_load_explicit(&g_owned.later, memory_order_acquire) != NULL; }
 void vk_own_release_later(void) {
     VkOwnRes* r = atomic_exchange_explicit(&g_owned.later, NULL, memory_order_acquire);
+    u32 cnt = 0;
     while (r) {
         VkOwnRes* next = r->later;
         res_free_buffer(r);
         r = next;
+        cnt++;
     }
+    if (cnt) atomic_fetch_sub_explicit(&g_vk_own_later_n, cnt, memory_order_release);
 }
 void vk_own_res_ref(VkOwnRes* r) { res_retain(r); }
 void vk_own_res_unref(VkOwnRes* r) { res_release(r); }
@@ -675,12 +681,15 @@ static int held_room(VkOwnHeld* h, u32 more) {
 static int res_hold(VkOwnRes* r) {
     if (!held_room(&t_held, 1)) return 0;
     res_retain(r);
+    if (t_held.n == 0) atomic_fetch_add_explicit(&g_vk_own_held_any, 1, memory_order_release);
     t_held.r[t_held.n++] = r;
     return 1;
 }
 int vk_own_held_any(void) { return t_held.n != 0; }
 void vk_own_release_held(void) {
+    if (!t_held.n) return;
     while (t_held.n) res_release(t_held.r[--t_held.n]);
+    atomic_fetch_sub_explicit(&g_vk_own_held_any, 1, memory_order_release);
 }
 
 /* every write the GPU did so far to the results' buffers visible to copies (before), the copies' writes to the host

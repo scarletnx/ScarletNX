@@ -25,6 +25,7 @@
    them all). */
 #ifndef SNX_VK_ADDR_GENS_H
 #define SNX_VK_ADDR_GENS_H
+#include <stdatomic.h>
 #include "common/cpu/aarch64/cpu.h"
 
 enum { ADDR_GENS_GPU, ADDR_GENS_CPU, ADDR_GENS_WRITE, ADDR_GENS_TAKE, ADDR_GENS_TEX, ADDR_GENS_SPACES };
@@ -41,6 +42,12 @@ void addr_gens_bump_all(int space);
 /* the sum of the slots of the granules of [a, a + size) and of all into *gen: 1, or 0 where the range has more than
    ADDR_GENS_READ_MAX granules (or none): then the sum tells nothing */
 int addr_gens_read(int space, u64 a, u64 size, u32* gen);
+/* combined read for tex_ix_gen: ADDR_GENS_TEX over tic_at(32) + tsc_at(32) into *hgen, and tex_space over [gva, gva +
+   size) into *tgen, sharing one read count (*read_mark, lazily allocated when 0) across all ranges and slots */
+int addr_gens_read_tex_ix_at(u64 tic_at, u64 tsc_at, int tex_space, u64 gva, u64 size, u32* read_mark, u32* hgen,
+                             u32* tgen);
+/* combined ADDR_GENS_GPU read over tic_at(32), tsc_at(32) and [gva, gva + size) into *gen */
+int addr_gens_read_gpu3(u64 tic_at, u64 tsc_at, u64 gva, u64 size, u32* gen);
 /* The log of ADDR_GENS_TEX's bumps, for a reader that keeps entries by address and lets the events clear them (render.c
    tex_ix, option B of docs/dev/draw-path-rewrite.md). addr_gens_log_start turns it on. addr_gens_log_drain gives fn each
    bump logged since tail, by slot and kind, and returns the new tail (start from addr_gens_log_head). Where the log
@@ -55,6 +62,14 @@ u32 addr_gens_slots(u64 a, u64 size, u32* out, u32 cap);
 int addr_gens_tex_events(void);
 /* the count of the space's reads (addr_gens_read): a writer whose last bump came after the last read can leave out
    the next bump of the same range, as no reader took a sum between them */
+extern _Atomic u32 g_addr_gens_reads[ADDR_GENS_SPACES];
+extern _Atomic u64 g_addr_gens_log_head;
+static inline u32 addr_gens_reads_fast(int space) {
+    return atomic_load_explicit(&g_addr_gens_reads[space], memory_order_acquire);
+}
+static inline u64 addr_gens_log_head_fast(void) {
+    return atomic_load_explicit(&g_addr_gens_log_head, memory_order_acquire);
+}
 u32 addr_gens_reads(int space);
 /* whether a read of the space took a sum over [a, a + size) after the read that addr_gens_reads counted as since,
    by regions of ADDR_GENS_REGION_SHIFT bytes (a region whose slot another shares, or a range of more than

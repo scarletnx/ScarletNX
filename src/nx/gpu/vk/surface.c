@@ -1345,11 +1345,14 @@ static u64 rt_bytes(const Surf* s) {
     return s->layer_size * (s->layers - 1) + rt_layer_bytes(s);
 }
 u64 vk_surf_guest_size(const Surf* s) { return s ? rt_bytes(s) : 0; }
-static u64 g_wseq;
+u64 g_vk_surf_wseq;
+#define g_wseq g_vk_surf_wseq
 /* every image's write generations, its uploads' and its writes' alike, from one count: a surface counting its own
    writes ran ahead of the uploads' count, and an upload then handed it a generation its image would reach again with
    guest memory still at it, so its next write looked written back already and never landed */
-static u32 g_surf_gen;
+u32 g_vk_surf_gen;
+u64 g_vk_tex_wgen_gen;
+#define g_surf_gen g_vk_surf_gen
 u32 vk_surf_gen(void) { return ++g_surf_gen; }
 u32 vk_surf_gen_now(void) { return g_surf_gen; }
 /* What a texture takes from the drawn targets over it (texture.c tex_take_drawn) changes only with the targets in its
@@ -1357,13 +1360,15 @@ u32 vk_surf_gen_now(void) { return g_surf_gen; }
    moves when a target enters the list of drawn targets or leaves it, is parked or taken out of parking, and when one
    vk_rt_drawn_in returned since its last write is written or drawn again (take_seen). A texture searched each time
    it was bound, and found the targets it had copied already: most of its searches in one game */
-static u64 g_take_gen = 1;
+u64 g_vk_take_gen = 1;
+#define g_take_gen g_vk_take_gen
 /* the texture events' bump of s's range for a write into it: none where no reader took a sum over s's range since
    s's last bump, as that bump is still newer than any sum a reader kept there. Each draw into a target bumped its
    whole range, about 41,700 bumps of 58 granules a present in one game (10 ms), and 3,000 after any read anywhere */
 static void ev_bump(Surf* s) {
     const u32 reads = addr_gens_reads(ADDR_GENS_WRITE);
-    if (s->ev_bumped && !addr_gens_read_since(ADDR_GENS_WRITE, s->gva, rt_bytes(s), s->ev_reads)) return;
+    if (s->ev_bumped && (s->ev_reads == reads || !addr_gens_read_since(ADDR_GENS_WRITE, s->gva, rt_bytes(s), s->ev_reads)))
+        return;
     addr_gens_bump(ADDR_GENS_WRITE, s->gva, rt_bytes(s));
     s->ev_reads = reads;
     s->ev_bumped = 1;
@@ -1388,7 +1393,21 @@ void vk_surf_wrote(Surf* s) {
     if (!(s->gva >> 63)) ev_bump(s);
     take_changed(s);
     s->wgen = vk_surf_gen();
+    if (!s->is_rt) g_vk_tex_wgen_gen++;
     s->wseq = ++g_wseq;
+}
+void vk_surf_wrote_cont(Surf* s) {
+    if (s->in_drawn && s->draw_wseen && s->drawn_at == g_vk_present && !s->take_seen &&
+        (s->bl ? s->in_bl : s->in_linear) &&
+        ((s->gva >> 63) || (s->ev_bumped && s->ev_reads == addr_gens_reads(ADDR_GENS_WRITE)))) {
+        s->wgen = vk_surf_gen();
+        if (!s->is_rt) g_vk_tex_wgen_gen++;
+        s->wseq = ++g_wseq;
+        s->draw_wseq = s->wseq;
+        return;
+    }
+    vk_surf_wrote(s);
+    vk_rt_drawn(s);
 }
 /* the GPU pages the render targets not parked cover, so a write that meets none (almost all) skips the walk over every
    target in vk_rt_before_write: a target adds its pages when it is made or taken out of parking, and removes them when it

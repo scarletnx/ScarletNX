@@ -14,6 +14,7 @@
 #include <stdatomic.h>
 #include "nx/runtime/options.h"
 #include "nx/gpu/gpu.h"
+#include "nx/gpu/guest_pools.h"
 #include "nx/gpu/maxwell/draw_state.h"
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/gpu_queue.h"
@@ -55,6 +56,207 @@
 #include "nx/runtime/platform/tracy.h"
 #include "nx/gpu/vk/predraw.h"
 #include "nx/gpu/vk/shading_rate.h"
+
+#define vk_uma()              vk_uma_fast()
+#define vk_submit_number()    vk_submit_number_fast()
+#define vk_frame_id()         vk_frame_id_fast()
+#define vk_frame_slot()       vk_frame_slot_fast()
+#define vk_cb_begun()         vk_cb_begun_fast()
+#define vk_mirror_write_gen() vk_mirror_write_gen_fast()
+#define vk_rt_take_gen()      vk_rt_take_gen_fast()
+#define vk_pages_written()    vk_pages_written_fast()
+#define vk_cbv_wgen()         vk_cbv_wgen_fast()
+#define vk_cbv_lands()        vk_cbv_lands_fast()
+#define vk_cbv_pend_table()   vk_cbv_pend_table_fast()
+#define vk_buf_adds()         vk_buf_adds_fast()
+#define vk_compute_adds()     vk_compute_adds_fast()
+#define vk_gfx_image_adds()   vk_gfx_image_adds_fast()
+#define vk_shader_fold_gen()  vk_shader_fold_gen_fast()
+#define vk_ww_now()           vk_ww_now_fast()
+#define gpu_mem_generation()  gpu_mem_gen_fast()
+#define gmmu_changes()        gmmu_changes_fast()
+#define vk_mirror_sync_wrote() vk_mirror_sync_wrote_fast()
+#define vk_mirror_events()     vk_mirror_events_fast()
+#define vk_cbv_compose_slot    vk_cbv_compose_slot_fast
+#define gpu_ds_adjacent()      gpu_ds_adjacent_fast()
+#define vk_table_touch(slot)   vk_table_touch_fast(slot)
+#define vk_tex_tags()          vk_tex_tags_fast()
+#define vk_query_draw(cb, own) vk_query_draw_fast((cb), (own))
+#define vk_pool_gpu_same       vk_pool_gpu_same_fast
+#define vk_pool_gpu_take       vk_pool_gpu_take_fast
+#define vk_pool_gpu_gen()      vk_pool_gpu_gen_fast()
+#define vk_pool_gpu_count      vk_pool_gpu_count_fast
+#define addr_gens_reads(s)     addr_gens_reads_fast(s)
+#define addr_gens_log_head()   addr_gens_log_head_fast()
+#define vk_devmem_coherent()   vk_devmem_coherent_fast()
+#define vk_mirror_buffer()     vk_mirror_buffer_fast()
+#define vk_stage_align()       vk_stage_align_fast()
+#define vk_surf_layout(s)             ((s)->layout)
+#define vk_descriptor_heaps_forgets() vk_descriptor_heaps_forgets_fast()
+#define SURF_WRITES_FAST                                                                                           \
+    (VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |                                     \
+     VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_SHADER_WRITE_BIT |                               \
+     VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT)
+static inline void vk_surf_use_sampled_fast(Surf* s, VkImageLayout layout, int check_pool_map) {
+    if (!s->host && s->layout == layout && !(s->access & SURF_WRITES_FAST)) {
+        const VkPipelineStageFlags2 st = g_vk.has_unified_layouts && layout == VK_IMAGE_LAYOUT_GENERAL
+                                             ? VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT
+                                             : VK_SAMPLED_STAGES;
+        const VkAccessFlags2 ac = g_vk.has_unified_layouts && layout == VK_IMAGE_LAYOUT_GENERAL
+                                      ? VK_ACCESS_2_MEMORY_READ_BIT
+                                      : VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        if (!(st & ~s->stage)) {
+            s->access |= ac;
+            return;
+        }
+    }
+    if ((check_pool_map && !g_spirv_translate.pool_map) || !vk_surf_read_covered(s))
+        vk_surf_use(vk_cmd_fast(), s, layout, VK_SAMPLED_STAGES, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+}
+static inline void vk_surf_wrote_cont_fast(Surf* s) {
+    if (s->in_drawn && s->draw_wseen && s->drawn_at == g_vk_present && !s->take_seen &&
+        (s->bl ? s->in_bl : s->in_linear) &&
+        ((s->gva >> 63) || (s->ev_bumped && s->ev_reads == addr_gens_reads_fast(ADDR_GENS_WRITE)))) {
+        s->wgen = ++g_vk_surf_gen;
+        if (!s->is_rt) g_vk_tex_wgen_gen++;
+        s->wseq = ++g_vk_surf_wseq;
+        s->draw_wseq = s->wseq;
+        return;
+    }
+    vk_surf_wrote_cont(s);
+}
+static inline int vk_mirror_blind_stamp_fast(VkMirrorBlindStamp* out, u32 epoch, u64 gmmu) {
+    if (!g_vk_srv_ready || g_vk_mir_sync_on <= 0) return 0;
+    if (g_vk_mir_memo_gmmu != gmmu || g_vk_mir_memo_own != own_adds_fast()) return 0;
+    out->gen = g_vk_mir_memo_gen;
+    out->epoch = epoch;
+    out->reset = atomic_load_explicit(&g_vk_srv_reset, memory_order_relaxed);
+    out->events = atomic_load_explicit(&g_vk_srv_events, memory_order_acquire);
+    out->clears = atomic_load_explicit(&g_vk_srv_cur_clears, memory_order_acquire);
+    return 1;
+}
+static inline int vk_mirror_blind_stamp_same_fast(const VkMirrorBlindStamp* s, u32 count, u32 epoch, u64 gmmu) {
+    if (!g_vk_srv_ready || g_vk_mir_sync_on <= 0) return 0;
+    if (atomic_load_explicit(&g_vk_srv_cur_clears, memory_order_acquire) != s->clears ||
+        atomic_load_explicit(&g_vk_srv_reset, memory_order_relaxed) != s->reset ||
+        atomic_load_explicit(&g_vk_srv_events, memory_order_acquire) != s->events || epoch != s->epoch ||
+        g_vk_mir_memo_gen != s->gen || g_vk_mir_memo_gmmu != gmmu || g_vk_mir_memo_own != own_adds_fast())
+        return 0;
+    g_vk_srv_blind_extra += count;
+    return 1;
+}
+static inline int vk_mirror_blind_update_many_fast(const VkMirrorBlindStamp* s, const u64* gva, const u32* len,
+                                                   int* out, u64* out_cpu, u32 n, u32 epoch, u64 gmmu) {
+    if (!g_vk_srv_ready || g_vk_mir_sync_on <= 0) return 0;
+    if (atomic_load_explicit(&g_vk_srv_cur_clears, memory_order_acquire) != s->clears ||
+        atomic_load_explicit(&g_vk_srv_reset, memory_order_relaxed) != s->reset ||
+        atomic_load_explicit(&g_vk_srv_events, memory_order_acquire) != s->events || epoch != s->epoch ||
+        g_vk_mir_memo_gen != s->gen || g_vk_mir_memo_gmmu != gmmu || g_vk_mir_memo_own != own_adds_fast())
+        return 0;
+    VkSrvLeaf* _Atomic* const top = atomic_load_explicit(&g_vk_srv, memory_order_acquire);
+    if (!top) return 0;
+    const u32 gen = s->gen, reset = s->reset;
+    const u64 events = s->events;
+    u64 last_g = ~0ull;
+    const VkSrvLeaf* last_l = NULL;
+    u64 n_blind = 0, n_compose = 0, n_asked = 0;
+    for (u32 k = 0; k < n; k++) {
+        const u64 a = gva[k], lsz = len[k];
+        int st = 0;
+        if (lsz && !(a >> 40)) {
+            const u64 g = a >> 21;
+            if (g == ((a + lsz - 1) >> 21)) {
+                const VkSrvLeaf* l;
+                if (g == last_g)
+                    l = last_l;
+                else {
+                    l = atomic_load_explicit(&top[g], memory_order_acquire);
+                    if (l && (l->gen != gen || l->events != events || l->epoch != epoch || l->reset != reset))
+                        l = NULL;
+                    last_g = g;
+                    last_l = l;
+                }
+                if (l) {
+                    const u64 lo = (a >> 12) & (VK_MIR_PAGES - 1), hi = ((a + lsz - 1) >> 12) & (VK_MIR_PAGES - 1);
+                    const u64 w0 = lo >> 6, w1 = hi >> 6;
+                    if (w0 == w1) {
+                        const u64 cnt = hi - lo + 1;
+                        const u64 want = (cnt == 64 ? ~0ull : ((1ull << cnt) - 1)) << (lo & 63);
+                        if ((atomic_load_explicit(&l->cur[w0], memory_order_relaxed) & want) == want)
+                            st = 1;
+                        else if ((atomic_load_explicit(&l->span[w0], memory_order_relaxed) & want) == want)
+                            st = 2;
+                    } else {
+                        int cur = 1, ok = 1;
+                        for (u64 w = w0; w <= w1; w++) {
+                            const u64 base = w * 64;
+                            const u64 b0 = lo > base ? lo - base : 0;
+                            const u64 b1 = hi + 1 < base + 64 ? hi + 1 - base : 64;
+                            const u64 want = (b1 - b0 == 64 ? ~0ull : ((1ull << (b1 - b0)) - 1)) << b0;
+                            if (cur && (atomic_load_explicit(&l->cur[w], memory_order_relaxed) & want) != want) cur = 0;
+                            if (!cur && (atomic_load_explicit(&l->span[w], memory_order_relaxed) & want) != want) {
+                                ok = 0;
+                                break;
+                            }
+                        }
+                        if (ok) st = cur ? 1 : 2;
+                    }
+                }
+            }
+        }
+        out[k] = st;
+        if (st == 1) {
+            if (out_cpu)
+                out_cpu[k] = (last_l && a >= last_l->run_gva && a + lsz <= last_l->run_end) ? (a + last_l->run_delta)
+                                                                                             : ~0ull;
+            n_blind++;
+        } else {
+            if (out_cpu) out_cpu[k] = ~0ull;
+            if (st == 2)
+                n_compose++;
+            else
+                n_asked++;
+        }
+    }
+    g_vk_srv_blind_extra += n_blind;
+    g_vk_srv_compose_extra += n_compose;
+    g_vk_srv_asked_extra += n_asked;
+    return 1;
+}
+static inline int vk_mirror_srv_cur_cpu_fast(u64 gva, u64 len, u64 align, u32 epoch, u64 gmmu, u64* cpu) {
+    if (!g_vk_srv_ready || g_vk_mir_sync_on <= 0 || !len || len > (2u << 20) || (gva & (align - 1)) || (gva >> 40))
+        return 0;
+    const u64 g = gva >> 21;
+    if (g != ((gva + len - 1) >> 21)) return 0;
+    if (g_vk_mir_memo_gmmu != gmmu || g_vk_mir_memo_own != own_adds_fast()) return 0;
+    VkSrvLeaf* _Atomic* const top = atomic_load_explicit(&g_vk_srv, memory_order_acquire);
+    if (!top) return 0;
+    const VkSrvLeaf* const l = atomic_load_explicit(&top[g], memory_order_acquire);
+    if (!l || l->gen != g_vk_mir_memo_gen || l->epoch != epoch || l->used_present != g_vk_present ||
+        l->events != atomic_load_explicit(&g_vk_srv_events, memory_order_acquire) ||
+        l->reset != atomic_load_explicit(&g_vk_srv_reset, memory_order_relaxed) ||
+        gva < l->run_gva || gva + len > l->run_end)
+        return 0;
+    const u64 lo = (gva >> 12) & (VK_MIR_PAGES - 1), hi = ((gva + len - 1) >> 12) & (VK_MIR_PAGES - 1);
+    const u64 w0 = lo >> 6, w1 = hi >> 6;
+    if (w0 == w1) {
+        const u64 cnt = hi - lo + 1;
+        const u64 want = (cnt == 64 ? ~0ull : ((1ull << cnt) - 1)) << (lo & 63);
+        if ((atomic_load_explicit(&l->cur[w0], memory_order_relaxed) & want) != want) return 0;
+    } else {
+        for (u64 w = w0; w <= w1; w++) {
+            const u64 base = w * 64;
+            const u64 b0 = lo > base ? lo - base : 0;
+            const u64 b1 = hi + 1 < base + 64 ? hi + 1 - base : 64;
+            const u64 want = (b1 - b0 == 64 ? ~0ull : ((1ull << (b1 - b0)) - 1)) << b0;
+            if ((atomic_load_explicit(&l->cur[w], memory_order_relaxed) & want) != want) return 0;
+        }
+    }
+    *cpu = gva + l->run_delta;
+    return 1;
+}
+#define vk_surf_wrote_cont(s) vk_surf_wrote_cont_fast(s)
+#define vk_surf_layout(s)     ((s)->layout)
 
 /* The per-draw memos of a thread that sets up draws: an entry of each for each slot (RC_SLOTS), and the slot this thread
    uses (t_rc). Every thread uses slot 0 */
@@ -317,10 +519,11 @@ static void bp_draw(void) {
 }
 /* the draw samples s, or writes it */
 static void bp_sampled(const Surf* s) {
+    if (!g_settings.draw_timing) return;
     if (s && s->probe_frame == g_bp.frame && s->probe_batch != g_bp.batch[1]) g_bp.dep = 1;
 }
 static void bp_wrote(Surf* s) {
-    if (!s) return;
+    if (!g_settings.draw_timing || !s) return;
     s->probe_frame = g_bp.frame;
     s->probe_batch = g_bp.batch[1];
 }
@@ -747,6 +950,14 @@ static u32 draw_block_bytes(void) {
 static struct {
     VkBuffer b;
     u8* p;
+    u64 size;
+    u64 frame[VK_FRAMES];
+    u32 used[VK_FRAMES];
+    int tried;
+} g_draw_ring;
+static struct {
+    VkBuffer b;
+    u8* p;
     u64 off, frame, sub; /* the frame (vk_frame_id) and submission (vk_submit_number) it was taken in */
     u32 used;
 } g_block_part[RC_SLOTS];
@@ -755,6 +966,50 @@ static u8* draw_block_stage(u32 size, VkBuffer* b, u64* o) {
     /* a block's place counts in 16-byte units (draw_block_take), and a run's blocks are SH_DRAW_STRIDE of them apart:
        the bytes of a block are not a multiple of 16 */
     const u32 bytes = (size + 15u) & ~15u;
+    if (!t_rc) {
+        u32 slot = vk_frame_slot();
+        if (g_draw_ring.frame[slot] != vk_frame_id() + 1) {
+            vk_cmd(); /* waits for the frame VK_FRAMES ago on this slot before reusing its slice */
+            slot = vk_frame_slot();
+            g_draw_ring.frame[slot] = vk_frame_id() + 1;
+            g_draw_ring.used[slot] = 0;
+        }
+        if (!g_draw_ring.tried) {
+            g_draw_ring.tried = 1;
+            const u64 max_sb = g_vk.props.limits.maxStorageBufferRange;
+            const u64 sz = SNX_DRAW_WINDOW <= max_sb ? SNX_DRAW_WINDOW : max_sb;
+            if (sz >= (2u << 20)) {
+                VkBufferCreateInfo bi = {
+                    .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+                    .size = sz,
+                    .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                             VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                             (g_vk.has_gbuf_address || g_vk.cb_bda || g_vk.has_copy_indirect
+                                  ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT
+                                  : 0),
+                    .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                };
+                const int cached = g_settings.staging_memory ? g_settings.staging_memory == 2 : g_vk.stage_cached;
+                DevMemWant ai = {.at = cached ? DM_CACHED : DM_HOST, .mapped = 1};
+                DevMem mem;
+                DevMemInfo info;
+                if (VK_OK(vk_buffer_create(&bi, &ai, &g_draw_ring.b, &mem, &info))) {
+                    vk_mem_track(mem, VK_OWN_STAGING);
+                    g_draw_ring.p = info.ptr;
+                    g_draw_ring.size = sz;
+                }
+            }
+        }
+        const u64 slice = g_draw_ring.size / VK_FRAMES;
+        if (g_draw_ring.b && (u64)g_draw_ring.used[slot] + bytes <= slice) {
+            const u64 off = (u64)slot * slice + g_draw_ring.used[slot];
+            *b = g_draw_ring.b;
+            *o = off;
+            u8* const data = g_draw_ring.p + off;
+            g_draw_ring.used[slot] += bytes;
+            return data;
+        }
+    }
     typeof(g_block_part[0])* const t = &g_block_part[t_rc];
     if (!t->p || t->frame != vk_frame_id() || t->sub != vk_submit_number() ||
         t->used + bytes > DRAW_BLOCK_PART * bytes) {
@@ -783,17 +1038,31 @@ static int draw_block_take(u32 n) {
     const u64 frame = vk_frame_id() + 1;
     if (g_draw_block[t_rc].b != b || g_draw_block[t_rc].frame != frame || o < g_draw_block[t_rc].base ||
         o + bytes > g_draw_block[t_rc].base + g_draw_block[t_rc].range) {
-        const VkPhysicalDeviceLimits* l = &g_vk.props.limits;
-        const u64 align = l->minStorageBufferOffsetAlignment > 16 ? l->minStorageBufferOffsetAlignment : 16;
-        const u64 size = vk_stage_buffer_size(b), base = o / align * align;
-        u64 reach = size > base ? size - base : 0;
-        if (reach > SNX_DRAW_WINDOW) reach = SNX_DRAW_WINDOW; /* what the programs declare */
-        if (reach > l->maxStorageBufferRange) reach = l->maxStorageBufferRange;
-        if (o + bytes > base + reach) return 0;
-        g_draw_block[t_rc].b = b;
-        g_draw_block[t_rc].base = base;
-        g_draw_block[t_rc].range = reach;
-        g_draw_block[t_rc].frame = frame;
+        if (!t_rc && b == g_draw_ring.b) {
+            g_draw_block[t_rc].b = b;
+            g_draw_block[t_rc].base = 0;
+            g_draw_block[t_rc].range = g_draw_ring.size;
+            g_draw_block[t_rc].frame = frame;
+        } else {
+            const VkPhysicalDeviceLimits* l = &g_vk.props.limits;
+            const u64 align = l->minStorageBufferOffsetAlignment > 16 ? l->minStorageBufferOffsetAlignment : 16;
+            const u64 size = vk_stage_buffer_size(b);
+            const u64 win = SNX_DRAW_WINDOW <= l->maxStorageBufferRange ? SNX_DRAW_WINDOW : l->maxStorageBufferRange;
+            const u64 grid = win / 2;
+            u64 base = grid && !(grid % align) ? (o / grid) * grid : o / align * align;
+            u64 reach = size > base ? size - base : 0;
+            if (reach > win) reach = win; /* what the programs declare */
+            if (o + bytes > base + reach) {
+                base = o / align * align;
+                reach = size > base ? size - base : 0;
+                if (reach > win) reach = win;
+            }
+            if (o + bytes > base + reach) return 0;
+            g_draw_block[t_rc].b = b;
+            g_draw_block[t_rc].base = base;
+            g_draw_block[t_rc].range = reach;
+            g_draw_block[t_rc].frame = frame;
+        }
     }
     g_draw_block[t_rc].data = data;
     g_draw_block[t_rc].at = (u32)((o - g_draw_block[t_rc].base) >> 4);
@@ -2075,25 +2344,37 @@ static u64 g_ib_binds, g_ib_kept; /* for the statistics */
    first index reaches */
 static u64 g_ib_why[5];
 static u32 index_bind(VkCommandBuffer cb, VkBuffer buf, VkDeviceSize at, VkIndexType type, int may_move) {
-    const u32 size = type == VK_INDEX_TYPE_UINT32 ? 4 : type == VK_INDEX_TYPE_UINT16 ? 2 : 1;
-    if (g_ib[t_rc].cb == cb && g_ib[t_rc].begun == vk_cb_begun() && g_ib[t_rc].buf == buf && g_ib[t_rc].type == type && at >= g_ib[t_rc].at &&
-        (at == g_ib[t_rc].at || (may_move && (at - g_ib[t_rc].at) % size == 0 && (at - g_ib[t_rc].at) / size < (1u << 30)))) {
-        g_ib_kept++;
-        return (u32)((at - g_ib[t_rc].at) / size);
+    const u32 shift = type == VK_INDEX_TYPE_UINT32 ? 2u : type == VK_INDEX_TYPE_UINT16 ? 1u : 0u;
+    const u32 mask = (1u << shift) - 1u;
+    if (g_ib[t_rc].cb == cb && g_ib[t_rc].begun == vk_cb_begun() && g_ib[t_rc].buf == buf && g_ib[t_rc].type == type &&
+        at >= g_ib[t_rc].at) {
+        const VkDeviceSize diff = at - g_ib[t_rc].at;
+        if (!diff || (may_move && !(diff & mask) && (diff >> shift) < (1u << 30))) {
+            g_ib_kept++;
+            return (u32)(diff >> shift);
+        }
     }
     g_ib_why[g_ib[t_rc].cb != cb || g_ib[t_rc].begun != vk_cb_begun() ? 0
              : g_ib[t_rc].buf != buf                                  ? 1
              : g_ib[t_rc].type != type                                ? 2
              : at < g_ib[t_rc].at                                     ? 3
                                                                       : 4]++;
-    rec_CmdBindIndexBuffer(cb, buf, at, type);
+    VkDeviceSize bind_at = at;
+    if (may_move && buf && buf == vk_mirror_buffer_fast() && !(at & mask)) {
+        const VkDeviceSize win = (1ull << 30) << shift;
+        if (shift >= 2 && at < win)
+            bind_at = 0;
+        else
+            bind_at = at > (win >> 1) ? ((at - (win >> 1)) & ~((1ull << 20) - 1)) : 0;
+    }
+    rec_CmdBindIndexBuffer(cb, buf, bind_at, type);
     g_ib[t_rc].begun = vk_cb_begun();
     g_ib[t_rc].cb = cb;
     g_ib[t_rc].buf = buf;
-    g_ib[t_rc].at = at;
+    g_ib[t_rc].at = bind_at;
     g_ib[t_rc].type = type;
     g_ib_binds++;
-    return 0;
+    return (u32)((at - bind_at) >> shift);
 }
 /* desc_set_cached's counts for the GPU plan's M3c, [0] the stages' sets, [1] their texture sets (split sets): the new
    sets, and those of them whose writes an earlier frame's set had */
@@ -2587,12 +2868,10 @@ static int tex_memo_unpended(TexMemo* m, u64 tic_at, u64 tsc_at, u64 adds) {
        of the last check that found none pending there is no result added or taken away over them since, so still none
        (a result added elsewhere moves only the count). Not with results past the tables (overflow, which pend_hit reads
        as over every page), nor the sum a way is kept with (pgen_ok): its first check goes the full way */
-    u32 g_tic = 0, g_tsc = 0, g_tex = 0;
+    u32 g_sum = 0;
     const int gens = !atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed) &&
-                     addr_gens_read(ADDR_GENS_GPU, tic_at, 32, &g_tic) &&
-                     addr_gens_read(ADDR_GENS_GPU, tsc_at, 32, &g_tsc) &&
-                     addr_gens_read(ADDR_GENS_GPU, m->t->gva, size, &g_tex);
-    if (gens && m->pgen_ok && g_tic + g_tsc + g_tex == m->pgen) {
+                     addr_gens_read_gpu3(tic_at, tsc_at, m->t->gva, size, &g_sum);
+    if (gens && m->pgen_ok && g_sum == m->pgen) {
         g_stats.n.gens[VK_GENS_RESULTS_KEPT]++;
         m->adds = adds;
         return 1;
@@ -2602,7 +2881,7 @@ static int tex_memo_unpended(TexMemo* m, u64 tic_at, u64 tsc_at, u64 adds) {
         pend_hit(&g_pend_any, m->t->gva, size))
         return 0;
     m->adds = adds;
-    m->pgen = g_tic + g_tsc + g_tex;
+    m->pgen = g_sum;
     m->pgen_ok = (u8)gens;
     return 1;
 }
@@ -2635,12 +2914,11 @@ static void tex_events_watch(void) {
    level and layer of t: 1, or 0 where it tells nothing (too many granules, or results past the tables, which pend_hit
    reads as over every page) */
 static int tex_events_gen(const Surf* t, u64 tic_at, u64 tsc_at, u32* gen) {
-    u32 a = 0, b = 0, c = 0;
+    u32 hgen = 0, tgen = 0;
     if (atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed) ||
-        !addr_gens_read(ADDR_GENS_TEX, tic_at, 32, &a) || !addr_gens_read(ADDR_GENS_TEX, tsc_at, 32, &b) ||
-        !addr_gens_read(ADDR_GENS_TEX, t->gva, t->size, &c))
+        !addr_gens_read_tex_ix_at(tic_at, tsc_at, ADDR_GENS_TEX, t->gva, t->size, NULL, &hgen, &tgen))
         return 0;
-    *gen = a + b + c;
+    *gen = hgen + tgen;
     return 1;
 }
 /* tex_resolve through the memo: what x is of it, 2 a way found, 1 a way kept for the next lookup, 4 and 3 the same of
@@ -3264,6 +3542,7 @@ typedef struct {
     u32 tex_max, smp_max, smp_mode, tex_bank, surf_epoch, ww_epoch, present, last_out, rt_int, rt_sint;
     int nt, valid;
     u32 handles[SH_MAXTEX];
+    u32 res_serial[SH_MAXTEX];
     TexRes res[SH_MAXTEX];
     TexOver over[SH_MAXTEX]; /* by slot: the target a slot's texture is kept over, rt NULL for none */
     FsKey fk;
@@ -3466,9 +3745,11 @@ typedef struct {
        made (ev_ok). serial: its make, which the index's nodes name */
     u8 indexed, ev_ok;
     u32 serial;
+    u64 ev_touched, tex_wgen;
     u32 sp[6]; /* tex_ix_spaces at its make, for the why line */
     u32 used;
 } TexIx;
+static u64 g_tx_ev_touched[RC_SLOTS];
 static struct {
     TexIx e[1u << TEX_IX_BITS][TEX_IX_WAYS];
     u32 use;
@@ -3499,13 +3780,13 @@ static int tex_ix_on(void) {
 }
 static TexStamps tex_stamps_now(void) {
     return (TexStamps){.gw = gpu_mem_generation(),
-                       .adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + vk_uma_writes(),
+                       .adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + (vk_uma_fast() ? vk_uma_writes() : 0),
                        .img_adds = vk_gfx_image_adds(),
                        .take = vk_rt_take_gen(),
                        .present = g_vk_present,
                        .surf_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed),
                        .ww_epoch = vk_ww_epoch(),
-                       .map = vk_buf_map_gen()};
+                       .map = gpu_map_gen_fast()};
 }
 /* rt: for a target read whole, which the targets' take count tells nothing of (a read of a target moves it) */
 static int tex_stamps_same(const TexStamps* a, const TexStamps* b, int rt) {
@@ -3526,15 +3807,13 @@ static int tex_ix_is(const TexIx* e, const DsState* ds, u32 handle) {
 /* Apart: the headers' in hgen and the texture's in tgen. A header's granule (ADDR_GENS_SHIFT) holds the pool around
    it, and in some games the targets and buffers the GPU writes too: there the headers' generations move at most draws
    while the 64 bytes stay, which tex_ix_headers_same then compares */
+static int tex_ix_gen_at(const Surf* t, int rt, u64 tic_at, u64 tsc_at, u32* read_mark, u32* hgen, u32* tgen) {
+    if (atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed)) return 0;
+    return addr_gens_read_tex_ix_at(tic_at, tsc_at, rt ? ADDR_GENS_GPU : ADDR_GENS_TEX, t->gva,
+                                    rt ? vk_surf_guest_size(t) : t->size, read_mark, hgen, tgen);
+}
 static int tex_ix_gen(const Surf* t, int rt, u64 tic_at, u64 tsc_at, u32* hgen, u32* tgen) {
-    u32 a = 0, b = 0, c = 0;
-    if (atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed) ||
-        !addr_gens_read(ADDR_GENS_TEX, tic_at, 32, &a) || !addr_gens_read(ADDR_GENS_TEX, tsc_at, 32, &b) ||
-        !addr_gens_read(rt ? ADDR_GENS_GPU : ADDR_GENS_TEX, t->gva, rt ? vk_surf_guest_size(t) : t->size, &c))
-        return 0;
-    *hgen = a + b;
-    *tgen = c;
-    return 1;
+    return tex_ix_gen_at(t, rt, tic_at, tsc_at, NULL, hgen, tgen);
 }
 /* a target an entry keeps, at each take: defined (else memory has its texels, and the full resolve reads them), and
    noted read, as the memo's hit notes it */
@@ -3567,6 +3846,7 @@ static void tex_ev_event(u32 slot, u32 kind, void* ctx) {
         for (u32 k = 0; k < TEX_IX_WAYS << TEX_IX_BITS; k++) tex_ix_entry(k)->ev_ok = 0;
         memset(ev->head, 0, sizeof ev->head);
         ev->free = ev->fresh = 0;
+        g_tx_ev_touched[t_rc]++;
         g_tx_ix_n[TX_IX_EV_ALL]++;
         return;
     }
@@ -3581,11 +3861,13 @@ static void tex_ev_event(u32 slot, u32 kind, void* ctx) {
         }
         if (live && ev->node[k].kind == TEX_EV_HDR) { /* the headers' granules: compared at the next check */
             e->hdr_moved = 1;
+            g_tx_ev_touched[t_rc]++;
             at = &ev->node[k].next;
             continue;
         }
         if (live) {
             e->ev_ok = 0;
+            g_tx_ev_touched[t_rc]++;
             g_tx_ix_n[TX_IX_EV_CLEARED]++;
         }
         *at = ev->node[k].next;
@@ -3673,7 +3955,7 @@ static int tex_ix_headers_same(const TexIx* e, u64 tic_at, u64 tsc_at) {
     return !memcmp(tic, e->sl.res.tic, sizeof tic) && !memcmp(tsc, e->sl.res.tsc, sizeof tsc);
 }
 /* whether e, an entry of handle for ds, still gives its texture: by the stamps, else by the events over it */
-static int tex_ix_holds(TexIx* e, const DsState* ds, u32 handle, const TexStamps* now) {
+static int tex_ix_holds_at(TexIx* e, const DsState* ds, u32 handle, const TexStamps* now, u32* read_mark) {
     Surf* t = e->sl.res.t;
     if (tex_stamps_same(&e->at, now, e->rt)) { /* the surface table's epoch is one of them: t lives */
         if (e->rt && !tex_ix_target_take(t)) {
@@ -3684,19 +3966,34 @@ static int tex_ix_holds(TexIx* e, const DsState* ds, u32 handle, const TexStamps
         g_tx_ix_n[TX_IX_STAMPS]++;
         return 1;
     }
+    if (e->indexed && e->ev_ok && !e->hdr_moved && !state_check() && e->ev_touched == g_tx_ev_touched[t_rc] &&
+        (e->rt || e->tex_wgen == g_vk_tex_wgen_gen) &&
+        !atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed) &&
+        e->at.surf_epoch == now->surf_epoch && e->at.ww_epoch == now->ww_epoch && e->at.present == now->present &&
+        e->at.map == now->map && (e->rt || e->at.take == now->take)) {
+        if (e->rt && !tex_ix_target_take(t)) {
+            g_tx_ix_n[TX_IX_F_TEXTURE]++;
+            e->ok = 0;
+            return 0;
+        }
+        e->at = *now;
+        g_tx_ix_n[TX_IX_STAMPS]++;
+        return 1;
+    }
     int fail = -1;
     const u64 tic_at = ds->bind.tex_pool + (handle & 0xFFFFF) * 32ull,
               tsc_at = ds->bind.smp_pool + ((handle >> 20) & 0xFFF) * 32ull;
     u32 hgen = 0, egen = 0;
-    if (e->surf_epoch != vk_surf_epoch_at(e->t_gva)) /* before any read of t, which can be freed since */
+    if (e->at.surf_epoch != now->surf_epoch &&
+        e->surf_epoch != vk_surf_epoch_at(e->t_gva)) /* before any read of t, which can be freed since */
         fail = TX_IX_F_SURFACE;
     else if (t->is_rt != e->rt || t->host)
         fail = TX_IX_F_KIND;
     else if (e->indexed ? !e->ev_ok || atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed)
-                        : (tex_events_watch(), !tex_ix_gen(t, e->rt, tic_at, tsc_at, &hgen, &egen) ||
+                        : (tex_events_watch(), !tex_ix_gen_at(t, e->rt, tic_at, tsc_at, read_mark, &hgen, &egen) ||
                            (egen != e->egen && !tex_ix_texture_holds(e, t))))
         fail = TX_IX_F_GENS;
-    else if (e->indexed && state_check() && (!tex_ix_gen(t, e->rt, tic_at, tsc_at, &hgen, &egen) || egen != e->egen ||
+    else if (e->indexed && state_check() && (!tex_ix_gen_at(t, e->rt, tic_at, tsc_at, read_mark, &hgen, &egen) || egen != e->egen ||
                                              (hgen != e->hgen && !e->hdr_moved)) &&
              (tex_ev_drain(), e->ev_ok && (egen != e->egen || !e->hdr_moved))) {
         /* drained again: a bump logged after the first drain is no miss */
@@ -3713,10 +4010,11 @@ static int tex_ix_holds(TexIx* e, const DsState* ds, u32 handle, const TexStamps
         g_tx_why[TW_HDR_KEPT]++;
         e->hgen = hgen; /* read before the bytes: a later write moves it again */
         e->hdr_moved = 0;
-        if (e->indexed && state_check()) tex_ix_gen(t, e->rt, tic_at, tsc_at, &e->hgen, &egen);
+        if (e->indexed && state_check()) tex_ix_gen_at(t, e->rt, tic_at, tsc_at, read_mark, &e->hgen, &egen);
     }
     if (fail >= 0) {
-    } else if (!headers_unwritten(e->sl.res.tic, e->sl.res.tsc,
+    } else if (e->hdr_epoch != now->ww_epoch &&
+               !headers_unwritten(e->sl.res.tic, e->sl.res.tsc,
                                   (HdrSeen){&e->hdr_epoch, &e->wseen, &e->cgen, &e->cgen_ok}, tic_at, tsc_at,
                                   now->ww_epoch, vk_ww_now()))
         fail = TX_IX_F_HEADERS;
@@ -3728,7 +4026,7 @@ static int tex_ix_holds(TexIx* e, const DsState* ds, u32 handle, const TexStamps
         fail = TX_IX_F_TEXTURE;
         g_tx_why[TW_TEX_WGEN]++;
     }
-    if (fail == TX_IX_F_GENS && !e->indexed) { /* which space and range moved */
+    if (fail == TX_IX_F_GENS && !e->indexed && g_settings.draw_timing) { /* which space and range moved */
         u32 g[6];
         tex_ix_spaces(t, e->rt, tic_at, tsc_at, g);
         for (int k = 0; k < 6; k++) g_tx_why[TW_HDR_GPU + k] += g[k] != e->sp[k];
@@ -3740,6 +4038,8 @@ static int tex_ix_holds(TexIx* e, const DsState* ds, u32 handle, const TexStamps
         return 0;
     }
     e->at = *now;
+    e->ev_touched = g_tx_ev_touched[t_rc];
+    e->tex_wgen = g_vk_tex_wgen_gen;
     g_tx_ix_n[TX_IX_EVENTS]++;
     return 1;
 }
@@ -3755,18 +4055,21 @@ static int tex_ix_gave(const TexRes* x) {
     return e->ok && e->sl.handle == x->handle && e->sl.res.t == x->t;
 }
 /* handle's entry for ds that holds now, NULL for none */
-static TexIx* tex_ix_find(const DsState* ds, u32 handle, const TexStamps* now) {
+static TexIx* tex_ix_find_at(const DsState* ds, u32 handle, const TexStamps* now, u32* read_mark) {
     if ((handle & 0xFFFFF) > ds->bind.tex_max || ((handle >> 20) & 0xFFF) > ds->bind.smp_max || ds->bind.smp_mode)
         return NULL;
     TexIx* set = tex_ix_set(handle);
     if (g_settings.tex_ix >= 2) tex_ev_drain();
     for (u32 w = 0; w < TEX_IX_WAYS; w++)
         if (tex_ix_is(&set[w], ds, handle)) {
-            if (!tex_ix_holds(&set[w], ds, handle, now)) return NULL;
+            if (!tex_ix_holds_at(&set[w], ds, handle, now, read_mark)) return NULL;
             set[w].used = ++g_tex_ix[t_rc].use;
             return &set[w];
         }
     return NULL;
+}
+static TexIx* tex_ix_find(const DsState* ds, u32 handle, const TexStamps* now) {
+    return tex_ix_find_at(ds, handle, now, NULL);
 }
 /* handle's texture into x: from its entry where that holds, else tex_resolve, and an entry made of it where x is a
    plain texture. x then names the entry, which keeps its view and sampler */
@@ -3844,6 +4147,7 @@ static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
     const __typeof__(e->sl.view) view = e->sl.view;
     const __typeof__(e->sl.smp) smp = e->sl.smp;
     const u32 serial = e->serial + 1; /* the index's nodes of its last make no longer name it */
+    if (e->ok && e->indexed) g_tx_ev_touched[t_rc]++;
     *e = (TexIx){.sl = {.ds = ds, .tex_pool = ds->bind.tex_pool, .smp_pool = ds->bind.smp_pool,
                         .handle = handle, .res = *x},
                  .at = now,
@@ -3859,6 +4163,8 @@ static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
                  .ok = 1,
                  .rt = (u8)rt,
                  .serial = serial,
+                 .ev_touched = g_tx_ev_touched[t_rc],
+                 .tex_wgen = g_vk_tex_wgen_gen,
                  .used = ++g_tex_ix[t_rc].use};
     if (g_settings.tex_ix >= 2) {
         e->indexed = (u8)tex_ev_index(e, (u32)(e - &g_tex_ix[t_rc].e[0][0]), tic_at, tsc_at, t, rt);
@@ -3872,7 +4178,7 @@ static void tex_ix_resolve(const DsState* ds, u32 handle, TexRes* x) {
     e->sl.res.slot = 0;
     x->slot = SH_MAXTEX + 1 + (u32)(e - &g_tex_ix[t_rc].e[0][0]);
     g_tx_ix_n[TX_IX_MADE]++;
-    tex_ix_spaces(t, rt, tic_at, tsc_at, e->sp);
+    if (g_settings.draw_timing) tex_ix_spaces(t, rt, tic_at, tsc_at, e->sp);
     g_tx_why[rt ? TW_MADE_RT : t->wgen ? TW_MADE_WRITTEN : TW_MADE_PLAIN]++;
 }
 /* slot i's texture of handle into x: its slot where that holds, else tex_resolve */
@@ -3917,8 +4223,8 @@ static void tex_slot_resolve(const DsState* ds, int i, u32 handle, TexRes* x) {
    so that a key the renderer made before comes from the table and not from a resolve. An entry holds the key and each
    slot's texture. It holds for a draw while each slot's texture holds by its events (tex_slot_holds): no header is
    read and no texture is looked up. Only keys whose slots are all plain textures, of a program with no images */
-#define FS_TABLE_BITS 10
-#define FS_TABLE_WAYS 2
+#define FS_TABLE_BITS 11
+#define FS_TABLE_WAYS 4
 typedef struct {
     const DsState* ds;
     const VkSh* s0;
@@ -3928,8 +4234,11 @@ typedef struct {
     /* tex_ix: the global stamps when each slot's entry last held for the key, at_ok. While none moved, the slots hold
        as they did, with no check of each (a target's take is still asked) */
     int at_ok;
+    u8 has_rt, all_indexed;
+    u64 ev_touched, tex_wgen;
     TexStamps at;
     u32 handles[SH_MAXTEX];
+    u32 res_serial[SH_MAXTEX];
     TexRes res[SH_MAXTEX];
     FsKey fk;
 } FsEntry;
@@ -3954,27 +4263,67 @@ static int fs_entry_is(const FsEntry* e, const DsState* ds, const VkSh* s0, cons
 /* With tex_ix, each slot holds while its handle's entry holds the entry's texture and headers, and got takes the
    entry's (which keeps the view and sampler) */
 static FsEntry* fs_table_find(const DsState* ds, const VkSh* s0, const u32* handles, int nt, u32 last_out, u32 rt_int,
-                              u32 rt_sint, TexRes* got) {
+                              u32 rt_sint, TexRes* got, const TexStamps* now_in) {
     FsEntry* set = g_fs_table[t_rc].e[fs_table_set(s0, handles, nt)];
     const int ix = tex_ix_on();
-    const TexStamps now = ix ? tex_stamps_now() : (TexStamps){0};
+    const TexStamps now = now_in ? *now_in : ix ? tex_stamps_now() : (TexStamps){0};
     for (u32 w = 0; w < FS_TABLE_WAYS; w++) {
         FsEntry* e = &set[w];
         if (!fs_entry_is(e, ds, s0, handles, nt, last_out, rt_int, rt_sint)) continue;
-        if (ix && e->at_ok && tex_stamps_same(&e->at, &now, 0)) { /* the surface table's epoch is one: the Surfs live */
-            int held = 1;
-            for (int i = 0; i < nt && held; i++)
-                if (e->res[i].t && e->res[i].t->is_rt) held = tex_ix_target_take(e->res[i].t);
-            if (held) {
-                for (int i = 0; i < nt; i++) got[i] = e->res[i];
-                g_tx_ix_n[TX_IX_TABLE]++;
-                e->used = ++g_fs_table[t_rc].use;
-                return e;
+        if (ix && e->at_ok) {
+            int fast = tex_stamps_same(&e->at, &now, 0);
+            if (!fast && e->all_indexed && g_settings.tex_ix >= 2 && !state_check()) {
+                tex_ev_drain();
+                if (e->ev_touched == g_tx_ev_touched[t_rc] && e->tex_wgen == g_vk_tex_wgen_gen &&
+                    !atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed) &&
+                    e->at.surf_epoch == now.surf_epoch && e->at.ww_epoch == now.ww_epoch &&
+                    e->at.present == now.present && e->at.map == now.map && e->at.take == now.take)
+                    fast = 2;
+            }
+            if (fast) { /* the surface table's epoch is one: the Surfs live */
+                int held = 1;
+                if (e->has_rt) {
+                    for (int i = 0; i < nt && held; i++)
+                        if (e->res[i].t && e->res[i].t->is_rt) held = tex_ix_target_take(e->res[i].t);
+                }
+                if (held) {
+                    if (fast == 2) e->at = now;
+                    memcpy(got, e->res, (size_t)nt * sizeof *got);
+                    g_tx_ix_n[TX_IX_TABLE]++;
+                    e->used = ++g_fs_table[t_rc].use;
+                    return e;
+                }
             }
         }
+        if (ix && g_settings.tex_ix >= 2) tex_ev_drain();
+        u8 has_rt = 0, all_indexed = (u8)(ix && g_settings.tex_ix >= 2);
+        int res_changed = 0;
+        u32 read_mark = 0;
         for (int i = 0; i < nt; i++) {
-            const TexIx* x = ix ? tex_ix_find(ds, handles[i], &now) : NULL;
-            const int holds = !ix ? tex_slot_holds(ds, handles[i], &e->res[i])
+            TexIx* x = NULL;
+            int direct_cand = 0;
+            if (ix) {
+                const u32 h = handles[i], sl = e->res[i].slot;
+                if (!ds->bind.smp_mode && (h & 0xFFFFF) <= ds->bind.tex_max && ((h >> 20) & 0xFFF) <= ds->bind.smp_max) {
+                    if (sl > SH_MAXTEX && sl <= SH_MAXTEX + TEX_IX_WAYS * (1u << TEX_IX_BITS)) {
+                        TexIx* const cand = &g_tex_ix[t_rc].e[0][0] + (sl - SH_MAXTEX - 1);
+                        if (tex_ix_is(cand, ds, h)) {
+                            if (tex_ix_holds_at(cand, ds, h, &now, &read_mark)) {
+                                cand->used = ++g_tex_ix[t_rc].use;
+                                x = cand;
+                                direct_cand = 1;
+                            } else {
+                                g_slot_n[SLOT_FK_STALE]++;
+                                return NULL;
+                            }
+                        }
+                    }
+                    if (!x) x = tex_ix_find_at(ds, h, &now, &read_mark);
+                }
+            }
+            const int serial_ok = direct_cand && e->res_serial[i] && x->serial == e->res_serial[i];
+            const int holds = !ix        ? tex_slot_holds(ds, handles[i], &e->res[i])
+                              : serial_ok ? 1
                               : x && x->sl.res.t == e->res[i].t &&
                                     !memcmp(x->sl.res.tic, e->res[i].tic, sizeof x->sl.res.tic) &&
                                     !memcmp(x->sl.res.tsc, e->res[i].tsc, sizeof x->sl.res.tsc);
@@ -3982,13 +4331,30 @@ static FsEntry* fs_table_find(const DsState* ds, const VkSh* s0, const u32* hand
                 g_slot_n[SLOT_FK_STALE]++;
                 return NULL;
             }
-            if (x) tex_ix_take(x, &got[i]);
-            else got[i] = e->res[i], got[i].slot = 0; /* the table's: its views from the memo */
+            if (direct_cand) {
+                got[i] = e->res[i];
+                if (!serial_ok) e->res_serial[i] = x->serial;
+            } else if (x) {
+                tex_ix_take(x, &got[i]);
+                e->res_serial[i] = x->serial;
+                res_changed = 1;
+            } else {
+                got[i] = e->res[i];
+                got[i].slot = 0; /* the table's: its views from the memo */
+                e->res_serial[i] = 0;
+                res_changed = 1;
+            }
+            if (all_indexed && (!x || !x->indexed || !x->ev_ok || x->hdr_moved)) all_indexed = 0;
+            if (got[i].t && got[i].t->is_rt) has_rt = 1;
         }
         if (ix) { /* each slot held by its entry now: kept with the stamps */
-            for (int i = 0; i < nt; i++) e->res[i] = got[i];
+            if (res_changed) memcpy(e->res, got, (size_t)nt * sizeof *got);
             e->at = now;
             e->at_ok = 1;
+            e->has_rt = has_rt;
+            e->all_indexed = all_indexed;
+            e->ev_touched = g_tx_ev_touched[t_rc];
+            e->tex_wgen = g_vk_tex_wgen_gen;
         }
         e->used = ++g_fs_table[t_rc].use;
         return e;
@@ -4021,14 +4387,38 @@ static void fs_table_put(const DsState* ds, const VkSh* s0, const u32* handles, 
                !memcmp(e->res[i].tsc, res[i].tsc, sizeof res[i].tsc);
     const TexStamps at = e->at;
     const DsBindings* b = &ds->bind;
-    *e = (FsEntry){.ds = ds, .s0 = s0, .tex_pool = b->tex_pool, .smp_pool = b->smp_pool,
-                   .tex_max = b->tex_max, .smp_max = b->smp_max, .smp_mode = b->smp_mode, .tex_bank = b->tex_bank,
-                   .last_out = last_out, .rt_int = rt_int, .rt_sint = rt_sint, .used = ++g_fs_table[t_rc].use, .nt = nt,
-                   .fk = *fk,
-                   .at_ok = same,
-                   .at = at};
+    e->ds = ds;
+    e->s0 = s0;
+    e->tex_pool = b->tex_pool;
+    e->smp_pool = b->smp_pool;
+    e->tex_max = b->tex_max;
+    e->smp_max = b->smp_max;
+    e->smp_mode = b->smp_mode;
+    e->tex_bank = b->tex_bank;
+    e->last_out = last_out;
+    e->rt_int = rt_int;
+    e->rt_sint = rt_sint;
+    e->used = ++g_fs_table[t_rc].use;
+    e->nt = nt;
+    e->fk = *fk;
+    e->at_ok = same;
+    e->at = at;
+    if (!same) e->all_indexed = 0;
+    u8 has_rt = 0;
+    for (int i = 0; i < nt; i++)
+        if (res[i].t && res[i].t->is_rt) {
+            has_rt = 1;
+            break;
+        }
+    e->has_rt = has_rt;
     memcpy(e->handles, handles, (size_t)nt * sizeof *handles);
     memcpy(e->res, res, (size_t)nt * sizeof *res);
+    for (int i = 0; i < nt; i++) {
+        const u32 sl = res[i].slot;
+        e->res_serial[i] = sl > SH_MAXTEX && sl <= SH_MAXTEX + TEX_IX_WAYS * (1u << TEX_IX_BITS) && tex_ix_gave(&res[i])
+                               ? (&g_tex_ix[t_rc].e[0][0] + (sl - SH_MAXTEX - 1))->serial
+                               : 0;
+    }
 }
 /* draw_state_check=1: the key from the table against the one made in full */
 static void fs_table_check(const FsEntry* e, const TexRes* res, int nt, const FsKey* fk) {
@@ -4068,27 +4458,24 @@ static void fs_last_store(const DsState* ds, const VkSh* s0, int nt, u32 last_ou
     g_fs_last[t_rc].surf_epoch = surf_epoch;
     g_fs_last[t_rc].ww_epoch = ww_epoch;
     g_fs_last[t_rc].present = g_vk_present;
-    for (int i = 0; i < nt; i++) {
-        g_fs_last[t_rc].handles[i] = handles[i];
-        g_fs_last[t_rc].res[i] = res[i];
-    }
+    memcpy(g_fs_last[t_rc].handles, handles, (size_t)nt * sizeof *handles);
+    memcpy(g_fs_last[t_rc].res, res, (size_t)nt * sizeof *res);
     g_fs_last[t_rc].fk = *fk;
     g_fs_last[t_rc].valid = 1;
 }
 /* resolves the textures of s0, the fragment program, into res (SH_MAXTEX entries, for stage_set), and fills fk with
    the variant they and the targets (rt_int, rt_sint) key. last_out: the generic outputs the stage before rasterization
    writes. rt, zt, n: the draw's targets */
-static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out, u32 rt_int, u32 rt_sint, Surf** rt,
-                   Surf* zt, u32 n, FsKey* fk) {
+static void fs_key_handles(const DsState* ds, const VkSh* s0, const u32* handles, TexRes* res, u32 last_out,
+                           u32 rt_int, u32 rt_sint, Surf** rt, Surf* zt, u32 n, FsKey* fk) {
     u32 nd = 0;
     *fk = (FsKey){.rm = rt_int, .rs = rt_sint, .unfed = s0->si.in_mask & ~last_out};
     int nt = s0->si.ntex > SH_MAXTEX ? SH_MAXTEX : s0->si.ntex;
-    u32 handles[SH_MAXTEX];
-    tex_handles(ds, 4, ds->bind.tex_bank, &s0->si, nt, handles);
     const DsBindings* b = &ds->bind;
     /* the results added count the writes in place too, as the memo's do */
     const u64 gw = gpu_mem_generation(),
-              adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + vk_uma_writes(),
+              adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) +
+                     (vk_uma_fast() ? vk_uma_writes() : 0),
               img_adds = vk_gfx_image_adds(), take = vk_rt_take_gen();
     const u32 surf_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed), ww_epoch = vk_ww_epoch();
     const int why = !g_fs_last[t_rc].valid ? VK_FS_NONE
@@ -4114,29 +4501,40 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
     FsLast kept;
     if (check) kept = g_fs_last[t_rc];
     if (why == VK_FS_KEPT && !check) {
-        for (int i = 0; i < nt; i++) res[i] = g_fs_last[t_rc].res[i];
+        memcpy(res, g_fs_last[t_rc].res, (size_t)nt * sizeof *res);
         fs_last_notes(nt);
         *fk = g_fs_last[t_rc].fk;
         return;
     }
     /* draw_slots=3: a key made before for this program and these handles, from the table */
     const int table = g_settings.draw_slots >= 3 && !s0->si.nimg;
+    const int chk = state_check();
     const u64 stale0 = g_slot_n[SLOT_FK_STALE], tf0 = table ? ph_now() : 0;
-    TexRes got[SH_MAXTEX];
-    const FsEntry* had = table ? fs_table_find(ds, s0, handles, nt, last_out, rt_int, rt_sint, got) : NULL;
+    TexRes got_chk[SH_MAXTEX];
+    const FsEntry* had = NULL;
+    if (table) {
+        const TexStamps fs_tnow = {.gw = gw,
+                                   .adds = adds,
+                                   .img_adds = img_adds,
+                                   .take = take,
+                                   .present = g_vk_present,
+                                   .surf_epoch = surf_epoch,
+                                   .ww_epoch = ww_epoch,
+                                   .map = gpu_map_gen_fast()};
+        had = fs_table_find(ds, s0, handles, nt, last_out, rt_int, rt_sint, chk ? got_chk : res, &fs_tnow);
+    }
     const u64 tf1 = tf0 ? ph_now() : 0;
     if (tf0) {
         const int end = had ? 0 : g_slot_n[SLOT_FK_STALE] != stale0 ? 1 : 2;
         g_ph.fkt[end] += tf1 - tf0;
         g_ph.fkn[end]++;
     }
-    if (had && !state_check()) {
-        for (int i = 0; i < nt; i++) res[i] = got[i];
+    if (had && !chk) {
         *fk = had->fk;
         g_stats.n.tex[VK_TEX_KEPT] += (u64)nt;
         g_slot_n[SLOT_FK_TABLE]++;
         /* the next draw keeps it while nothing moved: its slots are plain textures, over no target */
-        for (int i = 0; i < nt; i++) g_fs_last[t_rc].over[i] = (TexOver){0};
+        memset(g_fs_last[t_rc].over, 0, (size_t)nt * sizeof g_fs_last[t_rc].over[0]);
         fs_last_store(ds, s0, nt, last_out, rt_int, rt_sint, handles, res, fk, gw, adds, img_adds, take, surf_epoch,
                       ww_epoch);
         return;
@@ -4169,6 +4567,13 @@ static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out,
     }
     fs_last_store(ds, s0, nt, last_out, rt_int, rt_sint, handles, res, fk, gw, adds, img_adds, take, surf_epoch,
                   ww_epoch);
+}
+static void fs_key(const DsState* ds, const VkSh* s0, TexRes* res, u32 last_out, u32 rt_int, u32 rt_sint, Surf** rt,
+                   Surf* zt, u32 n, FsKey* fk) {
+    const int nt = s0->si.ntex > SH_MAXTEX ? SH_MAXTEX : s0->si.ntex;
+    u32 handles[SH_MAXTEX];
+    tex_handles(ds, 4, ds->bind.tex_bank, &s0->si, nt, handles);
+    fs_key_handles(ds, s0, handles, res, last_out, rt_int, rt_sint, rt, zt, n, fk);
 }
 /* the fragment shader at addr in the variant fk names, s0 when it names none */
 static VkSh* fs_variant(const DsState* ds, u64 addr, VkSh* s0, const FsKey* fk) {
@@ -4751,46 +5156,63 @@ static struct {
     u64 c[8], gen;
 } g_c1;
 static u64 g_c1_n[2]; /* the bank answers and the vertex answers kept */
-static u64 c1_gen(void) {
-    const u64 now[8] = {vk_ww_epoch(),
-                        gmmu_changes(),
-                        own_adds(),
-                        vk_uma_writes(),
-                        atomic_load_explicit(&g_pend_any.adds, memory_order_acquire),
-                        vk_cbv_lands(),
-                        vk_mirror_events(),
-                        vk_mirror_sync_wrote()};
-    int same = g_c1.gen != 0;
-    for (int k = 0; k < 8; k++)
-        if (now[k] != g_c1.c[k]) {
-            g_c1.c[k] = now[k];
-            same = 0;
-        }
-    if (!same) g_c1.gen++;
+static inline u64 cbv_adds_now(void) {
+    return atomic_load_explicit(&g_vk_cbv_pend.adds, memory_order_relaxed);
+}
+static u64 c1_gen_fast(u32 epoch, u64 gmmu, u64 pend_adds, u64 uma_w, u64 cbv_adds) {
+    const u64 n2 = own_adds_fast();
+    const u64 n4 = pend_adds - cbv_adds;
+    const u64 n5 = vk_cbv_lands();
+    const u64 n6 = vk_mirror_events();
+    const u64 n7 = vk_mirror_sync_wrote();
+    if (!g_c1.gen || g_c1.c[0] != epoch || g_c1.c[1] != gmmu || g_c1.c[2] != n2 || g_c1.c[3] != uma_w ||
+        g_c1.c[4] != n4 || g_c1.c[5] != n5 || g_c1.c[6] != n6 || g_c1.c[7] != n7) {
+        g_c1.c[0] = epoch;
+        g_c1.c[1] = gmmu;
+        g_c1.c[2] = n2;
+        g_c1.c[3] = uma_w;
+        g_c1.c[4] = n4;
+        g_c1.c[5] = n5;
+        g_c1.c[6] = n6;
+        g_c1.c[7] = n7;
+        g_c1.gen++;
+    }
     return g_c1.gen;
 }
+static u64 c1_gen_at(u32 epoch) {
+    return c1_gen_fast(epoch, gmmu_changes(), atomic_load_explicit(&g_pend_any.adds, memory_order_acquire),
+                       vk_uma_fast() ? vk_uma_writes() : 0, cbv_adds_now());
+}
+static u64 c1_gen(void) { return c1_gen_at(vk_ww_epoch()); }
 /* an answer kept at C1 generation c1 and inline-write generation *wgen, for len bytes at guest CPU address cpu: it
    holds */
-static int c1_holds(u64 c1, u64* wgen, u64 cpu, u64 len) {
-    if (!c1 || c1 != c1_gen()) return 0;
+static int c1_holds_at(u64 c1, u64 now_c1, u64* wgen, u64 cpu, u64 len) {
+    if (!c1 || c1 != now_c1) return 0;
     const u64 w = vk_cbv_wgen();
     if (w != *wgen) {
-        if (vk_cbv_since(cpu, len, *wgen)) return 0;
+        if (pend_hit_guest(&g_vk_cbv_pend, cpu, len) && vk_cbv_since(cpu, len, *wgen)) return 0;
         *wgen = w;
     }
     return 1;
 }
+static int c1_holds(u64 c1, u64* wgen, u64 cpu, u64 len) { return c1_holds_at(c1, c1_gen(), wgen, cpu, len); }
 /* the kept answers of vertex and index ranges, by address */
-#define C1_IN 64
+#define C1_IN 2048
 static struct {
-    u64 gva, len, align, cpu, c1, wgen;
+    u64 gva, len, align, cpu, c1, wgen, no_cbv_adds;
 } g_c1_in[RC_SLOTS][C1_IN];
+#define C1_SPAN 8
+static struct {
+    u64 pg_gva, pg_end, pg_cpu, c1, wgen, no_cbv_adds;
+} g_c1_span[RC_SLOTS][C1_SPAN];
+static u32 g_c1_span_next[RC_SLOTS];
 /* docs/dev/gpu-draw-path.md: a draw's read-only range of kind 1 (vertices or indices) or 2 (storage) held in the GPU
    mirror, and whether the mirror serves it at its guest CPU address *cpu, a multiple of align: no GPU
    result over it waits to land, and the mirror has its bytes (vk_mirror_serve) */
 static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu) {
     if (g_draw_depth != 1 || !gva) return 0;
-    if (align == 4) return vk_mirror_served(gva, len, kind, cpu); /* the memo's answer where it holds */
+    if (align && align <= 4 && !(align & (align - 1)) && !(gva & (align - 1)))
+        return align == 4 ? vk_mirror_served(gva, len, kind, cpu) : vk_mirror_served_align(gva, len, align, kind, cpu);
     if (!vk_mirror_read(gva, len, align, kind, 1, cpu)) return 0;
     /* vk_mirror_read refuses the pages of the results that g_pend_blk counts (graphics, compute, storage images,
        releases, the mirror's own writes) by bits that the pending pages' watch and each sync set, with no lookup
@@ -4802,27 +5224,134 @@ static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu) {
     return 1;
 }
 static int vin_lookup(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off);
-static int vin_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
+static int vin_get_c1(u64 gva, u64 len, u64 align, u64 c1, VkBuffer* buf, u64* off) {
     u64 cpu = 0;
     const int c1_on = g_draw_depth == 1 && gva && !g_settings.draw_state_check;
+    if (c1_on && !c1) c1 = c1_gen();
+    const u64 cbv_adds_key = cbv_adds_now() + 1;
     __typeof__(g_c1_in[0][0])* k = &g_c1_in[t_rc][(gva >> 4 ^ gva >> 12) % C1_IN];
-    if (c1_on && k->gva == gva && k->len == len && k->align == align && c1_holds(k->c1, &k->wgen, k->cpu, len)) {
-        g_c1_n[1]++;
-        *buf = vk_mirror_buffer();
-        *off = k->cpu;
-        return 1;
+    if (c1_on && k->gva == gva && k->cpu != ~0ull && len <= k->len && k->align >= align) {
+        if (k->c1 == c1 && k->no_cbv_adds == cbv_adds_key) {
+            g_c1_n[1]++;
+            *buf = vk_mirror_buffer();
+            *off = k->cpu;
+            return 1;
+        }
+        u64 kw = k->wgen;
+        if (c1_holds_at(k->c1, c1, &kw, k->cpu, len)) {
+            if (kw != k->wgen && (len == k->len || !pend_hit_guest(&g_vk_cbv_pend, k->cpu, k->len))) {
+                k->wgen = kw;
+                if (!pend_hit_guest(&g_vk_cbv_pend, k->cpu, k->len)) k->no_cbv_adds = cbv_adds_key;
+            }
+            g_c1_n[1]++;
+            *buf = vk_mirror_buffer();
+            *off = k->cpu;
+            return 1;
+        }
     }
-    const u64 c1 = c1_on ? c1_gen() : 0, w = vk_cbv_wgen();
-    const int served = mirror_read(gva, len, align, 1, &cpu);
-    if (served && !g_settings.draw_state_check) {
-        if (c1_on) *k = (__typeof__(*k)){.gva = gva, .len = len, .align = align, .cpu = cpu, .c1 = c1, .wgen = w};
+    if (c1_on && k->gva == gva && k->cpu == ~0ull && k->c1 == c1 && len >= k->len && align >= k->align)
+        return vin_lookup(gva, len, align, buf, off);
+    if (c1_on && len && gva + len >= gva && align <= 4096 && !(gva & (align - 1))) {
+        for (u32 si = 0; si < C1_SPAN; si++) {
+            __typeof__(g_c1_span[0][0])* const s = &g_c1_span[t_rc][si];
+            if (s->c1 == c1 && gva >= s->pg_gva && gva + len <= s->pg_end) {
+                const u64 scpu = s->pg_cpu + (gva - s->pg_gva);
+                if (s->no_cbv_adds == cbv_adds_key) {
+                    *k = (__typeof__(*k)){.gva = gva,
+                                          .len = len,
+                                          .align = align,
+                                          .cpu = scpu,
+                                          .c1 = c1,
+                                          .wgen = s->wgen,
+                                          .no_cbv_adds = cbv_adds_key};
+                    g_c1_n[1]++;
+                    *buf = vk_mirror_buffer();
+                    *off = scpu;
+                    return 1;
+                }
+                u64 sw = s->wgen;
+                if (c1_holds_at(s->c1, c1, &sw, scpu, len)) {
+                    const u64 no_cbv =
+                        !pend_hit_guest(&g_vk_cbv_pend, s->pg_cpu, s->pg_end - s->pg_gva) ? cbv_adds_key : 0;
+                    if (no_cbv) {
+                        s->wgen = sw;
+                        s->no_cbv_adds = no_cbv;
+                    }
+                    *k = (__typeof__(*k)){.gva = gva,
+                                          .len = len,
+                                          .align = align,
+                                          .cpu = scpu,
+                                          .c1 = c1,
+                                          .wgen = sw,
+                                          .no_cbv_adds = no_cbv};
+                    g_c1_n[1]++;
+                    *buf = vk_mirror_buffer();
+                    *off = scpu;
+                    return 1;
+                }
+            }
+        }
+    }
+    const u64 w = vk_cbv_wgen();
+    if (c1_on && c1 == g_c1.gen && align <= 4 &&
+        vk_mirror_srv_cur_cpu_fast(gva, len, align, (u32)g_c1.c[0], g_c1.c[1], &cpu)) {
+        const u64 no_cbv = !pend_hit_guest(&g_vk_cbv_pend, cpu, len) ? cbv_adds_key : 0;
+        *k = (__typeof__(*k)){
+            .gva = gva, .len = len, .align = align, .cpu = cpu, .c1 = c1, .wgen = w, .no_cbv_adds = no_cbv};
+        g_c1_n[1]++;
         *buf = vk_mirror_buffer();
         *off = cpu;
         return 1;
     }
+    const int served = mirror_read(gva, len, align, 1, &cpu);
+    if (served && !g_settings.draw_state_check) {
+        if (c1_on) {
+            const u64 no_cbv = !pend_hit_guest(&g_vk_cbv_pend, cpu, len) ? cbv_adds_key : 0;
+            *k = (__typeof__(*k)){
+                .gva = gva, .len = len, .align = align, .cpu = cpu, .c1 = c1, .wgen = w, .no_cbv_adds = no_cbv};
+            if (len && gva + len >= gva && gva + len <= ~0xFFFull && (gva & 0xFFF) == (cpu & 0xFFF)) {
+                const u64 pg_gva = gva & ~0xFFFull, pg_end = (gva + len + 0xFFFull) & ~0xFFFull,
+                          pg_cpu = cpu & ~0xFFFull;
+                int merged = 0;
+                for (u32 si = 0; si < C1_SPAN; si++) {
+                    __typeof__(g_c1_span[0][0])* const s = &g_c1_span[t_rc][si];
+                    if (s->c1 == c1 && s->pg_cpu - s->pg_gva == pg_cpu - pg_gva && pg_gva <= s->pg_end &&
+                        pg_end >= s->pg_gva) {
+                        if (pg_gva < s->pg_gva) {
+                            s->pg_gva = pg_gva;
+                            s->pg_cpu = pg_cpu;
+                        }
+                        if (pg_end > s->pg_end) s->pg_end = pg_end;
+                        if (w < s->wgen) s->wgen = w;
+                        if (!no_cbv) s->no_cbv_adds = 0;
+                        else if (s->no_cbv_adds != no_cbv) s->no_cbv_adds = 0;
+                        merged = 1;
+                        break;
+                    }
+                }
+                if (!merged)
+                    g_c1_span[t_rc][g_c1_span_next[t_rc]++ & (C1_SPAN - 1)] = (__typeof__(g_c1_span[0][0])){
+                        .pg_gva = pg_gva,
+                        .pg_end = pg_end,
+                        .pg_cpu = pg_cpu,
+                        .c1 = c1,
+                        .wgen = w,
+                        .no_cbv_adds = no_cbv,
+                    };
+            }
+        }
+        *buf = vk_mirror_buffer();
+        *off = cpu;
+        return 1;
+    }
+    if (!served && c1_on)
+        *k = (__typeof__(*k)){.gva = gva, .len = len, .align = align, .cpu = ~0ull, .c1 = c1, .wgen = w};
     const int got = vin_lookup(gva, len, align, buf, off);
     if (served && got) vk_mirror_compare(cpu, len, *buf, *off, 1);
     return got;
+}
+static int vin_get(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
+    return vin_get_c1(gva, len, align, 0, buf, off);
 }
 static int vin_lookup(u64 gva, u64 len, u64 align, VkBuffer* buf, u64* off) {
     if (!gva || len > 0xFFFFFFFFull || g_settings.draw_state_check)
@@ -5849,8 +6378,8 @@ static VkDescriptorSet desc_set_cached_(VkDescriptorSetLayout layout, DescWrites
     size_t words = vk_descriptor_key(key, layout, d->w, d->n);
     if (tk) g_ph.lk[6] += ph_now() - tk; /* the key's build alone */
     key[words++] = d->cb_addr; /* the same writes give a table of other words where other slots go by address */
-    const u64 mode = vk_heaps() ? 2 : g_vk.has_descriptor_buffers ? 1 : 0;
-    u64 frame = (((vk_frame_id() + 1) << 2) | mode) ^ vk_descriptor_heaps_forgets() * VK_FIB_MULT;
+    const u64 mode = fmode;
+    const u64 frame = fframe;
     u64 heaps = vk_heaps() ? vk_descriptor_heaps_epoch() : 0; /* it moves at each draw without heaps */
     int keep = (u32)stage < 2 * DS_GFX_STAGES && words <= sizeof g_dset[t_rc].last[0].key / sizeof *key;
     if (keep && g_dset[t_rc].last[stage].frame == frame && g_dset[t_rc].last[stage].heaps == heaps &&
@@ -5991,7 +6520,11 @@ typedef struct {
     u32 take[SH_MAXTEX];
     u8 why[SH_MAXTEX];
 } TexPart;
-static TexPart g_tex_part[RC_SLOTS][DS_GFX_STAGES];
+#define TEX_PART_SLOTS 1024
+static TexPart g_tex_part[RC_SLOTS][TEX_PART_SLOTS];
+static TexPart* g_tex_part_last[RC_SLOTS][DS_GFX_STAGES];
+static TexPart g_tex_part_was[RC_SLOTS];
+static u32 g_fs_part_miss[RC_SLOTS], g_fs_part_probe[RC_SLOTS];
 /* the part of a textures part's key that a draw's bindings do not move: the program and its stage, the draw's targets,
    and how the set takes the textures (uses: layouts for sampled images, feedback and scaled bits asked for; words:
    through the texture table, and with a record of the words alone; mapped: through the pool map) */
@@ -6122,9 +6655,7 @@ static int tex_part_held(TexPart* tp, u64 key, int nt, const TexRes* res, const 
         held = r->have && r->handle == hs[tp->slot[k]] && r->t == tp->bp[2 * k] && !(r->t && r->t->is_rt) && !r->over;
     }
     for (u32 k = 0; k < tp->nuse && held; k++)
-        if (!g_spirv_translate.pool_map || !vk_surf_read_covered(tp->use[k]))
-            vk_surf_use(vk_cmd(), tp->use[k], tp->use_layout[k], VK_SAMPLED_STAGES,
-                        VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        vk_surf_use_sampled_fast(tp->use[k], tp->use_layout[k], 1);
     return held;
 }
 /* the parts skipped, and made in full where one could be kept: the log reads their growth since its last read */
@@ -6187,7 +6718,7 @@ enum {
 #define TIC_PAGES       ((1u << 20) >> TIC_PAGE_SHIFT)
 typedef struct {
     u64 gw, adds, img_adds, take, present;
-    u32 ww;
+    u32 ww, surf;
 } TicNow;
 typedef struct {
     Surf* t;
@@ -6201,7 +6732,7 @@ typedef struct {
     u32 tic[8], tsc[8];
     u32 memo; /* the resolve's way of the memo (TexRes.memo), for a resolution made of the state */
     u32 bucket, pgen, wgen;
-    u8 ok, pgen_ok, wgen_ok;
+    u8 ok, pgen_ok, wgen_ok, plain_num_ok;
     u8 hot; /* the reason plus one, 0 for none */
     u64 hot_present;
 } TicState;
@@ -6230,21 +6761,17 @@ static TicState* tic_state_at(u32 handle) {
 }
 static TicNow tic_now(void) {
     return (TicNow){.gw = gpu_mem_generation(),
-                    .adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + vk_uma_writes(),
+                    .adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + (vk_uma_fast() ? vk_uma_writes() : 0),
                     .img_adds = vk_gfx_image_adds() + 1,
                     .take = vk_rt_take_gen(),
                     .present = g_vk_present,
-                    .ww = vk_ww_epoch()};
+                    .ww = vk_ww_epoch(),
+                    .surf = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed)};
 }
 /* the generations by GPU address of the results pending over the headers and [gva, gva + size) */
 static int tic_pgen(u64 tic_at, u64 tsc_at, u64 gva, u64 size, u32* g) {
-    u32 a = 0, b = 0, c = 0;
-    if (atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed) ||
-        !addr_gens_read(ADDR_GENS_GPU, tic_at, 32, &a) || !addr_gens_read(ADDR_GENS_GPU, tsc_at, 32, &b) ||
-        !addr_gens_read(ADDR_GENS_GPU, gva, size, &c))
-        return 0;
-    *g = a + b + c;
-    return 1;
+    if (atomic_load_explicit(&g_pend_any.overflow, memory_order_relaxed)) return 0;
+    return addr_gens_read_gpu3(tic_at, tsc_at, gva, size, g);
 }
 static TicPre tic_pre(const TicState* st, u64 tic_at, u64 tsc_at) {
     TicPre p = {.now = tic_now()};
@@ -6275,18 +6802,21 @@ static int tic_slot_plain(const ShaderInfo* si, int i, const DsBindings* b, u32 
 /* whether st's work still holds for the TIC with handle, sampled the way how (TIC_COLD), else why not: a hot reason
    (below TIC_HOT_N), or TIC_HOT_N plus the reason to make it again. fr: what fs_key resolved for the slot. It asks
    nothing of the draw's targets or the map (tic_check) */
-static int tic_holds(TicState* st, const DsState* ds, u32 handle, u32 how, const TexRes* fr) {
+static int tic_holds(TicState* st, const DsState* ds, u32 handle, u32 how, const TexRes* fr, const TicNow* now_in) {
     const DsBindings* b = &ds->bind;
     if (!st->ok && !st->hot) return TIC_HOT_N + TIC_MADE_NEW;
     if (st->handle != handle || st->how != how || st->tex_pool != b->tex_pool || st->smp_pool != b->smp_pool ||
         st->tex_max != b->tex_max || st->smp_max != b->smp_max)
         return TIC_HOT_N + TIC_MADE_KEY;
     if (st->hot) return st->hot_present == g_vk_present ? st->hot - 1 : TIC_HOT_N + TIC_MADE_HOT;
-    const TicNow now = tic_now(); /* before the checks: a write during them moves the stamps again */
+    const TicNow now = now_in ? *now_in : tic_now(); /* before the checks: a write during them moves the stamps again */
     const u64 tic_at = b->tex_pool + (handle & 0xFFFFFu) * 32ull,
               tsc_at = b->smp_pool + ((handle >> 20) & 0xFFFu) * 32ull;
     /* no Surf made or freed at the texture's address: st->t is still the one the table holds */
-    if (vk_surf_epoch_at(st->gva) != st->bucket) return TIC_HOT_N + TIC_MADE_SURFACE;
+    if (now.surf != st->at.surf) {
+        if (vk_surf_epoch_at(st->gva) != st->bucket) return TIC_HOT_N + TIC_MADE_SURFACE;
+        st->at.surf = now.surf;
+    }
     if (fr && fr->t != st->t) return TIC_HOT_N + TIC_MADE_CHECK;
     if (now.adds != st->at.adds) {
         u32 g = 0;
@@ -6338,8 +6868,8 @@ static int tic_holds(TicState* st, const DsState* ds, u32 handle, u32 how, const
 /* whether st's work still holds for the slot (TIC_COLD, with the map's slot of its view in *slot), else why not, as
    tic_holds gives it. A slot that samples a target of its own draw (rt, zt, n) is hot */
 static int tic_check(TicState* st, const DsState* ds, u32 handle, u32 how, const TexRes* fr, Surf** rt, Surf* zt,
-                     u32 n, u32 cls, int shadow, u32* slot) {
-    const int why = tic_holds(st, ds, handle, how, fr);
+                     u32 n, u32 cls, int shadow, const TicNow* now_in, u32* slot) {
+    const int why = tic_holds(st, ds, handle, how, fr, now_in);
     if (why != TIC_COLD) return why;
     Surf* t = st->t;
     if (is_target(t, rt, zt, n)) return TIC_HOT_TARGET;
@@ -6389,6 +6919,9 @@ static void tic_make(TicState* st, const TicPre* pre, const DsState* ds, u32 han
               : !t->is_rt && !tex_quiet_now(t, vk_ww_epoch())                  ? TIC_HOT_QUIET + 1
                                                                                : 0;
     st->ok = !st->hot;
+    st->plain_num_ok =
+        (u8)(st->ok && vk_tex_num(st->tic, st->t) == 0 &&
+             vk_tex_minmax_in_program(st->tsc, st->tic, st->t, (VkImageViewType)(how & 0xFFu), 0) == 0);
 }
 /* draw_state_check=1: a cold slot made in full too, against what its state gave (was, and the map's slot) */
 static void tic_compare(const TicState* was, u32 was_slot, int took, const Surf* t, VkImageView view, VkSampler smp,
@@ -6569,7 +7102,8 @@ static int mirror_read(u64 gva, u64 len, u64 align, int kind, u64* cpu);
    address of its bytes, with no copy. Any other takes the address of the copy that cb_get makes:
    an inline bank, a bank written in this submission, or one under a GPU result. sz is cb_range's */
 static int cb_table_version(const DsState* ds, int stage, int i, u32 sz, VkBuffer* b, u64* o);
-static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_size, int vs_fs) {
+static int cb_address_(const DsState* ds, int stage, int i, u32 sz, u32 guest_size, int vs_fs, int known_way,
+                       int* served_out) {
     const u64 a = ds->bind.cb_inline[stage][i] == DS_CB_MEMORY ? ds->bind.cb_addr[stage][i] : 0;
     u64 cpu = 0, at, block = 0;
     /* the word that the GPU writes, in the draw's first block only: a draw of many blocks takes the CPU's address */
@@ -6582,18 +7116,36 @@ static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_siz
        bytes at the draw's place are compared with it (vk_mirror_compare, kind 0) */
     /* D2: a bank whose pages a served ask set in the mirror's current span binds with no ask. The resolve writes its
        mirror address, so its expected one is the mirror's base, read only if the GPU's table has no run there */
-    const int way = block && g_draw_depth == 1 ? vk_mirror_blind(a, sz) : 0, blind = way == 1;
+    const int way = known_way >= 0 ? known_way : (block && g_draw_depth == 1 ? vk_mirror_blind(a, sz) : 0),
+              blind = way == 1;
     /* D2b: a bank over the submission's inline words, composed by the resolve into a slot, with no ask */
     u64 slot = 0;
     u32 seq = 0;
     const int composed = way == 2 && !((a | reads) & 3) && reads && vk_cbv_compose_slot(reads, &slot, &seq);
     const int served = blind || (!composed && a && g_draw_depth == 1 && vk_mirror_bank(a, sz, &cpu));
+    if (served_out) *served_out = (!g_settings.draw_state_check && served) ? 1 : 0;
     if (composed) {
-        at = vk_mirror_address(); /* the resolve writes the slot's address */
-        vk_gmmu_rec_compose(a, reads, slot, seq, block);
+        at = g_vk_mir_addr; /* the resolve writes the slot's address */
+        if (!g_settings.draw_state_check && vk_gmmu_resolve_on_fast()) {
+            if (g_vk_gt_nrec == g_vk_gt_caprec) vk_gmmu_rec_grow(1);
+            g_vk_gt_rec[g_vk_gt_nrec++] =
+                (VkGtRec){.gva = a, .expect = slot, .block = block, .size = reads, .served = 2, .clock = seq};
+        } else {
+            vk_gmmu_rec_compose(a, reads, slot, seq, block);
+        }
     } else if (!g_settings.draw_state_check && served) {
-        at = vk_mirror_address() + cpu;
-        if (block) vk_gmmu_rec(a, reads, at, 1, block);
+        at = g_vk_mir_addr + cpu;
+        if (block && !blind) {
+            g_cb_rec_mask[t_rc][vs_fs] &= ~(1u << i);
+        } else if (block) {
+            if (vk_gmmu_resolve_on_fast()) {
+                if (g_vk_gt_nrec == g_vk_gt_caprec) vk_gmmu_rec_grow(1);
+                g_vk_gt_rec[g_vk_gt_nrec++] =
+                    (VkGtRec){.gva = a, .expect = at, .block = block, .size = reads, .served = 1};
+            } else {
+                vk_gmmu_rec(a, reads, at, 1, block);
+            }
+        }
     } else {
         VkBuffer b;
         u64 o;
@@ -6608,6 +7160,82 @@ static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_siz
     g_cb_base_mask[t_rc][vs_fs] |= 1u << i;
     g_cb_sizes[t_rc][vs_fs][i] = (u16)((sz < guest_size ? sz : guest_size) >> 2);
     return 1;
+}
+static int cb_address(const DsState* ds, int stage, int i, u32 sz, u32 guest_size, int vs_fs) {
+    return cb_address_(ds, stage, i, sz, guest_size, vs_fs, -1, NULL);
+}
+/* Batched blind/compose resolution for nb memory-backed by-address constant banks into g_cb_base/rec/sizes. */
+static VkMirrorBlindStamp g_cb_many_stamp[RC_SLOTS];
+static u8 g_cb_many_stamp_ok[RC_SLOTS];
+static int cb_address_many(const DsState* ds, const u64* bgva, const u32* bsz, const u32* breads, const u32* bgsz,
+                           const int* bstage, const u8* bv, const u8* bi, u32 nb, u8* bway_out) {
+    int bway[36];
+    u64 bcpu[36];
+    u32 ndirect = 0;
+    const u64 gmmu_gen = gmmu_changes();
+    const u32 epoch = vk_ww_epoch();
+    int have_cpu = 0;
+    if (!g_cb_many_stamp_ok[t_rc])
+        g_cb_many_stamp_ok[t_rc] = (u8)vk_mirror_blind_stamp_fast(&g_cb_many_stamp[t_rc], epoch, gmmu_gen);
+    if (g_cb_many_stamp_ok[t_rc] &&
+        vk_mirror_blind_update_many_fast(&g_cb_many_stamp[t_rc], bgva, bsz, bway, bcpu, nb, epoch, gmmu_gen)) {
+        have_cpu = 1;
+    } else if (vk_mirror_blind_stamp_fast(&g_cb_many_stamp[t_rc], epoch, gmmu_gen) &&
+               vk_mirror_blind_update_many_fast(&g_cb_many_stamp[t_rc], bgva, bsz, bway, bcpu, nb, epoch, gmmu_gen)) {
+        g_cb_many_stamp_ok[t_rc] = 1;
+        have_cpu = 1;
+    } else {
+        vk_mirror_blind_many(bgva, bsz, bway, nb);
+        g_cb_many_stamp_ok[t_rc] = (u8)vk_mirror_blind_stamp(&g_cb_many_stamp[t_rc]);
+    }
+    const u64 blk_base = draw_block_address(), mir_addr = g_vk_mir_addr;
+    if (g_vk_gt_nrec + nb > g_vk_gt_caprec) vk_gmmu_rec_grow(nb);
+    for (u32 k = 0; k < nb; k++) {
+        const int v = bv[k], i = bi[k];
+        const u32 reads = breads[k];
+        const u64 block = blk_base + 4 * ((v ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2 * (u32)i);
+        if (bway[k] == 1) {
+            u64 cpu = have_cpu ? bcpu[k] : ~0ull;
+            if (cpu != ~0ull || (reads && gmmu_run(bgva[k], reads, &cpu) == reads)) {
+                ndirect++;
+                if (bway_out) bway_out[k] = 1;
+                g_cb_base[t_rc][v][i] = mir_addr + cpu;
+                g_cb_base_mask[t_rc][v] |= 1u << i;
+                g_cb_sizes[t_rc][v][i] = (u16)(reads >> 2);
+            } else {
+                g_vk_gt_rec[g_vk_gt_nrec++] =
+                    (VkGtRec){.gva = bgva[k], .expect = mir_addr, .block = block, .size = reads, .served = 1};
+                ndirect++;
+                if (bway_out) bway_out[k] = 3;
+                g_cb_rec_mask[t_rc][v] |= 1u << i;
+                g_cb_base[t_rc][v][i] = mir_addr;
+                g_cb_base_mask[t_rc][v] |= 1u << i;
+                g_cb_sizes[t_rc][v][i] = (u16)(reads >> 2);
+            }
+        } else {
+            u64 slot = 0;
+            u32 seq = 0;
+            if (bway[k] == 2 && !((bgva[k] | reads) & 3) && reads && vk_cbv_compose_slot_fast(reads, &slot, &seq)) {
+                g_vk_gt_rec[g_vk_gt_nrec++] =
+                    (VkGtRec){.gva = bgva[k], .expect = slot, .block = block, .size = reads, .served = 2, .clock = seq};
+                ndirect++;
+                if (bway_out) bway_out[k] = 2;
+                g_cb_rec_mask[t_rc][v] |= 1u << i;
+                g_cb_base[t_rc][v][i] = mir_addr;
+                g_cb_base_mask[t_rc][v] |= 1u << i;
+                g_cb_sizes[t_rc][v][i] = (u16)(reads >> 2);
+            } else {
+                int served = 0;
+                if (!cb_address_(ds, bstage[k], i, bsz[k], bgsz[k], v, 0, &served)) return 0;
+                if (served) {
+                    ndirect++;
+                    if (bway_out) bway_out[k] = 1;
+                } else if (bway_out)
+                    bway_out[k] = 0;
+            }
+        }
+    }
+    return ndirect == nb ? 2 : 1;
 }
 /* the draw's dynamic offsets of the constant buffers that the vertex and fragment sets bind as dynamic uniform buffers
    (cb_dynamic.h), by the stage's set and slot: 0 for a slot the program has not, whose descriptor no draw reads */
@@ -7196,7 +7824,7 @@ static int slot_in_place_holds(SlotLife* l, u64 len) {
    the front end's translation at the bind, of base_len bytes at base_gva (DsBindings.cpu): 0 where there is none, it
    does not hold all of the range, or the mappings changed since it was made */
 static u64 bind_hint(const DsState* ds, u64 base_gva, u64 base_cpu, u64 base_len, u64 gva, u64 len) {
-    if (!g_settings.nvn_binds || !base_cpu || ds->bind.cpu.gen != vk_buf_map_gen() || gva < base_gva ||
+    if (!g_settings.nvn_binds || !base_cpu || ds->bind.cpu.gen != gpu_map_gen_fast() || gva < base_gva ||
         gva - base_gva >= base_len || len > base_len - (gva - base_gva))
         return 0;
     return base_cpu + (gva - base_gva);
@@ -7399,12 +8027,15 @@ int vk_render_slot_probe(u64 gva, u64 len, VkBuffer* buf, u64* off) {
     return g_slot_n[SLOT_IN_KEPT] != kept ? 2 : 1;
 }
 /* a vertex stream's binding: its slot, else vin_get */
-static int vin_slot_get(u32 binding, u64 gva, u64 hint, u64 len, u64 align, VkBuffer* buf, u64* off) {
+static int vin_slot_get_c1(u32 binding, u64 gva, u64 hint, u64 len, u64 align, u64 c1, VkBuffer* buf, u64* off) {
     if (binding < IN_SLOT_INDEX &&
         in_slot_try(&g_in_slots[t_rc], binding, gva, hint, len, align, "vertex stream", SLOT_IN_KEPT, buf, off))
         return 1;
     g_slot_n[SLOT_IN_LOOKUP]++;
-    return vin_get(gva, len, align, buf, off);
+    return vin_get_c1(gva, len, align, c1, buf, off);
+}
+static int vin_slot_get(u32 binding, u64 gva, u64 hint, u64 len, u64 align, VkBuffer* buf, u64* off) {
+    return vin_slot_get_c1(binding, gva, hint, len, align, 0, buf, off);
 }
 /* a draw's indices, bytes of them at at of the index buffer the guest bound at ia, its last byte at end: the slot of the
    whole buffer (up to 16 MiB), which the draws that read other indices of it keep, else vin_get of the draw's own */
@@ -7420,6 +8051,14 @@ static int index_slot_get(const DsState* ds, u64 ia, u64 end, u64 at, u64 bytes,
     g_slot_n[SLOT_IN_LOOKUP]++;
     return vin_get(ia + at, bytes, align, buf, off);
 }
+static struct {
+    u64 serial;
+    int ok;
+    u32 nb;
+    u64 gva[18];
+    u32 reads[18], gsz[18];
+    u8 bi[18], way[18], has_tw;
+} g_stage_cb[RC_SLOTS][2];
 static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
                                   u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
                                   const ScreenSlots* screen, const XfbBind* xfb) {
@@ -7431,21 +8070,74 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     /* the profiler's zones of a stage's set: its constant buffers, storage buffers, textures and the set itself */
     SNX_ZONE_TV(zcb, "shader: stage set constants", s->si.cbuf_mask,
                  "stage %d, cb mask %08x, hash %016llx", stage, s->si.cbuf_mask, (unsigned long long)s->hash);
-    if ((u32)shader_vk_set(s->stage) < 2) {
-        memset(g_cb_dyn[t_rc][shader_vk_set(s->stage)], 0, sizeof g_cb_dyn[t_rc][0]);
-        g_cb_base_mask[t_rc][shader_vk_set(s->stage)] = 0;
-        g_cb_rec_mask[t_rc][shader_vk_set(s->stage)] = 0;
+    const int vs_fs = shader_vk_set(s->stage);
+    if ((u32)vs_fs < 2) {
+        memset(g_cb_dyn[t_rc][vs_fs], 0, sizeof g_cb_dyn[t_rc][0]);
+        g_cb_base_mask[t_rc][vs_fs] = 0;
+        g_cb_rec_mask[t_rc][vs_fs] = 0;
+        g_stage_cb[t_rc][vs_fs].serial = g_vk_drawing;
+        g_stage_cb[t_rc][vs_fs].ok = 0;
+        g_stage_cb[t_rc][vs_fs].nb = 0;
+        g_stage_cb[t_rc][vs_fs].has_tw = 0;
     }
-    if (s->si.cb_bda && !(g_settings.draw_slots ? cb_table_slots : cb_table)(ds, stage, s, shader_vk_set(s->stage)))
+    if (s->si.cb_bda && !(g_settings.draw_slots ? cb_table_slots : cb_table)(ds, stage, s, vs_fs))
         return VK_NULL_HANDLE;
-    for (u32 banks = s->si.cb_bda ? 0 : s->si.cbuf_mask & 0x3FFFFu; banks;
-         banks &= banks - 1) { /* the banks the program has */
+    u32 rest_banks = s->si.cb_bda ? 0 : s->si.cbuf_mask & 0x3FFFFu;
+    if (rest_banks && s->si.cb_sizes == 2 && vs_fs < 2 && g_draw_block[t_rc].data && g_draw_block[t_rc].n == 1 &&
+        vk_gmmu_resolve_on_fast() && g_draw_depth == 1 && !g_settings.draw_state_check) {
+        const u32 addr_banks = rest_banks & ((1u << g_spirv_translate.uniform_cbufs) - 1u);
+        rest_banks &= ~addr_banks;
+        if (addr_banks) {
+            u64 bgva[18];
+            u32 bsz[18], breads[18], bgsz[18];
+            int bstage[18];
+            u8 bv[18], bi[18], bway_out[18];
+            u32 nb = 0;
+            int all_mem = 1;
+            for (u32 banks = addr_banks; banks; banks &= banks - 1) {
+                const int i = (int)snx_ctz32(banks);
+                const u32 sz = cb_range(ds, stage, s, i);
+                const u32 guest_size = ds->bind.cb_size[stage][i] && ds->bind.cb_size[stage][i] <= 65536
+                                           ? ds->bind.cb_size[stage][i]
+                                           : 65536;
+                const u64 a = ds->bind.cb_inline[stage][i] == DS_CB_MEMORY ? ds->bind.cb_addr[stage][i] : 0;
+                if (a) {
+                    bgva[nb] = a;
+                    bsz[nb] = sz;
+                    breads[nb] = sz < guest_size ? sz : guest_size;
+                    bgsz[nb] = guest_size;
+                    bstage[nb] = stage;
+                    bv[nb] = (u8)vs_fs;
+                    bi[nb] = (u8)i;
+                    nb++;
+                } else {
+                    all_mem = 0;
+                    if (!cb_address(ds, stage, i, sz, guest_size, vs_fs)) return VK_NULL_HANDLE;
+                }
+            }
+            const int rc = nb ? cb_address_many(ds, bgva, bsz, breads, bgsz, bstage, bv, bi, nb, bway_out) : 2;
+            if (!rc) return VK_NULL_HANDLE;
+            if (all_mem && rc == 2 && !rest_banks) {
+                g_stage_cb[t_rc][vs_fs].ok = 1;
+                g_stage_cb[t_rc][vs_fs].nb = nb;
+                memcpy(g_stage_cb[t_rc][vs_fs].gva, bgva, nb * sizeof(u64));
+                memcpy(g_stage_cb[t_rc][vs_fs].reads, breads, nb * sizeof(u32));
+                memcpy(g_stage_cb[t_rc][vs_fs].gsz, bgsz, nb * sizeof(u32));
+                memcpy(g_stage_cb[t_rc][vs_fs].bi, bi, nb);
+                memcpy(g_stage_cb[t_rc][vs_fs].way, bway_out, nb);
+            }
+        }
+    } else if ((u32)vs_fs < 2 && !s->si.cb_bda && !rest_banks && g_draw_block[t_rc].data && g_draw_block[t_rc].n == 1 &&
+               vk_gmmu_resolve_on_fast() && g_draw_depth == 1 && !g_settings.draw_state_check) {
+        g_stage_cb[t_rc][vs_fs].ok = 1;
+        g_stage_cb[t_rc][vs_fs].nb = 0;
+    }
+    for (u32 banks = rest_banks; banks; banks &= banks - 1) { /* the banks the program has */
         const int i = (int)snx_ctz32(banks);
         u32 sz = cb_range(ds, stage, s, i);
         VkBuffer b;
         u64 o;
         u64 base, range;
-        const int vs_fs = shader_vk_set(s->stage);
         /* Only where the guest's bound size covers every byte the program can read of the bank (si.cbuf_max, 0 for
            any): a window reads on past the bank, into the ring's next bytes, where a descriptor of the bank's own
            size reads 0 (robustness), as the console does past a bank's size. A window's offset and size then fit its
@@ -7543,6 +8235,8 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         }
         rec_n = tex_at;
     }
+    StorageRecent sr_base = {0};
+    int sr_have_base = 0;
     for (int i = 0; i < s->si.ngbuf && i < 16; i++) {
         const VkDrawGbuf* gb = &draw->b[stage][i];
         u64 addr = gb->addr;
@@ -7561,7 +8255,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         StorageRecent now = {0};
         int hit = 0;
         /* draw_slots=2: a read-only binding's slot, read in place, in place of the counts StorageRecent compares */
-        if (g_settings.draw_slots >= 2 && !gb->aliased && addr && !gb->writable && !gb->bare &&
+        if (g_settings.draw_slots >= 2 && vk_uma_fast() && !gb->aliased && addr && !gb->writable && !gb->bare &&
             (u32)stage < DS_GFX_STAGES) {
             if (in_slot_try(&g_st_slots[t_rc][stage], (u32)i, addr, 0, size, sa, "read-only storage buffer",
                             SLOT_ST_KEPT, &b, &o)) {
@@ -7572,20 +8266,24 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                 g_slot_n[SLOT_ST_LOOKUP]++;
         }
         if (sr && !hit) {
-            now = (StorageRecent){.addr = addr,
-                                  .align = sa,
-                                  .sub = vk_submit_number(),
-                                  .gw = gpu_mem_generation(),
-                                  .adds = cb_adds(),
-                                  .cs_adds = vk_compute_adds(),
-                                  .gfx_adds = vk_buf_adds(),
-                                  .img_adds = vk_gfx_image_adds(),
-                                  .mirror_gen = vk_mirror_write_gen(),
-                                  .pages_written = vk_pages_written(),
-                                  .sync_wrote = vk_mirror_sync_wrote(),
-                                  .size = size,
-                                  .epoch = vk_ww_epoch(),
-                                  .surf_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed)};
+            if (!sr_have_base) {
+                sr_base = (StorageRecent){.sub = vk_submit_number(),
+                                          .gw = gpu_mem_generation(),
+                                          .adds = cb_adds(),
+                                          .cs_adds = vk_compute_adds(),
+                                          .gfx_adds = vk_buf_adds(),
+                                          .img_adds = vk_gfx_image_adds(),
+                                          .mirror_gen = vk_mirror_write_gen(),
+                                          .pages_written = vk_pages_written(),
+                                          .sync_wrote = vk_mirror_sync_wrote(),
+                                          .epoch = vk_ww_epoch(),
+                                          .surf_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed)};
+                sr_have_base = 1;
+            }
+            now = sr_base;
+            now.addr = addr;
+            now.align = sa;
+            now.size = size;
             hit = sr->b && storage_recent_same(sr, &now);
         }
         if (hit && sr) {
@@ -7716,19 +8414,21 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
     u32 tcb = ds->bind.tex_bank;
     int nt = s->si.ntex > SH_MAXTEX ? SH_MAXTEX : s->si.ntex;
     int table_first[SH_INDEXED_TABLES] = {0}, table_count = 0;
-    for (int i = 0; i < nt; i++) {
-        ShTex* st = &s->si.tex[i];
-        g_stats.n.slot[st->flags & SNX_TEX_INDEXED  ? VK_SLOT_INDEXED
-                       : st->flags & SNX_TEX_MEMORY ? VK_SLOT_MEMORY
-                       : st->bindless && st->bl2    ? VK_SLOT_BL2
-                       : st->flags & 3              ? VK_SLOT_OTHER
-                                                    : VK_SLOT_PLAIN]++;
-        if (st->flags & SNX_TEX_INDEXED) {
-            int table = 0;
-            while (table < table_count && !shader_same_indexed_table(st, &s->si.tex[table_first[table]])) table++;
-            if (table == table_count) {
-                if (table_count == SH_INDEXED_TABLES) return VK_NULL_HANDLE;
-                table_first[table_count++] = i;
+    if (s->indexed || g_settings.draw_timing) {
+        for (int i = 0; i < nt; i++) {
+            ShTex* st = &s->si.tex[i];
+            g_stats.n.slot[st->flags & SNX_TEX_INDEXED  ? VK_SLOT_INDEXED
+                           : st->flags & SNX_TEX_MEMORY ? VK_SLOT_MEMORY
+                           : st->bindless && st->bl2    ? VK_SLOT_BL2
+                           : st->flags & 3              ? VK_SLOT_OTHER
+                                                        : VK_SLOT_PLAIN]++;
+            if (st->flags & SNX_TEX_INDEXED) {
+                int table = 0;
+                while (table < table_count && !shader_same_indexed_table(st, &s->si.tex[table_first[table]])) table++;
+                if (table == table_count) {
+                    if (table_count == SH_INDEXED_TABLES) return VK_NULL_HANDLE;
+                    table_first[table_count++] = i;
+                }
             }
         }
     }
@@ -7776,28 +8476,35 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                 : res && res[i].have                 ? res[i].handle
                 : !res                               ? handles[i]
                                                      : tex_handle(ds, stage, tcb, &s->si, i);
-    TexPart* const tp = (u32)stage < DS_GFX_STAGES ? &g_tex_part[t_rc][stage] : NULL;
+    if ((u32)stage < DS_GFX_STAGES) g_tex_part_last[t_rc][stage] = NULL;
+    TexPart* tp = NULL;
     /* also a program that reads the pool map, while no slot learns, and under draw_state_check a kept part is made
        again and compared (part_check). Under the pre-draw probe too (g_predraw.probe, each draw's where a draw that
        samples its target is drawn two times): the probe notes the slots that sample one of the draw's targets in
        place, which is no plain slot, and a part is kept only with every slot plain and for the same targets and
        handles, so a part that is taken has no slot for the probe to note */
-    int part_keep = tp && nt && !g_predraw[t_rc].phase && !g_capture_draw.images && g_settings.shadows &&
-                    (!mapped || vk_pool_gpu_gen());
+    int part_keep = (u32)stage < DS_GFX_STAGES && nt && !g_predraw[t_rc].phase && !g_capture_draw.images &&
+                    g_settings.shadows && (!mapped || vk_pool_gpu_gen());
+    if (part_keep && stage == ST_FS && !state_check() && g_fs_part_miss[t_rc] >= 64 &&
+        (++g_fs_part_probe[t_rc] & 63u) != 0)
+        part_keep = 0;
     int part_check = 0;
     u64 own_set = 0, own_clr = 0; /* the own bits this part sets and clears, made in full (part_check) */
-    TexPart part_was;
+    TexPart* const part_was = &g_tex_part_was[t_rc];
     u64 part_key = 0, part_fixed = 0;
-    if (tp) tp->drawn = 0;
-    const u32 part_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed);
-    const u64 part_gw = gpu_mem_generation(); /* before the part's lookups: a write during them is newer */
+    u32 part_epoch = 0;
+    u64 part_gw = 0;
     if (part_keep) {
+        part_epoch = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed);
+        part_gw = gpu_mem_generation(); /* before the part's lookups: a write during them is newer */
         part_fixed = tex_part_fixed(s, stage, rt, zt, n,
                                     (u32)images->sampled_general << 2 | (u32)(fb != NULL) << 1 | (u32)(scaled != NULL),
                                     (u32)table << 1 | (u32)(table && recorded && !addressed && !fetch), mapped);
         u64 part_in[VK_PART_INS];
         tex_part_inputs(ds, mapped, g_map_draw.state, part_epoch, part_in);
         part_key = tex_part_key(part_fixed, part_in, hs, nt);
+        tp = &g_tex_part[t_rc][part_key & (TEX_PART_SLOTS - 1)];
+        tp->drawn = 0;
         int held = tex_part_held(tp, part_key, nt, res, hs);
         if (g_settings.draw_timing) { /* the first input that is not the stage's last key's */
             if (!held) {
@@ -7820,7 +8527,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         }
         if (held && state_check()) { /* made again in full, and compared after the loop */
             part_check = 1;
-            part_was = *tp;
+            *part_was = *tp;
             held = 0;
         }
         if (held) {
@@ -7851,10 +8558,13 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                 for (u32 k = 0; k < tp->nwhy; k++) vk_pool_gpu_count(tp->why[k]);
             }
             tex_part_count(0);
+            if (stage == ST_FS) g_fs_part_miss[t_rc] = 0;
             tp->drawn = part_key;
+            g_tex_part_last[t_rc][stage] = tp;
             goto tex_part_done;
         }
         tex_part_count(1);
+        if (stage == ST_FS && g_fs_part_miss[t_rc] < 64) g_fs_part_miss[t_rc]++;
         tp->key = 0; /* made again below: only the counts, as the arrays are written before they are read */
         tp->gw = part_gw;
         tp->tex_pool = ds->bind.tex_pool;
@@ -7877,6 +8587,8 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                        !g_predraw[t_rc].phase && !g_predraw[t_rc].probe && !g_capture_draw.images &&
                        (images->sampled_general || g_vk.has_unified_layouts) /* the slot's layout is GENERAL */ &&
                        !ds->bind.smp_mode;
+    TicNow tic_tnow = {0};
+    int tic_have_now = 0;
     for (int i = 0; i < nt; i++) {
         ShTex* st = &s->si.tex[i];
         if (st->flags & SNX_TEX_INDEXED) continue;
@@ -7893,7 +8605,8 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         int predrawn = g_predraw[t_rc].phase == 1 && stage == ST_FS && predraw_k < g_predraw[t_rc].n;
         u32 handle = predrawn                ? g_predraw[t_rc].tex[predraw_k].handle
                                              : hs[i];
-        if ((handle & 0xFFFFFu) <= ds->bind.tex_max && g_tic_seen[t_rc][handle & 0xFFFFFu] != tic_stamp()) {
+        if (g_settings.draw_timing && (handle & 0xFFFFFu) <= ds->bind.tex_max &&
+            g_tic_seen[t_rc][handle & 0xFFFFFu] != tic_stamp()) {
             g_tic_seen[t_rc][handle & 0xFFFFFu] = tic_stamp();
             g_stats.n.slot[VK_SLOT_TICS]++;
         }
@@ -7913,23 +8626,24 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         int tic_mk = 0, tic_chk = 0;
         if (tic_on && !predrawn && tic_slot_plain(&s->si, i, &ds->bind, handle) &&
             (tic = tic_state_at(handle))) {
+            if (!tic_have_now) {
+                tic_tnow = tic_now();
+                tic_have_now = 1;
+            }
             const u32 cls = shader_map_class(st);
             tic_how = tic_how_of(&s->si, i, want, num);
             const TexRes* fr = res && res[i].have && res[i].handle == handle ? &res[i] : NULL;
-            const int why = tic_check(tic, ds, handle, tic_how, fr, rt, zt, n, cls, st->shadow != 0, &tic_slot);
+            const int why = tic_check(tic, ds, handle, tic_how, fr, rt, zt, n, cls, st->shadow != 0, &tic_tnow, &tic_slot);
+            if (why != TIC_COLD) tic_have_now = 0;
             if (why == TIC_COLD && !state_check()) {
                 g_tic.n.cold++;
                 Surf* t = tic->t;
                 const VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
                 if (t->is_rt) note_read(t); /* as a target's lookup notes its read (TexRecent) */
                 if (g_draw_depth == 1) bp_sampled(t);
-                if (part_keep) {
-                    tp->bp[tp->nbp++] = t;
-                    tp->bp[tp->nbp++] = t;
-                }
+                if (part_keep) tp->bp[tp->nbp++] = t;
                 if (st->shadow && !g_settings.shadows) shadow_map_sampled(t);
-                if (!g_spirv_translate.pool_map || !vk_surf_read_covered(t))
-                    vk_surf_use(vk_cmd(), t, layout, VK_SAMPLED_STAGES, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+                vk_surf_use_sampled_fast(t, layout, 1);
                 if (part_keep) {
                     tp->use[tp->nuse] = t;
                     tp->slot[tp->nuse] = (u32)i;
@@ -8120,8 +8834,7 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         else if (view) {
             /* with the pool map, a read whose surface's write a batch at the writer covers takes no barrier of its own
                (vk_surf_written_flush) */
-            if (!g_spirv_translate.pool_map || !vk_surf_read_covered(t))
-                vk_surf_use(vk_cmd(), t, layout, VK_SAMPLED_STAGES, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+            vk_surf_use_sampled_fast(t, layout, 1);
             if (part_keep) {
                 tp->use[tp->nuse] = t;
                 tp->slot[tp->nuse] = (u32)i;
@@ -8271,18 +8984,21 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
         tp->own_clr = own_clr;
         tp->key = tp->drawn = part_key;
         tp->surf_epoch = part_epoch;
+        g_tex_part_last[t_rc][stage] = tp;
     }
     if (part_check) { /* the part as it was kept, against the part made in full */
-        int same = part_keep && tp->nw == part_was.nw && tp->nuse == part_was.nuse && tp->ntake == part_was.ntake &&
-                   tp->nwhy == part_was.nwhy && tp->own_set == part_was.own_set && tp->own_clr == part_was.own_clr &&
-                   tp->scaled[0] == part_was.scaled[0] && tp->scaled[1] == part_was.scaled[1] &&
-                   !memcmp(tp->take, part_was.take, tp->ntake * sizeof *tp->take) &&
-                   !memcmp(tp->why, part_was.why, tp->nwhy) && (!table || !memcmp(tp->words, part_was.words, (size_t)nt * sizeof *words));
+        int same = part_keep && tp->nw == part_was->nw && tp->nuse == part_was->nuse && tp->ntake == part_was->ntake &&
+                   tp->nwhy == part_was->nwhy && tp->own_set == part_was->own_set && tp->own_clr == part_was->own_clr &&
+                   tp->scaled[0] == part_was->scaled[0] && tp->scaled[1] == part_was->scaled[1] &&
+                   !memcmp(tp->take, part_was->take, tp->ntake * sizeof *tp->take) &&
+                   !memcmp(tp->why, part_was->why, tp->nwhy) &&
+                   (!table || !memcmp(tp->words, part_was->words, (size_t)nt * sizeof *words));
         for (u32 k = 0; same && k < tp->nw; k++)
-            same = tp->wbind[k] == part_was.wbind[k] && tp->wii[k].imageView == part_was.wii[k].imageView &&
-                   tp->wii[k].sampler == part_was.wii[k].sampler && tp->wii[k].imageLayout == part_was.wii[k].imageLayout;
+            same = tp->wbind[k] == part_was->wbind[k] && tp->wii[k].imageView == part_was->wii[k].imageView &&
+                   tp->wii[k].sampler == part_was->wii[k].sampler &&
+                   tp->wii[k].imageLayout == part_was->wii[k].imageLayout;
         for (u32 k = 0; same && k < tp->nuse; k++)
-            same = tp->use[k] == part_was.use[k] && tp->use_layout[k] == part_was.use_layout[k];
+            same = tp->use[k] == part_was->use[k] && tp->use_layout[k] == part_was->use_layout[k];
         atomic_fetch_add_explicit(&g_tex_part_chk[0], 1, memory_order_relaxed);
         if (!same) {
             atomic_fetch_add_explicit(&g_tex_part_chk[1], 1, memory_order_relaxed);
@@ -8290,12 +9006,15 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** 
                       "vulkan: draw_state_check: a kept textures part of stage %d shader %016llx came out other made in "
                       "full (%s; own bits %llx/%llx against %llx/%llx, %u takes against %u)\n",
                       stage, (unsigned long long)s->hash, part_keep ? "the same slots' ways" : "a slot that cannot be kept",
-                      (unsigned long long)own_set, (unsigned long long)own_clr, (unsigned long long)part_was.own_set,
-                      (unsigned long long)part_was.own_clr, tp->ntake, part_was.ntake);
+                      (unsigned long long)own_set, (unsigned long long)own_clr, (unsigned long long)part_was->own_set,
+                      (unsigned long long)part_was->own_clr, tp->ntake, part_was->ntake);
         }
     }
 tex_part_done:
-    if (rec_n && !table_words(&d, set, shader_vk_set(s->stage), rec, rec_n)) return VK_NULL_HANDLE;
+    if (rec_n) {
+        if (!table_words(&d, set, shader_vk_set(s->stage), rec, rec_n)) return VK_NULL_HANDLE;
+        if ((u32)vs_fs < 2) g_stage_cb[t_rc][vs_fs].has_tw = 1;
+    }
     SNX_ZONE_END(ztex);
     g_ph.ss_m[2] = ph_now();
     /* by the bindings' stage (DsBindings): an Ounce's task and mesh programs' last */
@@ -8690,7 +9409,9 @@ typedef struct {
    pipeline takes it dynamic then, so binding another keeps it; a draw before it is set reads a layout of the driver's */
 static void vertex_input_set(VkCommandBuffer cb, const VertexPlan* pl, int fresh) {
     const VertexLayout* vi = &pl->vi;
-    if (!fresh && g_dyn[t_rc].vi_set && !memcmp(&g_dyn[t_rc].vi, vi, sizeof *vi) &&
+    if (!fresh && g_dyn[t_rc].vi_set && g_dyn[t_rc].vi.nbind == vi->nbind && g_dyn[t_rc].vi.nattr == vi->nattr &&
+        !memcmp(g_dyn[t_rc].vi.bind, vi->bind, vi->nbind * sizeof *vi->bind) &&
+        !memcmp(g_dyn[t_rc].vi.attr, vi->attr, vi->nattr * sizeof *vi->attr) &&
         !memcmp(g_dyn[t_rc].vi_stride, pl->stride, vi->nbind * sizeof *pl->stride))
         return;
     VkVertexInputBindingDescription2EXT b[33];
@@ -8710,8 +9431,13 @@ static void vertex_input_set(VkCommandBuffer cb, const VertexPlan* pl, int fresh
                                                     .format = (VkFormat)vi->attr[i].format,
                                                     .offset = vi->attr[i].offset};
     g_dyn[t_rc].vi_set = 1;
-    g_dyn[t_rc].vi = *vi;
-    memcpy(g_dyn[t_rc].vi_stride, pl->stride, vi->nbind * sizeof *pl->stride);
+    g_dyn[t_rc].vi.nattr = vi->nattr;
+    g_dyn[t_rc].vi.nbind = vi->nbind;
+    if (vi->nattr) memcpy(g_dyn[t_rc].vi.attr, vi->attr, vi->nattr * sizeof *vi->attr);
+    if (vi->nbind) {
+        memcpy(g_dyn[t_rc].vi.bind, vi->bind, vi->nbind * sizeof *vi->bind);
+        memcpy(g_dyn[t_rc].vi_stride, pl->stride, vi->nbind * sizeof *pl->stride);
+    }
     rec_CmdSetVertexInputEXT(cb, vi->nbind, b, vi->nattr, a);
 }
 /* what a pipeline key takes from the surfaces drawn to: the color slots up to the last bound one, those drawn to,
@@ -8782,10 +9508,10 @@ typedef struct {
     /* draw_slots=3: each used shader's fold seal (fold_seal_holds): the bindings of the banks its translation read
        words of, and the write tracking's epoch and clock and the GPU-side writes' generation when its words held */
     struct {
-        u64 bind, gw, adds, bgen, wgen, mmu;
-        u64 cpu[SEAL_SPANS];
+        u64 bind, gw, padds, uma, bgen, wgen, mmu;
+        u64 gva[SEAL_SPANS], cpu[SEAL_SPANS];
         u32 len[SEAL_SPANS];
-        u32 epoch, ok, fold, spans; /* spans: SEAL_SPANS + 1 when the banks' pages are not known */
+        u32 epoch, wseen, ok, fold, spans, seen; /* spans: SEAL_SPANS + 1 when the banks' pages are not known */
     } seal[6];
 } DrawKept;
 /* a group's hash at a generation (g_draw[t_rc].group) */
@@ -8822,6 +9548,11 @@ static void draw_differs(const char* what) {
 /* the next draw keeps nothing of the last one's. The table's entries stay: only draws of the guest's own state make
    them, and each is checked as a draw takes it */
 static void kr_forget(void);
+static void kr_drop_found(u32 found);
+static void kr_drop_all(u32 slot);
+static void cont_hist_forget(void);
+static void cont_hist_drop_found(u32 found);
+static void cont_hist_flush(void);
 static void draw_forget(void) {
     g_draw[t_rc].last = 0;
     kr_forget();
@@ -8832,12 +9563,15 @@ static void draw_drop(u32 i) {
     g_draw[t_rc].e[i].sh.vs = NULL;
     if (i >= DRAW_TABLE) g_draw[t_rc].tag[(i - DRAW_TABLE) / DRAW_WAYS][(i - DRAW_TABLE) % DRAW_WAYS] = 0;
     if (g_draw[t_rc].last == i) g_draw[t_rc].last = 0;
+    kr_drop_found(i);
+    cont_hist_drop_found(i);
 }
 const VkSh* vk_render_last_fs(void) { return g_draw[t_rc].fs; }
 void vk_render_draws_forget(void) {
     for (u32 slot = 0; slot < RC_SLOTS; slot++) { /* every slot's (RC_SLOTS) */
         memset(g_draw[slot].tag, 0, sizeof g_draw[slot].tag);
         g_draw[slot].last = 0; /* draw_forget's */
+        kr_drop_all(slot);
     }
     /* and the constant buffers, views and samplers a later draw takes past its submission or in its frame: a loaded
        state's surfaces and buffers can be other objects at the same addresses */
@@ -8854,6 +9588,7 @@ void vk_render_draws_forget(void) {
     memset(g_storage_recent, 0, sizeof g_storage_recent);
     memset(g_cb_windows, 0, sizeof g_cb_windows);
     memset(g_table_words, 0, sizeof g_table_words);
+    cont_hist_forget();
 }
 /* group i of g_draw_groups of ds hashed: the hash its generation had, or (check: also, to compare) its bytes'. The
    targets' formats have no struct: what target_formats_differ (gpu/maxwell/draw_state.c) compares is hashed */
@@ -8974,41 +9709,129 @@ static int seal_pages_hold(FoldSeal* f) {
     if (w == f->wgen) return 1;
     if (f->spans > SEAL_SPANS) return 0;
     for (u32 j = 0; j < f->spans; j++)
-        if (vk_cbv_since(f->cpu[j], f->len[j], f->wgen)) return 0;
+        if (pend_hit_guest(&g_vk_cbv_pend, f->cpu[j], f->len[j]) && vk_cbv_since(f->cpu[j], f->len[j], f->wgen))
+            return 0;
     f->wgen = w;
     return 1;
 }
-/* whether the bindings of seal f's banks are those it was made with, for a seal of folded words */
-static int seal_bind_holds(FoldSeal* f, const DsState* ds, const VkSh* s) {
-    if (f->bgen == ds->gen[DS_BIND]) return 1;
-    if (vk_shader_cb_bind_sum(ds, s, 0) != f->bind) return 0;
-    f->bgen = ds->gen[DS_BIND];
-    return 1;
-}
-static int fold_seal_holds(DrawKept* e, int i, const DsState* ds, const VkSh* s, u32 epoch, int chosen) {
+typedef struct {
+    int valid;
+    const PendPages* cbv_p;
+    u64 gw, padds, uma, mmu, wgen;
+    u32 fold;
+} FoldStamps;
+static int fold_seal_holds(DrawKept* e, int i, const DsState* ds, const VkSh* s, u32 epoch, int chosen,
+                           FoldStamps* fs) {
     FoldSeal* f = &e->seal[i];
-    const u64 gw = gpu_mem_generation(), adds = cb_adds(), mmu = gmmu_changes();
-    const u32 fold = vk_shader_fold_gen();
+    if (!fs->valid) {
+        fs->cbv_p = vk_cbv_pend_table();
+        const u64 cbv_adds = atomic_load_explicit(&fs->cbv_p->adds, memory_order_relaxed);
+        fs->gw = gpu_mem_generation();
+        fs->padds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) - cbv_adds;
+        fs->uma = vk_uma_fast() ? vk_uma_writes() : 0;
+        fs->mmu = gmmu_changes();
+        fs->fold = vk_shader_fold_gen();
+        fs->wgen = vk_cbv_wgen();
+        fs->valid = 1;
+    }
+    const u64 gw = fs->gw, padds = fs->padds, uma = fs->uma, mmu = fs->mmu;
+    const u32 fold = fs->fold;
     const int k = chosen ? SLOT_CHOSEN_KEPT : SLOT_SEAL_KEPT;
-    if (f->ok && f->epoch == epoch && f->gw == gw && f->adds == adds && f->fold == fold && f->mmu == mmu &&
-        (chosen ? f->bind == vk_shader_cb_bind_sum(ds, s, 1)
-                : seal_bind_holds(f, ds, s) && vk_shader_cb_inline_hold(ds, s)) &&
-        seal_pages_hold(f)) {
-        g_slot_n[k]++;
-        if (g_settings.draw_state_check && !(chosen ? vk_shader_chosen(ds, s) : vk_shader_cb_hold(ds, s)))
-            slot_wrong(chosen ? "chosen translation" : "folded constant buffer words");
-        return 1;
+    int have_seen = 0, have_bind = 0, same_spans = 0;
+    u32 old_seen = 0;
+    u64 cur_bind = 0;
+    if (f->ok && f->fold == fold) {
+        have_seen = 1;
+        old_seen = f->seen;
+        const int st = s->stage == ST_TS ? DS_TASK : s->stage == ST_MS ? DS_MESH : s->stage <= ST_FS ? s->stage : 0;
+        int any_inline = 0;
+        if (!chosen && f->bgen == ds->gen[DS_BIND]) {
+            cur_bind = f->bind;
+            have_bind = 1;
+            for (u32 m = old_seen; m; m &= m - 1) {
+                if (ds_cb_inline(ds, st, snx_ctz32(m)).bytes) {
+                    any_inline = 1;
+                    break;
+                }
+            }
+        } else {
+            u64 h = VK_FIB_MULT;
+            for (u32 m = old_seen; m; m &= m - 1) {
+                const u32 idx = snx_ctz32(m);
+                const DsCbBlock in = ds_cb_inline(ds, st, idx);
+                if (in.bytes) any_inline = 1;
+                const u64 w[3] = {in.bytes ? (u64)idx | 1ull << 32 : idx,
+                                  in.bytes ? ds->bind.cb_inline[st][idx] : ds->bind.cb_addr[st][idx],
+                                  in.bytes ? (chosen ? ds_cb_inline_gen(ds, st, idx) : 0) : ds->bind.cb_size[st][idx]};
+                for (u32 j = 0; j < 3; j++) h = (h ^ w[j]) * VK_FIB_MULT;
+            }
+            cur_bind = h;
+            have_bind = 1;
+            if (!chosen && cur_bind == f->bind) f->bgen = ds->gen[DS_BIND];
+        }
+        same_spans = cur_bind == f->bind && f->mmu == mmu;
+        if (same_spans && (!f->spans || f->uma == uma) &&
+            (chosen || !any_inline || vk_shader_cb_inline_hold(ds, s))) {
+            int hold = 1;
+            if (f->spans > SEAL_SPANS)
+                hold = f->epoch == epoch && f->gw == gw && f->padds == padds && f->wgen == fs->wgen;
+            else if (f->spans) {
+                if (!seal_pages_hold(f)) hold = 0;
+                if (hold && f->epoch != epoch) {
+                    for (u32 j = 0; j < f->spans && hold; j++)
+                        if (vk_written_since_nolock(GP(f->cpu[j]), f->len[j], f->wseen)) hold = 0;
+                    if (hold) f->epoch = epoch;
+                }
+                if (hold && f->gw != gw) {
+                    for (u32 j = 0; j < f->spans && hold; j++)
+                        if (gpu_mem_dirty_since(f->gw, f->gva[j], f->len[j])) hold = 0;
+                    if (hold) f->gw = gw;
+                }
+                if (hold && f->padds != padds) {
+                    const PendPages* const cbv_p = fs->cbv_p;
+                    for (u32 j = 0; j < f->spans && hold; j++)
+                        if (pend_hit_beyond(&g_pend_any, cbv_p, f->cpu[j] >> 12,
+                                            (f->cpu[j] + f->len[j] - 1) >> 12))
+                            hold = 0;
+                    if (hold) f->padds = padds;
+                }
+            }
+            if (hold) {
+                g_slot_n[k]++;
+                if (g_settings.draw_state_check && !(chosen ? vk_shader_chosen(ds, s) : vk_shader_cb_hold(ds, s)))
+                    slot_wrong(chosen ? "chosen translation" : "folded constant buffer words");
+                return 1;
+            }
+        }
     }
     g_slot_n[k + 1]++;
     f->ok = 0;
-    const u64 wgen = vk_cbv_wgen(); /* before the words are read */
+    fs->valid = 0;
+    const u64 wgen = fs->wgen; /* before the words are read */
+    const u32 wseen = vk_ww_now();
     if (!(chosen ? vk_shader_chosen(ds, s) : vk_shader_cb_hold(ds, s))) return 0;
-    *f = (FoldSeal){.ok = 1, .bind = vk_shader_cb_bind_sum(ds, s, chosen), .bgen = ds->gen[DS_BIND], .gw = gw,
-                    .adds = adds, .mmu = mmu, .wgen = wgen, .epoch = epoch, .fold = fold};
-    u64 gva[SEAL_SPANS];
-    f->spans = vk_shader_cb_spans(ds, s, chosen, gva, f->len, SEAL_SPANS);
-    for (u32 j = 0; j < f->spans && f->spans <= SEAL_SPANS; j++)
-        if (gmmu_run(gva[j], f->len[j], &f->cpu[j]) != f->len[j]) f->spans = SEAL_SPANS + 1;
+    const u32 seen = have_seen ? old_seen : vk_shader_cb_banks(s, chosen);
+    const u64 bind = have_bind ? cur_bind : vk_shader_cb_bind_sum_mask(ds, s->stage, seen, chosen);
+    f->ok = 1;
+    f->bind = bind;
+    f->bgen = ds->gen[DS_BIND];
+    f->gw = gw;
+    f->padds = padds;
+    f->uma = uma;
+    f->mmu = mmu;
+    f->wgen = wgen;
+    f->epoch = epoch;
+    f->wseen = wseen;
+    f->fold = fold;
+    f->seen = seen;
+    if (!same_spans) {
+        /* defer vk_shader_cb_spans + gmmu_run until this binding is actually reused (avoids per-object UBO churn) */
+        f->spans = SEAL_SPANS + 2;
+    } else if (f->spans == SEAL_SPANS + 2) {
+        f->spans = vk_shader_cb_spans(ds, s, chosen, f->gva, f->len, SEAL_SPANS);
+        for (u32 j = 0; j < f->spans && f->spans <= SEAL_SPANS; j++)
+            if (gmmu_run(f->gva[j], f->len[j], &f->cpu[j]) != f->len[j]) f->spans = SEAL_SPANS + 1;
+    }
     if (chosen && vk_shader_chosen_unsure(ds, s)) f->ok = 0; /* this draw's, but the next one asks again */
     return 1;
 }
@@ -9031,9 +9854,8 @@ static int vertex_format_replan(DrawKept* e, const DsState* ds) {
         g_replans[1]++;
         return 0;
     }
-    PipeKey k = e->k;
     VertexPlan pl;
-    if (!vertex_plan_make(ds, s->vs, 0, &k, &pl) || memcmp(&k, &e->k, sizeof k)) {
+    if (e->k.fetch != (u32)(s->vs->si.vertex_fetch != 0) || !vertex_plan_make(ds, s->vs, 0, NULL, &pl)) {
         g_replans[1]++;
         return 0;
     }
@@ -9110,14 +9932,15 @@ static int draw_holds(DrawKept* e, const DsState* ds, u32 topology, int mesh, u3
 static int draw_shaders_hold(DrawKept* e, const DsState* ds, u32 epoch) {
     const VkSh* used[6];
     used_shaders(e, used);
+    FoldStamps fs = {.valid = 0};
     for (int i = 0; i < 6; i++) {
-        if (!used[i]) continue;
+        if (!used[i] || (i == 5 && used[5] == used[4])) continue;
         if (e->not_top >> i & 1) {
-            if (!(g_settings.draw_slots >= 3 ? fold_seal_holds(e, i, ds, used[i], epoch, 1)
+            if (!(g_settings.draw_slots >= 3 ? fold_seal_holds(e, i, ds, used[i], epoch, 1, &fs)
                                              : vk_shader_chosen(ds, used[i])))
                 return hold_no(HOLD_CHOSEN);
-        } else if (used[i]->cbr.n &&
-                   !(g_settings.draw_slots >= 3 ? fold_seal_holds(e, i, ds, used[i], epoch, 0) : vk_shader_cb_hold(ds, used[i])))
+        } else if (used[i]->cbr.n && !(g_settings.draw_slots >= 3 ? fold_seal_holds(e, i, ds, used[i], epoch, 0, &fs)
+                                                                  : vk_shader_cb_hold(ds, used[i])))
             return hold_no(HOLD_CB);
     }
     return 1;
@@ -9177,7 +10000,12 @@ static u32 draw_find(const DsState* ds, u32 topology, int mesh, u32 epoch, int c
         if (g_draw[t_rc].tag[set][w] != mix || memcmp(&e->key, key, sizeof *key)) continue;
         met = 1;
         if (found && (i32)(e->used - g_draw[t_rc].e[found].used) < 0) continue; /* the latest of those that hold */
-        if (draw_holds_timed(e, ds, topology, mesh, epoch)) found = i;
+        if (draw_holds_timed(e, ds, topology, mesh, epoch))
+            found = i;
+        else if (t_hold_why == HOLD_CODE) {
+            g_draw[t_rc].tag[set][w] = 0; /* code written since e's marks: e can never hold again */
+            kr_drop_found(i);
+        }
     }
     if (!met) g_hold_fail[HOLD_NONE]++;
     if (!found) return 0;
@@ -9206,6 +10034,7 @@ static u32 draw_keep(const DsState* ds, const DrawKey* key, u32 found, u32 epoch
                      const FsKey* fk, VkSh* fs, const TargetFormats* tf, const VertexPlan* pl, const PipeKey* k,
                      VkPipeline pipe) {
     u32 slot = draw_slot(key, found);
+    kr_drop_found(slot);
     DrawKept* e = &g_draw[t_rc].e[slot];
     e->key = *key;
     g_stats.n.made++;
@@ -9569,8 +10398,8 @@ static int fetch_size_known(u32 size) {
    have. 0 when the draw is skipped */
 static int fetch_plan(const DsVertexFormat* vf, u32 in_mask, VertexPlan* pl) {
     VertexLayout* vi = &pl->vi;
-    for (u32 i = 0; i < 32; i++) {
-        if (!(in_mask >> i & 1)) continue;
+    for (u32 m = in_mask; m; m &= m - 1) {
+        const u32 i = snx_ctz32(m);
         const u32 sbuf = vf->stream[i], off = vf->offset[i], size = vf->size[i];
         u32 ty = vf->type[i];
         const int known = fetch_size_known(size) && ty >= 1 && ty <= 7 && !(size == 0x31 && (ty == 3 || ty == 4));
@@ -9620,8 +10449,10 @@ static int vertex_plan_make(const DsState* ds, const VkSh* vs, int mesh, PipeKey
     const DsVertexBuffers* vb = &ds->vbuf;
     const DsVertexFormat* vf = &ds->vfmt;
     *pl = (VertexPlan){0};
-    k->vi = (VertexLayout){0};
-    for (u32 w = 0; w < 16; w++) k->vs_fetch[w] = 0;
+    if (k) {
+        k->vi = (VertexLayout){0};
+        for (u32 w = 0; w < 16; w++) k->vs_fetch[w] = 0;
+    }
     /* vertex streams: each used guest stream is a binding, and so is an attribute at an offset past the device's
        limit or reaching past its stream's stride (it is read from its own offset there); one more holds the 0,0,0,1
        of attributes without data (an attribute marked constant, a stream disabled, or a format the device
@@ -9632,7 +10463,7 @@ static int vertex_plan_make(const DsState* ds, const VkSh* vs, int mesh, PipeKey
     u32 maxbind = lim->maxVertexInputBindings < 33 ? lim->maxVertexInputBindings : 33;
     /* a vertex program that fetches its own attributes: the plan's bindings only find the streams (fetch_plan) */
     const int fetch = vs->si.vertex_fetch && !mesh;
-    k->fetch = (u32)fetch;
+    if (k) k->fetch = (u32)fetch;
     if (!fetch && nloc < 32 && (vs->si.in_mask >> nloc)) {
         LOG_LIMIT(1, "vulkan: a vertex shader reads attributes past the %u this GPU has (draw skipped)\n", nloc);
         return 0;
@@ -9644,10 +10475,11 @@ static int vertex_plan_make(const DsState* ds, const VkSh* vs, int mesh, PipeKey
     if (fetch && !fetch_plan(vf, vs->si.in_mask, pl)) return 0;
     /* the fetch constants of a program that declares them take the plan's formats (an SM86 program declares none,
        and reads the record's) */
-    if (fetch && (vs->si.spec & SH_SPEC_FETCH_DECLARED) && !g_vk.fetch_unnamed)
+    if (k && fetch && (vs->si.spec & SH_SPEC_FETCH_DECLARED) && !g_vk.fetch_unnamed)
         vk_pipe_vs_fetch(vs->si.fetch_attrs, pl->fetch, k->vs_fetch);
-    for (u32 i = 0; i < nloc && !over && !fetch; i++) {
-        if (!(vs->si.in_mask & (1u << i))) continue;
+    const u32 loc_mask = nloc < 32 ? ((1u << nloc) - 1u) : ~0u;
+    for (u32 m = !fetch ? (vs->si.in_mask & loc_mask) : 0; m && !over; m &= m - 1) {
+        const u32 i = snx_ctz32(m);
         u32 sbuf = vf->stream[i], off = vf->offset[i], size = vf->size[i], ty = vf->type[i];
         VkFormat fmt = attr_format(size, ty, (vf->bgra >> i) & 1);
         int is_int = ty == 3 || ty == 4,
@@ -9735,7 +10567,7 @@ static int vertex_plan_make(const DsState* ds, const VkSh* vs, int mesh, PipeKey
         pl->stride[b] = (st + 3) & ~3u; /* a multiple of 2 or 4, and of the words restride writes */
         if (!g_vk.has_dynamic_stride) vi->bind[b].stride = (u32)pl->stride[b];
     }
-    if (!g_vk.vertex_input_dynamic && !fetch) k->vi = *vi;
+    if (k && !g_vk.vertex_input_dynamic && !fetch) k->vi = *vi;
     return 1;
 }
 static int draw_key(const DsState* ds, const DrawShaders* sh, const VkSh* fs, Surf* const* rt, const Surf* zt, u32 n,
@@ -9999,7 +10831,10 @@ static void index_barrier(VkCommandBuffer cb, VkPipelineStageFlags2 src_stage, V
 static void fetch_records(const VertexPlan* pl, const VkBuffer* vbuf, const VkDeviceSize* voff,
                           const VkDeviceSize* vsize, u32 rec[32][4], u32 divisor[32]) {
     u64 base[33];
-    for (u32 b = 0; b < pl->vi.nbind; b++) base[b] = vbuf[b] && vsize[b] ? vk_buffer_address(vbuf[b]) + voff[b] : 0;
+    const VkBuffer mir_buf = vk_mirror_buffer();
+    const u64 mir_addr = g_vk_mir_addr;
+    for (u32 b = 0; b < pl->vi.nbind; b++)
+        base[b] = vbuf[b] && vsize[b] ? (vbuf[b] == mir_buf ? mir_addr : vk_buffer_address(vbuf[b])) + voff[b] : 0;
     for (u32 i = 0; i < 32; i++) {
         rec[i][0] = rec[i][1] = rec[i][2] = 0;
         rec[i][3] = pl->fetch[i];
@@ -10600,7 +11435,7 @@ typedef struct {
 static void prep_stamps(PrepStamps* st) {
     *st = (PrepStamps){
         .gw = gpu_mem_generation(),
-        .adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + vk_uma_writes(),
+        .adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + (vk_uma_fast() ? vk_uma_writes() : 0),
         .cs_adds = vk_compute_adds(),
         .gfx_adds = vk_buf_adds(),
         .img_adds = vk_gfx_image_adds(),
@@ -10654,18 +11489,34 @@ static int tex_res_same(const TexRes* a, const TexRes* b) {
    kept entry (draw_find): the groups but the bindings, vertex buffers, indices and inline blocks, the bindings past
    the banks, the draw's fields but its numbers (kr_call). The fragment program's handles are the fragment key memo's
    (g_fs_last), read again from the banks */
-#define KR_FREE (1u << DS_BIND | 1u << DS_VBUF | 1u << DS_INDEX | 1u << DS_INLINE)
+#define KR_FREE       (1u << DS_BIND | 1u << DS_VBUF | 1u << DS_INDEX | 1u << DS_INLINE | 1u << DS_VIEWPORTS)
+#define KR_KEY_GROUPS (1u << DS_PROGRAMS | 1u << DS_BLEND | 1u << DS_RASTER_KEY | 1u << DS_XFB | 1u << DS_TARGET_FORMATS)
+#define KR_SET_BITS   8
+#define KR_SETS       (1u << KR_SET_BITS)
+#define KR_WAYS       4
+#define KR_SLOTS      (KR_SETS * KR_WAYS)
 enum { KR_NONE, KR_ENTRY, KR_GROUPS, KR_CALL, KR_STAMPS, KR_HANDLES, KR_OTHER, KR_WHYS };
 typedef struct {
-    int valid;
-    u32 owner;
+    int valid, fvalid;
+    u32 owner, used;
+    const DsState* ds;
+    u64 dyn_key;
     u64 gen[DS_GENS];
     DsBindings bind;
     DrawCall dc; /* kr_call's */
+    u32 fhandles[SH_MAXTEX];
+    TexOver fover[SH_MAXTEX];
     DrawPrep p;
 } KeptResolve;
-static KeptResolve g_kr[RC_SLOTS];
-static KeptResolve* kr_last(void) { return &g_kr[t_rc]; }
+static struct {
+    KeptResolve e[KR_SLOTS];
+    u32 cur;
+    int cur_valid;
+    u32 use;
+} g_kr[RC_SLOTS];
+static KeptResolve g_kr_empty; /* always valid == 0 */
+static KeptResolve* kr_last(void) { return g_kr[t_rc].cur_valid ? &g_kr[t_rc].e[g_kr[t_rc].cur] : &g_kr_empty; }
+static u32 kr_set_idx(u32 found) { return ((found * 2654435761u) >> (32 - KR_SET_BITS)) * KR_WAYS; }
 /* why a draw of the full setup kept no continuation for the draw after it (cont_keep), for the stats line: the first
    of these that holds */
 enum {
@@ -10689,7 +11540,48 @@ static struct {
     u64 taken, checked, why[KR_WHYS], vtex;
     int unkept; /* why the last resolve was not kept: NK_KR_* */
 } g_kr_stats;
-static void kr_forget(void) { kr_last()->valid = 0; }
+static void kr_forget(void) { g_kr[t_rc].cur_valid = 0; }
+static void kr_drop_all(u32 slot) {
+    for (u32 i = 0; i < KR_SLOTS; i++) g_kr[slot].e[i].valid = 0;
+    g_kr[slot].cur_valid = 0;
+}
+static void kr_drop_found(u32 found) {
+    if (!found) return;
+    const u32 base = kr_set_idx(found);
+    for (u32 w = 0; w < KR_WAYS; w++) {
+        const u32 idx = base + w;
+        if (g_kr[t_rc].e[idx].valid && g_kr[t_rc].e[idx].p.found == found) {
+            g_kr[t_rc].e[idx].valid = 0;
+            if (g_kr[t_rc].cur_valid && g_kr[t_rc].cur == idx) g_kr[t_rc].cur_valid = 0;
+        }
+    }
+}
+static KeptResolve* kr_alloc(u32 found) {
+    const u32 base = kr_set_idx(found);
+    for (u32 w = 0; w < KR_WAYS; w++)
+        if (g_kr[t_rc].e[base + w].valid && g_kr[t_rc].e[base + w].p.found == found) return &g_kr[t_rc].e[base + w];
+    for (u32 w = 0; w < KR_WAYS; w++)
+        if (!g_kr[t_rc].e[base + w].valid) return &g_kr[t_rc].e[base + w];
+    u32 victim = 0;
+    for (u32 w = 1; w < KR_WAYS; w++)
+        if ((i32)(g_kr[t_rc].e[base + w].used - g_kr[t_rc].e[base + victim].used) < 0) victim = w;
+    return &g_kr[t_rc].e[base + victim];
+}
+static u64 kr_dyn_key(const DsDynamic* d) {
+    return (u64)(d->depth_test != 0) | ((u64)(d->depth_write != 0) << 1) | ((u64)(d->stencil_test != 0) << 2) |
+           ((u64)(d->alpha_test != 0) << 3) | ((u64)((d->window_origin & DS_ORIGIN_LOWER_LEFT) != 0) << 4) |
+           ((u64)d->alpha_func << 8) | ((u64)d->sprite_origin << 16) | ((u64)d->clip_height << 32);
+}
+static void kr_fs_notes(const KeptResolve* r) {
+    const int nt = r->p.nf;
+    for (int i = 0; i < nt; i++) {
+        Surf* t = r->p.fres[i].t;
+        if (t && t->is_rt && t->row && !(t->gva >> 63) && vk_surf_layout(t) != VK_IMAGE_LAYOUT_UNDEFINED)
+            note_read(t);
+        if (t && r->fover[i].rt && r->fover[i].copy) note_read(r->fover[i].rt);
+    }
+    g_stats.n.tex[VK_TEX_KEPT] += (u64)nt;
+}
 static DrawPrep g_kr_cmp; /* the kept resolve a draw compares with its own (draw_state_check=1) */
 /* the draw's fields the resolve reads: all but its numbers, and whether it is indirect, not where */
 static void kr_call(const DrawCall* dc, DrawCall* out) {
@@ -10700,15 +11592,35 @@ static void kr_call(const DrawCall* dc, DrawCall* out) {
     out->indirect_count = dc->indirect_count != 0;
     out->xfb_control = dc->xfb_control != 0;
 }
-/* whether the fragment program's handles, read again from the banks, are the memo's, and its textures quiet */
-static int kr_handles_hold(KeptResolve* r, const DsState* ds, FsLast* f) {
+static int kr_call_same(const DrawCall* dc, const DrawCall* ref) {
+    if (dc->topology != ref->topology || dc->indexed != ref->indexed ||
+        (dc->indirect != 0) != (ref->indirect != 0) ||
+        (dc->indirect_count != 0) != (ref->indirect_count != 0) ||
+        (dc->xfb_control != 0) != (ref->xfb_control != 0))
+        return 0;
+    const u8* const a = (const u8*)&dc->draw_count;
+    const u8* const b = (const u8*)&ref->draw_count;
+    const size_t n = sizeof *dc - offsetof(DrawCall, draw_count);
+    size_t off = 0;
+    for (; off + 8 <= n; off += 8) {
+        u64 va, vb;
+        memcpy(&va, a + off, 8);
+        memcpy(&vb, b + off, 8);
+        if (va != vb) return 0;
+    }
+    for (; off < n; off++)
+        if (a[off] != b[off]) return 0;
+    return 1;
+}
+/* whether the fragment program's handles, read again from the banks, are the kept resolve's, and its textures quiet */
+static int kr_handles_hold(KeptResolve* r, const DsState* ds) {
     const VkSh* s0 = r->p.sh.fs0;
     if (!s0) return 1;
-    if (!f->valid || f->s0 != s0 || f->ds != ds || f->nt != r->p.nf) return 0;
+    if (!r->fvalid || r->ds != ds) return 0;
     u32 h[SH_MAXTEX];
-    tex_handles(ds, 4, ds->bind.tex_bank, &s0->si, f->nt, h);
-    if (memcmp(h, f->handles, (size_t)f->nt * sizeof *h)) return 0;
-    return fs_last_holds(f->res, f->over, f->nt, vk_ww_epoch());
+    tex_handles(ds, 4, ds->bind.tex_bank, &s0->si, r->p.nf, h);
+    if (memcmp(h, r->fhandles, (size_t)r->p.nf * sizeof *h)) return 0;
+    return fs_last_holds(r->p.fres, r->fover, r->p.nf, vk_ww_epoch());
 }
 static int g_kr_retexed; /* kr_retex gave the kept resolve new textures in the short setup (cont_ftex) */
 static u64 g_cont_ftex[3]; /* taken, a slot not cold, no map for the program (cont_ftex) */
@@ -10719,20 +11631,14 @@ static u64 g_cont_ftex[3]; /* taken, a slot not cold, no map for the program (co
    the textures past fs_key (a predraw save of a slot, programmable blending) or a new texture is a target of the
    draw. The full setup does not take it: about 480 full draws a present took the kept resolve so in one game's world,
    but the second fs_key made each kept draw 0.4 us slower, and the draws took the same time */
-static int kr_retex(KeptResolve* r, const DsState* ds) {
+static int kr_retex_handles(KeptResolve* r, const DsState* ds, const u32* h) {
     const VkSh* s0 = r->p.sh.fs0;
-    const FsLast* f = &g_fs_last[t_rc];
-    if (!s0 || !r->p.last || r->p.fk.predraw || r->p.fk.advanced_blend) return 0;
-    if (!f->valid || f->s0 != s0 || f->ds != ds || f->nt != r->p.nf) return 0;
-    { /* textures that are not quiet, with the same handles: the full setup checks them */
-        u32 h[SH_MAXTEX];
-        tex_handles(ds, 4, ds->bind.tex_bank, &s0->si, f->nt, h);
-        if (!memcmp(h, f->handles, (size_t)f->nt * sizeof *h)) return 0;
-    }
-    const FsKey was = f->fk;
+    if (!s0 || !r->p.last || r->p.fk.predraw || r->p.fk.advanced_blend || !r->fvalid || r->ds != ds) return 0;
+    const FsKey was = r->p.fk;
     TexRes res[SH_MAXTEX];
     FsKey k;
-    fs_key(ds, s0, res, r->p.last->si.out_mask, r->p.sh.rt_int, r->p.sh.rt_sint, r->p.rt, r->p.zt, r->p.n, &k);
+    fs_key_handles(ds, s0, h, res, r->p.last->si.out_mask, r->p.sh.rt_int, r->p.sh.rt_sint, r->p.rt, r->p.zt, r->p.n,
+                   &k);
     int same = k.tm == was.tm && k.ts == was.ts && k.dm == was.dm && k.rect == was.rect && k.rm == was.rm &&
                k.rs == was.rs && k.df == was.df && k.unfed == was.unfed && k.minmax == was.minmax &&
                k.queried == was.queried && !memcmp(k.query, was.query, sizeof k.query);
@@ -10747,46 +11653,116 @@ static int kr_retex(KeptResolve* r, const DsState* ds) {
         g_fs_last[t_rc].valid = 0;
         return 0;
     }
-    for (int i = 0; i < r->p.nf; i++) r->p.fres[i] = res[i];
+    memcpy(r->p.fres, res, (size_t)r->p.nf * sizeof *res);
+    const FsLast* const fl = &g_fs_last[t_rc];
+    if (fl->valid && fl->s0 == s0 && fl->ds == ds && fl->nt == r->p.nf) {
+        memcpy(r->fhandles, fl->handles, (size_t)r->p.nf * sizeof *r->fhandles);
+        memcpy(r->fover, fl->over, (size_t)r->p.nf * sizeof *r->fover);
+        r->fvalid = 1;
+    } else {
+        r->fvalid = 0;
+    }
     g_kr_retexed = 1;
     return 1;
 }
-/* whether the kept resolve holds for this draw of ds, whose kept entry (draw_find) is found, ke; last0 the last
-   draw's entry before draw_find */
+static __attribute__((noinline)) int kr_retex_from_host(KeptResolve* r, const DsState* ds, const u8* host, u32 lo) {
+    const VkSh* s0 = r->p.sh.fs0;
+    if (!s0 || !r->p.last || r->p.fk.predraw || r->p.fk.advanced_blend || !r->fvalid || r->ds != ds) return 0;
+    u32 h[SH_MAXTEX];
+    for (int i = 0; i < r->p.nf; i++) h[i] = snx_ld_le32(host + (s0->si.tex[i].cbuf_off - lo) * 4);
+    return kr_retex_handles(r, ds, h);
+}
+static int kr_retex(KeptResolve* r, const DsState* ds) {
+    const VkSh* s0 = r->p.sh.fs0;
+    if (!s0 || !r->p.last || r->p.fk.predraw || r->p.fk.advanced_blend || !r->fvalid || r->ds != ds) return 0;
+    u32 h[SH_MAXTEX];
+    tex_handles(ds, 4, ds->bind.tex_bank, &s0->si, r->p.nf, h);
+    if (!memcmp(h, r->fhandles, (size_t)r->p.nf * sizeof *h)) return 0;
+    return kr_retex_handles(r, ds, h);
+}
+/* whether every fragment texture of a KeptResolve still holds via its per-texture tex_ix entry despite global stamp
+   bumps (other buffers, surfaces, or unrelated textures) */
+static int kr_tex_ix_holds_at(KeptResolve* r, const DsState* ds, const TexStamps* now) {
+    if (!r->fvalid || r->ds != ds || ds->bind.smp_mode || !r->p.nf) return 0;
+    if (g_settings.tex_ix >= 2) tex_ev_drain();
+    u32 read_mark = 0;
+    for (int i = 0; i < r->p.nf; i++) {
+        TexRes* const fr = &r->p.fres[i];
+        if (!fr->t || r->fover[i].rt) return 0;
+        const u32 handle = r->fhandles[i];
+        if ((handle & 0xFFFFF) > ds->bind.tex_max || ((handle >> 20) & 0xFFF) > ds->bind.smp_max) return 0;
+        TexIx* e = NULL;
+        if (tex_ix_gave(fr)) {
+            TexIx* const cand = &g_tex_ix[t_rc].e[0][0] + (fr->slot - SH_MAXTEX - 1);
+            if (tex_ix_is(cand, ds, handle) && tex_ix_holds_at(cand, ds, handle, now, &read_mark)) e = cand;
+        } else {
+            TexIx* const cand = tex_ix_find_at(ds, handle, now, &read_mark);
+            if (cand && cand->sl.res.t == fr->t && !memcmp(cand->sl.res.tic, fr->tic, sizeof fr->tic) &&
+                !memcmp(cand->sl.res.tsc, fr->tsc, sizeof fr->tsc)) {
+                fr->slot = (u32)(cand - &g_tex_ix[t_rc].e[0][0]) + SH_MAXTEX + 1;
+                e = cand;
+            }
+        }
+        if (!e) return 0;
+        if (e->rt && vk_surf_layout(e->sl.res.t) == VK_IMAGE_LAYOUT_UNDEFINED) return 0;
+        e->used = ++g_tex_ix[t_rc].use;
+    }
+    return 1;
+}
+static int kr_tex_ix_holds(KeptResolve* r, const DsState* ds) {
+    const TexStamps tnow = tex_stamps_now();
+    return kr_tex_ix_holds_at(r, ds, &tnow);
+}
+/* whether the kept resolve entry r holds for this draw of ds, whose kept entry (draw_find) is found, ke */
 /* retex: the short setup, whose slots cont_ftex takes where the fragment program's handles moved (kr_retex) */
-static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0, const DrawKept* ke, u32 free,
-                    int retex) {
-    KeptResolve* r = kr_last();
+struct ContState;
+static int kr_retex_tic_fast(KeptResolve* r, const DsState* ds, const struct ContState* cs, const u8* host, u32 lo,
+                             const u32* pre_h, int only_changed);
+static int kr_entry_holds(KeptResolve* r, const DsState* ds, const DrawCall* dc, u32 found, const DrawKept* ke,
+                          u32 free, int retex, const struct ContState* retex_cs, int* why_out) {
     int why = KR_NONE;
     if (r->valid) why = KR_ENTRY;
-    if (r->valid && found && found == r->p.found && found == last0 && !memcmp(&ke->key, &r->p.key, sizeof ke->key)) {
+    if (r->valid && found && found == r->p.found && !memcmp(&ke->key, &r->p.key, sizeof ke->key)) {
         why = KR_GROUPS;
         u32 m = 0;
         for (int k = 0; k < DS_GENS; k++) m |= (u32)(ds->gen[k] != r->gen[k]) << k;
         /* a vertex format the draw's entry held for (draw_find, vertex_format_replan): the resolve reads none of it */
-        if (!(m & ~(KR_FREE | free | 1u << DS_VFORMAT)) && ds->owner == r->owner) {
+        if (!(m & ~(KR_FREE | KR_KEY_GROUPS | free | 1u << DS_VFORMAT | 1u << DS_DYNAMIC)) && ds->owner == r->owner &&
+            (!(m & (1u << DS_DYNAMIC)) || kr_dyn_key(&ds->dyn) == r->dyn_key)) {
             why = KR_CALL;
-            DrawCall c;
-            kr_call(dc, &c);
             /* the bindings past the constant buffers, but the binds' translations (DsBindings.cpu, nvn_binds): they
                move with the addresses, which the kept resolve does not compare either */
             if (!memcmp(&ds->bind.tex_pool, &r->bind.tex_pool, offsetof(DsBindings, cpu) - offsetof(DsBindings, tex_pool)) &&
-                !memcmp(&c, &r->dc, sizeof c)) {
+                kr_call_same(dc, &r->dc)) {
                 why = KR_STAMPS;
-                PrepStamps now;
-                prep_stamps(&now);
-                /* only uploads since the keep: the fragment program's handles are read again (kr_handles_hold), and
-                   its headers checked here. The other stages' textures are no part of the resolve (kr_keep) */
-                const KeptResolve* const fr = r;
-                const FsLast* const fl = &g_fs_last[t_rc];
-                if (now.gw != r->p.st.gw && fr->p.sh.fs0 && fl->valid && fl->s0 == fr->p.sh.fs0 &&
-                    uploads_only_since(r->p.st.gw, &ds->bind, fl->handles, fl->nt)) {
-                    now.gw = r->p.st.gw;
-                } else if (now.gw != r->p.st.gw && !fr->p.sh.fs0 && uploads_only_since(r->p.st.gw, &ds->bind, NULL, 0))
-                    now.gw = r->p.st.gw;
-                if (!memcmp(&now, &r->p.st, sizeof now)) {
+                int stamps_ok;
+                if (!r->p.nf) {
+                    stamps_ok = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed) == r->p.st.surf_epoch &&
+                                vk_ww_epoch() == r->p.st.ww_epoch && g_vk.shader_generation == r->p.st.shader_gen &&
+                                vk_shader_fold_gen() == r->p.st.fold_gen && (u64)vk_heaps() == r->p.st.heaps;
+                } else {
+                    PrepStamps now;
+                    prep_stamps(&now);
+                    /* only uploads since the keep: the fragment program's handles are read again (kr_handles_hold), and
+                       its headers checked here. The other stages' textures are no part of the resolve (kr_keep) */
+                    if (now.gw != r->p.st.gw && r->p.sh.fs0 && r->fvalid &&
+                        uploads_only_since(r->p.st.gw, &ds->bind, r->fhandles, r->p.nf)) {
+                        now.gw = r->p.st.gw;
+                    } else if (now.gw != r->p.st.gw && !r->p.sh.fs0 &&
+                               uploads_only_since(r->p.st.gw, &ds->bind, NULL, 0))
+                        now.gw = r->p.st.gw;
+                    stamps_ok = !memcmp(&now, &r->p.st, sizeof now);
+                    if (!stamps_ok && now.surf_epoch == r->p.st.surf_epoch && now.ww_epoch == r->p.st.ww_epoch &&
+                        now.shader_gen == r->p.st.shader_gen && now.fold_gen == r->p.st.fold_gen &&
+                        now.heaps == r->p.st.heaps && kr_tex_ix_holds(r, ds)) {
+                        r->p.st = now;
+                        stamps_ok = 1;
+                    }
+                }
+                if (stamps_ok) {
                     why = KR_HANDLES;
-                    if (kr_handles_hold(r, ds, &g_fs_last[t_rc]) || (retex && kr_retex(r, ds))) {
+                    if (kr_handles_hold(r, ds) ||
+                        (retex && ((retex_cs && kr_retex_tic_fast(r, ds, retex_cs, NULL, 0, NULL, 0)) || kr_retex(r, ds)))) {
                         why = KR_OTHER;
                         int saves = 0; /* the open pass's save attachments, which the resolve merges (predraw_run) */
                         for (u32 j = 0; g_rp[t_rc].open && j < DS_TARGETS_MAX; j++)
@@ -10798,28 +11774,80 @@ static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0,
             }
         }
     }
+    *why_out = why;
+    return 0;
+}
+static int kr_holds(const DsState* ds, const DrawCall* dc, u32 found, u32 last0, const DrawKept* ke, u32 free,
+                    int retex) {
+    (void)last0;
+    int why = KR_NONE;
+    if (kr_entry_holds(kr_last(), ds, dc, found, ke, free, retex, NULL, &why)) return 1;
     g_kr_stats.why[why]++;
     return 0;
+}
+static KeptResolve* kr_find(const DsState* ds, const DrawCall* dc, u32 found, const DrawKept* ke) {
+    if (!found) {
+        g_kr_stats.why[g_kr[t_rc].cur_valid ? KR_ENTRY : KR_NONE]++;
+        return NULL;
+    }
+    KeptResolve* r = NULL;
+    if (g_kr[t_rc].cur_valid && kr_last()->p.found == found)
+        r = kr_last();
+    else {
+        const u32 base = kr_set_idx(found);
+        for (u32 w = 0; w < KR_WAYS; w++) {
+            KeptResolve* const e = &g_kr[t_rc].e[base + w];
+            if (e->valid && e->p.found == found) {
+                r = e;
+                break;
+            }
+        }
+    }
+    if (!r) {
+        g_kr_stats.why[g_kr[t_rc].cur_valid ? KR_ENTRY : KR_NONE]++;
+        return NULL;
+    }
+    int why = KR_NONE;
+    if (kr_entry_holds(r, ds, dc, found, ke, 0, 0, NULL, &why)) return r;
+    g_kr_stats.why[why]++;
+    return NULL;
 }
 /* the draw's resolve kept for the next draw (p filled at the end of the resolve), or none: one whose tessellation
    or geometry stages read textures, or whose fragment variant numbers its slots otherwise. A vertex program's
    textures are no part of the resolve of a draw that keeps its entry: its set looks them up at each draw (stage_set_),
    and a continuation draw checks them itself (cont_vtex) */
-static void kr_keep(const DsState* ds, const DrawCall* dc) {
-    KeptResolve* r = kr_last();
+static void kr_keep(KeptResolve* r, const DsState* ds, const DrawCall* dc) {
     const DrawShaders* s = &r->p.sh;
     if ((s->tcs && s->tcs->si.ntex) || (s->tes && s->tes->si.ntex) || (s->gs && s->gs->si.ntex) || r->p.res_at == 1) {
         g_kr_stats.vtex++;
         g_kr_stats.unkept = r->p.res_at == 1 ? NK_KR_VARIANT : NK_KR_VTEX;
         r->valid = 0;
+        g_kr[t_rc].cur_valid = 0;
         return;
     }
     prep_stamps(&r->p.st);
     r->owner = ds->owner;
+    r->ds = ds;
+    r->dyn_key = kr_dyn_key(&ds->dyn);
     memcpy(r->gen, ds->gen, sizeof r->gen);
     memcpy(&r->bind, &ds->bind, sizeof r->bind);
     kr_call(dc, &r->dc);
+    if (!r->p.sh.fs0)
+        r->fvalid = 1;
+    else {
+        const FsLast* const fl = &g_fs_last[t_rc];
+        if (fl->valid && fl->s0 == r->p.sh.fs0 && fl->ds == ds && fl->nt == r->p.nf) {
+            memcpy(r->fhandles, fl->handles, (size_t)r->p.nf * sizeof *r->fhandles);
+            memcpy(r->fover, fl->over, (size_t)r->p.nf * sizeof *r->fover);
+            r->fvalid = 1;
+        } else {
+            r->fvalid = 0;
+        }
+    }
     r->valid = 1;
+    r->used = ++g_kr[t_rc].use;
+    g_kr[t_rc].cur = (u32)(r - g_kr[t_rc].e);
+    g_kr[t_rc].cur_valid = 1;
 }
 /* ------------------------------------------------------------ continuation draws */
 /* A draw whose record comes right after the record of the draw before (gpu_ds_adjacent), of the same slot, which
@@ -10852,7 +11880,8 @@ enum {
 };
 /* the groups a continuation draw can also change */
 #define CONT_INPUTS (1u << DS_VBUF | 1u << DS_INDEX | 1u << DS_VFORMAT | 1u << DS_DYNAMIC | 1u << DS_VIEWPORTS)
-static struct {
+#define CONT_PIPE_GROUPS (1u << DS_BLEND | 1u << DS_RASTER_KEY)
+static struct ContState {
     int valid;
     const DsState* ds;
     u32 owner, found;
@@ -10864,7 +11893,6 @@ static struct {
     VkBuffer block_b;
     u64 block_base, block_range;
     u32 bytes;
-    alignas(16) u8 block[SH_DRAW_BYTES_BASES]; /* its block as the full setup wrote it, which no draw reads back */
     DrawShaders sh;
     VkSh *vs, *fs;
     int vs_bind;
@@ -10882,6 +11910,7 @@ static struct {
        took or kept it (TexPart.drawn). The set stays bound while that part holds for the draw (cont_vtex) */
     int vnt;
     u64 vkey;
+    TexPart* vtp;
     Surf *rt[8], *zt;
     int map_state;
     u64 map_address, map_own[2];
@@ -10898,20 +11927,70 @@ static struct {
     VkPrimitiveTopology topo;
     u32 writes_viewport, polygon;
     int restart_ok, fs_depth, fetch, vb_fixed, varying;
+    u64 vb_last_inst;
     /* a vertex program that fetches its attributes: whether its record (table_words) is the last one of its stage, in
        the stage's words window, so that a draw of other streams can write its record again there (cont_words) */
     int words_ok;
-    /* draw_state_check=1: the record that the short setup would write, to compare with the full setup's */
-    int shadow_words;
-    u32 shadow_n, shadow_rec[SH_RECORD_FETCH_MAX + SH_MAXTEX];
     /* the vertex and fragment programs' global buffers, as draw_storage_read gave them (cont_storage_same) */
     int gn[2];
+    /* cached host pointers + raw descriptor words for fast cont_storage_same */
+    u8 gb_fast, gb_nb, gb_nrec;
+    u64 gb_mmu, gb_wgen, gb_adds, gb_lands, gb_no_cbv_adds;
+    VkContWritable wr;
+    /* cached fragment texture-handle bank span for fast kr_handles_hold in cont_draw */
+    int ftex_ok, ftex_cbv, ftex_has_over, ftex_has_rt, sh_trivial, has_saves;
+    u32 ftex_bank, ftex_lo, ftex_len;
+    u8 ftex_nf;
+    u64 ftex_addr, ftex_cpu, ftex_mmu, ftex_wgen, ftex_lands, ftex_no_cbv_adds, tex_epoch;
+    const u8* ftex_host;
+    /* cached blind/composed constant banks for cont_draw (mirror and UMA/dma-buf) */
+    int cb_valid;
+    u32 cb_nb, cb_nblind;
+    u8 cb_vs_hi, cb_fs_hi, cb_uma;
+    u64 cb_uma_c1, cb_uma_submit, cb_uma_rclock, cb_uma_gw;
+    VkMirrorBlindStamp cb_stamp;
+    /* descriptor sets, table-words window and epochs for Tier-2 history reuse (g_cont_hist) */
+    VkDescriptorSet vset, fset, tset[2];
+    int sets_lasting;
+    u8 sets_not_last_why;
+    u64 vset_h[2], fset_h[2], tset_h[2][2];
+    u32 srgb_write, tgt_depth_fmt, ndyn;
+    int heaps;
+    u64 heap_epoch, set_binds, forgets;
+    u32 tw_n;
+    VkBuffer tw_b, words_b;
+    u64 tw_o, words_base, words_range, fhandles_hash;
+    u8 fixed_end;
+    /* variable-sized payload copied conditionally by cont_state_copy */
+    alignas(16) u8 block[SH_DRAW_BYTES_BASES]; /* its block as the full setup wrote it, which no draw reads back */
+    u32 dyn[2 * VK_CB_DYNAMIC_SLOTS];
+    u32 tw_words[SH_RECORD_FETCH_MAX + SH_MAXTEX];
+    u16 ftex_off[SH_MAXTEX];
+    struct {
+        u64 gva;
+        u32 reads, gsz, blk_off;
+        u8 v, i, way, pad;
+    } cb_ent[36];
+    struct {
+        u8 v, bank, cbv;
+        u16 lo, len;
+        u64 addr, cpu;
+        const u8* host;
+    } gb_bank[4];
+    struct {
+        u8 bi, nw;
+        u16 off;
+        u32 w[3];
+    } gb_rec[32];
     VkDrawGbuf gb[2][16];
     /* the stats line's: the draws that took the short setup and their counter ticks, those compared with the full
        setup (draw_state_check=1) and their differences, and why the others took the full setup */
     u64 taken, ticks, checked, differs, differs_pass, why[CONT_WHYS], unkept[NK_WHYS];
-    int shadow; /* draw_state_check=1: the full setup of a draw the short one would take runs, then compares */
+    u64 hist_hits, hist_why[12], hist_sub[12], hist_nl[6], hist_save_ok, hist_save_skip, sub[6];
+    int shadow, shadow_rebound; /* draw_state_check=1: the full setup of a draw the short one would take runs, then compares */
     u32 shadow_pc0, shadow_run_n;
+    int shadow_words;
+    u32 shadow_n, shadow_rec[SH_RECORD_FETCH_MAX + SH_MAXTEX];
 } g_cont;
 /* The kept entry that a continuation try found (cont_draw's draw_find) for the draw it then left to the full setup:
    render_draw_main takes it in place of a second draw_find of the same draw. About 1,090 draws a present in one
@@ -10927,6 +12006,96 @@ static struct {
 } g_cont_find;
 static u64 g_vk_finds_reused; /* the full setups that took it, for the stats line */
 static alignas(16) u8 g_cont_shadow_block[SH_DRAW_BYTES_BASES];
+#define CONT_HIST_BITS 10
+#define CONT_HIST_WAYS 4
+#define CONT_HIST_N    ((1u << CONT_HIST_BITS) * CONT_HIST_WAYS)
+#define CONT_STATE_BYTES offsetof(struct ContState, taken)
+static struct {
+    struct ContState s;
+    u64 use;
+} g_cont_hist[CONT_HIST_N];
+static u32 g_cont_hist_found[CONT_HIST_N];
+static u64 g_cont_hist_use;
+static int g_cont_hist_dirty;
+static const DsState* g_rp_tgt_ds[RC_SLOTS];
+static u64 g_rp_tgt_gen[RC_SLOTS];
+static inline int map_own_any(u64 own, int nt) {
+    return nt > 0 && (own & (nt >= 64 ? ~0ull : ((1ull << nt) - 1))) != 0;
+}
+static u32 cont_hist_set(u32 found) {
+    return ((found * 2654435761u) >> (32 - CONT_HIST_BITS)) * CONT_HIST_WAYS;
+}
+static void cont_state_copy(struct ContState* dst, const struct ContState* src) {
+    memcpy(dst, src, offsetof(struct ContState, fixed_end));
+    const u32 bbytes = src->push ? SH_PUSH_BYTES_TABLE : src->bytes <= sizeof src->block ? src->bytes : sizeof src->block;
+    if (bbytes) memcpy(dst->block, src->block, bbytes);
+    if (src->ndyn) memcpy(dst->dyn, src->dyn, src->ndyn * sizeof src->dyn[0]);
+    if (src->fetch && src->words_ok && src->tw_n)
+        memcpy(dst->tw_words, src->tw_words, src->tw_n * sizeof src->tw_words[0]);
+    if (src->ftex_ok && !src->ftex_cbv && src->ftex_nf)
+        memcpy(dst->ftex_off, src->ftex_off, src->ftex_nf * sizeof src->ftex_off[0]);
+    if (src->cb_valid && src->cb_nb)
+        memcpy(dst->cb_ent, src->cb_ent, src->cb_nb * sizeof src->cb_ent[0]);
+    if (src->gb_fast) {
+        if (src->gb_nb) memcpy(dst->gb_bank, src->gb_bank, src->gb_nb * sizeof src->gb_bank[0]);
+        if (src->gb_nrec) memcpy(dst->gb_rec, src->gb_rec, src->gb_nrec * sizeof src->gb_rec[0]);
+    } else {
+        if (src->gn[0] > 0) memcpy(dst->gb[0], src->gb[0], (u32)src->gn[0] * sizeof src->gb[0][0]);
+        if (src->gn[1] > 0) memcpy(dst->gb[1], src->gb[1], (u32)src->gn[1] * sizeof src->gb[1][0]);
+    }
+}
+static void cont_hist_save(void) {
+    g_cont_hist_dirty = 0;
+    if (!g_cont.valid || !g_cont.vset || (g_cont.fs && !g_cont.fset) || g_cont.has_saves) {
+        g_cont.hist_save_skip++;
+        return;
+    }
+    g_cont.hist_save_ok++;
+    const u32 base = cont_hist_set(g_cont.found);
+    u32 slot = base, victim = base;
+    int have = 0;
+    for (u32 w = 0; w < CONT_HIST_WAYS; w++) {
+        const u32 i = base + w;
+        if (g_cont_hist_found[i] == g_cont.found) {
+            const struct ContState* const s = &g_cont_hist[i].s;
+            if (s->valid && s->ds == g_cont.ds && s->owner == g_cont.owner &&
+                s->block_b == g_cont.block_b &&
+                (!s->fetch || (s->words_b == g_cont.words_b && s->words_base == g_cont.words_base)) &&
+                s->n == g_cont.n && s->zt == g_cont.zt &&
+                s->zt_ro == g_cont.zt_ro && s->srgb_write == g_cont.srgb_write &&
+                s->tgt_depth_fmt == g_cont.tgt_depth_fmt && s->fb == g_cont.fb &&
+                (!s->n || !memcmp(s->rt, g_cont.rt, s->n * sizeof(Surf*)))) {
+                slot = i;
+                have = 1;
+                break;
+            }
+        }
+        if (!g_cont_hist_found[i]) {
+            slot = i;
+            have = 1;
+        } else if (!have && g_cont_hist[i].use < g_cont_hist[victim].use)
+            victim = i;
+    }
+    if (!have) slot = victim;
+    cont_state_copy(&g_cont_hist[slot].s, &g_cont);
+    g_cont_hist_found[slot] = g_cont.found;
+    g_cont_hist[slot].use = ++g_cont_hist_use;
+}
+static void cont_hist_flush(void) {
+    if (g_cont_hist_dirty) cont_hist_save();
+}
+static void cont_hist_forget(void) {
+    g_cont_hist_dirty = 0;
+    g_cont.valid = 0;
+    memset(g_cont_hist_found, 0, sizeof g_cont_hist_found);
+}
+static void cont_hist_drop_found(u32 found) {
+    for (u32 i = 0; i < CONT_HIST_N; i++)
+        if (g_cont_hist_found[i] == found) {
+            g_cont_hist[i].s.valid = 0;
+            g_cont_hist_found[i] = 0;
+        }
+}
 static void vk_render_prep_log(void) {
     {
         const u64 tsc = __builtin_readcyclecounter(), ns = plat_ns();
@@ -11025,14 +12194,14 @@ static void vk_render_prep_log(void) {
         }
         {
             const u64* w = g_cont.why;
-            LOG("vulkan: continuation draws: %llu took the short setup, %.0f ns each; %llu compared with the full "
+            LOG("vulkan: continuation draws: %llu took the short setup (%llu from history), %.0f ns each; %llu compared with the full "
                 "setup, %llu differed (%llu of them in the pass or the run alone, which the compared draw's own full "
                 "resolve ended); the full setup for %llu none kept, %llu not next, %llu other groups, %llu other "
                 "draw fields, %llu another pass or submission, %llu indices cut, %llu resolve, %llu pool map, %llu "
                 "block window, %llu bank, %llu storage, %llu vertex buffers, %llu a varying pass, %llu "
                 "attributes fetched, %llu textures in the vertex program, %llu fragment textures not cold, %llu "
                 "another capture number, %llu a feedback barrier or slots\n",
-                (unsigned long long)g_cont.taken,
+                (unsigned long long)g_cont.taken, (unsigned long long)g_cont.hist_hits,
                 g_cont.taken ? (double)g_cont.ticks * tick_ns / (double)g_cont.taken : 0.0,
                 (unsigned long long)g_cont.checked, (unsigned long long)g_cont.differs,
                 (unsigned long long)g_cont.differs_pass, (unsigned long long)w[CONT_NONE],
@@ -11059,7 +12228,41 @@ static void vk_render_prep_log(void) {
                 (unsigned long long)u[NK_KR_VARIANT], (unsigned long long)u[NK_KR_NONE],
                 (unsigned long long)u[NK_WRITABLE], (unsigned long long)u[NK_KEEP]);
             memset(g_cont.unkept, 0, sizeof g_cont.unkept);
-            g_cont.taken = g_cont.ticks = g_cont.checked = g_cont.differs = g_cont.differs_pass = 0;
+            LOG("vulkan: continuation history misses: pass_closed %llu, no_find %llu, no_cand %llu, no_kr %llu, "
+                "frame_or_epoch %llu (not_last %llu [vs_tw %llu, fs_tw %llu, vset %llu, fset %llu, tset %llu, other %llu], "
+                "forgets %llu, other %llu), same_tgt %llu "
+                "(rt_zt_fb %llu [begin %llu, predraw %llu, fb %llu, tgt %llu], varying %llu, call %llu, cross_blk_set %llu), "
+                "words_pool_stor %llu (words %llu, pool %llu, tex_ep %llu, wr %llu, stor %llu), "
+                "kr_fail %llu (saved %llu, skipped %llu)\n",
+                (unsigned long long)g_cont.hist_why[0], (unsigned long long)g_cont.hist_why[1],
+                (unsigned long long)g_cont.hist_why[2], (unsigned long long)g_cont.hist_why[3],
+                (unsigned long long)g_cont.hist_why[4], (unsigned long long)g_cont.hist_sub[5],
+                (unsigned long long)g_cont.hist_nl[1], (unsigned long long)g_cont.hist_nl[2],
+                (unsigned long long)g_cont.hist_nl[3], (unsigned long long)g_cont.hist_nl[4],
+                (unsigned long long)g_cont.hist_nl[5], (unsigned long long)g_cont.hist_nl[0],
+                (unsigned long long)g_cont.hist_sub[6], (unsigned long long)g_cont.hist_sub[7],
+                (unsigned long long)g_cont.hist_why[5], (unsigned long long)g_cont.hist_why[11],
+                (unsigned long long)g_cont.hist_sub[8], (unsigned long long)g_cont.hist_sub[9],
+                (unsigned long long)g_cont.hist_sub[10], (unsigned long long)g_cont.hist_sub[11],
+                (unsigned long long)g_cont.hist_why[8], (unsigned long long)g_cont.hist_why[9],
+                (unsigned long long)g_cont.hist_why[10], (unsigned long long)g_cont.hist_why[6],
+                (unsigned long long)g_cont.hist_sub[0], (unsigned long long)g_cont.hist_sub[1],
+                (unsigned long long)g_cont.hist_sub[2], (unsigned long long)g_cont.hist_sub[3],
+                (unsigned long long)g_cont.hist_sub[4], (unsigned long long)g_cont.hist_why[7],
+                (unsigned long long)g_cont.hist_save_ok, (unsigned long long)g_cont.hist_save_skip);
+            g_cont.hist_save_ok = g_cont.hist_save_skip = 0;
+            memset(g_cont.hist_sub, 0, sizeof g_cont.hist_sub);
+            memset(g_cont.hist_nl, 0, sizeof g_cont.hist_nl);
+            if (g_settings.draw_timing && g_cont.taken && tick_ns) {
+                const double k = tick_ns / (double)g_cont.taken;
+                LOG("vulkan: continuation breakdown (ns each): find_kr %.0f, checks %.0f, streams_blk %.0f, "
+                    "cb_idx %.0f, bind_draw %.0f, commit %.0f\n",
+                    (double)g_cont.sub[0] * k, (double)g_cont.sub[1] * k, (double)g_cont.sub[2] * k,
+                    (double)g_cont.sub[3] * k, (double)g_cont.sub[4] * k, (double)g_cont.sub[5] * k);
+            }
+            g_cont.taken = g_cont.ticks = g_cont.checked = g_cont.differs = g_cont.differs_pass = g_cont.hist_hits = 0;
+            memset(g_cont.hist_why, 0, sizeof g_cont.hist_why);
+            memset(g_cont.sub, 0, sizeof g_cont.sub);
             memset(g_cont.why, 0, sizeof g_cont.why);
             LOG("vulkan: full setups that took the continuation try's kept entry in place of a second find: %llu\n",
                 (unsigned long long)g_vk_finds_reused);
@@ -11154,9 +12357,9 @@ static void draw_commit(const DsState* ds, const DrawOwner* o, const DrawShaders
                         int mesh, DrawImages* images, u32 predraw);
 static const char* render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o, const DrawTexture* texture,
                                u64* pipe_hash) {
-    static _Atomic u64 serial;
+    static _Thread_local u64 t_serial;
     const u64 was = g_vk_drawing; /* a draw recorded within another (its slices) */
-    g_vk_drawing = atomic_fetch_add_explicit(&serial, 1, memory_order_relaxed) + 1;      /* the copies of targets it samples (texture.c copy_read) */
+    g_vk_drawing = ++t_serial;    /* the copies of targets it samples (texture.c copy_read) */
     const int top = !g_draw_depth && !texture;
     if (top) {
         bp_draw();
@@ -11241,7 +12444,7 @@ void vk_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
    (vk_buf_prefetch), then looked up. fetch: the vertex program fetches its own attributes. fixed: each stream binds
    whole, whatever the draw's vertices and instances. 0 where one can't be bound: skip names it */
 static int draw_vbufs(const DsState* ds, const DrawCall* dc, const VertexPlan* pl, int fetch, int indexed, u32 first,
-                      u32 count, u32 base_vertex, u32 base_instance, u32 instances, int skip, VkBuffer* vbuf,
+                      u32 count, u32 base_vertex, u32 base_instance, u32 instances, int skip, u64 c1_in, VkBuffer* vbuf,
                       VkDeviceSize* voff, VkDeviceSize* vsize, int* fixed) {
     struct {
         u64 gva, len;
@@ -11278,8 +12481,11 @@ static int draw_vbufs(const DsState* ds, const DrawCall* dc, const VertexPlan* p
             last_known = 1;
         }
         u64 last = pl->vi.bind[v].divisor ? last_instance : limit > VB_WHOLE ? last_vertex : ~0ull;
-        if (pl->vi.bind[v].divisor || limit > VB_WHOLE) *fixed = 0;
-        if (gstride && last < len / gstride) {
+        if (!pl->vi.bind[v].divisor && limit > VB_WHOLE)
+            *fixed = 0;
+        else if (pl->vi.bind[v].divisor && *fixed == 1)
+            *fixed = 2;
+        if (last != ~0ull && gstride && last < len / gstride) {
             u64 need = (last + 1) * gstride, up = 4096;
             while (up < need) up <<= 1;
             if (up < len) len = up;
@@ -11309,6 +12515,7 @@ static int draw_vbufs(const DsState* ds, const DrawCall* dc, const VertexPlan* p
         for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 0);
         for (u32 q = 0; q < nvq; q++) vk_buf_prefetch(vq[q].gva, vq[q].len, 1);
     }
+    const u64 c1 = nvq && g_draw_depth == 1 && !g_settings.draw_state_check ? (c1_in ? c1_in : c1_gen()) : 0;
     for (u32 q = 0; q < nvq; q++) {
         u32 b = vq[q].b;
         if (pl->guest_stride[b]) {
@@ -11325,13 +12532,13 @@ static int draw_vbufs(const DsState* ds, const DrawCall* dc, const VertexPlan* p
            whole (the record's length stays the stream's own) */
         const u64 lead = fetch ? vq[q].gva & 3 : 0;
         const u64 gva = vq[q].gva - lead, glen = fetch ? ((vq[q].gva + vq[q].len + 3) & ~3ull) - gva : vq[q].len;
-        const int slots = g_settings.draw_slots >= 2;
+        const int slots = g_settings.draw_slots >= 2 && vk_uma_fast();
         const u32 sq = vq[q].s;
-        if (!(slots ? vin_slot_get(vq[q].b, gva,
-                                   sq < 16 ? bind_hint(ds, ds->vbuf.addr[sq], ds->bind.cpu.vb[sq], ds->vbuf.size[sq], gva, glen)
-                                           : 0,
-                                   glen, 4, &vbuf[vq[q].b], &voff[vq[q].b])
-                    : vin_get(gva, glen, 4, &vbuf[vq[q].b], &voff[vq[q].b]))) {
+        if (!(slots ? vin_slot_get_c1(vq[q].b, gva,
+                                      sq < 16 ? bind_hint(ds, ds->vbuf.addr[sq], ds->bind.cpu.vb[sq], ds->vbuf.size[sq], gva, glen)
+                                              : 0,
+                                      glen, 4, c1, &vbuf[vq[q].b], &voff[vq[q].b])
+                    : vin_get_c1(gva, glen, 4, c1, &vbuf[vq[q].b], &voff[vq[q].b]))) {
             if (skip) draw_skip("a vertex buffer could not be bound");
             return 0;
         }
@@ -11394,7 +12601,7 @@ static void draw_dynamic(VkCommandBuffer cb, const DsState* ds, const DrawCall* 
                          VkViewport* viewport) {
     u32 viewports = d->writes_viewport ? GUEST_VIEWPORTS : 1;
     /* Empty viewports still run pre-raster stages and transform feedback. The zero scissor below suppresses pixels. */
-    VkRect2D scissor[GUEST_VIEWPORTS] = {{{0}}};
+    VkRect2D scissor[GUEST_VIEWPORTS];
     u32 sub = g_vk.props.limits.viewportSubPixelBits < g_vk.props.limits.subPixelPrecisionBits
                   ? g_vk.props.limits.viewportSubPixelBits
                   : g_vk.props.limits.subPixelPrecisionBits; /* the points' nudge below */
@@ -11593,7 +12800,10 @@ static void render_draw_main(const DsState* ds, const DrawCall* dc, DrawOwner* o
     int bset_ok, b;
     VkSh *vs, *tcs, *tes, *gs, *between[3];
     VkDescriptorSet bset[3];
-    if (g_draw_depth == 1) g_cont.valid = 0; /* this draw's own keeps one (cont_keep) */
+    if (g_draw_depth == 1) {
+        cont_hist_flush();
+        g_cont.valid = 0; /* this draw's own keeps one (cont_keep) */
+    }
     if (!count || !instances) return;
     vk_frame_check(); /* a frame's checks and its periodic submits */
     g_mesh_first = VK_NULL_HANDLE; /* an indirect mesh draw's first group is this draw's (mesh_indirect) */
@@ -11674,20 +12884,23 @@ retry:
        (draw_state_check=1). Else none is the draw before's past this draw until its own resolve ends */
     if (own && !restored && !compare && !kr_tried && g_draw_depth == 1) {
         kr_tried = 1;
-        const int holds = kr_holds(ds, dc, found, last0, ke, 0, 0);
-        if (holds) {
+        KeptResolve* const kr = kr_find(ds, dc, found, ke);
+        if (kr) {
             if (check) { /* a copy: this draw's own resolve is kept in its place at the end */
-                g_kr_cmp = kr_last()->p;
+                g_kr_cmp = kr->p;
                 compare = &g_kr_cmp;
                 g_kr_stats.checked++;
             } else {
                 g_kr_stats.taken++;
-                use = &kr_last()->p;
+                kr->used = ++g_kr[t_rc].use;
+                g_kr[t_rc].cur = (u32)(kr - g_kr[t_rc].e);
+                g_kr[t_rc].cur_valid = 1;
+                use = &kr->p;
                 restored = 1;
                 goto resolved;
             }
         } else
-            g_kr[t_rc].valid = 0;
+            g_kr[t_rc].cur_valid = 0;
     }
     if (g_draw_depth == 1) g_ph.rm[0] = ph_now();
     if (!kept) pure = 0;
@@ -12198,11 +13411,12 @@ retry:
     const int kr_rec = pure && kept && own && !restored && g_draw_depth == 1 &&
                        !edges && !saves && !late_depth && !programmable_blend;
     if (!kr_rec && g_draw_depth == 1) {
-        g_kr[t_rc].valid = 0;
+        g_kr[t_rc].cur_valid = 0;
         g_kr_stats.unkept = NK_KR_NONE;
     }
     if (kr_rec) {
-        DrawPrep* p = &kr_last()->p;
+        KeptResolve* const kr_slot = kr_alloc(found);
+        DrawPrep* p = &kr_slot->p;
         /* the entry's own key where draw_find took the last draw's entry and made none: the kept resolve is held by
            it (kr_holds) */
         if (have_key)
@@ -12232,7 +13446,7 @@ retry:
         p->sample_locations = sample_locations;
         p->raster_samples = raster_samples;
         p->fs_spec = fs_spec;
-        kr_keep(ds, dc);
+        kr_keep(kr_slot, ds, dc);
     }
 resolved:
     if (g_draw_depth == 1 && !g_ph.at[1]) {
@@ -12278,8 +13492,16 @@ resolved:
         pl = &ke->plan;
         /* the reads its memos' hits note on each draw, of the targets (read_targets) and of the fragment program's
            textures (fs_key) */
-        targets_note(g_targets[t_rc].rt, g_targets[t_rc].zt);
-        fs_last_notes(p->nf);
+        if (g_targets[t_rc].gen != ds->gen[DS_TARGETS] || g_targets[t_rc].epoch != p->st.surf_epoch) {
+            g_targets[t_rc].gen = ds->gen[DS_TARGETS];
+            g_targets[t_rc].epoch = p->st.surf_epoch;
+            g_targets[t_rc].n = p->n;
+            memcpy(g_targets[t_rc].rt, p->rt, sizeof g_targets[t_rc].rt);
+            g_targets[t_rc].zt = p->zt;
+            g_targets[t_rc].noted = 0;
+        }
+        targets_note(p->rt, p->zt);
+        kr_fs_notes(kr_last());
         g_stats.n.fs[VK_FS_KEPT]++;
     }
     if (compare) { /* draw_state_check=1: the kept resolve against this resolve */
@@ -12343,7 +13565,7 @@ resolved:
     VkBuffer vbuf[33];
     VkDeviceSize voff[33], vsize[33];
     int vb_fixed;
-    if (!draw_vbufs(ds, dc, pl, k->fetch, indexed, first, count, base_vertex, base_instance, instances, 1, vbuf, voff,
+    if (!draw_vbufs(ds, dc, pl, k->fetch, indexed, first, count, base_vertex, base_instance, instances, 1, 0, vbuf, voff,
                     vsize, &vb_fixed))
         return;
     if (g_draw_depth == 1) g_ph.m_vb = ph_now();
@@ -13270,6 +14492,14 @@ resolved:
     } else if (indexed) {
         /* a continuation draw: what the next draw can take of this one's, and a compare with the short setup's */
         const int stages = cont_stages_why(vs, fs);
+        VkContWritable cont_wr = {0};
+        u32 wr_n = 0;
+        if ((vs && vs->si.gbuf_wmask) || (fs && fs->si.gbuf_wmask)) {
+            const int wr_st[2] = {ST_VS, ST_FS};
+            for (int v = 0; v < 2; v++)
+                for (int i = 0; i < storage.n[wr_st[v]]; i++)
+                    if (storage.b[wr_st[v]][i].addr && storage.b[wr_st[v]][i].writable) wr_n++;
+        }
         /* with no block: a Maxwell draw whose push constants the next draw pushes again with its own words */
         const int push_cont = !block && !g_shader_sm86 && !run_hold && !vk_heaps() && g_draw_depth == 1 && !t_rc &&
                               (!vs || vs->si.cb_bda || !(vs->si.cbuf_mask & 0x3FFFFu)) &&
@@ -13280,10 +14510,10 @@ resolved:
                                    (fb && g_vk.feedback_mode == VK_FEEDBACK_PREDRAW) ||
                                    images.n || o->pred || tcs || tes || gs || xfb_stores.range.declared
                                ? NK_DRAW
-                           : stages >= 0             ? stages
-                           : !kr_last()->valid       ? g_kr_stats.unkept
-                           : !vk_buf_writable_none() ? NK_WRITABLE
-                                                     : -1;
+                           : stages >= 0                                                       ? stages
+                           : !kr_last()->valid                                                 ? g_kr_stats.unkept
+                           : (wr_n && alias) || !vk_buf_cont_writable_capture(&cont_wr, wr_n) ? NK_WRITABLE
+                                                                                               : -1;
         const int cont = unkept < 0;
         if (!cont && g_draw_depth == 1 && !t_rc) g_cont.unkept[unkept]++;
         if (g_cont.shadow && g_draw_depth == 1)
@@ -13297,8 +14527,10 @@ resolved:
             rec_CmdDrawIndexed(cb, icount, instances, first_index, voffset, base_instance);
         if (cont) {
             g_cont.push = push_cont; /* before cont_keep: it asks for no open run then */
+            g_cont.fetch = k->fetch;
             cont_keep(ds, dc, &sh, vs, fs, vs_bind, isz, itype, run_off, run_push, tags, n, rt, zt, writes, zt_ro,
                       found, block_at, &storage);
+            g_cont.wr = cont_wr;
             if (push_cont && g_cont.valid) { /* its push constants, little-endian as a block holds them */
                 memcpy(g_cont.block, pc, SH_PUSH_BYTES_TABLE);
                 snx_le32_array(g_cont.block, SNX_DRAW_WORDS);
@@ -13310,13 +14542,56 @@ resolved:
             g_cont.polygon = (u32)k->polygon;
             g_cont.restart_ok = (!list && topo != VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) || list_restart;
             g_cont.fs_depth = sh.fs0 && (sh.fs0->si.sph[19] & 2u);
-            g_cont.fetch = k->fetch;
             g_cont.vb_fixed = vb_fixed;
+            g_cont.vb_last_inst = (u64)base_instance + instances;
             g_cont.varying = fs && fs->si.varying;
             g_cont.sampled_general = images.sampled_general;
             g_cont.predraw = predraw;
             g_cont.fb = fb;
-            if (!g_cont.valid) g_cont.unkept[g_cont.vnt && !g_cont.vkey ? NK_VTEX : NK_KEEP]++;
+            g_cont.vset = vset;
+            g_cont.fset = fset;
+            g_cont.tset[0] = g_spirv_translate.split_sets ? g_stage_tex_set[t_rc][0] : VK_NULL_HANDLE;
+            g_cont.tset[1] = g_spirv_translate.split_sets && fs ? g_stage_tex_set[t_rc][1] : VK_NULL_HANDLE;
+            g_cont.srgb_write = ds->tgt.srgb_write;
+            g_cont.ndyn = cb_dyn_offsets(g_cont.dyn, fs != NULL);
+            g_cont.heaps = vk_heaps();
+            g_cont.heap_epoch = g_cont.heaps ? vk_descriptor_heaps_epoch() : 0;
+            g_cont.set_binds = g_vk.has_descriptor_buffers ? vk_rec_set_binds() : 0;
+            g_cont.forgets = vk_descriptor_heaps_forgets();
+            const int vs_tw_ok = !g_stage_cb[t_rc][0].has_tw ||
+                                 (g_cont.fetch && g_cont.words_ok && !g_cont.vnt && !g_cont.gn[0] &&
+                                  (!g_cont.vs || !g_cont.vs->si.gbuf_address));
+            const int fs_tw_ok = !g_cont.fs || !g_stage_cb[t_rc][1].has_tw ||
+                                 (!g_settings.draw_state_check && g_cont.map_state == 1 &&
+                                  !map_own_any(g_cont.map_own[1], kr_last()->p.nf) && !g_cont.gn[1] &&
+                                  !g_cont.fs->si.gbuf_address);
+            const int v_li = vk_rec_lasting_info(g_cont.vset, g_cont.vset_h);
+            const int f_li = !g_cont.fs || vk_rec_lasting_info(g_cont.fset, g_cont.fset_h);
+            const int t_li = (!g_cont.tset[0] || vk_rec_lasting_info(g_cont.tset[0], g_cont.tset_h[0])) &&
+                             (!g_cont.tset[1] || vk_rec_lasting_info(g_cont.tset[1], g_cont.tset_h[1]));
+            g_cont.sets_lasting = !g_cont.heaps && !g_vk.has_descriptor_buffers && vs_tw_ok && fs_tw_ok &&
+                                  v_li && f_li && t_li;
+            g_cont.sets_not_last_why = g_cont.sets_lasting ? 0
+                                       : !vs_tw_ok         ? 1
+                                       : !fs_tw_ok         ? 2
+                                       : !v_li             ? 3
+                                       : !f_li             ? 4
+                                       : !t_li             ? 5
+                                                           : 0;
+            if (g_cont.words_ok) {
+                g_cont.tw_n = g_table_words[t_rc][0].n;
+                g_cont.tw_b = g_table_words[t_rc][0].b;
+                g_cont.tw_o = g_table_words[t_rc][0].o;
+                const CbWindow* const ww = &g_cb_windows[t_rc][0][CB_WINDOW_WORDS];
+                g_cont.words_b = ww->b;
+                g_cont.words_base = ww->base;
+                g_cont.words_range = ww->range;
+                memcpy(g_cont.tw_words, g_table_words[t_rc][0].words, g_cont.tw_n * sizeof g_cont.tw_words[0]);
+            }
+            if (!g_cont.valid)
+                g_cont.unkept[g_cont.vnt && !g_cont.vkey ? NK_VTEX : NK_KEEP]++;
+            else
+                g_cont_hist_dirty = 1;
         }
     } else if (run_hold)
         run_draw(cb, 0, count, instances, first, 0, base_instance, block_at, run_can, run_off, run_push);
@@ -13334,6 +14609,10 @@ resolved:
     }
     if (late_depth) vk_depth_shadow_finish(zt);
     if (xfb_stores.range.declared) xfb_bind_done(o, &xfb_stores);
+    if (own && g_rp[t_rc].open) {
+        g_rp_tgt_ds[t_rc] = ds;
+        g_rp_tgt_gen[t_rc] = ds->gen[DS_TARGETS];
+    }
     draw_commit(ds, o, &sh, rt, zt, n, writes, fb, zt_ro, zt_undefined, capture, programmable_blend, mesh, &images,
                 predraw);
 }
@@ -13370,7 +14649,9 @@ static int cont_stages_why(const VkSh* vs, const VkSh* fs) {
         const VkSh* s = st[i];
         if (!s) continue;
         const u32 banks = s->si.cbuf_mask & 0x3FFFFu;
-        if (s->si.gbuf_wmask || s->si.root_max || s->si.nimg || shader_vk_set(s->stage) != i) return NK_STAGES;
+        if ((s->si.gbuf_wmask && !g_settings.nvn_storage_ordering) || s->si.root_max || s->si.nimg ||
+            shader_vk_set(s->stage) != i)
+            return NK_STAGES;
         /* a stage that reads no bank has no bank sizes in the block (cb_sizes 0), and nothing to look up again. One
            that reads them through its table of addresses (cb_bda) binds none in its set either */
         if (banks && s->si.cb_sizes != 2 && !s->si.cb_bda) return NK_BANKS;
@@ -13382,6 +14663,91 @@ static int cont_stages_why(const VkSh* vs, const VkSh* fs) {
             if (k >= SH_MAXTEX || (s->si.tex[k].flags & (SNX_TEX_INDEXED | SNX_TEX_MEMORY))) return NK_VTEX;
     }
     return vs ? -1 : NK_STAGES;
+}
+static u64 fhandles_hash_of(const KeptResolve* kr) {
+    if (!kr || !kr->fvalid || !kr->p.nf) return 0;
+    u64 h = VK_FIB_MULT ^ (u64)kr->p.nf;
+    for (int i = 0; i < kr->p.nf; i++) h = (h ^ kr->fhandles[i]) * VK_FIB_MULT;
+    return h ? h : 1;
+}
+static void cont_ftex_capture(const DsState* ds, const KeptResolve* kr) {
+    g_cont.ftex_ok = 0;
+    g_cont.ftex_has_over = 0;
+    g_cont.ftex_has_rt = 1;
+    g_cont.fhandles_hash =
+        (g_cont.map_state != 1 || map_own_any(g_cont.map_own[1], kr ? kr->p.nf : 0)) && g_cont.fs && kr && kr->p.nf
+            ? fhandles_hash_of(kr)
+            : 0;
+    const VkSh* const s0 = kr->valid ? kr->p.sh.fs0 : NULL;
+    if (!s0) {
+        g_cont.ftex_has_rt = 0;
+        return;
+    }
+    if (!kr->fvalid || kr->ds != ds) return;
+    const u32 tcb = ds->bind.tex_bank;
+    u32 lo = ~0u, hi = 0;
+    int all_plain = 1;
+    g_cont.ftex_has_rt = 0;
+    for (int i = 0; i < kr->p.nf; i++) {
+        if (kr->fover[i].rt) g_cont.ftex_has_over = 1;
+        if ((kr->p.fres[i].t && kr->p.fres[i].t->is_rt) || (kr->fover[i].rt && kr->fover[i].copy))
+            g_cont.ftex_has_rt = 1;
+        if (!tex_handle_plain(&s0->si.tex[i], tcb))
+            all_plain = 0;
+        else {
+            if (s0->si.tex[i].cbuf_off < lo) lo = s0->si.tex[i].cbuf_off;
+            if (s0->si.tex[i].cbuf_off > hi) hi = s0->si.tex[i].cbuf_off;
+        }
+    }
+    const u64 a = tcb < DS_CBUFS ? ds->bind.cb_addr[4][tcb] : 0;
+    if (all_plain && lo <= hi && hi - lo < TEX_HANDLE_SPAN && a && !ds_cb_inline(ds, 4, tcb).bytes) {
+        const u64 gva = a + (u64)lo * 4;
+        const u32 len = (hi - lo + 1) * 4;
+        u64 cpu = 0;
+        if (gmmu_run(gva, len, &cpu) == len) {
+            if (!vk_cbv_covers(cpu, len)) {
+                const u8* host = gmem_host(gva, len);
+                if (host) {
+                    g_cont.ftex_ok = 1;
+                    g_cont.ftex_cbv = 0;
+                    g_cont.ftex_nf = (u8)kr->p.nf;
+                    for (int i = 0; i < kr->p.nf; i++)
+                        g_cont.ftex_off[i] = (u16)((s0->si.tex[i].cbuf_off - lo) * 4u);
+                    g_cont.ftex_bank = tcb;
+                    g_cont.ftex_addr = a;
+                    g_cont.ftex_lo = lo;
+                    g_cont.ftex_len = len;
+                    g_cont.ftex_cpu = cpu;
+                    g_cont.ftex_host = host;
+                    g_cont.ftex_mmu = gmmu_changes();
+                    g_cont.ftex_wgen = vk_cbv_wgen();
+                    g_cont.ftex_no_cbv_adds = cbv_adds_now() + 1;
+                }
+            } else if (vk_cbv_alone(gva, cpu, len)) {
+                int all_masked = 1;
+                for (int i = 0; i < kr->p.nf; i++) {
+                    const u32 rel = (s0->si.tex[i].cbuf_off - lo) * 4u;
+                    if (!vk_cbv_word_masked(cpu + rel)) {
+                        all_masked = 0;
+                        break;
+                    }
+                }
+                if (all_masked) {
+                    g_cont.ftex_ok = 1;
+                    g_cont.ftex_cbv = 1;
+                    g_cont.ftex_bank = tcb;
+                    g_cont.ftex_addr = a;
+                    g_cont.ftex_lo = lo;
+                    g_cont.ftex_len = len;
+                    g_cont.ftex_cpu = cpu;
+                    g_cont.ftex_host = NULL;
+                    g_cont.ftex_mmu = gmmu_changes();
+                    g_cont.ftex_wgen = vk_cbv_wgen();
+                    g_cont.ftex_lands = vk_cbv_lands();
+                }
+            }
+        }
+    }
 }
 static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* sh, VkSh* vs, VkSh* fs, int vs_bind,
                       u32 isz, VkIndexType itype, u32 run_off, const u32 run_push[4], u32 tags, u32 n,
@@ -13417,6 +14783,7 @@ static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* 
     g_cont.zt = zt;
     g_cont.writes = writes;
     g_cont.zt_ro = zt_ro;
+    g_cont.tgt_depth_fmt = ds->tgt.depth.format;
     g_cont.map_state = g_map_draw.state;
     g_cont.map_address = g_map_draw.address;
     g_cont.map_header = g_map_draw.header;
@@ -13427,6 +14794,118 @@ static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* 
         g_cont.gn[v] = (v ? fs : vs) ? storage->n[st] : 0;
         for (int i = 0; i < g_cont.gn[v]; i++) g_cont.gb[v][i] = storage->b[st][i];
     }
+    g_cont.gb_fast = 0;
+    if (g_cont.gn[0] || g_cont.gn[1]) {
+        const VkSh* const gb_sh[2] = {vs, fs};
+        const int gb_st[2] = {vs_bind, 4};
+        u8 nb = 0, nrec = 0;
+        int ok = 1;
+        u16 bhi[4] = {0, 0, 0, 0};
+        for (int v = 0; v < 2 && ok; v++) {
+            for (int i = 0; i < g_cont.gn[v] && ok; i++) {
+                const u32 desc = gb_sh[v]->si.gbuf_cbuf_off[i];
+                if (SH_GBUF_TABLE_SSBO(desc) || SH_GBUF_INDIRECT(desc)) {
+                    ok = 0;
+                    break;
+                }
+                const u8 bk = (u8)SH_GBUF_BANK(desc);
+                const u32 off = SH_GBUF_OFFSET(desc);
+                const u8 nw = bk ? 2 : 3;
+                if (off + nw * 4 > 0xFFFFu) {
+                    ok = 0;
+                    break;
+                }
+                u8 bi = nb;
+                for (u8 b = 0; b < nb; b++)
+                    if (g_cont.gb_bank[b].v == (u8)v && g_cont.gb_bank[b].bank == bk) {
+                        bi = b;
+                        break;
+                    }
+                if (bi == nb) {
+                    if (nb >= 4) {
+                        ok = 0;
+                        break;
+                    }
+                    const int st = gb_st[v];
+                    if (ds->bind.cb_inline[st][bk] != DS_CB_MEMORY || !ds->bind.cb_addr[st][bk]) {
+                        ok = 0;
+                        break;
+                    }
+                    g_cont.gb_bank[nb].v = (u8)v;
+                    g_cont.gb_bank[nb].bank = bk;
+                    g_cont.gb_bank[nb].lo = (u16)off;
+                    bhi[nb] = (u16)(off + nw * 4);
+                    g_cont.gb_bank[nb].addr = ds->bind.cb_addr[st][bk];
+                    nb++;
+                } else {
+                    if (off < g_cont.gb_bank[bi].lo) g_cont.gb_bank[bi].lo = (u16)off;
+                    if (off + nw * 4 > bhi[bi]) bhi[bi] = (u16)(off + nw * 4);
+                }
+                g_cont.gb_rec[nrec].bi = bi;
+                g_cont.gb_rec[nrec].nw = nw;
+                g_cont.gb_rec[nrec].off = (u16)off;
+                nrec++;
+            }
+        }
+        for (u8 b = 0; b < nb && ok; b++) {
+            const u16 len = (u16)(bhi[b] - g_cont.gb_bank[b].lo);
+            const u64 gva = g_cont.gb_bank[b].addr + g_cont.gb_bank[b].lo;
+            u64 cpu = 0;
+            if (!len || gmmu_run(gva, len, &cpu) != len) {
+                ok = 0;
+                break;
+            }
+            if (!vk_cbv_covers(cpu, len)) {
+                const u8* host = gmem_host(gva, len);
+                if (!host) {
+                    ok = 0;
+                    break;
+                }
+                g_cont.gb_bank[b].cbv = 0;
+                g_cont.gb_bank[b].host = host;
+            } else if (vk_cbv_alone(gva, cpu, len)) {
+                int all_masked = 1;
+                for (u8 k = 0; k < nrec && all_masked; k++) {
+                    if (g_cont.gb_rec[k].bi != b) continue;
+                    const u32 rel = g_cont.gb_rec[k].off - g_cont.gb_bank[b].lo;
+                    for (u32 w = 0; w < g_cont.gb_rec[k].nw; w++)
+                        if (!vk_cbv_word_masked(cpu + rel + w * 4u)) {
+                            all_masked = 0;
+                            break;
+                        }
+                }
+                if (!all_masked) {
+                    ok = 0;
+                    break;
+                }
+                g_cont.gb_bank[b].cbv = 1;
+                g_cont.gb_bank[b].host = NULL;
+            } else {
+                ok = 0;
+                break;
+            }
+            g_cont.gb_bank[b].len = len;
+            g_cont.gb_bank[b].cpu = cpu;
+        }
+        if (ok) {
+            for (u8 k = 0; k < nrec; k++) {
+                const u8 bi = g_cont.gb_rec[k].bi;
+                g_cont.gb_rec[k].off = (u16)(g_cont.gb_rec[k].off - g_cont.gb_bank[bi].lo);
+                g_cont.gb_rec[k].w[2] = 0;
+                if (!g_cont.gb_bank[bi].cbv)
+                    memcpy(g_cont.gb_rec[k].w, g_cont.gb_bank[bi].host + g_cont.gb_rec[k].off, g_cont.gb_rec[k].nw * 4u);
+            }
+            g_cont.gb_nb = nb;
+            g_cont.gb_nrec = nrec;
+            g_cont.gb_mmu = gmmu_changes();
+            g_cont.gb_wgen = vk_cbv_wgen();
+            g_cont.gb_lands = vk_cbv_lands();
+            g_cont.gb_no_cbv_adds = cbv_adds_now() + 1;
+            g_cont.gb_adds =
+                atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + (vk_uma_fast() ? vk_uma_writes() : 0);
+            g_cont.gb_fast = 1;
+        }
+    }
     const CbWindow* const ww = &g_cb_windows[t_rc][0][CB_WINDOW_WORDS];
     const u64 frame = vk_frame_id() + 1, wo = g_table_words[t_rc][0].o;
     const u32 wbytes = (g_table_words[t_rc][0].n * 4 + 15) & ~15u;
@@ -13436,7 +14915,52 @@ static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* 
                       wo + wbytes <= ww->base + ww->range &&
                       g_cb_offsets[t_rc][0][CB_WINDOW_WORDS] == (u16)((wo - ww->base) >> 4);
     g_cont.vnt = vs->si.ntex;
-    g_cont.vkey = g_cont.vnt && g_tex_part[t_rc][vs_bind].nt == (u32)g_cont.vnt ? g_tex_part[t_rc][vs_bind].drawn : 0;
+    TexPart* const vtp = g_tex_part_last[t_rc][vs_bind];
+    g_cont.vtp = vtp;
+    g_cont.vkey = g_cont.vnt && vtp && vtp->nt == (u32)g_cont.vnt ? vtp->drawn : 0;
+    {
+        const DrawKept* const fk = &g_draw[t_rc].e[found];
+        g_cont.sh_trivial = fk->fold_gen == vk_shader_fold_gen() && !fk->not_top &&
+                            (!fk->sh.vs || !fk->sh.vs->cbr.n) && (!fk->sh.fs0 || !fk->sh.fs0->cbr.n) &&
+                            (!fk->fs || !fk->fs->cbr.n);
+    }
+    g_cont.has_saves = 0;
+    g_cont.cb_valid = 0;
+    g_cont.cb_uma = 0;
+    if (!g_cont.push && g_stage_cb[t_rc][0].serial == g_vk_drawing && g_stage_cb[t_rc][0].ok &&
+        (!fs || (g_stage_cb[t_rc][1].serial == g_vk_drawing && g_stage_cb[t_rc][1].ok)) &&
+        vk_mirror_blind_stamp(&g_cont.cb_stamp)) {
+        u32 nb = 0, nblind = 0;
+        u8 vs_hi = 0, fs_hi = 0;
+        for (int v = 0; v < (fs ? 2 : 1); v++) {
+            for (u32 j = 0; j < g_stage_cb[t_rc][v].nb; j++) {
+                const u8 i = g_stage_cb[t_rc][v].bi[j];
+                const u8 way = g_stage_cb[t_rc][v].way[j];
+                g_cont.cb_ent[nb] = (__typeof__(g_cont.cb_ent[0])){
+                    .gva = g_stage_cb[t_rc][v].gva[j],
+                    .reads = g_stage_cb[t_rc][v].reads[j],
+                    .gsz = g_stage_cb[t_rc][v].gsz[j],
+                    .blk_off = 4u * ((v ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2u * (u32)i),
+                    .v = (u8)v,
+                    .i = i,
+                    .way = way,
+                };
+                if (v == 0 && i + 1 > vs_hi) vs_hi = (u8)(i + 1);
+                if (v == 1 && i + 1 > fs_hi) fs_hi = (u8)(i + 1);
+                if (way == 1) nblind++;
+                nb++;
+            }
+        }
+        g_cont.cb_nb = nb;
+        g_cont.cb_nblind = nblind;
+        g_cont.cb_vs_hi = vs_hi;
+        g_cont.cb_fs_hi = fs_hi;
+        g_cont.cb_valid = 1;
+    }
+    g_cont.tex_epoch = atomic_load_explicit(&g_vk_texture_epoch, memory_order_relaxed);
+    for (u32 j = 0; g_rp[t_rc].open && j < DS_TARGETS_MAX; j++)
+        if (g_rp[t_rc].rt[j] && g_rp[t_rc].rt[j]->predraw) g_cont.has_saves = 1;
+    cont_ftex_capture(ds, kr_last());
     g_cont.valid = g_cont.bytes <= sizeof g_cont.block && (g_cont.push || g_draw_run) && (!g_cont.vnt || g_cont.vkey);
     g_cont.seq = g_rec_seq;
 }
@@ -13445,8 +14969,8 @@ static void cont_keep(const DsState* ds, const DrawCall* dc, const DrawShaders* 
    holds (tex_part_held: its textures quiet, noted read and used as its lookups did). Then the set, and the texture
    words of a program of the texture table, are this draw's too */
 static int cont_vtex(const DsState* ds) {
-    TexPart* tp = &g_tex_part[t_rc][g_cont.vs_bind];
-    if (tp->key != g_cont.vkey) return 0; /* made again since */
+    TexPart* tp = g_cont.vtp;
+    if (!tp || tp->key != g_cont.vkey) return 0; /* made again since */
     u32 hs[SH_MAXTEX];
     tex_handles(ds, g_cont.vs_bind, ds->bind.tex_bank, &g_cont.vs->si, g_cont.vnt, hs);
     /* the draw's map is the draw before's (cont_draw checked its words), so the state the stage found is too */
@@ -13462,23 +14986,82 @@ static int cont_vtex(const DsState* ds) {
 }
 /* whether the draw's global buffers are where the draw before's were: then the sets that bind them hold. They are
    read again from the banks, as draw_storage_read reads them (with its mirror's need of the descriptors) */
-static int cont_storage_same(const DsState* ds) {
-    if (!g_cont.gn[0] && !g_cont.gn[1]) return 1;
+static int cont_storage_same_s(const DsState* ds, struct ContState* s) {
+    if (!s->gn[0] && !s->gn[1]) return 1;
+    if (s->gb_fast && gmmu_changes() == s->gb_mmu) {
+        const u64 adds =
+            atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + (vk_uma_fast() ? vk_uma_writes() : 0);
+        const int stage_of[2] = {s->vs_bind, 4};
+        const u64 w = vk_cbv_wgen(), lands = vk_cbv_lands();
+        const u64 cbv_adds_key = cbv_adds_now() + 1;
+        const int gb_no_cbv = s->gb_no_cbv_adds == cbv_adds_key;
+        int ok = 1;
+        for (u32 b = 0; b < s->gb_nb && ok; b++) {
+            const int st = stage_of[s->gb_bank[b].v];
+            const u32 bk = s->gb_bank[b].bank;
+            if (ds->bind.cb_inline[st][bk] != DS_CB_MEMORY || ds->bind.cb_addr[st][bk] != s->gb_bank[b].addr) {
+                ok = 0;
+            } else if (s->gb_bank[b].cbv) {
+                if (lands != s->gb_lands ||
+                    (w != s->gb_wgen && pend_hit_guest(&g_vk_cbv_pend, s->gb_bank[b].cpu, s->gb_bank[b].len) &&
+                     vk_cbv_since(s->gb_bank[b].cpu, s->gb_bank[b].len, s->gb_wgen)))
+                    ok = 0;
+            } else {
+                if (adds != s->gb_adds &&
+                    (pend_hit_guest(&g_pend_any, s->gb_bank[b].cpu, s->gb_bank[b].len) ||
+                     (vk_uma_fast() && vk_uma_pending_cpu(s->gb_bank[b].cpu, s->gb_bank[b].len))))
+                    ok = 0;
+                else if (!gb_no_cbv && w != s->gb_wgen &&
+                         pend_hit_guest(&g_vk_cbv_pend, s->gb_bank[b].cpu, s->gb_bank[b].len) &&
+                         vk_cbv_since(s->gb_bank[b].cpu, s->gb_bank[b].len, s->gb_wgen))
+                    ok = 0;
+            }
+        }
+        if (ok) {
+            if (!gb_no_cbv) {
+                int all_clear = 1;
+                for (u32 b = 0; b < s->gb_nb; b++)
+                    if (!s->gb_bank[b].cbv && pend_hit_guest(&g_vk_cbv_pend, s->gb_bank[b].cpu, s->gb_bank[b].len)) {
+                        all_clear = 0;
+                        break;
+                    }
+                if (all_clear) s->gb_no_cbv_adds = cbv_adds_key;
+            }
+            s->gb_wgen = w;
+            s->gb_adds = adds;
+            for (u32 k = 0; k < s->gb_nrec; k++) {
+                const u8 bi = s->gb_rec[k].bi;
+                if (s->gb_bank[bi].cbv) continue;
+                const u8* p = s->gb_bank[bi].host + s->gb_rec[k].off;
+                if (memcmp(p, s->gb_rec[k].w, s->gb_rec[k].nw * 4u)) return 0;
+            }
+            return 1;
+        }
+    }
     VkDrawStorage now;
-    VkSh* staged[VK_DRAW_STAGES] = {g_cont.vs, NULL, NULL, NULL, g_cont.fs};
+    VkSh* staged[VK_DRAW_STAGES] = {s->vs, NULL, NULL, NULL, s->fs};
     draw_storage_read(ds, &now, staged);
     for (int v = 0; v < 2; v++) {
         const int st = v ? ST_FS : ST_VS;
-        if ((g_cont.gn[v] || (v ? g_cont.fs : g_cont.vs)) && now.n[st] != g_cont.gn[v]) return 0;
-        for (int i = 0; i < g_cont.gn[v]; i++) {
+        if ((s->gn[v] || (v ? s->fs : s->vs)) && now.n[st] != s->gn[v]) return 0;
+        for (int i = 0; i < s->gn[v]; i++) {
             const VkDrawGbuf* a = &now.b[st][i];
-            const VkDrawGbuf* b = &g_cont.gb[v][i];
+            const VkDrawGbuf* b = &s->gb[v][i];
             if (a->addr != b->addr || a->size != b->size || a->bare != b->bare || a->writable != b->writable) return 0;
         }
     }
     return 1;
 }
+static int cont_storage_same(const DsState* ds) { return cont_storage_same_s(ds, &g_cont); }
+#define CONT_IB_N 8
+static struct {
+    u64 ia, end, c1, off, wgen, no_cbv_adds, uma_submit, uma_rclock;
+    VkBuffer buf;
+    VkUmaHold uma_hold;
+} g_cont_ib[RC_SLOTS][CONT_IB_N];
+static u32 g_cont_ib_next[RC_SLOTS], g_cont_ib_last[RC_SLOTS];
 static int cont_no(int why) {
+    cont_hist_flush();
     g_cont.why[why]++;
     g_stats.n.cont[1]++;
     g_cont.valid = 0;
@@ -13510,7 +15093,8 @@ static void cont_compare(int unkept, const VkSh* vs, const VkSh* fs, u32 isz, Vk
                          const u32 run_push[4], u32 tags, u32 n, Surf* const* rt, Surf* zt, u32 writes, int zt_ro,
                          const void* pushed) {
     (void)tags; /* the tag names where the ranges came from: another lookup may name another */
-    g_cont.shadow = 0;
+    const int rebound_cmp = g_cont.shadow_rebound;
+    g_cont.shadow = g_cont.shadow_rebound = 0;
     g_cont.checked++;
     const char* what = NULL;
     /* the programs, indices, push and targets the same, and the pass or the run ended: by the compared draw's own
@@ -13540,6 +15124,12 @@ static void cont_compare(int unkept, const VkSh* vs, const VkSh* fs, u32 isz, Vk
         snx_st_le32(g_cont_shadow_block + SH_PUSH_TEX_WORDS, snx_le32(at));
         if (run_tex_words()) push[0] = run_push[0];
     }
+    if (rebound_cmp && run_tex_words()) {
+        /* a rebound draw's full-setup compare re-stages identical table_words at a new ring offset */
+        memcpy(g_cont_shadow_block + SH_PUSH_TEX_WORDS, g_cont.block + SH_PUSH_TEX_WORDS, 8);
+        push[0] = run_push[0];
+        push[1] = run_push[1];
+    }
     if (unkept >= 0)
         what = "draw that keeps no continuation";
     else if (vs != g_cont.vs || fs != g_cont.fs) what = "program";
@@ -13547,13 +15137,13 @@ static void cont_compare(int unkept, const VkSh* vs, const VkSh* fs, u32 isz, Vk
     else if (run_off != g_cont.run_off || memcmp(run_push, push, sizeof push)) what = "push";
     else if (n != g_cont.n || memcmp(rt, g_cont.rt, sizeof g_cont.rt) || zt != g_cont.zt) what = "target";
     else if (writes != g_cont.writes || zt_ro != g_cont.zt_ro) what = "target writes";
-    else if (g_vk_passes != g_cont.passes) {
+    else if (!rebound_cmp && g_vk_passes != g_cont.passes) {
         what = "pass";
         pass_only = 1;
-    } else if (!g_cont.push && !g_draw_run) {
+    } else if (!rebound_cmp && !g_cont.push && !g_draw_run) {
         what = "command before it (the run ended)";
         pass_only = 1;
-    } else if (!g_cont.push && g_run.n != g_cont.shadow_run_n)
+    } else if (!rebound_cmp && !g_cont.push && g_run.n != g_cont.shadow_run_n)
         what = "run";
     else if (words && (g_table_words[t_rc][0].n != g_cont.shadow_n ||
                        memcmp(g_table_words[t_rc][0].words, g_cont.shadow_rec, g_cont.shadow_n * 4)))
@@ -13593,20 +15183,31 @@ static void cont_compare(int unkept, const VkSh* vs, const VkSh* fs, u32 isz, Vk
 }
 /* whether ke, an entry of another vertex format than k0's (the draw before's), draws with k0's pipeline, shaders,
    fragment key and target formats, and has its empty attributes as this draw's are (kr_holds' check) */
-static int cont_entry_same(const DsState* ds, const DrawKept* ke, const DrawKept* k0) {
-    return ke->pipe && ke->pipe == g_cont.pipe && draw_shaders_same(&ke->sh, &g_cont.sh) && ke->fs == g_cont.fs &&
-           ke->k.fetch == g_cont.fetch && !memcmp(&ke->fkey, &k0->fkey, sizeof ke->fkey) &&
-           !memcmp(&ke->tf, &k0->tf, sizeof ke->tf) &&
-           attributes_empty(&ds->vbuf, &ds->vfmt, g_cont.vs->si.in_mask) == ke->plan.empty;
+static int cont_entry_same_s(const DsState* ds, const DrawKept* ke, const DrawKept* k0, int allow_pipe,
+                             const struct ContState* s) {
+    if (!ke->pipe || (!allow_pipe && ke->pipe != s->pipe)) return 0;
+    if (ke->pipe != s->pipe &&
+        (ke->k.advanced.operation || ke->k.logic_op || ke->k.ncolor != k0->k.ncolor || ke->k.samples != k0->k.samples ||
+         ke->k.coverage_to_color != k0->k.coverage_to_color || ke->k.fs_spec != k0->k.fs_spec ||
+         memcmp(&ke->k.coverage, &k0->k.coverage, sizeof ke->k.coverage) ||
+         memcmp(&ke->k.sample_locations, &k0->k.sample_locations, sizeof ke->k.sample_locations) ||
+         (s->fetch && !g_vk.vertex_input_dynamic)))
+        return 0;
+    return draw_shaders_same(&ke->sh, &s->sh) && ke->fs == s->fs && ke->k.fetch == s->fetch &&
+           !memcmp(&ke->fkey, &k0->fkey, sizeof ke->fkey) && !memcmp(&ke->tf, &k0->tf, sizeof ke->tf) &&
+           attributes_empty(&ds->vbuf, &ds->vfmt, s->vs->si.in_mask) == ke->plan.empty;
+}
+static int cont_entry_same(const DsState* ds, const DrawKept* ke, const DrawKept* k0, int allow_pipe) {
+    return cont_entry_same_s(ds, ke, k0, allow_pipe, &g_cont);
 }
 /* the streams of a draw that moved them, as the full setup's draw_vbufs takes them. A stream of another stride than
    the guest's is copied by a dispatch (restride), which ends the pass: the full setup takes those */
-static int cont_streams(const DsState* ds, const DrawCall* dc, const VertexPlan* pl, VkBuffer* vbuf,
+static int cont_streams(const DsState* ds, const DrawCall* dc, const VertexPlan* pl, u64 c1, VkBuffer* vbuf,
                         VkDeviceSize* voff, VkDeviceSize* vsize, int* fixed) {
     for (u32 b = 0; b < pl->vi.nbind; b++)
         if (pl->guest_stride[b]) return 0;
     return draw_vbufs(ds, dc, pl, g_cont.fetch, 1, dc->first, dc->count, dc->base_vertex, dc->base_instance,
-                      dc->instances, 0, vbuf, voff, vsize, fixed);
+                      dc->instances, 0, c1, vbuf, voff, vsize, fixed);
 }
 /* the record of the draw before's vertex program (table_words' last of the stage), with these streams' attribute
    words (fetch_records), as stage_set writes them at SH_RECORD_ATTR. Its global buffers, scratch and texture words
@@ -13630,19 +15231,52 @@ static u32 cont_record(const VertexPlan* pl, const VkBuffer* vbuf, const VkDevic
    gives the copy's place in the window, in 16-byte units (SH_PUSH_TEX_WORDS) */
 static int cont_words(const VertexPlan* pl, const VkBuffer* vbuf, const VkDeviceSize* voff,
                       const VkDeviceSize* vsize, u32* words_at) {
-    u32 rec[SH_RECORD_FETCH_MAX + SH_MAXTEX];
-    const u32 n = cont_record(pl, vbuf, voff, vsize, rec), bytes = (n * 4 + 15) & ~15u;
+    u64 base[33];
+    const VkBuffer mir_buf = vk_mirror_buffer();
+    const u64 mir_addr = g_vk_mir_addr;
+    for (u32 b = 0; b < pl->vi.nbind; b++)
+        base[b] = vbuf[b] && vsize[b] ? (vbuf[b] == mir_buf ? mir_addr : vk_buffer_address(vbuf[b])) + voff[b] : 0;
+    u32 loc_addr[32][3];
+    const u32 fetch_attrs = g_cont.vs->si.fetch_attrs;
+    for (u32 m = fetch_attrs; m; m &= m - 1) {
+        const u32 i = snx_ctz32(m);
+        loc_addr[i][0] = loc_addr[i][1] = loc_addr[i][2] = 0;
+    }
+    for (u32 a = 0; a < pl->vi.nattr; a++) {
+        const u32 loc = pl->vi.attr[a].loc, b = pl->vi.attr[a].binding, off = pl->vi.attr[a].offset;
+        if (!(fetch_attrs >> loc & 1) || !base[b] || vsize[b] <= off) continue;
+        const u64 at = base[b] + off, len = vsize[b] - off;
+        loc_addr[loc][0] = (u32)at;
+        loc_addr[loc][1] = (u32)(at >> 32);
+        loc_addr[loc][2] = len > 0xFFFFFFFFu ? 0xFFFFFFFFu : (u32)len;
+    }
+    u32 attrs[32 * SH_ATTR_WORDS];
+    u32 na = 0;
+    for (u32 m = fetch_attrs; m; m &= m - 1, na++) {
+        const u32 i = snx_ctz32(m);
+        u32* const dst = attrs + na * SH_ATTR_WORDS;
+        dst[0] = loc_addr[i][0];
+        dst[1] = loc_addr[i][1];
+        dst[2] = loc_addr[i][2];
+        dst[3] = pl->fetch[i];
+        dst[4] = pl->divisor[i];
+    }
+    const u32 n = g_table_words[t_rc][0].n, bytes = (n * 4 + 15) & ~15u;
     VkBuffer b = g_table_words[t_rc][0].b;
     u64 o = g_table_words[t_rc][0].o;
-    if (memcmp(rec, g_table_words[t_rc][0].words, n * 4)) {
+    if (b != g_cb_windows[t_rc][0][CB_WINDOW_WORDS].b || g_table_words[t_rc][0].frame != vk_frame_id() + 1 ||
+        (na && memcmp(attrs, g_table_words[t_rc][0].words + SH_RECORD_ATTR, na * SH_ATTR_WORDS * 4))) {
         u8* data = vk_stage_upload_own(bytes, 16, VK_UPLOAD_WORDS, &b, &o);
         if (!data) return 0;
-        memset(data, 0, bytes);
-        memcpy(data, rec, n * 4);
+        if (na) memcpy(g_table_words[t_rc][0].words + SH_RECORD_ATTR, attrs, na * SH_ATTR_WORDS * 4);
+        memcpy(data, g_table_words[t_rc][0].words, n * 4);
+        if (bytes > n * 4) memset(data + n * 4, 0, bytes - n * 4);
         snx_le32_array(data, n);
-        memcpy(g_table_words[t_rc][0].words, rec, n * 4);
+        g_table_words[t_rc][0].frame = vk_frame_id() + 1;
         g_table_words[t_rc][0].b = b;
         g_table_words[t_rc][0].o = o;
+        g_cont.tw_b = b;
+        g_cont.tw_o = o;
     }
     const CbWindow* const w = &g_cb_windows[t_rc][0][CB_WINDOW_WORDS];
     if (w->b != b || w->frame != vk_frame_id() + 1 || o < w->base || o + bytes > w->base + w->range ||
@@ -13674,9 +15308,9 @@ static void cont_pc_dynamic(const DsState* ds, u8* block) {
 static int cont_ftex(const DsState* ds) {
     const VkSh* fs = g_cont.fs;
     const KeptResolve* r = kr_last();
-    if (!fs || g_cont.map_state != 1 || g_predraw[t_rc].phase || g_predraw[t_rc].probe ||
-        g_capture_draw.images || !(g_cont.sampled_general || g_vk.has_unified_layouts) || ds->bind.smp_mode ||
-        !g_spirv_translate.tex_table || !(fs->si.tex_table & SH_TEX_TABLE_MAP)) {
+    if (!fs || g_cont.map_state != 1 || map_own_any(g_cont.map_own[1], r->p.nf) || g_predraw[t_rc].phase ||
+        g_predraw[t_rc].probe || g_capture_draw.images || !(g_cont.sampled_general || g_vk.has_unified_layouts) ||
+        ds->bind.smp_mode || !g_spirv_translate.tex_table || !(fs->si.tex_table & SH_TEX_TABLE_MAP)) {
         g_cont_ftex[2]++;
         return 0;
     }
@@ -13687,6 +15321,7 @@ static int cont_ftex(const DsState* ds) {
         g_cont_ftex[1]++;
         return 0;
     }
+    const TicNow tnow = tic_now();
     for (int i = 0; i < nt; i++) {
         const ShTex* st = &fs->si.tex[i];
         const TexRes* fr = &r->p.fres[i];
@@ -13701,7 +15336,7 @@ static int cont_ftex(const DsState* ds) {
         const u32 how = tic_how_of(&fs->si, i, vk_tex_view_type(st), num);
         tics[i] = tic_state_at(fr->handle);
         if (!tics[i] || tic_check(tics[i], ds, fr->handle, how, fr, g_cont.rt, g_cont.zt, g_cont.n,
-                                  shader_map_class(st), st->shadow != 0, &slot[i]) != TIC_COLD) {
+                                  shader_map_class(st), st->shadow != 0, &tnow, &slot[i]) != TIC_COLD) {
             g_cont_ftex[1]++;
             return 0;
         }
@@ -13711,47 +15346,880 @@ static int cont_ftex(const DsState* ds) {
         if (t->is_rt) note_read(t);
         bp_sampled(t);
         if (fs->si.tex[i].shadow && !g_settings.shadows) shadow_map_sampled(t);
-        if (!vk_surf_read_covered(t))
-            vk_surf_use(vk_cmd(), t, VK_IMAGE_LAYOUT_GENERAL, VK_SAMPLED_STAGES, VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        vk_surf_use_sampled_fast(t, VK_IMAGE_LAYOUT_GENERAL, 0);
         vk_table_touch(slot[i]);
         vk_pool_gpu_count(VK_POOL_GPU_MAP);
         g_tic.n.cold++;
     }
-    g_tex_part[t_rc][ST_FS].key = 0; /* the stage's kept part is of the textures before */
+    if (g_tex_part_last[t_rc][ST_FS]) {
+        g_tex_part_last[t_rc][ST_FS]->key = 0; /* the stage's kept part is of the textures before */
+        g_tex_part_last[t_rc][ST_FS] = NULL;
+    }
     g_cont_ftex[0]++;
     return 1;
 }
-static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
-    const u64 t0 = __builtin_readcyclecounter();
-    if (!g_cont.valid) {
-        g_cont.why[CONT_NONE]++;
+/* fused kr_retex + cont_ftex fast path when pool_map is active, no slot uses its own word, no feedback loop or
+   draw_state_check is active, and every new fragment handle is TIC_COLD with a trivial FsKey */
+static __attribute__((noinline)) int kr_retex_tic_fast(KeptResolve* r, const DsState* ds, const struct ContState* cs,
+                                                       const u8* host, u32 lo, const u32* pre_h, int only_changed) {
+    const VkSh* const s0 = r->p.sh.fs0;
+    const VkSh* const fs = cs->fs;
+    if (!s0 || !fs || !r->p.last || cs->map_state != 1 || cs->fb || g_settings.draw_state_check ||
+        g_predraw[t_rc].phase || g_predraw[t_rc].probe || g_capture_draw.images ||
+        !(cs->sampled_general || g_vk.has_unified_layouts) || ds->bind.smp_mode ||
+        !g_spirv_translate.tex_table || !(fs->si.tex_table & SH_TEX_TABLE_MAP) || s0->si.nimg ||
+        s0->si.tex_query_mask || r->p.fk.predraw || r->p.fk.advanced_blend || r->p.fk.tm || r->p.fk.ts ||
+        r->p.fk.dm || r->p.fk.rect || r->p.fk.df || r->p.fk.minmax || r->p.fk.queried || !r->fvalid || r->ds != ds)
+        return 0;
+    const int nt = fs->si.ntex > SH_MAXTEX ? SH_MAXTEX : fs->si.ntex;
+    const int n0 = s0->si.ntex > SH_MAXTEX ? SH_MAXTEX : s0->si.ntex;
+    if (nt != r->p.nf || nt != n0 || map_own_any(cs->map_own[1], nt)) return 0;
+    if (!vk_pool_gpu_same(vk_frame_id(), cs->map_address, cs->map_header)) return 0;
+    u32 h_buf[SH_MAXTEX];
+    const u32* h = pre_h;
+    if (!h) {
+        if (host) {
+            for (int i = 0; i < nt; i++) h_buf[i] = snx_ld_le32(host + (s0->si.tex[i].cbuf_off - lo) * 4);
+        } else {
+            tex_handles(ds, 4, ds->bind.tex_bank, &s0->si, nt, h_buf);
+            if (!memcmp(h_buf, r->fhandles, (size_t)nt * sizeof *h_buf)) return 0;
+        }
+        h = h_buf;
+    }
+    const TicNow tnow = tic_now();
+    TicState* tics[SH_MAXTEX];
+    u32 slot[SH_MAXTEX];
+    u64 chg_mask = 0;
+    for (int i = 0; i < nt; i++) {
+        if (only_changed && h[i] == r->fhandles[i]) continue;
+        chg_mask |= 1ull << i;
+        const ShTex* const st = &fs->si.tex[i];
+        if (fs != s0 && !tex_same_handle(st, &s0->si.tex[i])) return 0;
+        if (!tic_slot_plain(&fs->si, i, &ds->bind, h[i])) return 0;
+        const VkImageViewType want = vk_tex_view_type(st);
+        const int num = st->flags & 1                                     ? 1
+                        : st->shadow || !((fs->si.tex_int_mask >> i) & 1) ? 0
+                        : ((fs->si.tex_sint_mask >> i) & 1)               ? 2
+                                                                          : 1;
+        const u32 how = tic_how_of(&fs->si, i, want, num);
+        TicState* const tc = tic_state_at(h[i]);
+        if (!tc || tic_check(tc, ds, h[i], how, NULL, (Surf**)cs->rt, cs->zt, cs->n, shader_map_class(st),
+                             st->shadow != 0, &tnow, &slot[i]) != TIC_COLD)
+            return 0;
+        if (st->shadow ? !tc->t->f.depth : !tc->plain_num_ok) return 0;
+        tics[i] = tc;
+    }
+    for (int i = 0; i < nt; i++) {
+        if (!(chg_mask >> i & 1)) continue;
+        Surf* const t = tics[i]->t;
+        if (t->is_rt) note_read(t);
+        bp_sampled(t);
+        if (fs->si.tex[i].shadow && !g_settings.shadows) shadow_map_sampled(t);
+        vk_surf_use_sampled_fast(t, VK_IMAGE_LAYOUT_GENERAL, 0);
+        vk_table_touch(slot[i]);
+        vk_pool_gpu_count(VK_POOL_GPU_MAP);
+        g_tic.n.cold++;
+        r->fhandles[i] = h[i];
+        r->fover[i] = (TexOver){0};
+        TexRes* const fr = &r->p.fres[i];
+        fr->t = t;
+        fr->handle = h[i];
+        fr->have = 1;
+        fr->over = 0;
+        fr->slot = 0;
+        fr->memo = tics[i]->memo;
+        memcpy(fr->tic, tics[i]->tic, sizeof fr->tic);
+        memcpy(fr->tsc, tics[i]->tsc, sizeof fr->tsc);
+    }
+    if (g_tex_part_last[t_rc][ST_FS]) {
+        g_tex_part_last[t_rc][ST_FS]->key = 0;
+        g_tex_part_last[t_rc][ST_FS] = NULL;
+    }
+    g_stats.n.tex[VK_TEX_KEPT] += (u64)nt;
+    g_cont_ftex[0]++;
+    g_kr_retexed = 2;
+    return 1;
+}
+/* fast kr_holds for cont_draw when found == g_cont.found and last0 == g_cont.cur: skips checks cont_draw already made
+   (groups, owner, kr_call, pass saves) and reads plain fragment texture handles directly from cached host memory */
+static int cont_kr_holds(const DsState* ds, const DrawCall* dc, const DrawKept* k0, u32 m, u32 moved, u32 epoch) {
+    KeptResolve* const r = kr_last();
+    if (!r->valid || r->p.found != g_cont.found || g_cont.has_saves)
+        return kr_holds(ds, dc, g_cont.found, g_cont.found, k0, CONT_INPUTS & ~KR_FREE, 1);
+    if ((m & (1u << DS_BIND)) &&
+        memcmp(&ds->bind.tex_pool, &r->bind.tex_pool, offsetof(DsBindings, cpu) - offsetof(DsBindings, tex_pool))) {
+        g_kr_stats.why[KR_CALL]++;
         return 0;
     }
-    if (!gpu_ds_adjacent()) return cont_no(CONT_ADJACENT);
-    u32 m = 0;
-    for (int k = 0; k < DS_GENS; k++) m |= (u32)(ds->gen[k] != g_cont.gen[k]) << k;
-    const u32 inputs = CONT_INPUTS;
-    if (ds != g_cont.ds || ds->owner != g_cont.owner || (m & ~(1u << DS_BIND | 1u << DS_INLINE | inputs)))
-        return cont_no(CONT_GROUPS);
-    const u32 moved = m & inputs, dynamic = 1u << DS_DYNAMIC | 1u << DS_VIEWPORTS | 1u << DS_INDEX;
-    /* a varying pass's viewport is in the block, and a program that fetches its attributes has its streams in a set */
-    const int vb_new = (moved & (1u << DS_VBUF | 1u << DS_VFORMAT)) || !g_cont.vb_fixed;
-    if (g_cont.varying && (moved & (1u << DS_DYNAMIC | 1u << DS_VIEWPORTS))) return cont_no(CONT_VARYING);
-    if (g_cont.fetch && vb_new && !g_cont.words_ok) return cont_no(CONT_FETCH);
-    if (!dc->count || !dc->instances || dc->indexed != 1 || dc->indirect || dc->mesh || dc->xfb_control || o->pred)
-        return cont_no(CONT_CALL);
-    DrawCall call;
-    kr_call(dc, &call);
-    if (memcmp(&call, &g_cont.dc, sizeof call)) return cont_no(CONT_CALL);
-    vk_frame_check(); /* as render_draw_main: its periodic submits */
-    /* the draw before's draw is the last of the open run, so nothing was recorded after it in this pass */
-    VkCommandBuffer cb = vk_cmd();
-    if (!cont_pass_same(cb)) return cont_no(CONT_PASS);
+    if (ds->gen[DS_DYNAMIC] != r->gen[DS_DYNAMIC] && kr_dyn_key(&ds->dyn) != r->dyn_key) {
+        g_kr_stats.why[KR_GROUPS]++;
+        return 0;
+    }
+    int need_ix = 0;
+    const u64 cur_surf = atomic_load_explicit(&g_vk_surf_epoch, memory_order_relaxed);
+    const u64 cur_shgen = g_vk.shader_generation, cur_fold = vk_shader_fold_gen(), cur_heaps = (u64)vk_heaps();
+    PrepStamps cur_st;
+    int have_cur_st = 0;
+    if (!r->p.nf) {
+        if (r->p.st.ww_epoch != epoch || r->p.st.shader_gen != cur_shgen || cur_surf != r->p.st.surf_epoch ||
+            r->p.st.fold_gen != cur_fold || r->p.st.heaps != cur_heaps) {
+            g_kr_stats.why[KR_STAMPS]++;
+            return 0;
+        }
+    } else {
+        const u64 gw = gpu_mem_generation();
+        if (r->p.st.ww_epoch != epoch || r->p.st.shader_gen != cur_shgen || cur_surf != r->p.st.surf_epoch ||
+            r->p.st.fold_gen != cur_fold || r->p.st.heaps != cur_heaps) {
+            g_kr_stats.why[KR_STAMPS]++;
+            return 0;
+        }
+        const u64 cur_adds =
+            atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) + (vk_uma_fast() ? vk_uma_writes() : 0);
+        const u64 cur_cs = vk_compute_adds(), cur_gfx = vk_buf_adds(), cur_img = vk_gfx_image_adds(),
+                  cur_take = vk_rt_take_gen(), cur_mirror = vk_mirror_write_gen(), cur_pages = vk_pages_written();
+        const u64 cur_pres = g_vk_present;
+        if (gw != r->p.st.gw || r->p.st.submit != g_cont.submit || r->p.st.frame != g_cont.frame ||
+            r->p.st.present != cur_pres || cur_adds != r->p.st.adds || cur_cs != r->p.st.cs_adds ||
+            cur_gfx != r->p.st.gfx_adds || cur_img != r->p.st.img_adds || cur_take != r->p.st.take ||
+            cur_mirror != r->p.st.mirror || cur_pages != r->p.st.pages) {
+            need_ix = 1;
+            cur_st = (PrepStamps){.gw = gw,
+                                  .adds = cur_adds,
+                                  .cs_adds = cur_cs,
+                                  .gfx_adds = cur_gfx,
+                                  .img_adds = cur_img,
+                                  .take = cur_take,
+                                  .submit = vk_submit_number(),
+                                  .mirror = cur_mirror,
+                                  .pages = cur_pages,
+                                  .frame = vk_frame_id(),
+                                  .surf_epoch = cur_surf,
+                                  .ww_epoch = epoch,
+                                  .present = cur_pres,
+                                  .shader_gen = cur_shgen,
+                                  .fold_gen = cur_fold,
+                                  .heaps = cur_heaps};
+            have_cur_st = 1;
+        }
+    }
+    const VkSh* const s0 = r->p.sh.fs0;
+    if (s0) {
+        int handled = 0;
+        if (r->fvalid && r->ds == ds && g_cont.ftex_ok && ds->bind.tex_bank == g_cont.ftex_bank &&
+            !ds_cb_inline(ds, 4, g_cont.ftex_bank).bytes && gmmu_changes() == g_cont.ftex_mmu) {
+            const u64 cbv_adds_key = cbv_adds_now() + 1;
+            const u64 cur_a = ds->bind.cb_addr[4][g_cont.ftex_bank];
+            int ftex_ready = cur_a == g_cont.ftex_addr;
+            if (!ftex_ready && !g_cont.ftex_cbv && cur_a) {
+                const u64 gva = cur_a + (u64)g_cont.ftex_lo * 4;
+                const u32 len = g_cont.ftex_len;
+                u64 cpu = 0;
+                if (gmmu_run(gva, len, &cpu) == len && !pend_hit_guest(&g_vk_cbv_pend, cpu, len) &&
+                    !pend_hit_guest(&g_pend_any, cpu, len) && (!own_any() || !own_trapped(cpu, len))) {
+                    g_cont.ftex_addr = cur_a;
+                    g_cont.ftex_cpu = cpu;
+                    g_cont.ftex_host = GP(cpu);
+                    g_cont.ftex_wgen = vk_cbv_wgen();
+                    g_cont.ftex_no_cbv_adds = cbv_adds_key;
+                    ftex_ready = 1;
+                }
+            }
+            if (ftex_ready) {
+                int cbv_ok = !g_cont.ftex_cbv && g_cont.ftex_no_cbv_adds == cbv_adds_key;
+                if (!cbv_ok) {
+                    const u64 w = vk_cbv_wgen();
+                    if (!g_cont.ftex_cbv || vk_cbv_lands() == g_cont.ftex_lands) {
+                        if (w == g_cont.ftex_wgen) {
+                            cbv_ok = 1;
+                        } else if (!pend_hit_guest(&g_vk_cbv_pend, g_cont.ftex_cpu, g_cont.ftex_len)) {
+                            g_cont.ftex_wgen = w;
+                            if (!g_cont.ftex_cbv) g_cont.ftex_no_cbv_adds = cbv_adds_key;
+                            cbv_ok = 1;
+                        } else if (!vk_cbv_since(g_cont.ftex_cpu, g_cont.ftex_len, g_cont.ftex_wgen)) {
+                            g_cont.ftex_wgen = w;
+                            cbv_ok = 1;
+                        }
+                    }
+                }
+                if (cbv_ok) {
+                int same = 1;
+                if (!g_cont.ftex_cbv) {
+                    const u8* const fhost = g_cont.ftex_host;
+                    const u16* const foff = g_cont.ftex_off;
+                    for (int i = 0; i < r->p.nf; i++) {
+                        if (snx_ld_le32(fhost + foff[i]) != r->fhandles[i]) {
+                            same = 0;
+                            break;
+                        }
+                    }
+                }
+                if (same) {
+                    if (need_ix) {
+                        const TexStamps tnow = {.gw = cur_st.gw,
+                                                .adds = cur_st.adds,
+                                                .img_adds = cur_st.img_adds,
+                                                .take = cur_st.take,
+                                                .present = cur_st.present,
+                                                .surf_epoch = cur_st.surf_epoch,
+                                                .ww_epoch = epoch,
+                                                .map = gpu_map_gen_fast()};
+                        if (!kr_tex_ix_holds_at(r, ds, &tnow)) {
+                            if (g_cont.map_state != 1 || map_own_any(g_cont.map_own[1], r->p.nf) ||
+                                !kr_retex_tic_fast(r, ds, &g_cont, g_cont.ftex_host, g_cont.ftex_lo, NULL, 0)) {
+                                g_kr_stats.why[KR_STAMPS]++;
+                                return 0;
+                            }
+                        }
+                        r->p.st = cur_st;
+                    }
+                    if (g_cont.ftex_has_over && !fs_last_holds(r->p.fres, r->fover, r->p.nf, epoch)) {
+                        g_kr_stats.why[KR_HANDLES]++;
+                        return 0;
+                    }
+                    handled = 1;
+                } else {
+                    if (g_cont.map_state != 1 || map_own_any(g_cont.map_own[1], r->p.nf) ||
+                        (!kr_retex_tic_fast(r, ds, &g_cont, g_cont.ftex_host, g_cont.ftex_lo, NULL, !need_ix) &&
+                         !kr_retex_from_host(r, ds, g_cont.ftex_host, g_cont.ftex_lo))) {
+                        g_kr_stats.why[KR_HANDLES]++;
+                        return 0;
+                    }
+                    if (need_ix) {
+                        if (have_cur_st)
+                            r->p.st = cur_st;
+                        else
+                            prep_stamps(&r->p.st);
+                    }
+                    if (r->fvalid) {
+                        g_cont.ftex_has_over = 0;
+                        g_cont.ftex_has_rt = 0;
+                        for (int i = 0; i < r->p.nf; i++) {
+                            if (r->fover[i].rt) g_cont.ftex_has_over = 1;
+                            if ((r->p.fres[i].t && r->p.fres[i].t->is_rt) || (r->fover[i].rt && r->fover[i].copy))
+                                g_cont.ftex_has_rt = 1;
+                        }
+                    } else {
+                        g_cont.ftex_has_over = 1;
+                        g_cont.ftex_has_rt = 1;
+                    }
+                    handled = 1;
+                }
+            }
+            }
+        }
+        if (!handled) {
+            int retexed = 0;
+            if (need_ix) {
+                const TexStamps tnow = {.gw = cur_st.gw,
+                                        .adds = cur_st.adds,
+                                        .img_adds = cur_st.img_adds,
+                                        .take = cur_st.take,
+                                        .present = cur_st.present,
+                                        .surf_epoch = cur_st.surf_epoch,
+                                        .ww_epoch = epoch,
+                                        .map = gpu_map_gen_fast()};
+                if (!kr_tex_ix_holds_at(r, ds, &tnow)) {
+                    if (g_cont.map_state != 1 || map_own_any(g_cont.map_own[1], r->p.nf) ||
+                        (!kr_retex_tic_fast(r, ds, &g_cont, NULL, 0, NULL, 0) && !kr_retex(r, ds))) {
+                        g_kr_stats.why[KR_STAMPS]++;
+                        return 0;
+                    }
+                    retexed = 1;
+                }
+                r->p.st = cur_st;
+            }
+            if (!retexed) {
+                int h_ok = 0, h_same = 0;
+                u32 h[SH_MAXTEX];
+                int have_h = 0;
+                if (r->fvalid && r->ds == ds) {
+                    tex_handles(ds, 4, ds->bind.tex_bank, &s0->si, r->p.nf, h);
+                    have_h = 1;
+                    if (!memcmp(h, r->fhandles, (size_t)r->p.nf * sizeof *h)) {
+                        h_same = 1;
+                        h_ok = fs_last_holds(r->p.fres, r->fover, r->p.nf, epoch);
+                    }
+                }
+                if (!h_ok) {
+                    if (g_cont.map_state != 1 || map_own_any(g_cont.map_own[1], r->p.nf) ||
+                        (!kr_retex_tic_fast(r, ds, &g_cont, NULL, 0, have_h ? h : NULL, !need_ix && !h_same) &&
+                         !(have_h ? kr_retex_handles(r, ds, h) : kr_retex(r, ds)))) {
+                        g_kr_stats.why[KR_HANDLES]++;
+                        return 0;
+                    }
+                }
+            }
+            cont_ftex_capture(ds, r);
+        }
+    }
+    if ((moved & (1u << DS_VBUF | 1u << DS_VFORMAT)) &&
+        attributes_empty(&ds->vbuf, &ds->vfmt, r->p.sh.vs->si.in_mask) != k0->plan.empty) {
+        g_kr_stats.why[KR_OTHER]++;
+        return 0;
+    }
+    return 1;
+}
+static KeptResolve* kr_lookup_found(u32 found) {
+    if (!found) return NULL;
+    if (g_kr[t_rc].cur_valid && kr_last()->p.found == found) return kr_last();
+    const u32 base = kr_set_idx(found);
+    for (u32 w = 0; w < KR_WAYS; w++) {
+        KeptResolve* const e = &g_kr[t_rc].e[base + w];
+        if (e->valid && e->p.found == found) return e;
+    }
+    return NULL;
+}
+static int cont_surf_compat(const Surf* a, const Surf* b) {
+    if (a == b) return 1;
+    if (!a || !b) return 0;
+    return a->w == b->w && a->h == b->h && a->sw == b->sw && a->sh == b->sh &&
+           a->msaa == b->msaa && a->f.vk == b->f.vk && !a->predraw && !b->predraw;
+}
+static __attribute__((noinline)) int cont_hist_match(const DsState* ds, const DrawCall* dc, VkCommandBuffer cb,
+                                                     u32 epoch, u32* found_io, int* have_key_io, int do_find,
+                                                     u32* m_out, u32* writes_out, int* need_begin_out,
+                                                     Surf** out_rt, Surf** out_zt, u32* out_n) {
+    *need_begin_out = 0;
+    if (epoch != g_stats.epoch || dc->shading_rate) {
+        g_cont.hist_why[0]++;
+        return -1;
+    }
+    if (do_find) {
+        *found_io = draw_find(ds, dc->topology, 0, epoch, 0, &g_cont_find.key, have_key_io);
+        g_cont_find.serial = g_vk_drawing;
+        g_cont_find.ds = ds;
+        g_cont_find.found = *found_io;
+        g_cont_find.topology = dc->topology;
+        g_cont_find.epoch = epoch;
+        g_cont_find.have = *have_key_io;
+    }
+    const u32 f = *found_io;
+    if (!f) {
+        g_cont.hist_why[1]++;
+        return -1;
+    }
+    const u32 base = cont_hist_set(f);
+    const u64 frame = vk_frame_id();
+    const int heaps = vk_heaps();
+    int cand[CONT_HIST_WAYS], ncand = 0, any_found = 0;
+    int pre_sub = -1, pre_nl = 0;
+    for (u32 w = 0; w < CONT_HIST_WAYS; w++) {
+        const u32 c = base + w;
+        if (g_cont_hist_found[c] != f) continue;
+        any_found = 1;
+        const struct ContState* const s = &g_cont_hist[c].s;
+        if (!s->valid || s->ds != ds || s->owner != ds->owner) {
+            if (pre_sub < 0) pre_sub = 7;
+            continue;
+        }
+        if (s->frame != frame && (heaps || g_vk.has_descriptor_buffers || !s->sets_lasting)) {
+            pre_sub = !s->sets_lasting ? 5 : 7;
+            pre_nl = !s->sets_lasting && s->sets_not_last_why < 6 ? (int)s->sets_not_last_why : 0;
+            continue;
+        }
+        cand[ncand++] = (int)c;
+    }
+    if (!any_found) {
+        g_cont.hist_why[2]++;
+        return -1;
+    }
+    if (!ncand) {
+        g_cont.hist_why[4]++;
+        if (pre_sub >= 0) g_cont.hist_sub[pre_sub]++;
+        if (pre_sub == 5) g_cont.hist_nl[pre_nl]++;
+        return -1;
+    }
+    const DrawKept* const k0 = &g_draw[t_rc].e[f];
+    if (!k0->sh.vs) {
+        g_cont.hist_why[3]++;
+        return -1;
+    }
+    KeptResolve* const r = kr_lookup_found(f);
+    if (!r) {
+        g_cont.hist_why[3]++;
+        return -1;
+    }
+    const int pass_open = g_rp[t_rc].open && g_rp[t_rc].begun && cb == vk_cmd_fast();
+    const int pass_tgt_ok = pass_open && g_rp_tgt_ds[t_rc] == ds && g_rp_tgt_gen[t_rc] == ds->gen[DS_TARGETS];
+    const u32 srgb = ds->tgt.srgb_write;
+    Surf *want_rt[8], *want_zt;
+    u32 want_n;
+    int need_begin = 0;
+    if (pass_tgt_ok) {
+        want_n = g_rp[t_rc].n;
+        memcpy(want_rt, g_rp[t_rc].rt, sizeof want_rt);
+        want_zt = g_rp[t_rc].zt;
+    } else {
+        read_targets(ds, want_rt, &want_zt, &want_n);
+        const int same_open = pass_open && want_n == g_rp[t_rc].n && want_zt == g_rp[t_rc].zt &&
+                              srgb == g_rp[t_rc].srgb_write &&
+                              (!want_n || !memcmp(want_rt, g_rp[t_rc].rt, want_n * sizeof(Surf*)));
+        if (!same_open) {
+            if (g_settings.draw_state_check || (!want_n && !want_zt) ||
+                (want_zt && want_zt->sample_locations_compatible) ||
+                (!g_settings.shadows && !want_n && want_zt && shadow_map(want_zt))) {
+                g_cont.hist_why[0]++;
+                return -1;
+            }
+            need_begin = 1;
+        }
+    }
+    const u64 heap_epoch = heaps ? vk_descriptor_heaps_epoch() : 0;
+    const u64 set_binds = g_vk.has_descriptor_buffers ? vk_rec_set_binds() : 0;
+    const u64 forgets = vk_descriptor_heaps_forgets();
+    const u32 inputs = CONT_INPUTS, pipe_groups = CONT_PIPE_GROUPS;
+    for (int i = 1; i < ncand; i++) {
+        const int key = cand[i];
+        const u64 ku = g_cont_hist[key].use;
+        int j = i - 1;
+        while (j >= 0 && g_cont_hist[cand[j]].use < ku) {
+            cand[j + 1] = cand[j];
+            j--;
+        }
+        cand[j + 1] = key;
+    }
+    int best_miss = 4, best_sub = -1, best_nl = 0;
+    for (int idx = 0; idx < ncand; idx++) {
+        const int c = cand[idx];
+        struct ContState* const s = &g_cont_hist[c].s;
+        if (!s->valid || s->ds != ds || s->owner != ds->owner) {
+            if (best_miss == 4 && best_sub < 0) best_sub = 7;
+            continue;
+        }
+        const int cross_frame = s->frame != frame;
+        if (cross_frame && (heaps || g_vk.has_descriptor_buffers || !s->sets_lasting)) {
+            if (best_miss == 4) {
+                best_sub = !s->sets_lasting ? 5 : 7;
+                best_nl = !s->sets_lasting && s->sets_not_last_why < 6 ? (int)s->sets_not_last_why : 0;
+            }
+            continue;
+        }
+        if (s->heaps != heaps || s->heap_epoch != heap_epoch || s->set_binds != set_binds ||
+            ((heaps || g_vk.has_descriptor_buffers || !s->sets_lasting) && s->forgets != forgets)) {
+            if (best_miss == 4) best_sub = s->forgets != forgets ? 6 : 7;
+            continue;
+        }
+        if (cross_frame && !s->push) {
+            const int ring_match = !t_rc && g_draw_ring.b && s->block_b == g_draw_ring.b && s->block_base == 0 &&
+                                   s->block_range == g_draw_ring.size;
+            if (!ring_match &&
+                (g_draw_block[t_rc].frame != frame + 1 || g_draw_block[t_rc].b != s->block_b ||
+                 g_draw_block[t_rc].base != s->block_base || g_draw_block[t_rc].range != s->block_range)) {
+                if (best_miss < 10) best_miss = 10;
+                continue;
+            }
+        }
+        const int want_zt_ro = need_begin ? 0 : g_rp[t_rc].zt_ro;
+        const int exact_tgt = s->n == want_n && s->zt == want_zt &&
+                              (!s->n || !memcmp(s->rt, want_rt, s->n * sizeof(Surf*)));
+        int compat_tgt = 0;
+        if (!exact_tgt && !need_begin && !s->fb && !s->predraw && !s->ftex_has_rt && !s->has_saves &&
+            !g_rp[t_rc].fb && s->srgb_write == srgb && s->tgt_depth_fmt == ds->tgt.depth.format &&
+            s->n == want_n && s->zt_ro == want_zt_ro && cont_surf_compat(s->zt, want_zt)) {
+            compat_tgt = 1;
+            for (u32 ti = 0; ti < want_n; ti++)
+                if (!cont_surf_compat(s->rt[ti], want_rt[ti])) {
+                    compat_tgt = 0;
+                    break;
+                }
+        }
+        const int same_tgt = s->gen[DS_TARGETS] == ds->gen[DS_TARGETS] || pass_tgt_ok ||
+                             (s->tgt_depth_fmt == ds->tgt.depth.format && s->srgb_write == srgb &&
+                              s->zt_ro == want_zt_ro && (exact_tgt || compat_tgt));
+        if (!same_tgt) {
+            if (best_miss < 5) best_miss = 5;
+            continue;
+        }
+        if (need_begin) {
+            if (s->ftex_has_rt || s->vnt || s->fb || s->zt_ro || s->predraw || s->has_saves || s->wr.n ||
+                ((s->gn[0] || s->gn[1]) &&
+                 (s->submit != vk_submit_number() || !s->gb_fast ||
+                  s->gb_adds != atomic_load_explicit(&g_pend_any.adds, memory_order_acquire) +
+                                    (vk_uma_fast() ? vk_uma_writes() : 0))) ||
+                s->srgb_write != srgb || s->tgt_depth_fmt != ds->tgt.depth.format || !exact_tgt) {
+                if (best_miss < 11) {
+                    best_miss = 11;
+                    best_sub = 8;
+                }
+                continue;
+            }
+        } else {
+            const int fb_bad = s->fb && (g_vk.feedback_mode == VK_FEEDBACK_PREDRAW || (s->fb & ~g_rp[t_rc].fb) ||
+                                         (!g_vk.has_local_read && feedback_due(s->fb, s->writes, 0)));
+            const int pre_bad = s->predraw && !vk_predraw_holds(s->predraw);
+            if (s->srgb_write != srgb || s->tgt_depth_fmt != ds->tgt.depth.format || fb_bad || pre_bad ||
+                s->has_saves || s->zt_ro != want_zt_ro || !(exact_tgt || compat_tgt)) {
+                if (best_miss < 11) {
+                    best_miss = 11;
+                    best_sub = pre_bad ? 9 : fb_bad ? 10 : 11;
+                }
+                continue;
+            }
+        }
+        if (s->fetch) {
+            const CbWindow* const ww = &g_cb_windows[t_rc][0][CB_WINDOW_WORDS];
+            if (!s->words_ok || !ww->b || ww->frame != frame + 1 ||
+                ww->b != s->words_b || ww->base != s->words_base || ww->range != s->words_range) {
+                if (best_miss < 6) {
+                    best_miss = 6;
+                    best_sub = 0;
+                }
+                continue;
+            }
+        }
+        u32 hm = 0;
+        for (int k = 0; k < DS_GENS; k++) hm |= (u32)(ds->gen[k] != s->gen[k]) << k;
+        if (s->varying && (hm & (1u << DS_DYNAMIC | 1u << DS_VIEWPORTS))) {
+            if (best_miss < 8) best_miss = 8;
+            continue;
+        }
+        if (!kr_call_same(dc, &s->dc)) {
+            if (best_miss < 9) best_miss = 9;
+            continue;
+        }
+        if (s->map_state == 1) {
+            const u64 mframe = cross_frame ? frame : s->frame;
+            if (!vk_pool_gpu_same(mframe, s->map_address, s->map_header)) {
+                u64 address;
+                u32 header;
+                if (!cross_frame ||
+                    !vk_pool_gpu_draw(ds->bind.tex_pool, ds->bind.tex_max, ds->bind.smp_pool, ds->bind.smp_max,
+                                      &address, &header)) {
+                    if (best_miss < 6) {
+                        best_miss = 6;
+                        best_sub = 1;
+                    }
+                    continue;
+                }
+                if (address != s->map_address || header != s->map_header) {
+                    if (s->push || !g_spirv_translate.pool_map) {
+                        if (best_miss < 6) {
+                            best_miss = 6;
+                            best_sub = 1;
+                        }
+                        continue;
+                    }
+                    s->map_address = address;
+                    s->map_header = header;
+                    snx_st_le32(s->block + SH_PUSH_BYTES_TABLE, (u32)address);
+                    snx_st_le32(s->block + SH_PUSH_BYTES_TABLE + 4, (u32)(address >> 32));
+                    snx_st_le32(s->block + SH_PUSH_BYTES_TABLE + 8, header);
+                }
+            }
+        }
+        if ((s->ftex_has_rt || s->vnt) &&
+            atomic_load_explicit(&g_vk_texture_epoch, memory_order_relaxed) != s->tex_epoch) {
+            if (best_miss < 6) {
+                best_miss = 6;
+                best_sub = 2;
+            }
+            continue;
+        }
+        if (s->wr.n && !vk_buf_cont_writable_holds(&s->wr)) {
+            if (best_miss < 6) {
+                best_miss = 6;
+                best_sub = 3;
+            }
+            continue;
+        }
+        if ((s->gn[0] || s->gn[1]) && !cont_storage_same_s(ds, s)) {
+            if (best_miss < 6) {
+                best_miss = 6;
+                best_sub = 4;
+            }
+            continue;
+        }
+        if ((cross_frame || s->forgets != forgets) && s->sets_lasting) {
+            if (!(vk_rec_lasting_hold(s->vset, s->vset_h) && (!s->fs || vk_rec_lasting_hold(s->fset, s->fset_h)) &&
+                  (!s->tset[0] || vk_rec_lasting_hold(s->tset[0], s->tset_h[0])) &&
+                  (!s->tset[1] || vk_rec_lasting_hold(s->tset[1], s->tset_h[1])))) {
+                s->sets_lasting = 0;
+                if (best_miss < 10) best_miss = 10;
+                continue;
+            }
+            s->forgets = forgets;
+        }
+        u32 kr_free = (inputs | pipe_groups) & ~KR_FREE;
+        if (compat_tgt || (r->p.n == want_n && r->p.zt == want_zt &&
+                           (!r->p.n || !memcmp(r->p.rt, want_rt, r->p.n * sizeof(Surf*)))))
+            kr_free |= 1u << DS_TARGETS;
+        if ((s->map_state != 1 || map_own_any(s->map_own[1], r->p.nf)) && s->fs && r->p.nf &&
+            (!s->fhandles_hash || !r->fvalid || fhandles_hash_of(r) != s->fhandles_hash)) {
+            best_miss = 7;
+            continue;
+        }
+        int why = KR_NONE;
+        g_kr_retexed = 0;
+        const int can_retex = !need_begin && !compat_tgt && !s->fb && s->map_state == 1 &&
+                              !map_own_any(s->map_own[1], r->p.nf);
+        if (!kr_entry_holds(r, ds, dc, f, k0, kr_free, can_retex, can_retex ? s : NULL, &why)) {
+            best_miss = 7;
+            continue;
+        }
+        g_kr[t_rc].cur = (u32)(r - g_kr[t_rc].e);
+        g_kr[t_rc].cur_valid = 1;
+        *m_out = hm;
+        u32 wmask = s->writes;
+        if (hm & (1u << DS_BLEND)) {
+            wmask = 0;
+            for (u32 ti = 0; ti < want_n; ti++)
+                if (want_rt[ti] && (ds->blend.mask[ti] & 0xF)) wmask |= 1u << ti;
+        }
+        *writes_out = wmask;
+        *need_begin_out = need_begin;
+        if (out_n) {
+            *out_n = want_n;
+            *out_zt = want_zt;
+            for (u32 ti = 0; ti < 8; ti++) out_rt[ti] = ti < want_n ? want_rt[ti] : NULL;
+        }
+        return c;
+    }
+    g_cont.hist_why[best_miss]++;
+    if (best_sub >= 0 && ((best_miss == 4 && best_sub >= 5 && best_sub <= 7) ||
+                          (best_miss == 6 && best_sub >= 0 && best_sub <= 4) ||
+                          (best_miss == 11 && best_sub >= 8 && best_sub <= 11))) {
+        g_cont.hist_sub[best_sub]++;
+        if (best_miss == 4 && best_sub == 5) g_cont.hist_nl[best_nl]++;
+    }
+    return -1;
+}
+static __attribute__((noinline)) int cont_rebound_activate(const DsState* ds, const DrawCall* dc,
+                                                           VkCommandBuffer* cb_io, u32 epoch, u32* found_io,
+                                                           int* have_key_io, int do_find, u32* m_out, u32* writes_out,
+                                                           int* need_begin_out) {
+    if ((!g_rp[t_rc].open || !g_rp[t_rc].begun || *cb_io != vk_cmd_fast()) && ds->tgt.depth.format &&
+        ds->tgt.depth.gva && g_vk.sample_locations.available && !g_vk.props.limits.standardSampleLocations) {
+        g_cont.hist_why[0]++;
+        return 0;
+    }
+    cont_hist_flush();
+    int need_begin = 0;
+    Surf *want_rt[8], *want_zt = NULL;
+    u32 want_n = 0;
+    const int hist_i = cont_hist_match(ds, dc, *cb_io, epoch, found_io, have_key_io, do_find, m_out, writes_out,
+                                       &need_begin, want_rt, &want_zt, &want_n);
+    if (hist_i < 0) return 0;
+    *need_begin_out = need_begin;
+    cont_state_copy(&g_cont, &g_cont_hist[hist_i].s);
+    g_cont.n = want_n;
+    g_cont.zt = want_zt;
+    memcpy(g_cont.rt, want_rt, sizeof g_cont.rt);
+    g_cont_hist[hist_i].use = ++g_cont_hist_use;
+    const u64 frame = vk_frame_id();
+    if (g_cont.fetch) {
+        g_table_words[t_rc][0].n = g_cont.tw_n;
+        g_table_words[t_rc][0].frame = g_cont.frame + 1;
+        g_table_words[t_rc][0].b = g_cont.tw_b;
+        g_table_words[t_rc][0].o = g_cont.tw_o;
+        memcpy(g_table_words[t_rc][0].words, g_cont.tw_words,
+               g_cont.tw_n * sizeof g_table_words[t_rc][0].words[0]);
+        if (g_cont.frame != frame) {
+            const CbWindow* const ww = &g_cb_windows[t_rc][0][CB_WINDOW_WORDS];
+            g_cont.words_b = ww->b;
+            g_cont.words_base = ww->base;
+            g_cont.words_range = ww->range;
+        }
+    }
+    if (g_cont.frame != frame) {
+        g_cont.frame = frame;
+        g_cont.submit = vk_submit_number();
+    }
+    g_cont_hist_dirty = 0;
+    return 1;
+}
+static __attribute__((noinline)) void cont_rebound_bind(VkCommandBuffer cb, const DsState* ds, const DrawCall* dc,
+                                                        const DrawKept* ke, const VkBuffer* vbuf,
+                                                        const VkDeviceSize* voff, const VkDeviceSize* vsize,
+                                                        int restart) {
+    vk_draw_run_end();
+    if (g_cont.fb && g_vk.has_local_read && g_vk.feedback_mode == VK_FEEDBACK_INTERLOCK)
+        feedback_order(g_cont.fb, g_cont.writes, 0);
+    const u64 heap_epoch = vk_descriptor_heaps_epoch();
+    const int fresh = g_dyn[t_rc].cb != vk_cb_begun() ||
+                      (vk_heaps() && g_dyn[t_rc].heap_epoch != heap_epoch) ||
+                      g_dyn[t_rc].heaps != vk_heaps();
+    if (fresh) {
+        memset(&g_dyn[t_rc], 0, sizeof g_dyn[t_rc]);
+        g_dyn[t_rc].cb = vk_cb_begun();
+        g_dyn[t_rc].heap_epoch = heap_epoch;
+        g_dyn[t_rc].heaps = vk_heaps();
+    }
+    if (g_vk.has_descriptor_buffers && g_dyn[t_rc].set_binds != vk_rec_set_binds()) {
+        memset(g_dyn[t_rc].sets, 0, sizeof g_dyn[t_rc].sets);
+        g_dyn[t_rc].set_binds = vk_rec_set_binds();
+    }
+    if (fresh || g_dyn[t_rc].pipe != ke->pipe) {
+        g_dyn[t_rc].pipe = ke->pipe;
+        g_dyn[t_rc].blend_n = 0;
+        rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ke->pipe);
+        if (ke->k.fetch) {
+            if (!g_vk.vertex_input_dynamic) g_dyn[t_rc].vi_set = 0;
+            g_dyn[t_rc].vb_n = 0;
+        }
+        g_cont.pipe = ke->pipe;
+    }
+    if (g_vk.dyn_pr) pr_dynamic(cb, &ke->k, !ds->dyn.depth_mode, fresh);
+    if (g_vk.dyn_blend && ke->k.ncolor && !ke->k.advanced.operation) {
+        VkPipelineColorBlendAttachmentState cba[8];
+        vk_pipe_blend(&ke->k, cba);
+        if (fresh || g_dyn[t_rc].blend_n != ke->k.ncolor ||
+            memcmp(g_dyn[t_rc].blend, cba, ke->k.ncolor * sizeof *cba)) {
+            g_dyn[t_rc].blend_n = ke->k.ncolor;
+            memcpy(g_dyn[t_rc].blend, cba, ke->k.ncolor * sizeof *cba);
+            rec_CmdSetColorBlendState(cb, ke->k.ncolor, cba);
+        }
+    }
+    vk_vrs_draw(cb, dc->shading_rate);
+    vk_descriptor_heaps_pipeline_state(vk_heaps());
+    VkPipelineLayout layout = vk_pipeline_layout(ke->pipe, ke->k.arrays);
+    if (g_vk.has_feedback_dynamic) {
+        const VkImageAspectFlags fb_aspect = g_cont.fb ? VK_IMAGE_ASPECT_COLOR_BIT : VK_IMAGE_ASPECT_NONE;
+        DYN(fb, fb_aspect, rec_CmdSetAttachmentFeedbackLoopEnableEXT(cb, fb_aspect));
+    }
+    if (g_dyn[t_rc].layout != layout) {
+        memset(g_dyn[t_rc].sets, 0, sizeof g_dyn[t_rc].sets);
+        g_dyn[t_rc].layout = layout;
+    }
+    VkDescriptorSet sets[2] = {g_cont.vset, g_cont.fset};
+    if (fresh || g_dyn[t_rc].sets[0] != g_cont.vset ||
+        (g_cont.fs && g_dyn[t_rc].sets[1] != g_cont.fset) || g_dyn[t_rc].ndyn != g_cont.ndyn ||
+        memcmp(g_dyn[t_rc].dyn, g_cont.dyn, g_cont.ndyn * sizeof *g_cont.dyn) ||
+        (g_vk.has_shader_objects &&
+         (g_dyn[t_rc].dyn_passes != g_vk_passes || g_dyn[t_rc].dyn_clears != g_vk_clear_cmds))) {
+        g_dyn[t_rc].sets[0] = g_cont.vset;
+        g_dyn[t_rc].sets[1] = g_cont.fs ? g_cont.fset : VK_NULL_HANDLE;
+        g_dyn[t_rc].ndyn = g_cont.ndyn;
+        g_dyn[t_rc].dyn_passes = g_vk_passes;
+        g_dyn[t_rc].dyn_clears = g_vk_clear_cmds;
+        if (g_cont.ndyn) memcpy(g_dyn[t_rc].dyn, g_cont.dyn, g_cont.ndyn * sizeof *g_cont.dyn);
+        vk_descriptors_bind(cb, layout, 0, g_cont.fs ? 2 : 1, sets, g_cont.ndyn, g_cont.dyn);
+    }
+    for (u32 t = 0; t < 2 && g_spirv_translate.split_sets; t++) {
+        const int present = t == 0 || g_cont.fs != NULL;
+        if (present && g_cont.tset[t] && (fresh || g_dyn[t_rc].sets[5 + t] != g_cont.tset[t])) {
+            g_dyn[t_rc].sets[5 + t] = g_cont.tset[t];
+            vk_descriptors_bind(cb, layout, 5 + t, 1, &g_cont.tset[t], 0, NULL);
+        }
+    }
+    if (g_spirv_translate.tex_table) {
+        VkDescriptorSet table = vk_table_set();
+        const u32 at = g_spirv_translate.table_set;
+        if (fresh || g_dyn[t_rc].sets[at] != table) {
+            g_dyn[t_rc].sets[at] = table;
+            if (vk_heaps()) {
+            } else if (g_vk.has_descriptor_buffers)
+                vk_descriptors_bind_table(cb, layout, at);
+            else
+                vk_descriptors_bind(cb, layout, at, 1, &table, 0, NULL);
+        }
+    }
+    g_cont.polygon = (u32)ke->k.polygon;
+    vbufs_bind(cb, &ke->plan, g_cont.fetch, 0, vbuf, voff, vsize, fresh);
+    VkViewport viewport[GUEST_VIEWPORTS];
+    const DrawDyn dd = {g_cont.topo, g_cont.writes_viewport, g_cont.polygon, restart, 1, 0, 0, 0, 0,
+                        g_cont.fs_depth, g_cont.zt};
+    draw_dynamic(cb, ds, dc, &dd, fresh, viewport);
+}
+static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
+    const u64 t0 = __builtin_readcyclecounter();
+    const u32 inputs = CONT_INPUTS, pipe_groups = CONT_PIPE_GROUPS;
+    const u32 dyn_vp = 1u << DS_DYNAMIC | 1u << DS_VIEWPORTS;
+    u32 m = 0, moved = 0, writes = 0;
+    int vb_new = 0, rebound = 0, need_begin = 0, tier1_why = -1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    if (!g_cont.valid)
+        tier1_why = CONT_NONE;
+    else if (!gpu_ds_adjacent())
+        tier1_why = CONT_ADJACENT;
+    else {
+        for (int k = 0; k < DS_GENS; k++) m |= (u32)(ds->gen[k] != g_cont.gen[k]) << k;
+        if (ds != g_cont.ds || ds->owner != g_cont.owner ||
+            (m & ~(1u << DS_BIND | 1u << DS_INLINE | inputs | pipe_groups)))
+            tier1_why = CONT_GROUPS;
+        else {
+            moved = m & (inputs | pipe_groups);
+            if ((m & pipe_groups) &&
+                (ds->blend.logic_op || dc->advanced_blend[0] || (dc->multisample_flags & DS_MS_COVERAGE_TO_COLOR) ||
+                 ds->rkey.conservative || ds->rkey.depth_pixel_clamp || g_cont.varying || g_settings.draw_state_check))
+                tier1_why = CONT_GROUPS;
+            else {
+                writes = g_cont.writes;
+                if (m & (1u << DS_BLEND)) {
+                    writes = 0;
+                    for (u32 i = 0; i < g_cont.n; i++)
+                        if (g_cont.rt[i] && (ds->blend.mask[i] & 0xF)) writes |= 1u << i;
+                    if (g_cont.fb && writes != g_cont.writes) tier1_why = CONT_FEEDBACK;
+                }
+                if (tier1_why < 0) {
+                    const u64 cur_last_inst = (u64)dc->base_instance + dc->instances;
+                    vb_new = (moved & (1u << DS_VBUF | 1u << DS_VFORMAT)) ||
+                             (!g_cont.vb_fixed || (g_cont.vb_fixed == 2 && cur_last_inst != g_cont.vb_last_inst));
+                    if (g_cont.varying && (moved & (1u << DS_DYNAMIC | 1u << DS_VIEWPORTS)))
+                        tier1_why = CONT_VARYING;
+                    else if (g_cont.fetch && vb_new && !g_cont.words_ok)
+                        tier1_why = CONT_FETCH;
+                    else if (!dc->count || !dc->instances || dc->indexed != 1 || dc->indirect || dc->mesh ||
+                             dc->xfb_control || o->pred || !kr_call_same(dc, &g_cont.dc))
+                        tier1_why = CONT_CALL;
+                    else {
+                        if (!(g_cont.taken & 15u) || g_settings.submit_every || vk_uma_fast() || g_settings.draw_state_check)
+                            vk_frame_check(); /* periodic submits: cont_draw uses ~512 B/draw and no sets */
+                        cb = vk_cmd_fast();
+                        if (!cont_pass_same(cb)) tier1_why = CONT_PASS;
+                    }
+                }
+            }
+        }
+    }
+    const u32 epoch = vk_ww_epoch();
+    int have_key = 0;
+    u32 found = 0;
+    if (tier1_why >= 0) {
+        if (!dc->count || !dc->instances || dc->indexed != 1 || dc->indirect || dc->mesh || dc->xfb_control ||
+            o->pred) {
+            if (tier1_why == CONT_NONE) {
+                g_cont.why[CONT_NONE]++;
+                return 0;
+            }
+            cont_hist_flush();
+            return cont_no(tier1_why);
+        }
+        cb = vk_cmd_fast();
+        if (g_settings.draw_state_check && (!g_rp[t_rc].open || !g_rp[t_rc].begun)) {
+            g_cont.hist_why[0]++;
+            if (tier1_why == CONT_NONE) {
+                g_cont.why[CONT_NONE]++;
+                g_cont.valid = 0;
+                return 0;
+            }
+            cont_hist_flush();
+            return cont_no(tier1_why);
+        }
+        if (!cont_rebound_activate(ds, dc, &cb, epoch, &found, &have_key, 1, &m, &writes, &need_begin)) {
+            if (tier1_why == CONT_NONE) {
+                g_cont.why[CONT_NONE]++;
+                g_cont.valid = 0;
+                return 0;
+            }
+            return cont_no(tier1_why);
+        }
+        if (tier1_why != CONT_PASS &&
+            (!(g_cont.hist_hits & 15u) || g_settings.submit_every || vk_uma_fast() || g_settings.draw_state_check)) {
+            vk_frame_check();
+            if (need_begin)
+                cb = vk_cmd_fast();
+            else if (!g_rp[t_rc].open || !g_rp[t_rc].begun || vk_cmd_fast() != cb)
+                return cont_no(CONT_PASS);
+        }
+        moved = m & (inputs | pipe_groups);
+        vb_new = 1;
+        rebound = 1;
+    }
     /* the index type, which a draw that moved the indices takes again: only one Vulkan reads in place (the full
        setup's plain_index) */
     u32 isz = g_cont.isz;
     VkIndexType itype = g_cont.itype;
-    const int restart = ds->index.restart && g_cont.restart_ok;
+    int restart = ds->index.restart && g_cont.restart_ok;
     if (moved & 1u << DS_INDEX) {
         isz = ds->index.format == 0 ? 1 : ds->index.format == 1 ? 2 : 4;
         const u32 ones = isz == 1 ? 0xFFu : isz == 2 ? 0xFFFFu : 0xFFFFFFFFu, ri = ds->index.restart_index & ones;
@@ -13760,43 +16228,108 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         itype = isz == 1 ? VK_INDEX_TYPE_UINT8_KHR : isz == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     }
     const u64 ia = ds->index.addr, iend = ds->index.end;
-    if (iend < ia || (u64)dc->first + dc->count > (iend - ia + 1) / isz || (isz == 1 && dc->count > (1u << 24)))
+    if (iend < ia || (u64)dc->first + dc->count > ((iend - ia + 1) >> (isz >> 1)) || (isz == 1 && dc->count > (1u << 24)))
         return cont_no(CONT_INDEX);
-    /* the draw before's resolve, by its checks (render_draw_main's) */
-    const u32 epoch = vk_ww_epoch();
-    if (epoch != g_stats.epoch) return cont_no(CONT_RESOLVE);
-    const u32 last0 = g_draw[t_rc].last;
-    DrawKey key;
-    int have_key;
-    const u32 found = draw_find(ds, dc->topology, 0, epoch, 0, &key, &have_key);
-    g_cont_find.serial = g_vk_drawing;
-    g_cont_find.ds = ds;
-    g_cont_find.found = found;
-    g_cont_find.topology = dc->topology;
-    g_cont_find.epoch = epoch;
-    g_cont_find.have = have_key;
-    if (have_key) g_cont_find.key = key;
-    /* another entry (of another vertex format, or of dynamic state that its key reads) that draws with the draw
-       before's pipeline and shaders. The kept resolve is the last full setup's: the groups that
-       moved since it, in this draw or in the continuation draws before it, are the short setup's to bind */
-    DrawKept* const ke = found ? &g_draw[t_rc].e[found] : NULL;
-    const DrawKept* const k0 = &g_draw[t_rc].e[g_cont.found];
-    g_kr_retexed = 0;
-    if (!found || (found != g_cont.found && !cont_entry_same(ds, ke, k0)) ||
-        !kr_holds(ds, dc, g_cont.found, last0 == g_cont.cur ? g_cont.found : last0, k0, inputs & ~KR_FREE, 1))
-        return cont_no(CONT_RESOLVE);
+    if (!rebound) {
+        /* the draw before's resolve, by its checks (render_draw_main's) */
+        if (epoch != g_stats.epoch) return cont_no(CONT_RESOLVE);
+        const u32 last0 = g_draw[t_rc].last;
+        /* fast path when the draw's groups, vertex format and viewports are all the draw before's (g_cont.found):
+           skips draw_find's redundant group-gen, owner, topology, viewport and epoch checks */
+        if (last0 && last0 == g_cont.cur && last0 == g_cont.found &&
+            !(moved & (1u << DS_VIEWPORTS | pipe_groups))) {
+            DrawKept* const e = &g_draw[t_rc].e[last0];
+            if (e->sh.vs && e->fold_gen == vk_shader_fold_gen() && e->k.heaps == (u32)vk_heaps() &&
+                e->epoch == epoch && e->shader_generation == g_vk.shader_generation) {
+                int vf_ok = !(moved & (1u << DS_VFORMAT));
+                if (!vf_ok) {
+                    if (vertex_format_holds(&ds->vfmt, e)) {
+                        e->gen[DS_VFORMAT] = ds->gen[DS_VFORMAT];
+                        vf_ok = 1;
+                    } else if (vertex_format_replan(e, ds)) {
+                        e->gen[DS_VFORMAT] = ds->gen[DS_VFORMAT];
+                        e->vf_held = 0;
+                        vf_ok = 1;
+                    }
+                }
+                if (vf_ok && ((g_cont.sh_trivial && !e->not_top) || draw_shaders_hold(e, ds, epoch))) {
+                    g_stats.n.lookups++;
+                    g_stats.n.last++;
+                    found = last0;
+                }
+            }
+        }
+        if (!found) found = draw_find(ds, dc->topology, 0, epoch, 0, &g_cont_find.key, &have_key);
+        g_cont_find.serial = g_vk_drawing;
+        g_cont_find.ds = ds;
+        g_cont_find.found = found;
+        g_cont_find.topology = dc->topology;
+        g_cont_find.epoch = epoch;
+        g_cont_find.have = have_key;
+        DrawKept* const ke0 = found ? &g_draw[t_rc].e[found] : NULL;
+        const DrawKept* const k0 = &g_draw[t_rc].e[g_cont.found];
+        g_kr_retexed = 0;
+        int tier1_res_ok = 1, try_rebound = 1;
+        if (!found || (found != g_cont.found && !cont_entry_same(ds, ke0, k0, (m & pipe_groups) != 0)))
+            tier1_res_ok = 0;
+        else if (found == g_cont.found && last0 == g_cont.cur) {
+            if (!cont_kr_holds(ds, dc, k0, m, moved, epoch)) {
+                tier1_res_ok = 0;
+                try_rebound = 0;
+            }
+        } else if (!kr_holds(ds, dc, g_cont.found, last0 == g_cont.cur ? g_cont.found : last0, k0,
+                             (inputs | pipe_groups) & ~KR_FREE, 1))
+            tier1_res_ok = 0;
+        if (!tier1_res_ok) {
+            if (!try_rebound || !cont_rebound_activate(ds, dc, &cb, epoch, &found, &have_key, 0, &m, &writes, &need_begin)) {
+                if (!try_rebound) cont_hist_flush();
+                return cont_no(CONT_RESOLVE);
+            }
+            moved = m & (inputs | pipe_groups);
+            vb_new = 1;
+            rebound = 1;
+            isz = g_cont.isz;
+            itype = g_cont.itype;
+            restart = ds->index.restart && g_cont.restart_ok;
+            if (moved & 1u << DS_INDEX) {
+                isz = ds->index.format == 0 ? 1 : ds->index.format == 1 ? 2 : 4;
+                const u32 ones = isz == 1 ? 0xFFu : isz == 2 ? 0xFFFFu : 0xFFFFFFFFu,
+                          ri = ds->index.restart_index & ones;
+                if (isz == 1 ? !(g_vk.has_index8 && (!ds->index.restart || (restart && ri == ones)))
+                             : restart && ri != ones)
+                    return cont_no(CONT_INDEX);
+                itype = isz == 1 ? VK_INDEX_TYPE_UINT8_KHR : isz == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+            }
+            if (iend < ia || (u64)dc->first + dc->count > ((iend - ia + 1) >> (isz >> 1)) ||
+                (isz == 1 && dc->count > (1u << 24)))
+                return cont_no(CONT_INDEX);
+        }
+    }
+    DrawKept* const ke = &g_draw[t_rc].e[found];
+    const u64 ts1 = g_settings.draw_timing ? __builtin_readcyclecounter() : 0;
     /* the pool map's words, as the fragment set takes them (stage_set_): its page marks are taken there */
-    if (g_cont.map_state == 1) {
+    if (g_cont.map_state == 1 && !vk_pool_gpu_same(g_cont.frame, g_cont.map_address, g_cont.map_header)) {
         u64 address;
         u32 header;
         if (!vk_pool_gpu_draw(ds->bind.tex_pool, ds->bind.tex_max, ds->bind.smp_pool, ds->bind.smp_max, &address,
-                              &header) ||
-            address != g_cont.map_address || header != g_cont.map_header)
+                              &header))
             return cont_no(CONT_POOL);
+        if (address != g_cont.map_address || header != g_cont.map_header) {
+            if (g_cont.push || !g_spirv_translate.pool_map) return cont_no(CONT_POOL);
+            g_cont.map_address = address;
+            g_cont.map_header = header;
+            snx_st_le32(g_cont.block + SH_PUSH_BYTES_TABLE, (u32)address);
+            snx_st_le32(g_cont.block + SH_PUSH_BYTES_TABLE + 4, (u32)(address >> 32));
+            snx_st_le32(g_cont.block + SH_PUSH_BYTES_TABLE + 8, header);
+        }
     }
+    if ((g_cont.ftex_has_rt || g_cont.vnt) &&
+        atomic_load_explicit(&g_vk_texture_epoch, memory_order_relaxed) != g_cont.tex_epoch)
+        return cont_no(g_cont.vnt ? CONT_VTEX : CONT_FTEX);
     if (!cont_storage_same(ds)) return cont_no(CONT_STORAGE);
+    if (g_cont.wr.n && !vk_buf_cont_writable_holds(&g_cont.wr)) return cont_no(CONT_STORAGE);
     if (g_cont.vnt && !cont_vtex(ds)) return cont_no(CONT_VTEX);
-    if (g_kr_retexed && !cont_ftex(ds)) return cont_no(CONT_FTEX);
+    if (g_kr_retexed == 1 && !cont_ftex(ds)) return cont_no(CONT_FTEX);
     /* vk_cont_predraw: a draw that captures its targets before it draws (vk/predraw.c) takes the draw before's
        capture number, which its block holds, while no texture barrier or capture of other targets came since: the
        draws between two barriers share one number. Its side images and stamps stay bound. In one game's world 840 draws
@@ -13809,7 +16342,7 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     const int check = g_settings.draw_state_check != 0;
     if (check) { /* the full setup draws it, and compares (cont_compare) */
         memcpy(g_cont_shadow_block, g_cont.block, sizeof g_cont_shadow_block);
-        if (moved & dynamic) cont_pc_dynamic(ds, g_cont_shadow_block);
+        if (moved & dyn_vp) cont_pc_dynamic(ds, g_cont_shadow_block);
         g_cont.isz = isz;
         g_cont.itype = itype;
         g_cont.shadow_words = 0;
@@ -13817,74 +16350,558 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
             VkBuffer vbuf[33];
             VkDeviceSize voff[33], vsize[33];
             int fixed;
-            if (!cont_streams(ds, dc, &ke->plan, vbuf, voff, vsize, &fixed)) return cont_no(CONT_VERTEX);
+            if (!cont_streams(ds, dc, &ke->plan, 0, vbuf, voff, vsize, &fixed)) return cont_no(CONT_VERTEX);
             g_cont.shadow_n = cont_record(&ke->plan, vbuf, voff, vsize, g_cont.shadow_rec);
             g_cont.shadow_words = 1;
         }
         g_cont.shadow = 1;
+        g_cont.shadow_rebound = rebound;
+        if (rebound) g_cont.passes = g_vk_passes;
         g_cont.shadow_pc0 = cont_pc0(ds, dc);
         g_cont.shadow_run_n = g_run.n;
         g_cont.valid = 0;
         return 0;
     }
+    const u64 ts2 = g_settings.draw_timing ? __builtin_readcyclecounter() : 0;
+    const u64 draw_gmmu = gmmu_changes();
+    const u64 draw_pend_adds = atomic_load_explicit(&g_pend_any.adds, memory_order_acquire);
+    const u64 draw_uma_w = vk_uma_fast() ? vk_uma_writes() : 0;
+    const u64 draw_cbv_adds = cbv_adds_now();
+    const u64 c1 = g_draw_depth == 1 && !g_settings.draw_state_check
+                       ? c1_gen_fast(epoch, draw_gmmu, draw_pend_adds, draw_uma_w, draw_cbv_adds)
+                       : 0;
     g_memh_draw[t_rc]++;
     /* the streams again: of a vertex format or buffers that moved, or that bind up to the draw's last vertex */
     VkBuffer vbuf[33];
     VkDeviceSize voff[33], vsize[33];
     int vb_fixed = g_cont.vb_fixed;
-    if (vb_new && !cont_streams(ds, dc, &ke->plan, vbuf, voff, vsize, &vb_fixed)) return cont_no(CONT_VERTEX);
+    if (vb_new && !cont_streams(ds, dc, &ke->plan, c1, vbuf, voff, vsize, &vb_fixed)) return cont_no(CONT_VERTEX);
     /* a program that fetches its attributes: its record again, with the streams' addresses, in its words window */
     u32 words_at = 0;
     if (g_cont.fetch && vb_new && !cont_words(&ke->plan, vbuf, voff, vsize, &words_at)) return cont_no(CONT_FETCH);
     /* the kept resolve's notes, as render_draw_main's restored */
-    targets_note(g_targets[t_rc].rt, g_targets[t_rc].zt);
-    fs_last_notes(kr_last()->p.nf);
+    if (g_targets[t_rc].noted && g_targets[t_rc].noted_present == g_vk_present &&
+        g_targets[t_rc].noted_gen == gpu_mem_generation())
+        g_vk_targets_kept++;
+    else
+        targets_note(g_targets[t_rc].rt, g_targets[t_rc].zt);
+    if (g_cont.ftex_has_rt || g_kr_retexed)
+        kr_fs_notes(kr_last());
+    else
+        g_stats.n.tex[VK_TEX_KEPT] += (u64)kr_last()->p.nf;
     g_stats.n.fs[VK_FS_KEPT]++;
     g_draw[t_rc].fs = g_cont.fs;
     g_vk_draw_kept++;
     ke->used = ++g_draw[t_rc].use;
     g_draw[t_rc].last = found;
-    if (g_cont.fs && !vk_host_programs(&ds->prog) && g_predraw[t_rc].phase != 1)
+    if (g_cont.fs &&
+        (atomic_load_explicit(&g_cont.fs->fold_job, memory_order_relaxed) ||
+         !atomic_load_explicit(&g_cont.fs->fold_asked, memory_order_relaxed)) &&
+        g_predraw[t_rc].phase != 1 && !vk_host_programs(&ds->prog))
         vk_shader_fold_draw(ds, g_cont.fs, ds->prog.code[5], &ke->k);
     /* the block, in the window the sets bind */
     if (!g_cont.push) {
-        if (!draw_block_take(1)) return cont_no(CONT_BLOCK);
-        if (g_draw_block[t_rc].b != g_cont.block_b || g_draw_block[t_rc].base != g_cont.block_base ||
-            g_draw_block[t_rc].range != g_cont.block_range)
-            return cont_no(CONT_BLOCK);
+        const u32 bbytes = (g_cont.bytes + 15u) & ~15u;
+        const u32 slot = vk_frame_slot();
+        const u64 f1 = vk_frame_id() + 1;
+        const u64 slice = g_draw_ring.size / VK_FRAMES;
+        if (!t_rc && g_draw_ring.b && g_draw_ring.frame[slot] == f1 &&
+            (u64)g_draw_ring.used[slot] + bbytes <= slice && g_cont.block_b == g_draw_ring.b &&
+            g_cont.block_base == 0 && g_cont.block_range == g_draw_ring.size &&
+            g_draw_block[0].b == g_draw_ring.b && g_draw_block[0].frame == f1) {
+            const u64 off = (u64)slot * slice + g_draw_ring.used[slot];
+            g_draw_ring.used[slot] += bbytes;
+            g_draw_block[0].data = g_draw_ring.p + off;
+            g_draw_block[0].at = (u32)(off >> 4);
+            g_draw_block[0].n = 1;
+        } else {
+            if (!draw_block_take(1)) return cont_no(CONT_BLOCK);
+            if (g_draw_block[t_rc].b != g_cont.block_b || g_draw_block[t_rc].base != g_cont.block_base ||
+                g_draw_block[t_rc].range != g_cont.block_range)
+                return cont_no(CONT_BLOCK);
+        }
         g_map_draw.state = g_cont.map_state;
         g_map_draw.address = g_cont.map_address;
         g_map_draw.header = g_cont.map_header;
         g_map_draw.own[0] = g_cont.map_own[0];
         g_map_draw.own[1] = g_cont.map_own[1];
     }
+    const u64 ts3 = g_settings.draw_timing ? __builtin_readcyclecounter() : 0;
     /* the banks by address, as stage_set_ takes them: from the stage's table (cb_bda), or in the block */
     const VkSh* const st[2] = {g_cont.vs, g_cont.fs};
     const int stage_of[2] = {g_cont.vs_bind, 4};
-    for (int v = 0; v < 2; v++) {
-        g_cb_base_mask[t_rc][v] = 0;
-        g_cb_rec_mask[t_rc][v] = 0;
-        const VkSh* sh = st[v];
-        if (!sh) continue;
-        const int stage = stage_of[v];
-        if (sh->si.cb_bda) {
-            if (!(g_settings.draw_slots ? cb_table_slots : cb_table)(ds, stage, sh, v)) return cont_no(CONT_BANK);
-            continue;
+    int cb_reused = 0, cb_cacheable = 0;
+    if (!g_cont.push && g_draw_block[t_rc].data && g_draw_block[t_rc].n == 1 && vk_gmmu_resolve_on_fast() &&
+        g_draw_depth == 1 && !g_settings.draw_state_check) {
+        if (g_cont.cb_valid) {
+            u32 chg_k[36], chg_sz[36], chg_reads[36], chg_gsz[36], nchg = 0;
+            u64 chg_gva[36];
+            int chg_way[36];
+            int inc_ok = 1;
+            if (m & (1u << DS_BIND)) {
+                const DsBindings* const b = &ds->bind;
+                for (u32 k = 0; k < g_cont.cb_nb; k++) {
+                    const __typeof__(g_cont.cb_ent[0])* const ce = &g_cont.cb_ent[k];
+                    const int v = ce->v, i = ce->i, stage = stage_of[v];
+                    const u64 a = b->cb_inline[stage][i] == DS_CB_MEMORY ? b->cb_addr[stage][i] : 0;
+                    const u32 rsz = b->cb_size[stage][i];
+                    const u32 gsz = rsz && rsz <= 65536 ? rsz : 65536;
+                    if (a == ce->gva && gsz == ce->gsz) continue;
+                    if (!a) {
+                        inc_ok = 0;
+                        break;
+                    }
+                    const u32 sz = cb_range(ds, stage, st[v], i);
+                    chg_k[nchg] = k;
+                    chg_gva[nchg] = a;
+                    chg_sz[nchg] = sz;
+                    chg_reads[nchg] = sz < gsz ? sz : gsz;
+                    chg_gsz[nchg] = gsz;
+                    nchg++;
+                }
+            }
+            if (inc_ok && !nchg) {
+                if (vk_mirror_blind_stamp_same_fast(&g_cont.cb_stamp, g_cont.cb_nblind, epoch, draw_gmmu)) {
+                    if (g_cont.cb_nblind == g_cont.cb_nb) {
+                        cb_reused = 1;
+                        cb_cacheable = 1;
+                    } else {
+                        u64 cslot[36];
+                        u32 cseq[36];
+                        int comp_ok = 1;
+                        for (u32 k = 0; k < g_cont.cb_nb; k++) {
+                            if (g_cont.cb_ent[k].way == 2 &&
+                                !vk_cbv_compose_slot_fast(g_cont.cb_ent[k].reads, &cslot[k], &cseq[k])) {
+                                comp_ok = 0;
+                                break;
+                            }
+                        }
+                        if (comp_ok) {
+                            const u32 nrec = g_cont.cb_nb - g_cont.cb_nblind;
+                            const u64 blk_base = draw_block_address(), mir_addr = g_vk_mir_addr;
+                            if (g_vk_gt_nrec + nrec > g_vk_gt_caprec) vk_gmmu_rec_grow(nrec);
+                            VkGtRec* dst = &g_vk_gt_rec[g_vk_gt_nrec];
+                            for (u32 k = 0; k < g_cont.cb_nb; k++) {
+                                const __typeof__(g_cont.cb_ent[0])* const ce = &g_cont.cb_ent[k];
+                                if (ce->way == 1) continue;
+                                const u64 blk = blk_base + ce->blk_off;
+                                *dst++ = ce->way == 3
+                                             ? (VkGtRec){.gva = ce->gva,
+                                                         .expect = mir_addr,
+                                                         .block = blk,
+                                                         .size = ce->reads,
+                                                         .served = 1}
+                                             : (VkGtRec){.gva = ce->gva,
+                                                         .expect = cslot[k],
+                                                         .block = blk,
+                                                         .size = ce->reads,
+                                                         .served = 2,
+                                                         .clock = cseq[k]};
+                            }
+                            g_vk_gt_nrec += nrec;
+                            cb_reused = 1;
+                            cb_cacheable = 1;
+                        }
+                    }
+                }
+            } else if (inc_ok) {
+                u64 chg_addr[36], chg_cpu[36];
+                if (vk_mirror_blind_update_many_fast(&g_cont.cb_stamp, chg_gva, chg_sz, chg_way, chg_cpu, nchg, epoch,
+                                                     draw_gmmu)) {
+                    const u64 mir_addr = g_vk_mir_addr;
+                    for (u32 j = 0; j < nchg; j++) {
+                        if (chg_way[j] == 1) {
+                            u64 cpu = chg_cpu[j];
+                            if (cpu != ~0ull || (chg_reads[j] && gmmu_run(chg_gva[j], chg_reads[j], &cpu) == chg_reads[j]))
+                                chg_addr[j] = mir_addr + cpu;
+                            else
+                                chg_way[j] = 3;
+                        } else if (!(chg_way[j] == 2 && !((chg_gva[j] | chg_reads[j]) & 3) && chg_reads[j])) {
+                            inc_ok = 0;
+                            break;
+                        }
+                    }
+                } else
+                    inc_ok = 0;
+                if (inc_ok) {
+                    int all_blind_fast = g_cont.cb_nblind == g_cont.cb_nb;
+                    for (u32 j = 0; j < nchg && all_blind_fast; j++)
+                        if (chg_way[j] != 1) all_blind_fast = 0;
+                    u64 cslot[36];
+                    u32 cseq[36];
+                    u32 new_nblind = g_cont.cb_nb;
+                    if (!all_blind_fast) {
+                        u8 new_way[36];
+                        u32 new_reads[36];
+                        for (u32 k = 0; k < g_cont.cb_nb; k++) {
+                            new_way[k] = g_cont.cb_ent[k].way;
+                            new_reads[k] = g_cont.cb_ent[k].reads;
+                        }
+                        for (u32 j = 0; j < nchg; j++) {
+                            const u32 k = chg_k[j];
+                            new_way[k] = (u8)chg_way[j];
+                            new_reads[k] = chg_reads[j];
+                        }
+                        new_nblind = 0;
+                        for (u32 k = 0; k < g_cont.cb_nb; k++) {
+                            if (new_way[k] == 1)
+                                new_nblind++;
+                            else if (new_way[k] == 2 && !vk_cbv_compose_slot_fast(new_reads[k], &cslot[k], &cseq[k])) {
+                                inc_ok = 0;
+                                break;
+                            }
+                        }
+                    }
+                    if (inc_ok) {
+                        g_cont_hist_dirty = 0;
+                        g_cont.cb_nblind = new_nblind;
+                        for (u32 j = 0; j < nchg; j++) {
+                            const u32 k = chg_k[j];
+                            __typeof__(g_cont.cb_ent[0])* const ce = &g_cont.cb_ent[k];
+                            ce->gva = chg_gva[j];
+                            ce->gsz = chg_gsz[j];
+                            ce->way = (u8)chg_way[j];
+                            if (chg_way[j] == 1) {
+                                snx_st_le32(g_cont.block + ce->blk_off, (u32)chg_addr[j]);
+                                snx_st_le32(g_cont.block + ce->blk_off + 4, (u32)(chg_addr[j] >> 32));
+                            }
+                            if (ce->reads != chg_reads[j]) {
+                                ce->reads = chg_reads[j];
+                                const u32 v = ce->v, i = ce->i;
+                                const u32 off =
+                                    4u * ((v ? SH_DRAW_CB_SIZES_FS : SH_DRAW_CB_SIZES) + (i >> 1)) + 2u * (i & 1u);
+                                const u16 val = (u16)(chg_reads[j] >> 2);
+                                g_cont.block[off] = (u8)val;
+                                g_cont.block[off + 1] = (u8)(val >> 8);
+                            }
+                        }
+                        if (new_nblind < g_cont.cb_nb) {
+                            const u32 nrec = g_cont.cb_nb - new_nblind;
+                            const u64 blk_base = draw_block_address(), mir_addr = g_vk_mir_addr;
+                            if (g_vk_gt_nrec + nrec > g_vk_gt_caprec) vk_gmmu_rec_grow(nrec);
+                            VkGtRec* dst = &g_vk_gt_rec[g_vk_gt_nrec];
+                            for (u32 k = 0; k < g_cont.cb_nb; k++) {
+                                const __typeof__(g_cont.cb_ent[0])* const ce = &g_cont.cb_ent[k];
+                                if (ce->way == 1) continue;
+                                const u64 blk = blk_base + ce->blk_off;
+                                *dst++ = ce->way == 3
+                                             ? (VkGtRec){.gva = ce->gva,
+                                                         .expect = mir_addr,
+                                                         .block = blk,
+                                                         .size = ce->reads,
+                                                         .served = 1}
+                                             : (VkGtRec){.gva = ce->gva,
+                                                         .expect = cslot[k],
+                                                         .block = blk,
+                                                         .size = ce->reads,
+                                                         .served = 2,
+                                                         .clock = cseq[k]};
+                            }
+                            g_vk_gt_nrec += nrec;
+                        }
+                        cb_reused = 1;
+                        cb_cacheable = 1;
+                    }
+                }
+            }
         }
-        for (u32 banks = sh->si.cbuf_mask & 0x3FFFFu; banks; banks &= banks - 1) {
-            const int i = (int)snx_ctz32(banks);
-            const u32 sz = cb_range(ds, stage, sh, i);
-            const u32 guest_size = ds->bind.cb_size[stage][i] && ds->bind.cb_size[stage][i] <= 65536
-                                       ? ds->bind.cb_size[stage][i]
-                                       : 65536;
-            if (!cb_address(ds, stage, i, sz, guest_size, v)) return cont_no(CONT_BANK);
+        if (!cb_reused) {
+            g_cont.cb_valid = 0;
+    g_cont.cb_uma = 0;
+            u64 bgva[36];
+            u32 bsz[36], breads[36], bgsz[36];
+            int bstage[36];
+            u8 bv[36], bi[36], bway_out[36];
+            u32 nb = 0;
+            int all_mem = 1;
+            for (int v = 0; v < 2; v++) {
+                g_cb_base_mask[t_rc][v] = 0;
+                g_cb_rec_mask[t_rc][v] = 0;
+                const VkSh* sh = st[v];
+                if (!sh) continue;
+                const int stage = stage_of[v];
+                if (sh->si.cb_bda) {
+                    all_mem = 0;
+                    if (!(g_settings.draw_slots ? cb_table_slots : cb_table)(ds, stage, sh, v)) return cont_no(CONT_BANK);
+                    continue;
+                }
+                for (u32 banks = sh->si.cbuf_mask & 0x3FFFFu; banks; banks &= banks - 1) {
+                    const int i = (int)snx_ctz32(banks);
+                    const u32 sz = cb_range(ds, stage, sh, i);
+                    const u32 guest_size = ds->bind.cb_size[stage][i] && ds->bind.cb_size[stage][i] <= 65536
+                                               ? ds->bind.cb_size[stage][i]
+                                               : 65536;
+                    const u64 a = ds->bind.cb_inline[stage][i] == DS_CB_MEMORY ? ds->bind.cb_addr[stage][i] : 0;
+                    if (a) {
+                        bgva[nb] = a;
+                        bsz[nb] = sz;
+                        breads[nb] = sz < guest_size ? sz : guest_size;
+                        bgsz[nb] = guest_size;
+                        bstage[nb] = stage;
+                        bv[nb] = (u8)v;
+                        bi[nb] = (u8)i;
+                        nb++;
+                    } else {
+                        all_mem = 0;
+                        if (!cb_address(ds, stage, i, sz, guest_size, v)) return cont_no(CONT_BANK);
+                    }
+                }
+            }
+            const int rc = nb ? cb_address_many(ds, bgva, bsz, breads, bgsz, bstage, bv, bi, nb, bway_out) : 2;
+            if (!rc) return cont_no(CONT_BANK);
+            if (all_mem && rc == 2 && vk_mirror_blind_stamp(&g_cont.cb_stamp)) {
+                g_cont.cb_nb = nb;
+                u32 nblind = 0;
+                u8 vs_hi = 0, fs_hi = 0;
+                for (u32 k = 0; k < nb; k++) {
+                    g_cont.cb_ent[k] = (__typeof__(g_cont.cb_ent[0])){
+                        .gva = bgva[k],
+                        .reads = breads[k],
+                        .gsz = bgsz[k],
+                        .blk_off = 4u * ((bv[k] ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2u * (u32)bi[k]),
+                        .v = bv[k],
+                        .i = bi[k],
+                        .way = bway_out[k],
+                    };
+                    if (bv[k] == 0 && bi[k] + 1 > vs_hi) vs_hi = (u8)(bi[k] + 1);
+                    if (bv[k] == 1 && bi[k] + 1 > fs_hi) fs_hi = (u8)(bi[k] + 1);
+                    if (bway_out[k] == 1) nblind++;
+                }
+                g_cont.cb_nblind = nblind;
+                g_cont.cb_vs_hi = vs_hi;
+                g_cont.cb_fs_hi = fs_hi;
+                g_cont.cb_uma = 0;
+                cb_cacheable = 1;
+            }
+        }
+    } else if (vk_uma_fast() && !g_cont.push && g_draw_block[t_rc].data && g_draw_block[t_rc].n == 1 &&
+               g_draw_depth == 1 && !g_settings.draw_state_check && c1) {
+        const u64 uma_sub = vk_submit_number(), uma_rc = vk_uma_region_clock(), uma_gw = gpu_mem_generation();
+        if (g_cont.cb_valid && g_cont.cb_uma && g_cont.cb_uma_c1 == c1 && g_cont.cb_uma_submit == uma_sub &&
+            g_cont.cb_uma_rclock == uma_rc && g_cont.cb_uma_gw == uma_gw) {
+            int inc_ok = 1;
+            if (m & (1u << DS_BIND)) {
+                const DsBindings* const b = &ds->bind;
+                for (u32 k = 0; k < g_cont.cb_nb; k++) {
+                    __typeof__(g_cont.cb_ent[0])* const ce = &g_cont.cb_ent[k];
+                    const int v = ce->v, i = ce->i, stage = stage_of[v];
+                    const u64 a = b->cb_inline[stage][i] == DS_CB_MEMORY ? b->cb_addr[stage][i] : 0;
+                    const u32 rsz = b->cb_size[stage][i];
+                    const u32 gsz = rsz && rsz <= 65536 ? rsz : 65536;
+                    if (a == ce->gva && gsz == ce->gsz) continue;
+                    if (!a) {
+                        inc_ok = 0;
+                        break;
+                    }
+                    const u32 sz = cb_range(ds, stage, st[v], i);
+                    if (!cb_address(ds, stage, i, sz, gsz, v)) return cont_no(CONT_BANK);
+                    const u64 new_at = g_cb_base[t_rc][v][i];
+                    const u32 reads = sz < gsz ? sz : gsz;
+                    g_cont_hist_dirty = 0;
+                    ce->gva = a;
+                    ce->gsz = gsz;
+                    snx_st_le32(g_cont.block + ce->blk_off, (u32)new_at);
+                    snx_st_le32(g_cont.block + ce->blk_off + 4, (u32)(new_at >> 32));
+                    if (ce->reads != reads) {
+                        ce->reads = reads;
+                        const u32 off =
+                            4u * ((v ? SH_DRAW_CB_SIZES_FS : SH_DRAW_CB_SIZES) + ((u32)i >> 1)) + 2u * ((u32)i & 1u);
+                        const u16 val = (u16)(reads >> 2);
+                        g_cont.block[off] = (u8)val;
+                        g_cont.block[off + 1] = (u8)(val >> 8);
+                    }
+                }
+            }
+            if (inc_ok) {
+                cb_reused = 1;
+                cb_cacheable = 1;
+            }
+        }
+        if (!cb_reused) {
+            g_cont.cb_valid = 0;
+            u32 nb = 0;
+            u8 vs_hi = 0, fs_hi = 0;
+            int all_mem = 1;
+            for (int v = 0; v < 2; v++) {
+                g_cb_base_mask[t_rc][v] = 0;
+                g_cb_rec_mask[t_rc][v] = 0;
+                const VkSh* sh = st[v];
+                if (!sh) continue;
+                const int stage = stage_of[v];
+                if (sh->si.cb_bda) {
+                    all_mem = 0;
+                    if (!(g_settings.draw_slots ? cb_table_slots : cb_table)(ds, stage, sh, v)) return cont_no(CONT_BANK);
+                    continue;
+                }
+                for (u32 banks = sh->si.cbuf_mask & 0x3FFFFu; banks; banks &= banks - 1) {
+                    const int i = (int)snx_ctz32(banks);
+                    const u32 sz = cb_range(ds, stage, sh, i);
+                    const u32 guest_size = ds->bind.cb_size[stage][i] && ds->bind.cb_size[stage][i] <= 65536
+                                               ? ds->bind.cb_size[stage][i]
+                                               : 65536;
+                    const u64 a = ds->bind.cb_inline[stage][i] == DS_CB_MEMORY ? ds->bind.cb_addr[stage][i] : 0;
+                    if (!cb_address(ds, stage, i, sz, guest_size, v)) return cont_no(CONT_BANK);
+                    if (a && nb < 36) {
+                        const u32 reads = sz < guest_size ? sz : guest_size;
+                        g_cont.cb_ent[nb++] = (__typeof__(g_cont.cb_ent[0])){
+                            .gva = a,
+                            .reads = reads,
+                            .gsz = guest_size,
+                            .blk_off = 4u * ((v ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2u * (u32)i),
+                            .v = (u8)v,
+                            .i = (u8)i,
+                            .way = 1,
+                        };
+                        if (v == 0 && i + 1 > vs_hi) vs_hi = (u8)(i + 1);
+                        if (v == 1 && i + 1 > fs_hi) fs_hi = (u8)(i + 1);
+                    } else
+                        all_mem = 0;
+                }
+            }
+            if (all_mem) {
+                g_cont.cb_nb = nb;
+                g_cont.cb_nblind = nb;
+                g_cont.cb_vs_hi = vs_hi;
+                g_cont.cb_fs_hi = fs_hi;
+                g_cont.cb_uma = 1;
+                g_cont.cb_uma_c1 = c1;
+                g_cont.cb_uma_submit = uma_sub;
+                g_cont.cb_uma_rclock = uma_rc;
+                g_cont.cb_uma_gw = uma_gw;
+                cb_cacheable = 1;
+            }
+        }
+    } else {
+        for (int v = 0; v < 2; v++) {
+            g_cb_base_mask[t_rc][v] = 0;
+            g_cb_rec_mask[t_rc][v] = 0;
+            const VkSh* sh = st[v];
+            if (!sh) continue;
+            const int stage = stage_of[v];
+            if (sh->si.cb_bda) {
+                if (!(g_settings.draw_slots ? cb_table_slots : cb_table)(ds, stage, sh, v)) return cont_no(CONT_BANK);
+                continue;
+            }
+            for (u32 banks = sh->si.cbuf_mask & 0x3FFFFu; banks; banks &= banks - 1) {
+                const int i = (int)snx_ctz32(banks);
+                const u32 sz = cb_range(ds, stage, sh, i);
+                const u32 guest_size = ds->bind.cb_size[stage][i] && ds->bind.cb_size[stage][i] <= 65536
+                                           ? ds->bind.cb_size[stage][i]
+                                           : 65536;
+                if (!cb_address(ds, stage, i, sz, guest_size, v)) return cont_no(CONT_BANK);
+            }
         }
     }
     /* the indices, in place */
     VkBuffer ibuf;
     u64 ioff;
-    if (!vin_get(ia + (u64)dc->first * isz, (u64)dc->count * isz, isz, &ibuf, &ioff)) return cont_no(CONT_INDEX);
+    {
+        const u64 i_at = ia + (u64)dc->first * isz, i_bytes = (u64)dc->count * isz;
+        int ib_hit = 0;
+        if (c1) {
+            const u64 cbv_adds_key = draw_cbv_adds + 1;
+            const u32 last = g_cont_ib_last[t_rc];
+            const u64 uma_sub = vk_uma_fast() ? vk_submit_number() : 0;
+            const u64 uma_rc = vk_uma_fast() ? vk_uma_region_clock() : 0;
+            for (u32 k = 0; k < CONT_IB_N; k++) {
+                const u32 ci = (last + k) & (CONT_IB_N - 1);
+                __typeof__(g_cont_ib[0][0])* const cib = &g_cont_ib[t_rc][ci];
+                if (cib->buf && i_at >= cib->ia && i_at + i_bytes <= cib->end) {
+                    const u64 off = cib->off + (i_at - cib->ia);
+                    if (!(off & (isz - 1))) {
+                        if (cib->uma_hold.rid) {
+                            if (cib->c1 == c1 && cib->uma_submit == uma_sub &&
+                                (cib->uma_rclock == uma_rc || vk_uma_hold_check(&cib->uma_hold, cib->end - cib->ia))) {
+                                cib->uma_rclock = uma_rc;
+                                g_cont_ib_last[t_rc] = ci;
+                                ibuf = cib->buf;
+                                ioff = off;
+                                ib_hit = 1;
+                                break;
+                            }
+                            continue;
+                        }
+                        if (cib->c1 == c1 && cib->no_cbv_adds == cbv_adds_key) {
+                            g_cont_ib_last[t_rc] = ci;
+                            ibuf = cib->buf;
+                            ioff = off;
+                            ib_hit = 1;
+                            break;
+                        }
+                        u64 w = cib->wgen;
+                        if (c1_holds_at(cib->c1, c1, &w, off, i_bytes)) {
+                            if (!pend_hit_guest(&g_vk_cbv_pend, cib->off, cib->end - cib->ia)) {
+                                cib->wgen = w;
+                                cib->no_cbv_adds = cbv_adds_key;
+                            }
+                            g_cont_ib_last[t_rc] = ci;
+                            ibuf = cib->buf;
+                            ioff = off;
+                            ib_hit = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (!ib_hit) {
+            const u64 g_base = i_at & ~((2ull << 20) - 1);
+            const u64 g_lo = g_base < ia ? ia : g_base;
+            const u64 g_hi = g_base + (2ull << 20) > iend + 1 ? iend + 1 : g_base + (2ull << 20);
+            u64 r_lo = g_lo, r_len = g_hi > g_lo ? g_hi - g_lo : 0, rcpu = 0;
+            if (c1 && r_len) {
+                u64 got_len = gmmu_run(r_lo, r_len, &rcpu);
+                if (got_len < (i_at - r_lo) + i_bytes) {
+                    r_lo = i_at & ~0xFFFull;
+                    if (r_lo < ia) r_lo = ia;
+                    r_len = g_hi > r_lo ? g_hi - r_lo : 0;
+                    got_len = r_len ? gmmu_run(r_lo, r_len, &rcpu) : 0;
+                }
+                r_len = got_len;
+            } else
+                r_len = 0;
+            u64 mcpu = 0;
+            const u64 w = c1 ? vk_cbv_wgen() : 0;
+            VkBuffer ubuf = VK_NULL_HANDLE;
+            u64 uoff = 0;
+            VkUmaHold uhold = {0};
+            if (c1 && r_len >= (i_at - r_lo) + i_bytes && mirror_read(r_lo, r_len, isz, 1, &mcpu)) {
+                const u32 ci = g_cont_ib_next[t_rc]++ & (CONT_IB_N - 1);
+                __typeof__(g_cont_ib[0][0])* const cib = &g_cont_ib[t_rc][ci];
+                cib->ia = r_lo;
+                cib->end = r_lo + r_len;
+                cib->c1 = c1;
+                cib->buf = vk_mirror_buffer();
+                cib->off = mcpu;
+                cib->wgen = w;
+                cib->no_cbv_adds = !pend_hit_guest(&g_vk_cbv_pend, mcpu, r_len) ? draw_cbv_adds + 1 : 0;
+                cib->uma_hold = (VkUmaHold){0};
+                g_cont_ib_last[t_rc] = ci;
+                ibuf = cib->buf;
+                ioff = mcpu + (i_at - r_lo);
+            } else if (c1 && vk_uma_fast() && r_len >= (i_at - r_lo) + i_bytes &&
+                       vk_uma_read_cpu_at(rcpu, r_len, isz, &ubuf, &uoff, &uhold)) {
+                const u32 ci = g_cont_ib_next[t_rc]++ & (CONT_IB_N - 1);
+                __typeof__(g_cont_ib[0][0])* const cib = &g_cont_ib[t_rc][ci];
+                cib->ia = r_lo;
+                cib->end = r_lo + r_len;
+                cib->c1 = c1;
+                cib->buf = ubuf;
+                cib->off = uoff;
+                cib->wgen = w;
+                cib->no_cbv_adds = 0;
+                cib->uma_hold = uhold;
+                cib->uma_submit = vk_submit_number();
+                cib->uma_rclock = vk_uma_region_clock();
+                g_cont_ib_last[t_rc] = ci;
+                ibuf = ubuf;
+                ioff = uoff + (i_at - r_lo);
+            } else if (!vin_get_c1(i_at, i_bytes, isz, c1, &ibuf, &ioff))
+                return cont_no(CONT_INDEX);
+        }
+    }
     /* the block: the draw before's, with this draw's first instance and banks */
+    g_cont_hist_dirty = 0; /* g_cont.block below is live-mutated for this draw; restored dirty on success */
     u8* const bw = g_cont.block;
     snx_st_le32(bw, cont_pc0(ds, dc));
     if (g_spirv_translate.cb_bda) /* each stage's table, as the full setup's push words have them */
@@ -13892,23 +16909,38 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
             snx_st_le32(bw + SH_PUSH_CB_TABLE + 8 * k, (u32)g_cb_table[t_rc][k]);
             snx_st_le32(bw + SH_PUSH_CB_TABLE + 8 * k + 4, (u32)(g_cb_table[t_rc][k] >> 32));
         }
-    for (u32 v = 0; v < 2 && !g_cont.push; v++) {
-        for (u32 w = 0; w < 9; w++)
-            snx_st_le32(bw + 4 * ((v ? SH_DRAW_CB_SIZES_FS : SH_DRAW_CB_SIZES) + w),
-                        (u32)g_cb_sizes[t_rc][v][2 * w] | (u32)g_cb_sizes[t_rc][v][2 * w + 1] << 16);
-        for (u32 k = g_cb_base_mask[t_rc][v]; k; k &= k - 1) {
-            const u32 i = snx_ctz32(k), w = 4 * ((v ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2 * i);
-            const u64 a = g_cb_rec_mask[t_rc][v] >> i & 1 ? 0 : g_cb_base[t_rc][v][i];
-            snx_st_le32(bw + w, (u32)a);
-            snx_st_le32(bw + w + 4, (u32)(a >> 32));
+    if (!cb_reused)
+        for (u32 v = 0; v < 2 && !g_cont.push; v++) {
+            for (u32 w = 0; w < 9; w++)
+                snx_st_le32(bw + 4 * ((v ? SH_DRAW_CB_SIZES_FS : SH_DRAW_CB_SIZES) + w),
+                            (u32)g_cb_sizes[t_rc][v][2 * w] | (u32)g_cb_sizes[t_rc][v][2 * w + 1] << 16);
+            for (u32 k = g_cb_base_mask[t_rc][v]; k; k &= k - 1) {
+                const u32 i = snx_ctz32(k), w = 4 * ((v ? SH_DRAW_CB_BASE_FS : SH_DRAW_CB_BASE) + 2 * i);
+                const u64 a = g_cb_rec_mask[t_rc][v] >> i & 1 ? 0 : g_cb_base[t_rc][v][i];
+                snx_st_le32(bw + w, (u32)a);
+                snx_st_le32(bw + w + 4, (u32)(a >> 32));
+            }
         }
-    }
-    if (moved & dynamic) cont_pc_dynamic(ds, bw);
+    if (moved & dyn_vp) cont_pc_dynamic(ds, bw);
     if (g_cont.fetch && vb_new) {
         snx_st_le32(bw + SH_PUSH_TEX_WORDS, words_at);
         if (run_tex_words()) g_cont.run_push[0] = words_at; /* the uvec4 from SH_PUSH_TEX_WORDS: the vertex's first */
     }
-    if (!g_cont.push) memcpy(g_draw_block[t_rc].data, bw, g_cont.bytes);
+    if (!g_cont.push) {
+        u8* const dst_blk = g_draw_block[t_rc].data;
+        if (cb_reused && g_cont.bytes > SH_DRAW_CB_BASE * 4) {
+            const u32 vs_end = SH_DRAW_CB_BASE * 4 + (u32)g_cont.cb_vs_hi * 8u;
+            memcpy(dst_blk, bw, vs_end < g_cont.bytes ? vs_end : g_cont.bytes);
+            if (g_cont.cb_fs_hi) {
+                const u32 fs_off = SH_DRAW_CB_BASE_FS * 4;
+                const u32 fs_len = (u32)g_cont.cb_fs_hi * 8u;
+                if (fs_off + fs_len <= g_cont.bytes) memcpy(dst_blk + fs_off, bw + fs_off, fs_len);
+            }
+        } else {
+            memcpy(dst_blk, bw, g_cont.bytes);
+        }
+    }
+    const u64 ts4 = g_settings.draw_timing ? __builtin_readcyclecounter() : 0;
     /* the draw, as render_draw_main's indexed draw of a run */
     const u32 block_at = g_cont.push ? 0 : g_draw_block[t_rc].at;
     u32 push[4];
@@ -13917,7 +16949,32 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     /* the lookups since the check above can end the pass: a texture upload, a pass for other targets, a submit. The
        draw then goes to the full setup, which opens its pass after its lookups. Drawn here, it had no pass, and its
        query began outside one: one game's device was lost at its first scene */
-    if (!cont_pass_same(cb)) return cont_no(CONT_PASS);
+    const int zt_undefined = g_cont.zt && vk_surf_layout(g_cont.zt) == VK_IMAGE_LAYOUT_UNDEFINED;
+    if (need_begin) {
+        g_rp[t_rc].rate_want = dc->shading_rate;
+        const int begun = render_begin(g_cont.rt, g_cont.zt, g_cont.n, 0, g_cont.srgb_write,
+                                       predraw_pass_slots(g_cont.rt, g_cont.n),
+                                       target_extent(g_cont.rt, g_cont.zt, g_cont.n));
+        g_rp[t_rc].rate_want = RATE_KEEP;
+        if (!begun) return cont_no(CONT_PASS);
+        async_tell(targets_skippable(g_cont.rt, g_cont.n, g_cont.zt));
+        if (g_cont.zt && g_cont.zt->sample_locations_compatible) {
+            const KeptResolve* const r = kr_last();
+            g_cont.zt->sample_locations = r->p.sample_locations.samples
+                                              ? r->p.sample_locations
+                                              : vk_sample_locations_standard(r->p.raster_samples);
+        }
+        rp_record();
+        cb = vk_cmd();
+        g_rp_tgt_ds[t_rc] = ds;
+        g_rp_tgt_gen[t_rc] = ds->gen[DS_TARGETS];
+    } else if (rebound ? (!g_rp[t_rc].open || !g_rp[t_rc].begun || cb != vk_cmd_fast())
+                       : (g_vk_passes != g_cont.passes || !g_rp[t_rc].open || !g_rp[t_rc].begun ||
+                          (g_draw_run
+                               ? (g_cont.push || g_run.cb != cb || g_run.begun != g_cont.begun || !g_run.n ||
+                                  g_run.first_at + (g_run.n - 1) * SH_DRAW_STRIDE != g_cont.block_at)
+                               : (!(g_cont.push || !t_rc) || g_rec_seq != g_cont.seq))))
+        return cont_no(CONT_PASS);
     if (g_cont.push) { /* the draw before's push constants with this draw's words, whole as the full setup pushes */
         u32 words[SNX_DRAW_WORDS];
         memcpy(words, bw, sizeof words);
@@ -13925,18 +16982,53 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         rec_CmdPushConstants(cb, g_vk_playout, VK_PUSH_STAGES, 0, vk_push_bytes(), words);
     }
     vk_query_draw(cb, ds->owner);
-    const u32 tags = g_cont.tags | vk_buf_sources() | vk_tex_tags();
-    rec_draw_tag(g_cont.vs->hash, g_cont.fs ? g_cont.fs->hash : 0, tags);
+    const int fast_run_join = !g_cont.push && !rebound && g_draw_run && g_run.cb == cb &&
+                              g_run.begun == vk_cb_begun() && g_run.indexed == 1 && g_run.n < RUN_MAX &&
+                              block_at == g_run.first_at + g_run.n * SH_DRAW_STRIDE &&
+                              (dc->base_instance == 0 || g_vk.feat.drawIndirectFirstInstance);
+    if (!fast_run_join) {
+        const u32 tags = g_cont.tags | vk_buf_sources() | vk_tex_tags();
+        rec_draw_tag(g_cont.vs->hash, g_cont.fs ? g_cont.fs->hash : 0, tags);
+    }
 #if defined(SNX_TRACY)
     const int zoned = vk_gpuprof_op_begin(cb, VK_OP_DRAW, g_cont.vs->hash * 31 + (g_cont.fs ? g_cont.fs->hash : 0), 0);
 #endif
-    if (vb_new && !g_cont.fetch) vbufs_bind(cb, &ke->plan, 0, 0, vbuf, voff, vsize, 0);
-    if (moved & dynamic) {
-        if (g_vk.dyn_pr) pr_dynamic(cb, &ke->k, !ds->dyn.depth_mode, 0);
-        VkViewport viewport[GUEST_VIEWPORTS];
-        const DrawDyn dd = {g_cont.topo, g_cont.writes_viewport, g_cont.polygon, restart, 1, 0, 0, 0, 0,
-                            g_cont.fs_depth, g_cont.zt};
-        draw_dynamic(cb, ds, dc, &dd, 0, viewport);
+    if (rebound)
+        cont_rebound_bind(cb, ds, dc, ke, vbuf, voff, vsize, restart);
+    else {
+        if (vb_new && !g_cont.fetch) vbufs_bind(cb, &ke->plan, 0, 0, vbuf, voff, vsize, 0);
+        const int pipe_moved = ke->pipe != g_cont.pipe;
+        if (pipe_moved) {
+            g_dyn[t_rc].pipe = ke->pipe;
+            g_dyn[t_rc].blend_n = 0;
+            rec_CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, ke->pipe);
+            if (ke->k.fetch) g_dyn[t_rc].vb_n = 0;
+            g_cont.pipe = ke->pipe;
+        }
+        if ((m & pipe_groups) || pipe_moved) {
+            g_cont.polygon = (u32)ke->k.polygon;
+            if (g_vk.dyn_pr) pr_dynamic(cb, &ke->k, !ds->dyn.depth_mode, 0);
+            if (g_vk.dyn_blend && ke->k.ncolor && !ke->k.advanced.operation) {
+                VkPipelineColorBlendAttachmentState cba[8];
+                vk_pipe_blend(&ke->k, cba);
+                if (g_dyn[t_rc].blend_n != ke->k.ncolor || memcmp(g_dyn[t_rc].blend, cba, ke->k.ncolor * sizeof *cba)) {
+                    g_dyn[t_rc].blend_n = ke->k.ncolor;
+                    memcpy(g_dyn[t_rc].blend, cba, ke->k.ncolor * sizeof *cba);
+                    rec_CmdSetColorBlendState(cb, ke->k.ncolor, cba);
+                }
+            }
+        }
+        if (moved & dyn_vp) {
+            if (g_vk.dyn_pr && !((m & pipe_groups) || pipe_moved)) pr_dynamic(cb, &ke->k, !ds->dyn.depth_mode, 0);
+            VkViewport viewport[GUEST_VIEWPORTS];
+            const DrawDyn dd = {g_cont.topo, g_cont.writes_viewport, g_cont.polygon, restart, 1, 0, 0, 0, 0,
+                                g_cont.fs_depth, g_cont.zt};
+            draw_dynamic(cb, ds, dc, &dd, 0, viewport);
+        } else if (moved & (1u << DS_INDEX)) {
+            const int fresh = 0;
+            const u32 prim_restart = (u32)(restart != 0);
+            DYN(restart, prim_restart, rec_CmdSetPrimitiveRestartEnable(cb, prim_restart));
+        }
     }
     const u32 first_index = index_bind(cb, ibuf, ioff, itype, 1);
     if (g_cont.push)
@@ -13945,30 +17037,77 @@ static int cont_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         run_draw(cb, 1, dc->count, dc->instances, first_index, (i32)dc->base_vertex, dc->base_instance, block_at, 1,
                  g_cont.run_off, push);
     g_cont.seq = g_rec_seq; /* after its draw command, as cont_keep takes it */
+    const u64 ts5 = g_settings.draw_timing ? __builtin_readcyclecounter() : 0;
 #if defined(SNX_TRACY)
     if (zoned) vk_gpuprof_op_end(cb);
 #endif
-    rec_draw_tag(0, 0, 0);
+    if (!fast_run_join) rec_draw_tag(0, 0, 0);
     Surf* const zt = g_cont.zt;
-    const int zt_undefined = zt && vk_surf_layout(zt) == VK_IMAGE_LAYOUT_UNDEFINED;
-    DrawImages none;
-    none.n = 0;
-    draw_commit(ds, o, &g_cont.sh, g_cont.rt, zt, g_cont.n, g_cont.writes, g_cont.fb, g_cont.zt_ro, zt_undefined, 0,
-                0, 0, &none, g_cont.predraw);
+    if (g_cont.wr.n) vk_buf_cont_writable_commit(&g_cont.wr);
+    g_cont.writes = writes;
+    if (g_cont.fb || g_rp[t_rc].fb) {
+        feedback_done(g_cont.fb, g_cont.writes);
+        if (g_cont.fb && g_predraw[t_rc].phase != 1) g_vk_fb_draws++;
+    }
+    if (g_cont.predraw) vk_predraw_drawn();
+    for (u32 i = 0; i < g_cont.n; i++) {
+        if ((g_cont.writes >> i & 1) && !g_rp[t_rc].rt[i]->predraw) {
+            Surf* s = g_rp[t_rc].rt[i];
+            if (g_draw_depth) bp_wrote(s);
+            vk_surf_wrote_cont(s);
+            if (s->fb_snap[t_rc]) vk_rt_copy_drawn(s);
+        }
+    }
+    if (zt && !g_cont.zt_ro &&
+        (ds->dyn.depth_write ||
+         (ds->dyn.stencil_test && ((ds->dyn.face[0].wmask & 0xFF) || (ds->dyn.face[1].wmask & 0xFF)))) &&
+        zt_written(zt, o->pred, zt_undefined)) {
+        if (g_draw_depth) bp_wrote(zt);
+        vk_surf_wrote_cont(zt);
+        if (zt->fb_snap[t_rc]) vk_rt_copy_drawn(zt);
+    }
+    vk_drawn_one();
+    g_work_n[t_rc].n++;
     g_cont.block_at = block_at;
     g_cont.gen[DS_BIND] = ds->gen[DS_BIND];
+    g_cont.cb_valid = cb_cacheable;
     g_cont.gen[DS_INLINE] = ds->gen[DS_INLINE];
-    for (int k = 0; k < DS_GENS; k++)
-        if (moved >> k & 1) g_cont.gen[k] = ds->gen[k];
+    for (u32 um = moved; um; um &= um - 1) {
+        const int k = (int)snx_ctz32(um);
+        g_cont.gen[k] = ds->gen[k];
+    }
     g_cont.isz = isz;
     g_cont.itype = itype;
     g_cont.cur = found;
     g_cont.vb_fixed = vb_fixed;
-    g_cont.submit = vk_submit_number();
+    g_cont.vb_last_inst = (u64)dc->base_instance + dc->instances;
+    if (g_cont.fetch && vb_new) {
+        g_cont.tw_b = g_table_words[t_rc][0].b;
+        g_cont.tw_o = g_table_words[t_rc][0].o;
+        memcpy(g_cont.tw_words, g_table_words[t_rc][0].words, g_cont.tw_n * sizeof g_cont.tw_words[0]);
+    }
+    if (rebound) {
+        memcpy(g_cont.gen, ds->gen, sizeof g_cont.gen);
+        g_cont.passes = g_vk_passes;
+        g_cont.begun = vk_cb_begun();
+        g_cont.cb = cb;
+        g_cont.frame = vk_frame_id();
+        g_cont.submit = vk_submit_number();
+        g_cont.hist_hits++;
+    }
     g_cont.taken++;
     g_stats.n.cont[0]++;
-    const u64 took = __builtin_readcyclecounter() - t0;
-    g_cont.ticks += took;
+    g_cont_hist_dirty = 1;
+    const u64 t_end = __builtin_readcyclecounter();
+    g_cont.ticks += t_end - t0;
+    if (g_settings.draw_timing) {
+        g_cont.sub[0] += ts1 - t0;
+        g_cont.sub[1] += ts2 - ts1;
+        g_cont.sub[2] += ts3 - ts2;
+        g_cont.sub[3] += ts4 - ts3;
+        g_cont.sub[4] += ts5 - ts4;
+        g_cont.sub[5] += t_end - ts5;
+    }
     return 1;
 }
 

@@ -518,6 +518,10 @@ void gpu_set_write_watch(void (*fn)(u64 cpu, u64 n));
    its guest memory), once the write's generation is published: gpu_mem_dirty_since sees it before fn is called */
 void gpu_set_gva_watch(void (*fn)(u64 gva, u64 n));
 u64 gpu_mem_generation(void);   /* the last generation fully published */
+#ifndef __cplusplus
+extern _Atomic u64 g_gpu_wgen;
+#define gpu_mem_gen_fast() atomic_load_explicit(&g_gpu_wgen, memory_order_acquire)
+#endif
 /* the last generation published by a write other than a constant buffer upload (gpu_mem_written_cb): at or below a
    generation g, every write since g was an upload, and gpu_mem_dirty_since(g, ...) tells the ranges they touched */
 u64 gpu_mem_generation_other(void);

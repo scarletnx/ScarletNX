@@ -151,13 +151,18 @@ static struct {
 static Frame g_fr[VK_FRAMES];
 static u64 g_dead_bytes; /* every frame's dead_bytes */
 static u64 g_dead_moved; /* every frame's dead_moved */
-static u32 g_cur;
-static u32 g_cb_begun = 1; /* command buffers begun, so a command buffer's state is told from an earlier one's */
+u32 g_vk_cur_slot;
+#define g_cur g_vk_cur_slot
+u32 g_vk_cb_begun = 1; /* command buffers begun, so a command buffer's state is told from an earlier one's */
+#define g_cb_begun g_vk_cb_begun
 /* the frames begun: written by the thread that advances the frame (vk_lock), read with no lock (vk_frame_id, table.c's
    slots) */
-static _Atomic u64 g_frame_id;
+_Atomic u64 g_vk_frame_id;
+#define g_frame_id g_vk_frame_id
 static VkSemaphore g_gsem; /* graphics timeline: submission n signals n */
-static _Atomic u64 g_gval; /* the last submission */
+_Atomic u64 g_vk_gval; /* the last submission */
+#define g_gval g_vk_gval
+VkCommandBuffer g_vk_rec_cb;
 static u64 g_landed;       /* submissions whose storage results vk_buf_frame_done has landed */
 static u32 g_work;         /* draws, dispatches and copy bands recorded since the last submission (frame_check) */
 static u64 g_work_rings;   /* the frame's ring bytes (frame_rings) at the last submission */
@@ -219,16 +224,17 @@ u64 vk_stage_buffer_size(VkBuffer b) {
         if (g_cmd.chunk[i].buf == b) size = g_cmd.chunk[i].size;
     return size;
 }
+u64 g_vk_stage_align;
 u64 vk_stage_align(void) {
-    static u64 al;
-    if (!al) {
+    if (!g_vk_stage_align) {
         const VkPhysicalDeviceLimits* l = &g_vk.props.limits;
-        al = 16;
+        u64 al = 16;
         if (l->minUniformBufferOffsetAlignment > al) al = l->minUniformBufferOffsetAlignment;
         if (l->minStorageBufferOffsetAlignment > al) al = l->minStorageBufferOffsetAlignment;
         if (l->minTexelBufferOffsetAlignment > al) al = l->minTexelBufferOffsetAlignment; /* compute buffer images */
+        g_vk_stage_align = al;
     }
-    return al;
+    return g_vk_stage_align;
 }
 
 static void dead_push(Frame* f, Dead d) {
@@ -672,6 +678,7 @@ VkCommandBuffer vk_cmd(void) {
         vk_gpuprof_cb_begin(f->cbs[f->icb]);
         vk_stamp_cb_begin(f->cbs[f->icb]);
         f->recording = 1;
+        g_vk_rec_cb = f->cbs[f->icb];
         g_cb_begun++;
     }
     return f->cbs[f->icb];
@@ -1397,6 +1404,7 @@ static void submit(const VkSemaphoreSubmitInfo* xw, const VkSemaphoreSubmitInfo*
     g_work = 0;
     g_work_rings = frame_rings(f);
     f->recording = 0;
+    g_vk_rec_cb = VK_NULL_HANDLE;
     f->icb++;
     SNX_ZONE_VALUE(z_submit, f->icb);
     /* cb is the submissions in this frame, so at a present it is the submissions in one present; rec is how many

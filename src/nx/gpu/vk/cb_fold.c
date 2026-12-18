@@ -31,7 +31,7 @@ int vk_cb_folds_hold(const VkCbReads* reads, VkCbReader read, VkCbBytes bytes) {
             if (r[last].off < lo) lo = r[last].off;
             if (r[last].off > hi) hi = r[last].off;
         }
-        const u8* p = last > first && hi - lo < VK_CB_READ_SPAN ? bytes(r[first].idx, lo, hi - lo + 4) : NULL;
+        const u8* p = hi - lo < VK_CB_READ_SPAN ? bytes(r[first].idx, lo, hi - lo + 4) : NULL;
         for (; i <= last; i++) {
             u32 v = 0;
             int ok = p ? (v = snx_ld_le32(p + (r[i].off - lo)), 1) : read(r[i].idx, r[i].off, &v);

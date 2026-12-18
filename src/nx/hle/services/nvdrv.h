@@ -42,6 +42,10 @@ u64 gmmu_translate(u64 gva);
 u64 gmmu_run(u64 gva, u64 max, u64* cpu);
 /* the GPU MMU table's changes so far (maps and unmaps, counted at their start and their end) */
 u64 gmmu_changes(void);
+#ifndef __cplusplus
+extern _Atomic u64 g_nv_gmmu_changes;
+#define gmmu_changes_fast() atomic_load_explicit(&g_nv_gmmu_changes, memory_order_acquire)
+#endif
 /* Points the pages of [gva, gva + size) at guest memory from cpu on, the renderer told (its mapping bracket): what
    nvhost-as-gpu's MapBufferEx does, and a test without the ioctls */
 void gmmu_map(u64 gva, u64 cpu, u64 size);
@@ -107,7 +111,11 @@ void syncpt_add_quiet(u32 id, u32 n);
 /* the event slots this thread's syncpt_add_quiet increments reached, signaled: with no renderer's lock held. Nothing
    when there were none since the last call */
 void syncpt_events(void);
+extern _Atomic u32 g_syncpt_events_due_any;
 int syncpt_events_due(void); /* this thread has event slots for syncpt_events to signal */
+static inline int syncpt_events_due_fast(void) {
+    return atomic_load_explicit(&g_syncpt_events_due_any, memory_order_acquire) && syncpt_events_due();
+}
 /* A channel promises the next n increments it will make, in order. Returns the value they reach: the fence the ioctl
    hands back, and what nvhost-ctrl reads as the maximum */
 u32 syncpt_promise(u32 id, u32 n);

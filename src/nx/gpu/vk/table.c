@@ -69,12 +69,12 @@ static struct {
     u32 nfree, next_image, next_sampler;
     /* each image slot's view and layout, and the frame (vk_frame_id) a draw last took it in: table_reclaim's */
     TableView slot_view[SNX_TABLE_IMAGES];
-    u64 slot_frame[SNX_TABLE_IMAGES];
     /* the entries a draw found last, direct-mapped: a draw's few views and samplers stay in the CPU's nearest caches,
        where the tables above are megabytes. view 0 or sampler 0 is no entry */
     TableView near_views[1024];
     TableSampler near_samplers[256];
 } g_table = {.lock = PMUTEX_INIT};
+u64 g_vk_table_slot_frame[SNX_TABLE_IMAGES];
 static u32 near_view_index(VkImageView v, VkImageLayout l) {
     const u64 h = (u64)(uintptr_t)v * 0x9E3779B97F4A7C15ull;
     return (u32)((h >> 40) ^ (u32)l) & 1023u;
@@ -305,7 +305,7 @@ static void table_reclaim(void) {
     u32 taken = 0;
     for (u32 slot = 0; slot < g_table.next_image; slot++) {
         const TableView v = g_table.slot_view[slot];
-        if (!v.view || g_table.slot_frame[slot] + VK_FRAMES > now) continue;
+        if (!v.view || g_vk_table_slot_frame[slot] + VK_FRAMES > now) continue;
         u32 i = view_home(v.view);
         while (g_table.views[i].view && (g_table.views[i].view != v.view || g_table.views[i].layout != v.layout))
             i = (i + 1) & (TABLE_VIEWS - 1);
@@ -331,7 +331,7 @@ static u32 view_slot(VkImageView view, VkImageLayout layout) {
     TableView* hit = &g_table.near_views[near_view_index(view, layout)];
     const u32 seen = near_view(view, layout);
     if (seen != ~0u) {
-        g_table.slot_frame[seen] = vk_frame_id();
+        g_vk_table_slot_frame[seen] = vk_frame_id();
         return seen;
     }
     u32 i = view_home(view);
@@ -365,7 +365,7 @@ static u32 view_slot(VkImageView view, VkImageLayout layout) {
         g_table.slot_view[slot] = *e;
     }
     *hit = *e;
-    g_table.slot_frame[e->slot] = vk_frame_id();
+    g_vk_table_slot_frame[e->slot] = vk_frame_id();
     return e->slot;
 }
 static u32 sampler_slot(VkSampler sampler) {
@@ -423,7 +423,7 @@ int vk_table_words_near(const VkImageView* views, const VkImageLayout* layouts, 
         const u32 v = near_view(views[i], layouts[i]), s = near_sampler(samplers[i]);
         ok = v != ~0u && s != ~0u;
         if (ok) {
-            g_table.slot_frame[v] = frame;
+            g_vk_table_slot_frame[v] = frame;
             words[i] = v | s << SNX_TABLE_SAMPLER_SHIFT;
         }
     }
@@ -459,5 +459,5 @@ int vk_table_null(VkImageView view, VkSampler sampler) {
     return 1;
 }
 void vk_table_touch(u32 image_slot) {
-    if (image_slot < SNX_TABLE_IMAGES) g_table.slot_frame[image_slot] = vk_frame_id();
+    if (image_slot < SNX_TABLE_IMAGES) g_vk_table_slot_frame[image_slot] = vk_frame_id();
 }

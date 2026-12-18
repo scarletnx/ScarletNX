@@ -59,13 +59,7 @@ enum {
     REC_LATER = 32,     /* the mirror took words of a later inline write over the bank in the submission (cbver.c's
                            vk_cbv_mirror_copy), newer than the draw's bytes, which the log can't take back */
 };
-typedef struct {
-    u64 gva, expect;
-    u64 block; /* the GPU resolve: the device address of the bank's word in its draw's block */
-    u32 size, log, served, flags;
-    u64 cpu;          /* a copied bank's guest CPU address, where its GPU range is one run, else 0 */
-    u32 clock, epoch; /* the write tracking's clock and its newest epoch (vk_ww_epoch_newest) at the record */
-} GtRec;
+typedef VkGtRec GtRec;
 /* GtCounts.q: a copied bank whose words differ */
 enum { Q_CPU_LO, Q_CPU_HI, Q_SIZE, Q_CLOCK, Q_GVA_LO, Q_GVA_HI, Q_WORDS, Q_EPOCH, Q_SEQ, Q_WIDTH = 10 };
 /* GtEnt.pad0 */
@@ -101,8 +95,6 @@ static struct {
     u64 addr[3];
     u32 nblocks;
     u64 full; /* the first-level entries that found no block left */
-    GtRec* rec;
-    u32 nrec, caprec;
     /* the write log, under lk: any thread writes guest memory */
     PMutex lk;
     GtEnt* ent;
@@ -149,6 +141,7 @@ static void fill_block(u32 i) {
         b[j] = cpu ? (u32)(cpu >> GMMU_PAGE_BITS) : GT_NONE;
     }
 }
+int g_vk_gmmu_on;
 static int make(void) {
     if (g_gt.on) return g_gt.on > 0;
     g_gt.on = -1;
@@ -184,7 +177,7 @@ static int make(void) {
                                        gmmu_resolve_spv_size, &g_gt.pipe)))
         fatal("vulkan: cannot make the GPU MMU table's resolve");
     LOG("vulkan: the GPU resolve: the GPU MMU's table on the GPU, %u blocks of %u\n", g_gt.nblocks, GT_BLOCKS);
-    g_gt.on = 1;
+    g_vk_gmmu_on = g_gt.on = 1;
     return 1;
 }
 void vk_gmmu_table_changed(u64 gva, u64 size) {
@@ -245,16 +238,21 @@ static void log_scanned(u64 cpu, u64 n) {
     log_add(cpu, n, 1);
 }
 int vk_gmmu_resolve_on(void) { return vk_mirror_sync_on() && make(); }
+VkGtRec* g_vk_gt_rec;
+u32 g_vk_gt_nrec, g_vk_gt_caprec;
 static void rec_grow(void);
+void vk_gmmu_rec_grow(u32 need) {
+    while (g_vk_gt_nrec + need > g_vk_gt_caprec) rec_grow();
+}
 void vk_gmmu_rec_compose(u64 gva, u32 size, u64 slot, u32 seq, u64 block) {
-    if (g_gt.nrec == g_gt.caprec) rec_grow();
-    g_gt.rec[g_gt.nrec++] =
+    if (g_vk_gt_nrec == g_vk_gt_caprec) rec_grow();
+    g_vk_gt_rec[g_vk_gt_nrec++] =
         (GtRec){.gva = gva, .expect = slot, .block = block, .size = size, .served = 2, .clock = seq};
 }
 static void rec_grow(void) {
     {
-        const u32 c = g_gt.caprec ? g_gt.caprec * 2 : 4096;
-        GtRec* grown = realloc(g_gt.rec, (size_t)c * sizeof *grown);
+        const u32 c = g_vk_gt_caprec ? g_vk_gt_caprec * 2 : 4096;
+        GtRec* grown = realloc(g_vk_gt_rec, (size_t)c * sizeof *grown);
         u64* rcpu = grown ? realloc(g_gt.rcpu, (size_t)c * sizeof *rcpu) : NULL;
         if (rcpu) g_gt.rcpu = rcpu;
         u32* rsize = rcpu ? realloc(g_gt.rsize, (size_t)c * sizeof *rsize) : NULL;
@@ -262,15 +260,23 @@ static void rec_grow(void) {
         u32* rcin = rsize ? realloc(g_gt.rcin, (size_t)c * sizeof *rcin) : NULL;
         if (!rcin) fatal("Out of memory for the GPU MMU table's records");
         g_gt.rcin = rcin;
-        g_gt.rec = grown;
-        g_gt.caprec = c;
+        g_vk_gt_rec = grown;
+        g_vk_gt_caprec = c;
     }
+}
+void vk_gmmu_rec_blind_many(const u64* gva, const u32* size, const u64* block, u64 mirror_addr, u32 n) {
+    if (!n || !vk_gmmu_resolve_on()) return;
+    while (g_vk_gt_nrec + n > g_vk_gt_caprec) rec_grow();
+    GtRec* dst = &g_vk_gt_rec[g_vk_gt_nrec];
+    for (u32 k = 0; k < n; k++)
+        dst[k] = (GtRec){.gva = gva[k], .expect = mirror_addr, .block = block[k], .size = size[k], .served = 1};
+    g_vk_gt_nrec += n;
 }
 void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
     if (!vk_gmmu_resolve_on()) return;
-    if (g_gt.nrec == g_gt.caprec) rec_grow();
+    if (g_vk_gt_nrec == g_vk_gt_caprec) rec_grow();
     if (!g_settings.draw_state_check) { /* the address alone */
-        g_gt.rec[g_gt.nrec++] =
+        g_vk_gt_rec[g_vk_gt_nrec++] =
             (GtRec){.gva = gva, .expect = expect, .block = block, .size = size, .served = served != 0};
         return;
     }
@@ -304,10 +310,10 @@ void vk_gmmu_rec(u64 gva, u32 size, u64 expect, int served, u64 block) {
     for (u64 pg = gva >> 12, pe = (gva + (size ? size : 1) - 1) >> 12; !served && !flags && pg <= pe; pg++)
         if (!gmmu_translate(pg << 12)) flags |= REC_NO_GUEST;
     if (!served && !(flags & REC_NO_GUEST) && !vk_mirror_synced(cpu, size)) flags |= REC_NO_COPY;
-    g_gt.rcpu[g_gt.nrec] = served || flags ? 0 : cpu;
-    g_gt.rsize[g_gt.nrec] = size;
-    g_gt.rcin[g_gt.nrec] = g_gt.cins;
-    g_gt.rec[g_gt.nrec++] = (GtRec){.gva = gva,
+    g_gt.rcpu[g_vk_gt_nrec] = served || flags ? 0 : cpu;
+    g_gt.rsize[g_vk_gt_nrec] = size;
+    g_gt.rcin[g_vk_gt_nrec] = g_gt.cins;
+    g_vk_gt_rec[g_vk_gt_nrec++] = (GtRec){.gva = gva,
                                     .expect = expect,
                                     .block = block,
                                     .size = size,
@@ -337,12 +343,12 @@ void vk_gmmu_copy_in_end(void) {
 /* the copied records that a later copy of inline words into the mirror came over (REC_LATER): the mirror the resolve
    reads holds those words, which no log entry before the record can take back */
 static void mark_later(void) {
-    for (u32 i = 0; i < g_gt.nrec && g_gt.ncin; i++) {
+    for (u32 i = 0; i < g_vk_gt_nrec && g_gt.ncin; i++) {
         const u64 a = g_gt.rcpu[i], e = a + g_gt.rsize[i];
-        if (!a || g_gt.rec[i].served || g_gt.rec[i].flags) continue;
+        if (!a || g_vk_gt_rec[i].served || g_vk_gt_rec[i].flags) continue;
         for (u32 k = 0; k < g_gt.ncin; k++)
             if (g_gt.cin[k][2] > g_gt.rcin[i] && g_gt.cin[k][0] < e && a < g_gt.cin[k][0] + g_gt.cin[k][1]) {
-                g_gt.rec[i].flags |= REC_LATER;
+                g_vk_gt_rec[i].flags |= REC_LATER;
                 g_gt.later++;
                 break;
             }
@@ -384,12 +390,12 @@ void vk_gmmu_resolve_submit(void) {
     const u64 nbytes = g_gt.nbytes;
     VkBuffer sb, eb = VK_NULL_HANDLE, bb = VK_NULL_HANDLE;
     u64 so, eo = 0, bo = 0;
-    const u64 bytes = (u64)g_gt.nrec * sizeof *g_gt.rec;
-    u8* p = g_gt.nrec ? vk_stage(bytes, 16, &sb, &so) : NULL;
+    const u64 bytes = (u64)g_vk_gt_nrec * sizeof *g_vk_gt_rec;
+    u8* p = g_vk_gt_nrec ? vk_stage(bytes, 16, &sb, &so) : NULL;
     u8* ep = p && nent ? vk_stage((u64)nent * sizeof *g_gt.ent, 16, &eb, &eo) : NULL;
     u8* bp = ep ? vk_stage(nbytes, 16, &bb, &bo) : NULL;
     if (p && (!nent || (ep && bp))) {
-        memcpy(p, g_gt.rec, bytes);
+        memcpy(p, g_vk_gt_rec, bytes);
         if (nent) {
             memcpy(bp, g_gt.bytes, nbytes);
             const u64 at = vk_buffer_address(bb) + bo;
@@ -405,8 +411,8 @@ void vk_gmmu_resolve_submit(void) {
     g_gt.nent = 0;
     g_gt.nbytes = 0;
     pm_unlock(&g_gt.lk);
-    const u32 nrec = g_gt.nrec;
-    g_gt.nrec = 0;
+    const u32 nrec = g_vk_gt_nrec;
+    g_vk_gt_nrec = 0;
     g_gt.nstaged = 0;
     if (!p) {
         if (nrec) fatal("vulkan: no staging for the GPU resolve's %u records", nrec);

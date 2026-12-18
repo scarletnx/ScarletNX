@@ -11,6 +11,7 @@
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/gpu.h"
 #include "nx/gpu/gpu_queue.h"
+#include "nx/hle/services/nvdrv.h"
 #include "nx/gpu/gvk/gvk.h"
 #include "nx/gpu/vk/vk.h"
 #include "nx/gpu/vk/shading_rate.h"
@@ -167,21 +168,31 @@ void vk_unlock(void) {
     /* watched bytes that this hold read with no publish (own.c owes them): the targets over them are watched again
        before the lock goes, and the next CPU access publishes them */
     if (t_vkdepth == 1 && own_owed_any()) vk_rt_watch_owed();
-    if (t_vkdepth == 1 && vk_own_later_any()) vk_own_release_later();
+    if (t_vkdepth == 1 && vk_own_later_any_fast()) vk_own_release_later();
     /* the results that commands recorded under this hold read by their address: they are recorded now. Not at a
        pause, part-way through the work that records them */
-    if (t_vkdepth == 1 && !t_vkpaused && vk_own_held_any()) vk_own_release_held();
+    if (t_vkdepth == 1 && !t_vkpaused && vk_own_held_any_fast()) vk_own_release_held();
     if (!--t_vkdepth) vk_let_go();
 }
 static int lock_keep(void) {
     if (t_vkdepth != 1 || t_vkpaused || atomic_load_explicit(&g_vk_waiting, memory_order_seq_cst) ||
-        vk_release_events_due())
+        syncpt_events_due_fast())
         return 0;
-    if (own_owed_any()) vk_rt_watch_owed();
-    if (vk_own_later_any()) vk_own_release_later();
-    if (vk_own_held_any()) vk_own_release_held();
+    int did = 0;
+    if (own_owed_any()) {
+        vk_rt_watch_owed();
+        did = 1;
+    }
+    if (vk_own_later_any_fast()) {
+        vk_own_release_later();
+        did = 1;
+    }
+    if (vk_own_held_any_fast()) {
+        vk_own_release_held();
+        did = 1;
+    }
     /* a release those made: its events are signaled with no lock held */
-    return !vk_release_events_due();
+    return !did || !syncpt_events_due_fast();
 }
 int vk_lock_keep(void) {
     const int kept = lock_keep();

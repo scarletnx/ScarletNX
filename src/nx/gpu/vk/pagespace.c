@@ -585,6 +585,7 @@ void vk_pages_submit(void) {
     for (u32 i = 0; i < g_pages.nstamp; i++) gpu_mem_written_shader(g_pages.stamp[i].gva, g_pages.stamp[i].len);
     g_pages.nstamp = 0;
 }
+u64 g_vk_pages_writes;
 u64 vk_pages_written(void) { return g_pages.writes; }
 void vk_pages_ordered(void) {
     if (g_pages.on > 0) order_reset();
@@ -984,7 +985,7 @@ int vk_pages_write(u64 gva, u64 len, u64 align, int ordered, VkBuffer* buf, u64*
         g_pages.stamp[g_pages.nstamp].gva = gva;
         g_pages.stamp[g_pages.nstamp++].len = (u32)len;
     }
-    g_pages.writes++;
+    g_vk_pages_writes = ++g_pages.writes;
     g_pages.stats.written++;
     g_pages.stats.written_bytes += len;
     *buf = r->buf;

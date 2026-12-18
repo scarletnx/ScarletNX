@@ -43,6 +43,7 @@ void pend_unlock(void);
 /* the guest pages pending compute results, graphics results and queued releases cover, all together: a read that meets
    none of them needs none of their checks (vk_mem_pending) */
 extern PendPages g_pend_any;
+extern PendPages g_vk_out_pages, g_vk_cs_pages, g_vk_img_pages, g_vk_cbv_pend;
 /* the same but for writes in place (uma.c's out_pages): the producers count in it, and it in g_pend_any. Where newer
    bytes of a page are elsewhere, which a read in place must not take (pend_set_any_watch) */
 extern PendPages g_pend_blk;

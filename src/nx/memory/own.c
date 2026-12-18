@@ -54,7 +54,7 @@
 #include "snx_settings.h"
 
 OwnState g_own = {.lk = PMUTEX_INIT, .trap_lk = PMUTEX_INIT};
-static _Atomic u64 g_own_adds; /* own_adds */
+_Atomic u64 g_own_adds; /* own_adds */
 /* this thread lets go of the producer's lock in a landing that goes on without it (land_pages, land_start) */
 static _Thread_local int t_own_window;
 #define OWN_REGION_SHIFT 16 /* the 64 KiB regions of g_own.region (OwnState.region) */
@@ -1023,22 +1023,28 @@ int own_begin(u64 addr, u64 size, void* res, u64 res_off) {
 }
 
 u64 own_adds(void) { return atomic_load_explicit(&g_own_adds, memory_order_acquire); }
+static u32 own_collect_nl(u64 addr, u64 end, u32 f, u32 nown, OwnRange* out, u32 max) {
+    u32 n = 0;
+    for (u32 i = f; i < nown && g_own.ent[i].lo < end; i++) {
+        const Own* const o = &g_own.ent[i];
+        if (!o->res || o->hi <= addr) continue;
+        if (n < max) {
+            const u64 olo = o->lo > addr ? o->lo : addr, ohi = o->hi < end ? o->hi : end;
+            out[n].addr = olo;
+            out[n].size = ohi - olo;
+            out[n].res = o->res;
+            out[n].res_off = o->res_off + (olo - o->lo);
+        }
+        n++;
+    }
+    return n;
+}
 u32 own_lookup(u64 addr, u64 size, OwnRange* out, u32 max) {
     u64 end = addr + size;
-    u32 i, n = 0;
     if (!own_any() || !region_owned(addr, end)) return 0;
     pm_lock(&g_own.lk);
-    for (i = next_real_nl(first_after_nl(addr), end);
-         i < atomic_load_explicit(&g_own.nown, memory_order_relaxed) && g_own.ent[i].lo < end;
-         i = next_real_nl(i + 1, end), n++)
-        if (n < max) {
-            const Own* o = &g_own.ent[i];
-            u64 lo = o->lo > addr ? o->lo : addr, hi = o->hi < end ? o->hi : end;
-            out[n].addr = lo;
-            out[n].size = hi - lo;
-            out[n].res = o->res;
-            out[n].res_off = o->res_off + (lo - o->lo);
-        }
+    const u32 nown = atomic_load_explicit(&g_own.nown, memory_order_relaxed);
+    const u32 n = own_collect_nl(addr, end, first_after_nl(addr), nown, out, max);
     pm_unlock(&g_own.lk);
     return n;
 }
@@ -1152,49 +1158,51 @@ u32 own_stage(u64 addr, u64 size, u8* dst, OwnRange* out, u32 max) {
     u64 lo = addr & ~(g_own.page - 1), hi = (addr + size + g_own.page - 1) & ~(g_own.page - 1), at = addr;
     u32 n, i;
     int trapped;
-    /* No entry on its pages, in a 4 MB region that has one: read as they are, with one look under the lock. Each
-       constant buffer of one game's busy scene sat in such a region, and took the landing's locks, the lookup's and
-       the check's below in turn: about 2.5% of the renderer thread's time in the system's lock code */
-    if (own_any() && region_owned(lo, hi)) {
+    /* No entry on its pages or region: read directly as guest memory */
+    if (!own_any() || !region_owned(lo, hi)) {
+        memcpy(dst, GP(addr), (size_t)size);
+        return 0;
+    }
+    /* First pass under one lock: check whether [lo, hi) is trapped, collect real owners up to max, and exit
+       immediately if un-trapped or if caller only needed to know n > max (e.g. max == 0). */
+    {
         pm_lock(&g_own.lk);
-        u32 f = first_after_nl(lo);
-        trapped = f < atomic_load_explicit(&g_own.nown, memory_order_relaxed) && g_own.ent[f].lo < hi;
+        const u32 nown = atomic_load_explicit(&g_own.nown, memory_order_relaxed);
+        const u32 f = first_after_nl(lo);
+        trapped = f < nown && g_own.ent[f].lo < hi;
+        n = trapped ? own_collect_nl(addr, addr + size, f, nown, out, max) : 0;
         pm_unlock(&g_own.lk);
         if (!trapped) {
             memcpy(dst, GP(addr), (size_t)size);
             return 0;
         }
+        if (n > max) return n;
     }
-    /* in place, a trapped page whose CPU bytes it reads and no shadow holds lands first: before the lookup, whose
-       resources a landing would release */
+    /* in place, a trapped page whose CPU bytes it reads and no shadow holds lands first; re-read trapped & out under
+       the same (trap_lk, lk) pair once clean so we never re-lock g_own.lk afterward. */
     if (!g_own.mirror && g_own.traps && own_any() && region_owned(lo, hi)) {
-        if ((n = own_lookup(addr, size, NULL, 0)) > max) return n;
         for (;;) {
             u64 page;
             int need;
             pm_lock(&g_own.trap_lk);
             pm_lock(&g_own.lk);
             need = unshadowed_nl(addr, addr + size, &page);
+            if (!need) {
+                const u32 nown = atomic_load_explicit(&g_own.nown, memory_order_relaxed);
+                const u32 f = first_after_nl(lo);
+                trapped = f < nown && g_own.ent[f].lo < hi;
+                n = trapped ? own_collect_nl(addr, addr + size, f, nown, out, max) : 0;
+            }
             pm_unlock(&g_own.lk);
             pm_unlock(&g_own.trap_lk);
             if (!need) break;
             land_pages(page, page + g_own.page, OWN_BY_RUNTIME);
         }
-    }
-    n = own_lookup(addr, size, out, max);
-    if (n > max) return n;
-    trapped = region_owned(lo, hi);
-    if (trapped) {
-        pm_lock(&g_own.lk);
-        trapped = first_after_nl(lo) < atomic_load_explicit(&g_own.nown, memory_order_relaxed) &&
-                  g_own.ent[first_after_nl(lo)].lo < hi;
-        pm_unlock(&g_own.lk);
-    }
-    /* No owner on its pages: read as they are. One just landed may still be armed until its landing lets it go; the
-       caller holds the producer's lock, which that landing holds until then, so none is armed here */
-    if (!trapped) {
-        memcpy(dst, GP(addr), (size_t)size);
-        return n;
+        if (n > max) return n;
+        if (!trapped) {
+            memcpy(dst, GP(addr), (size_t)size);
+            return n;
+        }
     }
     /* only the gaps between the owned parts (sorted, apart, clipped to the range): the caller copies those from
        their resources over dst. Copying them too made the CPU copy every target a publish staged (55 of the 58 GB

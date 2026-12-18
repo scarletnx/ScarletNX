@@ -163,6 +163,10 @@ void mem_query(u64 addr, MemBlock* out);
 /* the bytes of [addr, addr + size) still mapped, up to the first free or inaccessible page: what a GPU mapping older
    than the guest's frees may read (gpu.c's copy_runs). All of them before mem_init, with no block list */
 u64 mem_mapped_run(u64 addr, u64 size);
+/* monotonic unmap/decommit generation of guest memory (mem_mapped_run cache validation) */
+u64 mem_unmap_gen(void);
+/* lock-free fast probe: returns cached mapped length >= min_size clamped to max_size without lock when available */
+u64 mem_mapped_run_max(u64 addr, u64 min_size, u64 max_size);
 /* [addr, addr + size) mapped through (size 0: nothing to check), as the console's kernel finds when it reads or writes
    at a game's pointer: its user access fails on a free page, and the SVC answers InvalidCurrentMemory or InvalidPointer
    where a host access would end the process. The permission isn't checked: mem_mapped_run's runs are cached per thread,

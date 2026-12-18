@@ -6,6 +6,7 @@
 #include "common/utilities/endian.h"
 #include <vulkan/vulkan.h>
 #include <stddef.h>
+#include <stdatomic.h>
 #include <string.h>
 
 /* The push data bytes of the five stage sets' table addresses: the 8-byte slots that the programs' push block leaves
@@ -416,7 +417,11 @@ void vk_descriptor_heaps_forget_buffer(VkBuffer buffer);
 void vk_descriptor_heaps_forget_view(VkImageView view);
 /* the forgets so far, in any descriptor mode: a descriptor set kept by the handles its writes name holds while it
    stays the same, as a destroy in the middle of a frame lets a new object of the same handle come */
+extern _Atomic uint64_t g_vk_descriptor_heaps_forgets;
 uint64_t vk_descriptor_heaps_forgets(void);
+static inline uint64_t vk_descriptor_heaps_forgets_fast(void) {
+    return atomic_load_explicit(&g_vk_descriptor_heaps_forgets, memory_order_acquire);
+}
 /* an object's generation counter (by a hash of its handle, a buffer's or a view's), and the counter's value: it
    moves on at each forget of an object with that counter (vk_descriptor_heaps_forget_buffer, _view) */
 uint32_t vk_descriptor_object_index(uint64_t object);

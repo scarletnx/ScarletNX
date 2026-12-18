@@ -222,6 +222,7 @@ typedef struct {
     u32 pred; /* the GPU's predicate (renderer.h render_predicate), 0 for none */
 } RenderOwner;
 static RenderOwner g_render[RENDER_OWNERS];
+u32 g_gpu_render_used;
 /* RenderEnable.override of NVN's render enable (gpu_render_enable_nvn): its mode is NVN's */
 #define RENDER_ENABLE_NVN 0x80000000u
 static int render_owner(u32 owner) {
@@ -234,6 +235,7 @@ static int render_owner(u32 owner) {
         if (g_render[0].pred && g_renderer->render_predicate_drop) g_renderer->render_predicate_drop(g_render[0].pred);
     }
     g_render[at] = (RenderOwner){owner, 1, 0, 0};
+    if ((u32)(at + 1) > g_gpu_render_used) g_gpu_render_used = (u32)(at + 1);
     return at;
 }
 static void render_enable_run(const void* arg, u64 bytes) {
@@ -314,7 +316,7 @@ void gpu_render_enable_nvn(u32 owner, u32 mode, u64 a) {
     gq_call(render_enable_run, &e, sizeof e);
 }
 int gpu_render_state(u32 owner, u32* pred) {
-    for (int at = 0; at < RENDER_OWNERS; at++)
+    for (u32 at = 0; at < g_gpu_render_used; at++)
         if (g_render[at].used && g_render[at].owner == owner) {
             *pred = g_render[at].pred;
             return g_render[at].off;
@@ -327,6 +329,7 @@ void gpu_render_states_reset(void) {
         g_render[at].used = 0;
         g_render[at].pred = 0;
     }
+    g_gpu_render_used = 0;
 }
 static void render_enable_update(GpuChannel* ch) {
     SNX_ZONE(z, "gpu render enable");

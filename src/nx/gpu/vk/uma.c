@@ -225,6 +225,9 @@ typedef struct {
     Imp imp[UMA_MAX]; /* sorted by cpu, none overlapping, nimp of them; their dead flags under lk */
     u32 nimp;
     _Atomic u32 untracked; /* untracked_count's */
+    _Atomic u32 untracked_seq;
+    _Atomic u64 untracked_lo, untracked_hi;
+    _Atomic u64 untracked_a[16], untracked_b[16];
     Imp* gone; /* dropped from the table, the driver's until the submit that last read them is done: ngone of cap; their
                   entries and count under lk too */
     u32 ngone, capgone;
@@ -349,10 +352,50 @@ static UmaSlot g_uma_slot[VK_RC_SLOTS];
    thread that makes it; vk_uma_import_in reads it with no lock. Where it is 0, as with every import a dma-buf region,
    the answer is that none is there: the lock it took for that was 2% of the renderer thread in an Ounce game's race */
 static void untracked_count(void) {
-    u32 n = g_uma.nchunk + g_uma.nview;
-    for (u32 i = 0; i < g_uma.nimp; i++) n += !g_uma.imp[i].tracked;
-    for (u32 i = 0; i < g_uma.ngone; i++) n += !g_uma.gone[i].tracked;
-    atomic_store_explicit(&g_uma.untracked, n, memory_order_release);
+    u32 n = 0;
+    u64 lo = ~0ull, hi = 0;
+    u64 ta[16], tb[16];
+    for (u32 i = 0; i < g_uma.nimp; i++)
+        if (!g_uma.imp[i].tracked) {
+            const u64 a = g_uma.imp[i].cpu, b = a + g_uma.imp[i].size;
+            if (n < 16) ta[n] = a, tb[n] = b;
+            n++;
+            if (a < lo) lo = a;
+            if (b > hi) hi = b;
+        }
+    for (u32 i = 0; i < g_uma.nchunk; i++) {
+        const u64 a = g_uma.chunk[i].cpu, b = a + MEM_PLACED;
+        if (n < 16) ta[n] = a, tb[n] = b;
+        n++;
+        if (a < lo) lo = a;
+        if (b > hi) hi = b;
+    }
+    for (u32 i = 0; i < g_uma.nview; i++) {
+        const u64 a = g_uma.view[i].dst, b = a + g_uma.view[i].size;
+        if (n < 16) ta[n] = a, tb[n] = b;
+        n++;
+        if (a < lo) lo = a;
+        if (b > hi) hi = b;
+    }
+    for (u32 i = 0; i < g_uma.ngone; i++)
+        if (!g_uma.gone[i].tracked) {
+            const u64 a = g_uma.gone[i].cpu, b = a + g_uma.gone[i].size;
+            if (n < 16) ta[n] = a, tb[n] = b;
+            n++;
+            if (a < lo) lo = a;
+            if (b > hi) hi = b;
+        }
+    const u32 seq = atomic_load_explicit(&g_uma.untracked_seq, memory_order_relaxed);
+    atomic_store_explicit(&g_uma.untracked_seq, seq + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&g_uma.untracked_lo, lo, memory_order_relaxed);
+    atomic_store_explicit(&g_uma.untracked_hi, hi, memory_order_relaxed);
+    atomic_store_explicit(&g_uma.untracked, n, memory_order_relaxed);
+    for (u32 i = 0; i < n && i < 16; i++) {
+        atomic_store_explicit(&g_uma.untracked_a[i], ta[i], memory_order_relaxed);
+        atomic_store_explicit(&g_uma.untracked_b[i], tb[i], memory_order_relaxed);
+    }
+    atomic_store_explicit(&g_uma.untracked_seq, seq + 2, memory_order_release);
 }
 /* the in-place writes of the draw or dispatch being set up */
 /* one for each draw slot (vk_render_slot), not thread-local: each thread's storage holds every thread-local of the
@@ -2147,6 +2190,7 @@ static void out_add(u64 gva, u64 cpu, u64 len) {
     /* pending by page until its submit is done (out_pages, in no other table), and the order's stamp of a write in
        its region's table, or in the table of before */
     pend_add_pages(&g_uma.out_pages, cpu >> 12, (cpu + len - 1) >> 12, 1);
+    vk_mirror_srv_clear(cpu, len);
     st_stamp(UMA_WSEQ, cpu, len, g_uma.barrier_no + 1);
     if (g_uma.chk) write_pages_stamp(&g_uma.chk->written, cpu, len, g_uma.barrier_no + 1);
     const u64 sub = vk_submit_number();
@@ -2750,7 +2794,30 @@ void vk_uma_mapping_end(void) {
 u64 vk_uma_import_in(u64 cpu, u64 end, u64* hi) {
     u64 lo = end;
     *hi = end;
-    if (!vk_uma() || cpu >= end || !atomic_load_explicit(&g_uma.untracked, memory_order_acquire)) return end;
+    if (!vk_uma() || cpu >= end) return end;
+    const u32 s0 = atomic_load_explicit(&g_uma.untracked_seq, memory_order_acquire);
+    if (!(s0 & 1)) {
+        const u32 n = atomic_load_explicit(&g_uma.untracked, memory_order_relaxed);
+        const u64 ulo = atomic_load_explicit(&g_uma.untracked_lo, memory_order_relaxed);
+        const u64 uhi = atomic_load_explicit(&g_uma.untracked_hi, memory_order_relaxed);
+        if (!n || end <= ulo || cpu >= uhi) {
+            atomic_thread_fence(memory_order_acquire);
+            if (atomic_load_explicit(&g_uma.untracked_seq, memory_order_relaxed) == s0) return end;
+        } else if (n <= 16) {
+            u64 tlo = end, thi = end;
+            for (u32 i = 0; i < n; i++) {
+                const u64 a = atomic_load_explicit(&g_uma.untracked_a[i], memory_order_relaxed);
+                const u64 b = atomic_load_explicit(&g_uma.untracked_b[i], memory_order_relaxed);
+                const u64 at = a > cpu ? a : cpu;
+                if (a < end && cpu < b && at < tlo) tlo = at, thi = b;
+            }
+            atomic_thread_fence(memory_order_acquire);
+            if (atomic_load_explicit(&g_uma.untracked_seq, memory_order_relaxed) == s0) {
+                *hi = thi < end ? thi : end;
+                return tlo;
+            }
+        }
+    }
     pm_lock(&g_uma.lk);
     /* the first import a scan leaves alone: not a dma-buf region, whose pages the driver doesn't take again at each
        submission (an ordinary shared mapping of a memfd, which a scan protects and watches, as wp.c's probe found on

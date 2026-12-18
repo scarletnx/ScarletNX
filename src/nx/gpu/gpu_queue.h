@@ -54,13 +54,19 @@ typedef struct {
 void gq_call_writes(GqFn fn, const void* arg, u64 bytes, const GqRange* ranges, u32 n);
 /* a name for fn's records in the stats line of the records' time, and names for the first word of their payload */
 void gq_name(GqFn fn, const char* name, const char* const* subs, u32 nsubs);
+extern u64 g_gq_seq_all, g_gq_seq_cb;
 void gq_seq(u64* all, u64* cb); /* the records run so far, and the constant buffer writes of them */
+static inline void gq_seq_fast(u64* all, u64* cb) {
+    *all = g_gq_seq_all;
+    *cb = g_gq_seq_cb;
+}
 /* the renderer thread, while it runs a record: whether the next one is in the ring already and a call of fn, which
    that thread runs next. 0 on another thread. No count */
 int gq_next_is_call(GqFn fn);
 /* fn runs on the renderer thread each time it stops taking records (the ring empty, or gpu_split off): what a record
    kept for the next one (gq_next_is_call) is let go there */
 void gq_on_run_end(void (*fn)(void));
+void gq_on_cb_end(void (*fn)(void));
 /* the payloads of up to max calls of fn that follow the record the taker runs, while it runs that one: their count */
 u32 gq_peek_calls(GqFn fn, const void** args, u64* sizes, u32 max);
 

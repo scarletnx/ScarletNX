@@ -6,10 +6,11 @@
 #include "nx/gpu/vk/addr_gens.h"
 #include "nx/runtime/platform/log.h"
 
+_Atomic u32 g_addr_gens_reads[ADDR_GENS_SPACES];
+_Atomic u64 g_addr_gens_log_head;
 static struct {
     _Atomic u32 slot[ADDR_GENS_SLOTS];
     _Atomic u32 all;
-    _Atomic u32 reads; /* addr_gens_reads */
     _Atomic u32 mark[ADDR_GENS_REGIONS]; /* the count of the last read over each region (addr_gens_read_since) */
 } g_addr_gens[ADDR_GENS_SPACES];
 
@@ -21,19 +22,18 @@ static struct {
 #define LOG_SEQ      20 /* the entry's number from this bit up */
 #define LOG_SPAN_MAX 64 /* granules a bump logs one by one at most: past them, every range */
 static struct {
-    _Atomic u64 head;
     _Atomic int on;
     _Atomic u64 e[1u << LOG_BITS];
 } g_log;
 static void log_put(u32 slot, u32 kind) {
-    const u64 n = atomic_fetch_add_explicit(&g_log.head, 1, memory_order_acq_rel);
+    const u64 n = atomic_fetch_add_explicit(&g_addr_gens_log_head, 1, memory_order_acq_rel);
     atomic_store_explicit(&g_log.e[n & ((1u << LOG_BITS) - 1)], (n + 1) << LOG_SEQ | (u64)kind << 13 | slot,
                           memory_order_release);
 }
 void addr_gens_log_start(void) { atomic_store_explicit(&g_log.on, 1, memory_order_release); }
-u64 addr_gens_log_head(void) { return atomic_load_explicit(&g_log.head, memory_order_acquire); }
+u64 addr_gens_log_head(void) { return atomic_load_explicit(&g_addr_gens_log_head, memory_order_acquire); }
 u64 addr_gens_log_drain(u64 tail, void (*fn)(u32 slot, u32 kind, void* ctx), void* ctx) {
-    const u64 head = atomic_load_explicit(&g_log.head, memory_order_acquire);
+    const u64 head = atomic_load_explicit(&g_addr_gens_log_head, memory_order_acquire);
     if (head - tail > (1u << LOG_BITS)) { /* written over: every range */
         fn(0, ADDR_GENS_LOG_ALL, ctx);
         return head;
@@ -66,7 +66,7 @@ u32 addr_gens_slots(u64 a, u64 size, u32* out, u32 cap) {
     for (u64 k = 0; k < n; k++) out[k] = slot_of(first + k);
     return (u32)n;
 }
-u32 addr_gens_reads(int space) { return atomic_load_explicit(&g_addr_gens[space].reads, memory_order_acquire); }
+u32 addr_gens_reads(int space) { return atomic_load_explicit(&g_addr_gens_reads[space], memory_order_acquire); }
 /* the spaces that ADDR_GENS_TEX sums */
 static int tex_sums(int space) { return space == ADDR_GENS_GPU || space == ADDR_GENS_WRITE || space == ADDR_GENS_TAKE; }
 int addr_gens_read_since(int space, u64 a, u64 size, u32 since) {
@@ -114,22 +114,68 @@ int addr_gens_tex_events(void) {
     return 1; /* the TIC states read the texture events */
 }
 /* a read of space over [a, a + size): its count, and the count on each region it touches (addr_gens_read_since) */
-static void read_note(int space, u64 a, u64 size) {
-    const u32 read = atomic_fetch_add_explicit(&g_addr_gens[space].reads, 1, memory_order_acq_rel) + 1;
+static inline void mark_regions(int space, u64 a, u64 size, u32 read) {
     for (u64 r = a >> ADDR_GENS_REGION_SHIFT, e = (a + size - 1) >> ADDR_GENS_REGION_SHIFT; r <= e; r++)
         atomic_store_explicit(&g_addr_gens[space].mark[r & (ADDR_GENS_REGIONS - 1)], read, memory_order_release);
+}
+static void read_note(int space, u64 a, u64 size) {
+    const u32 read = atomic_fetch_add_explicit(&g_addr_gens_reads[space], 1, memory_order_acq_rel) + 1;
+    mark_regions(space, a, size, read);
 }
 int addr_gens_read(int space, u64 a, u64 size, u32* gen) {
     u64 first, n = granules(a, size, &first);
     if (!n || n > ADDR_GENS_READ_MAX) return 0;
     /* before the sum: a writer that sees the count moved bumps again, and a bump that the sum misses moves the next.
-       A read of ADDR_GENS_TEX reads the spaces it sums too, whose writers ask their own counts */
-    read_note(space, a, size);
-    if (space == ADDR_GENS_TEX)
-        for (int k = 0; k < ADDR_GENS_SPACES; k++)
-            if (tex_sums(k)) read_note(k, a, size);
+       A read of ADDR_GENS_TEX reads the spaces it sums too, whose writers ask their own counts; only ADDR_GENS_WRITE
+       tracks readers via addr_gens_reads / addr_gens_read_since */
+    if (space == ADDR_GENS_WRITE || space == ADDR_GENS_TEX) read_note(ADDR_GENS_WRITE, a, size);
     u32 sum = atomic_load_explicit(&g_addr_gens[space].all, memory_order_acquire);
     for (u64 g = first; n--; g++) sum += atomic_load_explicit(&g_addr_gens[space].slot[slot_of(g)], memory_order_acquire);
+    *gen = sum;
+    return 1;
+}
+int addr_gens_read_tex_ix_at(u64 tic_at, u64 tsc_at, int tex_space, u64 gva, u64 size, u32* read_mark, u32* hgen,
+                             u32* tgen) {
+    u64 f0, f1, f2;
+    const u64 n0 = granules(tic_at, 32, &f0);
+    const u64 n1 = granules(tsc_at, 32, &f1);
+    const u64 n2 = granules(gva, size, &f2);
+    if (!n0 || n0 > ADDR_GENS_READ_MAX || !n1 || n1 > ADDR_GENS_READ_MAX || !n2 || n2 > ADDR_GENS_READ_MAX) return 0;
+    u32 read = read_mark ? *read_mark : 0;
+    if (!read) {
+        read = atomic_fetch_add_explicit(&g_addr_gens_reads[ADDR_GENS_WRITE], 1, memory_order_acq_rel) + 1;
+        if (read_mark) *read_mark = read;
+    }
+    mark_regions(ADDR_GENS_WRITE, tic_at, 32, read);
+    mark_regions(ADDR_GENS_WRITE, tsc_at, 32, read);
+    if (tex_space == ADDR_GENS_WRITE || tex_space == ADDR_GENS_TEX) mark_regions(ADDR_GENS_WRITE, gva, size, read);
+    const u32 all_tex = atomic_load_explicit(&g_addr_gens[ADDR_GENS_TEX].all, memory_order_acquire);
+    const _Atomic u32* const tex_slots = g_addr_gens[ADDR_GENS_TEX].slot;
+    u32 hsum = all_tex + all_tex;
+    for (u64 g = f0, k = n0; k--; g++) hsum += atomic_load_explicit(&tex_slots[slot_of(g)], memory_order_acquire);
+    for (u64 g = f1, k = n1; k--; g++) hsum += atomic_load_explicit(&tex_slots[slot_of(g)], memory_order_acquire);
+    *hgen = hsum;
+    const u32 all_sp = tex_space == ADDR_GENS_TEX
+                           ? all_tex
+                           : atomic_load_explicit(&g_addr_gens[tex_space].all, memory_order_acquire);
+    const _Atomic u32* const sp_slots = g_addr_gens[tex_space].slot;
+    u32 tsum = all_sp;
+    for (u64 g = f2, k = n2; k--; g++) tsum += atomic_load_explicit(&sp_slots[slot_of(g)], memory_order_acquire);
+    *tgen = tsum;
+    return 1;
+}
+int addr_gens_read_gpu3(u64 tic_at, u64 tsc_at, u64 gva, u64 size, u32* gen) {
+    u64 f0, f1, f2;
+    const u64 n0 = granules(tic_at, 32, &f0);
+    const u64 n1 = granules(tsc_at, 32, &f1);
+    const u64 n2 = granules(gva, size, &f2);
+    if (!n0 || n0 > ADDR_GENS_READ_MAX || !n1 || n1 > ADDR_GENS_READ_MAX || !n2 || n2 > ADDR_GENS_READ_MAX) return 0;
+    const u32 all_g = atomic_load_explicit(&g_addr_gens[ADDR_GENS_GPU].all, memory_order_acquire);
+    const _Atomic u32* const slots = g_addr_gens[ADDR_GENS_GPU].slot;
+    u32 sum = all_g * 3u;
+    for (u64 g = f0, k = n0; k--; g++) sum += atomic_load_explicit(&slots[slot_of(g)], memory_order_acquire);
+    for (u64 g = f1, k = n1; k--; g++) sum += atomic_load_explicit(&slots[slot_of(g)], memory_order_acquire);
+    for (u64 g = f2, k = n2; k--; g++) sum += atomic_load_explicit(&slots[slot_of(g)], memory_order_acquire);
     *gen = sum;
     return 1;
 }

@@ -296,7 +296,9 @@ extern u64 g_draws; /* the draws given to the renderer (gpu_draw), for the count
 void gpu_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o);
 /* whether the running draw record came right after a draw record of the same slot, with no record between them, and
    is not a fresh one */
+extern int g_gpu_ds_adjacent;
 int gpu_ds_adjacent(void);
+#define gpu_ds_adjacent_fast() g_gpu_ds_adjacent
 void gpu_ds_adjacent_pass(void); /* the record that runs now leaves the draw before adjacent */
 /* A probe of a draw record's steps on the renderer's side: counter ticks at each mark of the draw being run (0 where it
    didn't come there), summed by ds_run for each draw that reached them all. gpu_draw_marks_take: the sums since the
@@ -332,6 +334,7 @@ void gpu_samples_enable(u32 owner, int on);
 void gpu_predicate_drop(u32 pred);
 /* the renderer's side: 1 when owner's draws are off, 0 when on (with *pred the GPU's predicate, 0 for none), -1 when
    no render enable of the 3D engine decided it (maxwell/engines.c); and every decision dropped */
+extern u32 g_gpu_render_used;
 int gpu_render_state(u32 owner, u32* pred);
 /* NVN's SetRenderEnable (modes 2, 3) and SetRenderEnableConditional (0, 1) for owner's draws, decided on the
    renderer's side as the 3D engine's render enable is (maxwell/engines.c) */
