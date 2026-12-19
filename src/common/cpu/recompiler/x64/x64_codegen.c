@@ -698,11 +698,14 @@ static int mg_resolve_local(Unit* u, const Reloc* r, size_t target_at) {
 #include "common/cpu/recompiler/x64/x64_vec.c"
 
 static unsigned host_features(void);
-/* the host's features the back end goes without (snx_x64_without), and the ABI it writes (snx_x64_set_win64) */
+/* the host's features the back end goes without (snx_x64_without), the ABI it writes (snx_x64_set_win64), and the
+   setting fp_fast (snx_x64_fp_fast) */
 static struct {
     _Atomic unsigned without;
     _Atomic int win64;
+    _Atomic int fp_fast;
 } g_x64_codegen;
+static int fp_fast(void) { return atomic_load_explicit(&g_x64_codegen.fp_fast, memory_order_relaxed); }
 /* the back end's code needs SSE2, which every x86-64 processor has: none is below it but a test's (snx_x64_without) */
 static const SnxNativeFeature k_x64_floor[] = {{"SSE2", SGX_F_SSE2}};
 /* and does without these, the instructions of them it uses its helpers' (x64.h's sgx_vf_helped_forms). Android's x86_64
@@ -722,6 +725,7 @@ void snx_x64_without(unsigned features) {
     atomic_store_explicit(&g_x64_codegen.without, features & ~(unsigned)SGX_F_WIN64, memory_order_relaxed);
 }
 void snx_x64_set_win64(int on) { atomic_store_explicit(&g_x64_codegen.win64, on, memory_order_relaxed); }
+void snx_x64_fp_fast(int on) { atomic_store_explicit(&g_x64_codegen.fp_fast, on != 0, memory_order_relaxed); }
 
 unsigned snx_x64_features_of(const unsigned leaf1[4], const unsigned leaf7[4], unsigned leaf7_1a, const unsigned ext1[4],
                              unsigned xcr0) {
@@ -816,7 +820,8 @@ void snx_x64_unit_facts(const SnxCodegen* codegen, size_t first, size_t last, co
     size_t i, k;
     u.codegen = codegen;
     u.options = options;
-    fact64(put, user, host_features());
+    /* the setting fp_fast above the features' 32 bits, so that a unit made without it keeps the facts it had */
+    fact64(put, user, host_features() | (SnxU64)fp_fast() << 32);
     fact64(put, user, codegen->features);
     fact64(put, user, (SnxU64)codegen->direct_svc);
     fact64(put, user, (SnxU64)codegen->hook_direct_calls);
@@ -876,6 +881,7 @@ unsigned snx_x64_features_of(const unsigned leaf1[4], const unsigned leaf7[4], u
 int snx_x64_win64(void) { return 0; }
 void snx_x64_without(unsigned features) { (void)features; }
 void snx_x64_set_win64(int on) { (void)on; }
+void snx_x64_fp_fast(int on) { (void)on; }
 /* no x86-64 back end in this build */
 int snx_x64_object(SnxCodegen* codegen, size_t first, size_t last, const SnxX64Options* options, unsigned char* made,
                    unsigned char** object, size_t* size, char* error, size_t error_size) {
