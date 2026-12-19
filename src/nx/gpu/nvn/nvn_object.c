@@ -1850,8 +1850,7 @@ static void log_mesh(u64 data, u64 control, u32 stage) {
    both nonzero when it is dual, and for a compute program 0x6fc its constants' bytes, 0x748-0x750 its workgroup size
    and 0x754 its shared memory. data: the code area's GPU address. 0 when the section isn't one */
 static int stage_of(NvnProgram* o, u64 data, u64 control) {
-    u32 magic = gr32(control), one = gr32(control + 4), format = gr32(control + 8), cb = gr32(control + 0x700),
-        size = gr32(control + 0x704), off = gr32(control + 0x708), stage = gr32(control + 0x714);
+    u32 magic = gr32(control), one = gr32(control + 4), format = gr32(control + 8);
     NvnStage* st;
     /* An Ounce control section (version 0xc9, formats 7 and 11): its program is SM86 code at data, with no wrapper. A graphics program
        starts with its 128-byte header, whose word 0 gives the stage, and a compute program with its first
@@ -1882,6 +1881,9 @@ static int stage_of(NvnProgram* o, u64 data, u64 control) {
         }
         return 1;
     }
+    /* An Ounce control section is only 0xd8 bytes; read legacy 0x700+ fields only after ruling it out. */
+    u32 cb = gr32(control + 0x700), size = gr32(control + 0x704), off = gr32(control + 0x708),
+        stage = gr32(control + 0x714);
     /* a graphics stage's program follows the driver's 0x30-byte wrapper; an older SDK's compute program (format 14)
        starts its code area at 0, with no wrapper (its first words are a scheduling word, 0x001fc000e22007f0): its
        SetShaders failing, one game's effects system went on to read the program's interface table, which the
@@ -2029,7 +2031,7 @@ static void tess_of(const u64 controls[2], u64 serial) {
     NvnTessEntry entry = {.serial = serial};
     for (u32 stage = 0; stage < 2; stage++) {
         u64 control = controls[stage];
-        if (!control) continue;
+        if (!control || ounce_section(control)) continue;
         u32 format = gr32(control + 8);
         if (!stage && format < 16) continue;
         u32 base = stage ? 0x738 : 0x848, flags = stage ? 0x868 : 0x858;
