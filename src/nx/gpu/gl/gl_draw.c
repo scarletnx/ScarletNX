@@ -387,11 +387,11 @@ static u8 stencil_op(u32 op) {
         default: return DS_STENCIL_KEEP;
     }
 }
-/* a viewport's or scissor's rectangle as the 3D engine's 16-bit start and extent, as nvn_draw.c clamps them */
+/* a viewport's or scissor's rectangle as the 3D engine's 16-bit min and max (draw_state.h's clip_x/y, scissor_x/y) */
 static u32 clip16(double lo, double hi) {
     if (!isfinite(lo) || !isfinite(hi) || hi <= 0 || lo >= 65535 || hi <= lo) return 0;
     u32 start = lo < 0 ? 0 : (u32)lo, end = hi > 65535 ? 65535 : (u32)hi;
-    return start | (end - start) << 16;
+    return start | end << 16;
 }
 /* an attachment as a render target: a texture's level and layer, or a renderbuffer, laid out as NVN's */
 static int gl_attachment_surface(const SnxGlAttachment* a, DsSurf* s, int* depth, u32* msaa) {
@@ -715,5 +715,98 @@ int gl_draw_clear(u32 ctx, u32 buffers) {
     r->ring_end = g_gl_draw.head;
     r->serial = ++g_gl_draw.issued;
     gpu_call(draw_on_gpu, r, NULL, 0);
+    return 1;
+}
+
+typedef struct {
+    Surf2D src, dst;
+    i32 dx, dy, dw, dh;
+    double sx, sy, sdx, sdy;
+    int linear;
+    u64 serial;
+} BlitRecord;
+
+static Surf2D surf2d_of(const DsSurf* s) {
+    int linear = (s->mem >> 12) & 1;
+    u32 bpp = gpu_color_bpp(s->format);
+    return (Surf2D){.format = s->format,
+                    .linear = (u32)linear,
+                    .bh = linear ? 0 : (s->mem >> 4) & 15,
+                    .depth = 1,
+                    .pitch = linear ? s->width : 0,
+                    .width = linear && bpp ? s->width / bpp : s->width,
+                    .height = s->height,
+                    .addr = s->gva};
+}
+
+static void blit_on_gpu(void* arg) {
+    BlitRecord* b = arg;
+    if (g_renderer_up) {
+        if (!b->linear && b->sdx == 1.0 && b->sdy == 1.0 && b->src.format == b->dst.format && g_renderer->blit)
+            g_renderer->blit(&b->src, &b->dst, b->dx, b->dy, b->dw, b->dh, b->sx, b->sy, b->sdx, b->sdy);
+        else if (g_renderer->blit_filter)
+            g_renderer->blit_filter(&b->src, &b->dst, b->dx, b->dy, b->dw, b->dh, b->sx, b->sy, b->sdx, b->sdy,
+                                    b->linear);
+        else if (g_renderer->blit)
+            g_renderer->blit(&b->src, &b->dst, b->dx, b->dy, b->dw, b->dh, b->sx, b->sy, b->sdx, b->sdy);
+    }
+    atomic_store_explicit(&g_gl_draw.completed, b->serial, memory_order_release);
+    free(b);
+}
+
+static int read_color_target(u32 ctx, DsSurf* out) {
+    const SnxGlFramebuffer* f = snx_gl_framebuffer(snx_gl_framebuffers(ctx)->read);
+    if (!f) {
+        DsTargets t;
+        if (!gl_host_surface_targets(gl_egl_read(), &t) || !t.count) return 0;
+        *out = t.color[0];
+        return 1;
+    }
+    if (f->read < GL_COLOR_ATTACHMENT0_ || f->read >= GL_COLOR_ATTACHMENT0_ + SNX_GL_COLORS) return 0;
+    int depth;
+    u32 msaa;
+    return gl_attachment_surface(&f->at[f->read - GL_COLOR_ATTACHMENT0_], out, &depth, &msaa) && !depth;
+}
+
+int gl_draw_blit(u32 ctx, i32 sx0, i32 sy0, i32 sx1, i32 sy1, i32 dx0, i32 dy0, i32 dx1, i32 dy1, u32 mask,
+                 u32 filter) {
+    if (mask & ~(0x4000u | 0x100u | 0x400u)) {
+        snx_gl_error(ctx, SNX_GL_INVALID_VALUE);
+        return 0;
+    }
+    if (filter != 0x2600u && filter != 0x2601u) {
+        snx_gl_error(ctx, SNX_GL_INVALID_ENUM);
+        return 0;
+    }
+    if (filter == 0x2601u && (mask & (0x100u | 0x400u))) {
+        snx_gl_error(ctx, SNX_GL_INVALID_OPERATION);
+        return 0;
+    }
+    if (sx0 == sx1 || sy0 == sy1 || dx0 == dx1 || dy0 == dy1 || !(mask & 0x4000u) || memory_ready()) return 0;
+    DsSurf src;
+    DsTargets dst;
+    if (!read_color_target(ctx, &src) || !targets(ctx, &dst) || !dst.count) return 0;
+    if (dx0 > dx1) {
+        i32 td = dx0, ts = sx0;
+        dx0 = dx1, dx1 = td, sx0 = sx1, sx1 = ts;
+    }
+    if (dy0 > dy1) {
+        i32 td = dy0, ts = sy0;
+        dy0 = dy1, dy1 = td, sy0 = sy1, sy1 = ts;
+    }
+    i32 dw = dx1 - dx0, dh = dy1 - dy0;
+    double sdx = (double)(sx1 - sx0) / dw, sdy = (double)(sy1 - sy0) / dh;
+    for (u32 i = 0; i < dst.count; i++) {
+        if (!dst.color[i].gva) continue;
+        BlitRecord* b = calloc(1, sizeof *b);
+        if (!b) fatal("gl layer: out of memory for a blit");
+        b->src = surf2d_of(&src);
+        b->dst = surf2d_of(&dst.color[i]);
+        b->dx = dx0, b->dy = dy0, b->dw = dw, b->dh = dh;
+        b->sx = (double)sx0, b->sy = (double)sy0, b->sdx = sdx, b->sdy = sdy;
+        b->linear = filter == 0x2601u;
+        b->serial = ++g_gl_draw.issued;
+        gpu_call(blit_on_gpu, b, NULL, 0);
+    }
     return 1;
 }

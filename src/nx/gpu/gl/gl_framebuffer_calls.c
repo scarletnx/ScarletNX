@@ -130,6 +130,10 @@ void gl_draw_buffers(CPU* c, i32 n, u64 buffers) { LOCKED(NONE, snx_gl_draw_buff
 /* desktop GL's glDrawBuffer: one draw buffer */
 void gl_draw_buffer(CPU* c, u32 mode) { LOCKED(NONE, snx_gl_draw_buffers(ctx, 1, &mode)); }
 void gl_read_buffer(CPU* c, u32 mode) { LOCKED(NONE, snx_gl_read_buffer(ctx, mode)); }
+void gl_blit_framebuffer(CPU* c, i32 sx0, i32 sy0, i32 sx1, i32 sy1, i32 dx0, i32 dy0, i32 dx1, i32 dy1, u32 mask,
+                         u32 filter) {
+    LOCKED(NONE, gl_draw_blit(ctx, sx0, sy0, sx1, sy1, dx0, dy0, dx1, dy1, mask, filter));
+}
 /* a hint: what the attachments hold stays */
 void gl_invalidate_framebuffer(CPU* c, u32 target, i32 n, u64 attachments) {
     (void)c, (void)target, (void)n, (void)attachments;

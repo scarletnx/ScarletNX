@@ -18,6 +18,7 @@
 #include "nx/gpu/nvn/nvn_state.h"
 #include "nx/gpu/nvn/nvn_copy.h"
 #include "nx/gpu/nvn/nvn_draw.h"
+#include "nx/gpu/gl/gl_layer.h"
 #include "gpu/nvn/nvn.hook.h"
 #include "nx/gpu/nvn/nvn_driver.h"
 #include "nx/gpu/nvn/nvn_tex.h"
@@ -1101,21 +1102,25 @@ int nvn_TextureInitialize(CPU* c, u64 t, u64 b) {
     NvnTexLayout l;
     u64 memory = nvn_pool_memory(s->pool), gpu = nvn_pool_gpu(s->pool);
     (void)c;
-    o.d = s->d;
-    /* The SDK's nvnTextureInitializeFromNativeImage builds a block linear texture over a video image. Its layout is
-       between the runtime's decoder and this texture, as the game never reads the bytes: the decoder writes rows */
-    if (s->pool && NVN_OBJ(NvnPool, s->pool)->linear_pitch) {
-        o.d.flags |= NVN_TEXTURE_FLAGS_LINEAR;
-        o.d.stride = NVN_OBJ(NvnPool, s->pool)->linear_pitch;
+    if (s->gl_name) {
+        if (!gl_nvn_texture(s->gl_name, &o)) return 0;
+    } else {
+        o.d = s->d;
+        /* The SDK's nvnTextureInitializeFromNativeImage builds a block linear texture over a video image. Its layout is
+           between the runtime's decoder and this texture, as the game never reads the bytes: the decoder writes rows */
+        if (s->pool && NVN_OBJ(NvnPool, s->pool)->linear_pitch) {
+            o.d.flags |= NVN_TEXTURE_FLAGS_LINEAR;
+            o.d.stride = NVN_OBJ(NvnPool, s->pool)->linear_pitch;
+        }
+        nvn_tex_layout(&o.d, &l);
+        o.magic = NVN_MAGIC('T', 'E', 'X', 0);
+        o.gpu = gpu ? gpu + (u64)s->offset : 0;
+        o.pool = s->pool;
+        o.offset = s->offset;
+        o.memory = memory ? memory + (u64)s->offset : 0;
+        o.size = l.size;
+        memcpy(o.layout, s->layout, sizeof o.layout);
     }
-    nvn_tex_layout(&o.d, &l);
-    o.magic = NVN_MAGIC('T', 'E', 'X', 0);
-    o.gpu = gpu ? gpu + (u64)s->offset : 0;
-    o.pool = s->pool;
-    o.offset = s->offset;
-    o.memory = memory ? memory + (u64)s->offset : 0;
-    o.size = l.size;
-    memcpy(o.layout, s->layout, sizeof o.layout);
     o.serial = nvn_serial();
     if (o.d.format < 256 && !(atomic_fetch_or_explicit(&g_nvn.object.formats[o.d.format >> 5], 1u << (o.d.format & 31),
                                                        memory_order_relaxed) &
@@ -3166,7 +3171,7 @@ i64 nvn_TextureBuilderGetMemoryOffset(CPU* c, u64 b) {
     (void)c;
     return TB(b)->offset;
 }
-/* an OpenGL texture's name for interop: kept for its getter, as there is no OpenGL here */
+/* an OpenGL texture's name for interop, read by nvn_TextureInitialize */
 void nvn_TextureBuilderSetGLTextureName(CPU* c, u64 b, u32 name) {
     (void)c;
     TB(b)->gl_name = name;

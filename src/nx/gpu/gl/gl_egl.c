@@ -124,6 +124,7 @@ static int config_index(i32 name) {
 
 u32 gl_egl_context(void) { return t_egl.ctx; }
 u32 gl_egl_draw(void) { return t_egl.draw; }
+u32 gl_egl_read(void) { return t_egl.read; }
 
 i32 gl_egl_get_error(CPU* c) {
     u32 e = t_egl.error ? t_egl.error : EGL_SUCCESS;
