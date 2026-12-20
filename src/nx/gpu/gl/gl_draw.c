@@ -599,6 +599,8 @@ static void draw_on_gpu(void* arg) {
     } else if (g_renderer_up && !r->clear && g_renderer->draw) {
         g_renderer->draw(s, &r->call, &g_gl_draw.owners[r->ctx - 1]);
     }
+    /* clear/draw keep vk_lock for a following draw record (vk/renderer.c): this call runs outside ds_run */
+    if (g_renderer_up && g_renderer->record_end) g_renderer->record_end(0);
 done:
     atomic_store_explicit(&g_gl_draw.done, r->ring_end, memory_order_release);
     atomic_store_explicit(&g_gl_draw.completed, r->serial, memory_order_release);
