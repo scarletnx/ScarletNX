@@ -1387,7 +1387,9 @@ setting Vulkan validation layer
     words Off|On|GPU-assisted
     help 1 = the Vulkan validation layer (VK_LAYER_KHRONOS_validation, the Vulkan SDK's) checks every Vulkan call and
     help logs what it finds. It slows the game down a lot, and a missing layer is only a warning. 2 = also GPU-assisted
-    help validation, which finds out-of-bounds and unwritten descriptor accesses in shaders, and is slower again
+    help validation, which finds out-of-bounds and unwritten descriptor accesses in shaders, and is slower again.
+    help On MoltenVK with no layer (iOS), 1 or 2 turn on MoltenVK's debug mode instead: a lost device logs which Metal
+    help encoder faulted, and the programs of each pipeline that encoder bound
 setting Vulkan pipeline cache
     key vk_pipeline_cache
     int 0 1
