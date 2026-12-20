@@ -50,6 +50,7 @@ typedef struct {
 } PmTracy;
 void pm_tracy_register(const PmTracy* t);
 void pm_lock_announce(PMutex* m, const char* name); /* names a lock; from then on its locks report */
+const char* pm_lock_name(const PMutex* m); /* the name it was announced with, or NULL. What a stall report reads */
 /* A thread blocked in pm_lock on a mutex another thread holds, or waiting on a condition variable with it (cond 1), for
    a hang report: the host thread, the mutex and the caller's address. A lock taken at once notes nothing */
 typedef struct {
