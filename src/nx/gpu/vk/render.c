@@ -14659,8 +14659,10 @@ static int cont_stages_why(const VkSh* vs, const VkSh* fs) {
         /* a vertex program's textures stay in its set while the set's textures part holds (cont_vtex): not an
            indexed table, which a set takes whole from the bank at each draw, nor a handle the program loads from
            memory, nor more slots than a part holds */
-        for (int k = 0; i == 0 && k < s->si.ntex; k++)
-            if (k >= SH_MAXTEX || (s->si.tex[k].flags & (SNX_TEX_INDEXED | SNX_TEX_MEMORY))) return NK_VTEX;
+        for (int k = 0; k < s->si.ntex; k++)
+            if (i == 0 ? (k >= SH_MAXTEX || (s->si.tex[k].flags & (SNX_TEX_INDEXED | SNX_TEX_MEMORY)))
+                       : (s->si.tex[k].flags & SNX_TEX_MEMORY))
+                return i == 0 ? NK_VTEX : NK_STAGES;
     }
     return vs ? -1 : NK_STAGES;
 }
