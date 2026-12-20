@@ -19,6 +19,7 @@
 #include "common/utilities/mic.c"
 #include "common/utilities/denoise.c"
 #include "support/mic_fake.h"
+#include "nx/hle/services/audio_host.c"
 
 u8* g_mem;
 Settings g_settings;
@@ -75,6 +76,10 @@ int plat_audio_queue(PAudio* a, const void* samples, u32 bytes) {
 }
 void plat_audio_start(PAudio* a, int started) { (void)a, (void)started; }
 void plat_audio_clear(PAudio* a) { (void)a; }
+u32 plat_audio_queued(PAudio* a) {
+    (void)a;
+    return 0;
+}
 
 /* ------------------------------------------------------------ the synthetic microphone */
 /* The signal: white noise of about -26 dBFS (the sum of four uniform numbers) under tone bursts of 440 Hz at -10 dBFS,

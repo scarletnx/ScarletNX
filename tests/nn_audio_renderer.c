@@ -13,6 +13,7 @@
 
 #include "nx/nn/audio_renderer.c"
 #include "nx/hle/services/audren.c"
+#include "nx/hle/services/audio_host.c"
 #include "nx/hle/hle.c"
 #include "nn/hooks.hook.inc" /* audio_renderer.hook's table and adapters */
 #include "support/hook32_read.h"
