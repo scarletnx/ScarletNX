@@ -697,6 +697,13 @@ static void read_npdm(void) {
    loading look says how far it is, the inputs do nothing, and a second close stops it (wait_screen.h). Elsewhere
    (headless, the window minimized or the app in the background, the game's own exit on its thread) it runs here, with
    nothing shown, as before. The log says how long it took and whether the screen showed */
+/* The renderer's save every few seconds (Renderer.save(0)), on a thread of its own: 1 while one runs */
+static _Atomic int g_periodic_save;
+static void periodic_save(void* arg) {
+    (void)arg;
+    g_renderer->save(0);
+    atomic_store_explicit(&g_periodic_save, 0, memory_order_release);
+}
 static char g_closing_name[0x200]; /* the game as it is shown (game_shown), which the closing's screen names */
 typedef struct {
     _Atomic int done;
@@ -706,6 +713,9 @@ static void exit_save(void* arg) {
     atomic_store_explicit(&((ExitSave*)arg)->done, 1, memory_order_release);
 }
 static void save_renderer(int frontend) {
+    /* a periodic save still running finishes first, and none starts from here on: its thread must not reach the
+       renderer once the exit's save has run and the renderer is going away */
+    while (atomic_exchange_explicit(&g_periodic_save, 1, memory_order_acquire)) plat_sleep_ns(1000000);
     ExitSave x = {0};
     SnxClosing w = {.began_ms = plat_ns() / 1000000u};
     SnxRunTheme theme = {0}, look;
@@ -998,7 +1008,14 @@ static void frontend_loop(void) {
         /* here and not on the GPU thread, where writing the pipeline cache would hold up every channel */
         if (tick % 300 == 0) {
             save_hints();
-            if (g_renderer->save) g_renderer->save(0);
+            /* on a thread of its own: this loop reads the pads and signals the vsync, and the renderer's save writes
+               files (the driver's pipeline cache, the shader objects' binaries), which stood it still for the whole
+               write. One at a time: a save still running takes this tick's */
+            if (g_renderer->save && !atomic_exchange_explicit(&g_periodic_save, 1, memory_order_acquire) &&
+                plat_thread(periodic_save, NULL, 0)) {
+                g_renderer->save(0); /* no thread to be had: here, as before */
+                atomic_store_explicit(&g_periodic_save, 0, memory_order_release);
+            }
             plat_crash_handler_check(); /* a driver may take the crash filter once its device is up */
         }
         /* Walking every guest stack is diagnostic work, not a normal frontend tick. Real stalls still dump below;

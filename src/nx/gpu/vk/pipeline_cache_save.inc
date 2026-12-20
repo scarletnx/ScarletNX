@@ -7,6 +7,9 @@ static void pcache_note(void) {
     atomic_store_explicit(&g_pipeline.pcache_dirty, 1, memory_order_relaxed);
 }
 
+/* work the periodic save waits out besides a pipeline: a shader object made anew (shader_objects.c), whose binary that
+   save would write with the objects' lock held. It moves the quiet clock alone: the driver's cache is not dirty for it */
+void vk_pipeline_note_work(void) { atomic_store_explicit(&g_pipeline.pcache_used, plat_ns(), memory_order_relaxed); }
 VkPipelineCache vk_pipeline_cache(void) {
     pcache_note();
     return g_pipeline.pcache;
