@@ -25,6 +25,11 @@ Implemented: Clang/CMake, Linux/Windows CI, SDL3/Vulkan, shader caches, componen
   saturating instructions (QADD16, SMULxy, SSAT), and TBB/TBH targets ahead of time.
 - **Updates and DLC:** checked with synthetic dumps and a homebrew game laid out as an update with DLCs, not yet with
   a real game's update or DLC: an update's Patch RomFS read at run time, and a game's own aoc:u calls.
+- **Save states:** a setting that keeps a run's states outside the game folder, so a test never writes to a
+  player's `states/` and a missed cleanup cannot fill the disk. Today `state_path` (`src/nx/runtime/state.c`)
+  builds `<game folder>/states/<program>.<slot>.snxstate`, and its callers and the MCP description assume that
+  folder. Until then a run raises `state_slots` and uses a slot that holds no file (`scripts/state-run.sh`),
+  which puts the number back.
 - **Host:** vsync during Win32 window drags, native Windows/gamepad coverage.
 - **Performance:** runtime/guest profiling, Vulkan measurements, broader title coverage. The CPU cost of each draw
   on the GPU thread sets the frame rate now: [the plan](draw-cost.md).
