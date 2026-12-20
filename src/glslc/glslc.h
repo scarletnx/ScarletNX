@@ -157,6 +157,8 @@ typedef struct {
        bind_user its first argument. A shader with a window reads its offsets from push constants, and so takes no
        flip_y that reads gl_FragCoord or gl_PointCoord */
     GlslcBlockFn block;
+    /* nonzero: accept #version 300, 310 and 320 without 'es' as GLSL ES (Switch's NVIDIA driver accepts them) */
+    int bare_es_version;
 } GlslcOptions;
 
 /* The scratch memory of compilations: every array of the bounds above, carved anew by each compilation, so nothing

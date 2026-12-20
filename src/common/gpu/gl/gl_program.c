@@ -525,6 +525,7 @@ static int compile(uint32_t ctx, const SnxGlShader* sh, Link* l) {
     o.flip_y = sh->type == GL_FRAGMENT_SHADER_ && !g_gl_program.host.stage_sets;
     o.block = l && g_gl_program.host.stage_sets ? link_block : NULL;
     o.desktop = ctx && snx_gl_context_api(ctx) == SNX_GL_API_DESKTOP;
+    o.bare_es_version = !o.desktop;
     return snx_glslc_compile(&g_gl_program.workspace, &o, source, sh->source.size ? sh->source.size - 1 : 0,
                              g_gl_program.words, SNX_GLSLC_MAX_WORDS, &g_gl_program.result);
 }

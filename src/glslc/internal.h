@@ -679,6 +679,7 @@ typedef struct {
     int flip_y;      /* gl_FragCoord and gl_PointCoord read through the push constant's flip */
     GlslcBlockFn block; /* how each uniform block is read, or NULL */
     int desktop;     /* a desktop context's shader: GlslcOptions.desktop */
+    int bare_es_version; /* accept #version 300/310/320 without 'es': GlslcOptions.bare_es_version */
     uint16_t desktop_version; /* a desktop GLSL shader's #version (110, 120, 330), 0 for GLSL ES */
     jmp_buf fail;
     /* the raw scanner */

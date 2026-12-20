@@ -774,7 +774,13 @@ static void parse_qualifiers(Glslc* g, Qual* q) {
                                                         : GLSLC_PREC_HIGH;
                 break;
             case TK_LAYOUT: parse_layout(g, q); continue;
-            default: return;
+            default:
+                if (k == TK_RESERVED && tk(g, t)->text.len == 6 &&
+                    !memcmp(glslc_place_text(g, tk(g, t)), "extern", 6)) {
+                    g->pos++;
+                    continue;
+                }
+                return;
         }
         q->any = 1;
         g->pos++;

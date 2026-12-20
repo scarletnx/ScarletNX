@@ -228,6 +228,7 @@ int snx_glslc_compile(GlslcWorkspace* workspace, const GlslcOptions* options, co
     g->flip_y = options->flip_y;
     g->block = options->block;
     g->desktop = options->desktop != 0;
+    g->bare_es_version = options->bare_es_version != 0;
     g->desktop_version = g->desktop ? 110 : 0; /* desktop GLSL without a #version is 1.10 */
     return glslc_run(g, GLSLC_PASS_EMIT, words, capacity);
 }
