@@ -221,6 +221,34 @@ int main(void) {
                   (unsigned long long)a.size, (unsigned long long)b.size);
         }
     }
+    { /* MINIMAL_LAYOUT of a 2D texture: blocks of one GOB where that saves space, the automatic block height where it
+         does not. A 4096x4096 single-level BC3 atlas (a game's texture pack) must keep its automatic height: the
+         guest's bytes are arranged in those blocks, and read as one-GOB blocks the texture samples garbage */
+        static const u32 side[] = {4096, 2048, 1024, 512, 256, 128, 64};
+        size_t i;
+        NvnTexDesc d = desc(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA_DXT5, 4096, 4096, 1, 1, 0, 0);
+        NvnTexLayout automatic, minimal;
+        nvn_tex_layout(&d, &automatic);
+        d.flags = NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT;
+        nvn_tex_layout(&d, &minimal);
+        CHECK(minimal.tile_h == automatic.tile_h,
+              "a 4096x4096 BC3 atlas with MINIMAL_LAYOUT: blocks %u GOBs high, the automatic layout %u",
+              minimal.tile_h, automatic.tile_h);
+        CHECK(minimal.size == automatic.size, "a 4096x4096 BC3 atlas: %llx bytes, the automatic layout %llx",
+              (unsigned long long)minimal.size, (unsigned long long)automatic.size);
+        for (i = 0; i < sizeof side / sizeof side[0]; i++) {
+            d = desc(NVN_TEXTURE_TARGET_2D, NVN_FORMAT_RGBA8, side[i], side[i] / 8, 1, 1, 0, 0);
+            nvn_tex_layout(&d, &automatic);
+            d.flags = NVN_TEXTURE_FLAGS_MINIMAL_LAYOUT;
+            nvn_tex_layout(&d, &minimal);
+            CHECK(minimal.size <= automatic.size, "%ux%u RGBA8 with MINIMAL_LAYOUT: %llx bytes, the automatic %llx",
+                  side[i], side[i] / 8, (unsigned long long)minimal.size, (unsigned long long)automatic.size);
+            CHECK(minimal.size < automatic.size ? minimal.tile_h == 0 : minimal.tile_h == automatic.tile_h,
+                  "%ux%u RGBA8 with MINIMAL_LAYOUT: blocks %u GOBs high and %llx bytes, the automatic layout %u and %llx",
+                  side[i], side[i] / 8, minimal.tile_h, (unsigned long long)minimal.size, automatic.tile_h,
+                  (unsigned long long)automatic.size);
+        }
+    }
     { /* sparse textures: every block size's standard tile, 2D and 3D, whole tiles across and half a tile short of
          them, then one game's 1664x448x1344 BC1 volume */
         static const struct {
