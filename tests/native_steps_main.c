@@ -28,6 +28,7 @@
     X(native_rsqrte)                                                                                                   \
     X(native_unsigned_estimates)                                                                                       \
     X(native_vfp_batch)                                                                                                \
+    X(native_vfp_fast)                                                                                                 \
     X(native_vfp_lanes)
 
 #define DECLARE(name) int native_main_##name(int argc, char** argv);

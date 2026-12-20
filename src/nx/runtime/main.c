@@ -1612,6 +1612,10 @@ int snx_main(int argc, char** argv) {
         LOG("game: the update of the game in %s, with its settings and saves\n", base);
     if (why[0]) LOG("game: %s\n", why);
     snx_x64_cache_ceiling((SnxU64)g_settings.unit_cache_ceiling * 1000000ull);
+    snx_x64_fp_fast(g_settings.fast_floating_point); /* before the JIT's first unit */
+    if (g_settings.fast_floating_point)
+        LOG("cpu: fp_fast=1: the JIT's vector FADD, FSUB, FMUL, FDIV, FMLA and FSQRT take the host's results where no "
+            "lane is a NaN, without FPSR's flags; the game's recompiled code is as its recompile made it\n");
 
     fs_init(keys, title_keys); /* the npdm is read through it, and mem_init's layout comes before */
     npdm_layout(); /* the address space type's layout and the larger heap, before mem_init sizes its blocks in it */

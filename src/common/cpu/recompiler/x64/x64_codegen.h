@@ -60,6 +60,10 @@ void snx_x64_without(unsigned features);
 /* the code made from here on as a Windows host's, Microsoft's x64 calling convention in COFF objects (1), or as this
    host's own (0), for a test of it elsewhere; a Windows host makes its own alone */
 void snx_x64_set_win64(int on);
+/* the code made from here on with the setting fp_fast (1): the vector FADD, FSUB, FMUL, FDIV, FABD, FMLA, FMLS and
+   FSQRT take the host's lanes where FPCR rounds to nearest and none is a NaN, keeping no FPSR flag (x64_vec.c's
+   fwarm_fast), or exactly (0, the default). Once per process before any unit is made; a unit's facts carry it */
+void snx_x64_fp_fast(int on);
 /* the object of the functions [first, last) of codegen it can make, made[i - first] 1 for each (an AOT module's
    unit); for a JIT unit all of them or none (0 and no object then). The object's size, or 0
    with none made, -1 with the reason in error */
