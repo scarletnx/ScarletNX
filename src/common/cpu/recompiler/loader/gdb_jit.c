@@ -36,6 +36,7 @@ struct jit_descriptor {
 #ifdef _WIN32
 /* the GDB stub is UNIX only (nx/runtime/gdbstub.c), and the loader's objects are COFF here: nothing is registered */
 void snx_gdb_jit_enable(void) {}
+void snx_gdb_jit_set_dump_dir(const char* dir) { (void)dir; } /* the objects are COFF here, and nothing is registered */
 unsigned char* snx_gdb_jit_copy(const void* owner, const void* object, size_t size) {
     (void)owner, (void)object, (void)size;
     return NULL;
@@ -99,6 +100,19 @@ static struct {
 } g_gdb_jit = {PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0, 0, PTHREAD_MUTEX_INITIALIZER, NULL};
 
 void snx_gdb_jit_enable(void) { atomic_store_explicit(&g_gdb_jit.on, 1, memory_order_relaxed); }
+
+/* The folder the objects are also written to, and how many have been: a debugger without GDB's JIT interface reads them
+   (main.c makes the folder; the setting is enough, with no GDB stub) */
+static char g_dump_dir[512];
+static unsigned g_dump_n;
+
+void snx_gdb_jit_set_dump_dir(const char* dir) {
+    if (!dir || !*dir) {
+        g_dump_dir[0] = 0;
+        return;
+    }
+    snprintf(g_dump_dir, sizeof g_dump_dir, "%s", dir);
+}
 
 #if defined(__linux__)
 /* perf reads /tmp/perf-<pid>.map to name the code the runtime makes: one line per load, the loaded .text's address and
@@ -269,6 +283,19 @@ void snx_gdb_jit_add(unsigned char* copy) {
     pthread_mutex_lock(&g_gdb_jit.lock);
     e->next = g_gdb_jit.first;
     g_gdb_jit.first = e;
+    /* before registration, so a file exists even if the register call stops the process: written under the lock, which
+       the counter shares, and only while the setting names a folder */
+    if (g_dump_dir[0]) {
+        char path[600];
+        FILE* f;
+        snprintf(path, sizeof path, "%s/jit-%u.elf", g_dump_dir, g_dump_n++);
+        if ((f = fopen(path, "wb"))) {
+            if (fwrite(e->entry.symfile_addr, 1, (size_t)e->entry.symfile_size, f) == e->entry.symfile_size)
+                fprintf(stderr, "gdb_jit: wrote %s (%llu bytes)\n", path,
+                        (unsigned long long)e->entry.symfile_size);
+            fclose(f);
+        }
+    }
     /* only GDB's own entries go on its list: perf's map is written without touching the descriptor */
     if (atomic_load_explicit(&g_gdb_jit.on, memory_order_relaxed)) {
         e->entry.prev_entry = NULL;

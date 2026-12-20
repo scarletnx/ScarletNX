@@ -1598,12 +1598,20 @@ int snx_main(int argc, char** argv) {
         WARN("tracy: no capture this run; it goes on without one\n");
     say_old_layout();
     mark_start();
-    /* before the JIT's first load (jit_init, arm.c's blocks, the GPU's macros), and only when asked: GDB stops the
-       game to read each one */
-    if (g_opt_gdb && g_settings.gdb_jit_symbols) {
-        snx_gdb_jit_enable();
+    /* before the JIT's first load (jit_init, arm.c's blocks, the GPU's macros). GDB itself stops the game to read each
+       one, so it is enabled only when the stub is asked for, but the objects go to a folder whenever the setting names
+       one: a debugger without GDB's JIT interface reads them from there */
+    if (g_settings.gdb_jit_symbols) {
+        if (g_opt_gdb) snx_gdb_jit_enable();
+        char dir[sizeof g_exedir + sizeof "jit"];
+        snprintf(dir, sizeof dir, "%sjit", g_exedir);
+        if (snx_mkdirs(dir))
+            WARN("gdb: %s cannot be created, so the objects are not written to disk\n", dir);
+        else
+            snx_gdb_jit_set_dump_dir(dir);
         LOG("gdb: the code the JIT compiles is named to GDB (gdb_jit=1): it stops the game for each compile while "
-            "attached\n");
+            "attached, and each object is written to %s\n",
+            dir);
     }
     if (g_program)
         LOG("game: program %d of the application in %s, with the game's settings and saves%s\n", g_program, base,
