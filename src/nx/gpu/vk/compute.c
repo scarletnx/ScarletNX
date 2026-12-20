@@ -94,7 +94,7 @@ typedef struct {
     GpOps ops;
     GpOp op[VK_GP_OPS];
 } CsBatch;
-#define CS_PENDING 3
+#define CS_PENDING 8
 static CsBatch g_pend[CS_PENDING];
 static u32 g_phead, g_ptail; /* batches put aside, landed */
 /* the current batch's dispatches' references to their logs (CsBatch.logs) */
