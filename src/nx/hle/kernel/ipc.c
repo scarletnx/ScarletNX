@@ -534,6 +534,12 @@ static void respond(IpcCtx* c) {
                    c->sess && c->sess->obj ? c->sess->obj->name : "?", c->cmd, size, limit);
         size = limit;
     }
+    /* A reply that puts zero where the game expects an object is the cheapest way to name a service that failed to
+       create one: the caller dereferences it, and the crash report knows only the address that faulted */
+    if (c->rc == 0 && size >= 4 && c->out[0] == 0 && c->out[1] == 0 && c->out[2] == 0 && c->out[3] == 0) {
+        WARN_LIMIT(30, "ipc: %s cmd %u answers 0x%x bytes that start with zero\n",
+                   c->sess && c->sess->obj ? c->sess->obj->name : "?", c->cmd, size);
+    }
     words = c->tipc ? (4 + size) / 4 : (16 + hdrs + size + 4 * nids) / 4;
     snx_st_le32(m, c->tipc ? c->type : 0);
     snx_st_le32(m + 4, words | (off > 8 ? 0x80000000u : 0u));
