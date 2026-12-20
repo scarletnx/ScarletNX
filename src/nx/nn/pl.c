@@ -199,6 +199,7 @@ static u32 font_off(i32 type) { return (u32)type < PL_FONTS ? g_hle.pl.font_off[
 static u32 font_size(i32 type) { return (u32)type < PL_FONTS ? g_hle.pl.font_size[type] : 0; }
 
 void nnpl_request_shared_font_load(CPU* c, i32 type) { (void)c, (void)type; }
+void nnpl_request_load_nx_font(CPU* c, u64 buffer, u64 size) { (void)c, (void)buffer, (void)size; }
 i32 nnpl_get_shared_font_load_state(CPU* c, i32 type) {
     (void)c, (void)type;
     return PL_LOADED;
