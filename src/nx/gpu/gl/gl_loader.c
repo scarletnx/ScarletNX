@@ -74,6 +74,13 @@ static void take(u64 addr, GuestFn fn) {
     jit_slot_taken(addr, fn);
 }
 
+/* whether a driver export is an EGL function, a _gl implementation, or a gl[A-Z]... dispatch stub */
+static int is_gl_export(const char* name) {
+    if (!name) return 0;
+    if (!strncmp(name, "egl", 3) || !strncmp(name, "_gl", 3)) return 1;
+    return name[0] == 'g' && name[1] == 'l' && name[2] >= 'A' && name[2] <= 'Z';
+}
+
 void gl_loader_init(void) {
     const SnxModInfo* driver = NULL;
     const char* name;
@@ -97,17 +104,22 @@ void gl_loader_init(void) {
             "gl layer: the game's GL driver needs the game recompiled with this runtime's route list, which sends its "
             "direct EGL calls to the layer: recompile the game");
     for (i = 0; kernel_symbol(i, &addr, &name); i++)
-        if (name && addr - driver->base < driver->size && (!strncmp(name, "egl", 3) || !strncmp(name, "_gl", 3))) n++;
+        if (addr - driver->base < driver->size && is_gl_export(name)) n++;
     g_gl_loader.exports = calloc(n ? n : 1, sizeof *g_gl_loader.exports);
     if (!g_gl_loader.exports) fatal("gl layer: no memory for the %u functions of the game's GL driver", n);
     for (i = 0; kernel_symbol(i, &addr, &name); i++) {
+        char sym[160];
+        const char* hook_name = name;
         int first, k;
-        if (!name || addr - driver->base >= driver->size || (strncmp(name, "egl", 3) && strncmp(name, "_gl", 3)))
-            continue;
+        if (addr - driver->base >= driver->size || !is_gl_export(name)) continue;
         g_gl_loader.exports[g_gl_loader.count].addr = addr;
         g_gl_loader.exports[g_gl_loader.count].name = (u64)((const u8*)name - g_mem);
         g_gl_loader.count++;
-        k = hook_select(&gl_table, name, versions, &first);
+        if (name[0] == 'g') {
+            snprintf(sym, sizeof sym, "_%s", name);
+            hook_name = sym;
+        }
+        k = hook_select(&gl_table, hook_name, versions, &first);
         take(addr, k >= 0 ? gl_fn[k] : unimplemented);
         implemented += k >= 0;
     }

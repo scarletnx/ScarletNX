@@ -16,6 +16,8 @@ static struct {
 
 int snx_hook_routed(const char* name) {
     size_t lo = 0, hi = HOOK_ROUTE_COUNT;
+    if (!name) return 0;
+    if (name[0] == 'g' && name[1] == 'l' && name[2] >= 'A' && name[2] <= 'Z') return 1;
     while (lo < hi) {
         size_t middle = lo + (hi - lo) / 2;
         int order = strcmp(hook_route_names[middle], name);
