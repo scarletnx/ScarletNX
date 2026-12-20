@@ -34,8 +34,8 @@ static const struct {
 } g_nvn_formats[] = {
     /* GLES 2's unsized formats, as their format and type */
     {NVN_FORMAT_RGBA8, 0, 0},                      /* GL_RGBA_ */
-    {NVN_FORMAT_RGB8, SW(R, G, B, ONE), 0},        /* GL_RGB_ */
-    {NVN_FORMAT_RGBA4, 0, 0},                      /* GL_RGBA_ */
+    {NVN_FORMAT_RGBX8, SW(R, G, B, ONE), 1},       /* GL_RGB_ */
+    {NVN_FORMAT_RGBA4, SW(A, B, G, R), 0},          /* GL_RGBA_ */
     {NVN_FORMAT_RGB5A1, 0, 0},                     /* GL_RGBA_ */
     {NVN_FORMAT_RGB565, SW(R, G, B, ONE), 0},      /* GL_RGB_ */
     {NVN_FORMAT_R8, SW(R, R, R, ONE), 0},          /* GL_LUMINANCE_ */
@@ -80,7 +80,7 @@ static const struct {
     {NVN_FORMAT_RG16I, 0, 0},             /* 0x8239 */
     {NVN_FORMAT_RG32UI, 0, 0},            /* 0x823c */
     {NVN_FORMAT_RG32I, 0, 0},             /* 0x823b */
-    {NVN_FORMAT_RGB8, 0, 0},              /* 0x8051 */
+    {NVN_FORMAT_RGBX8, SW(R, G, B, ONE), 1}, /* 0x8051 */
     {NVN_FORMAT_RGBX8_SRGB, 0, 1},        /* 0x8c41 */
     {NVN_FORMAT_RGB565, 0, 0},            /* 0x8d62 */
     {NVN_FORMAT_RGB8SN, 0, 0},            /* 0x8f96 */
@@ -98,7 +98,7 @@ static const struct {
     {NVN_FORMAT_RGBA8_SRGB, 0, 0},        /* 0x8c43 */
     {NVN_FORMAT_RGBA8SN, 0, 0},           /* 0x8f97 */
     {NVN_FORMAT_RGB5A1, 0, 0},            /* 0x8057 */
-    {NVN_FORMAT_RGBA4, 0, 0},             /* 0x8056 */
+    {NVN_FORMAT_RGBA4, SW(A, B, G, R), 0}, /* 0x8056 */
     {NVN_FORMAT_RGB10A2, 0, 0},           /* 0x8059 */
     {NVN_FORMAT_RGBA16F, 0, 0},           /* 0x881a */
     {NVN_FORMAT_RGBA32F, 0, 0},           /* 0x8814 */

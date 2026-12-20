@@ -103,6 +103,10 @@ int native_video_image_memory(u32 image, u64* cpu, u64* size, u32* linear_pitch)
     (void)image, (void)cpu, (void)size, (void)linear_pitch;
     return 0;
 }
+int gl_nvn_texture(u32 name, NvnTexture* out) {
+    (void)name, (void)out;
+    return 0;
+}
 void pm_init(PMutex* m) { (void)m; }
 void pm_lock(PMutex* m) { (void)m; }
 void pm_unlock(PMutex* m) { (void)m; }

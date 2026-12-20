@@ -27,6 +27,7 @@ u64 gl_loader_lookup(const char* name);
 /* the calling thread's current GL context (gl_state.h's name) and draw surface (gl_host_nx.c's), 0 for none */
 u32 gl_egl_context(void);
 u32 gl_egl_draw(void);
+u32 gl_egl_read(void);
 
 /* ---- gl_program_calls.c */
 /* the shared layer's programs say what does not compile or link in the log */
@@ -66,6 +67,9 @@ int gl_nvn_renderbuffer(u32 name, NvnTexture* out);
 int gl_draw(u32 ctx, const DrawCall* call, u32 elements_type, u64 indices);
 /* glClear of buffers (GL's bits) in the bound draw framebuffer, by the renderer: 1, or 0 when there is no target */
 int gl_draw_clear(u32 ctx, u32 buffers);
+/* glBlitFramebuffer between the bound read and draw framebuffers, on the GPU thread in order */
+int gl_draw_blit(u32 ctx, i32 sx0, i32 sy0, i32 sx1, i32 sy1, i32 dx0, i32 dy0, i32 dx1, i32 dy1, u32 mask,
+                 u32 filter);
 /* the fences' serials (gl_sync.h's host): the draws, clears and uploads handed to the GPU thread, those it finished,
    and a wait until it finished serial */
 u64 gl_draw_recorded(void);

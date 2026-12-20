@@ -356,6 +356,7 @@ hook _glGetFramebufferAttachmentParameteriv(u32 target, u32 attachment, u32 pnam
 hook _glDrawBuffers(i32 n, addr buffers) = gl_draw_buffers
 hook _glDrawBuffer(u32 mode) = gl_draw_buffer
 hook _glReadBuffer(u32 mode) = gl_read_buffer
+hook _glBlitFramebuffer(i32 sx0, i32 sy0, i32 sx1, i32 sy1, i32 dx0, i32 dy0, i32 dx1, i32 dy1, u32 mask, u32 filter) = gl_blit_framebuffer
 hook _glInvalidateFramebuffer(u32 target, i32 n, addr attachments) = gl_invalidate_framebuffer
 
 family sync

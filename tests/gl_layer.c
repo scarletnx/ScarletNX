@@ -251,6 +251,10 @@ int nvn_draw_surface_of(const NvnTexture* t, const NvnView* v, DsSurf* s, int* d
     *depth = t->d.format == NVN_FORMAT_DEPTH24_STENCIL8, *msaa = DS_MSAA_1X1;
     return t->gpu != 0;
 }
+u32 gpu_color_bpp(u32 format) {
+    (void)format;
+    return 4;
+}
 /* nvn_copy.c's upload into an NVN-laid-out texture, on the GPU thread: what the layer asked for, its first bytes kept */
 static struct {
     NvnTexture t;
@@ -591,6 +595,10 @@ int main(void) {
     call("_glClear", 0x4000 | 0x100, 0, 0, 0, 0); /* color and depth */
     assert(g_drawn.nclear == 1 && g_drawn.clear[0].aspects == 1 && g_drawn.clear[0].scissored);
     assert(g_drawn.ds.vp.scissor_x[0] == 10u << 16 && g_drawn.ds.vp.scissor_y[0] == 10u << 16);
+    call("_glScissor", 10, 20, 30, 40, 0);
+    g_drawn.nclear = 0;
+    call("_glClear", 0x4000, 0, 0, 0, 0);
+    assert(g_drawn.ds.vp.scissor_x[0] == (10u | 40u << 16) && g_drawn.ds.vp.scissor_y[0] == (20u | 60u << 16));
     call("_glDisable", 0x0c11, 0, 0, 0, 0);
     assert(call("eglSwapBuffers", 1, surface, 0, 0, 0) == 1);
     assert(shown.count == 1 && g_frames == 1 && shown.w == 1280 && shown.h == 720 && shown.pitch == 1280 * 4);
@@ -743,13 +751,27 @@ int main(void) {
             assert(g_upload.r.width == 2 && g_upload.r.height == 2 && g_upload.r.depth == 1 && g_upload.row == 8);
             assert(!memcmp(g_upload.bytes, GP(pixels), 16));
         }
-        /* 3-byte texels whose client rows are 4-aligned: the GPU's copy takes them as tight rows */
+        /* 3-byte texels whose client rows are 4-aligned: expanded to RGBX8 (4 bytes/texel, alpha 0xff) */
         call("_glGenTextures", 1, names + 4, 0, 0, 0);
         call("_glBindTexture", 0x0de1, gr32(names + 4), 0, 0, 0);
         cpu.x[5] = 0, cpu.x[6] = 0x1907, cpu.x[7] = 0x1401; /* border, GL_RGB, GL_UNSIGNED_BYTE */
         call("_glTexImage2D", 0x0de1, 0, 0x8051, 2, 2);     /* GL_RGB8 */
-        assert(g_upload.count == 2 && g_upload.row == 6 && g_upload.t.d.format == NVN_FORMAT_RGB8);
-        assert(!memcmp(g_upload.bytes, GP(pixels), 6) && !memcmp(g_upload.bytes + 6, GP(pixels + 8), 6));
+        assert(g_upload.count == 2 && g_upload.row == 8 && g_upload.t.d.format == NVN_FORMAT_RGBX8);
+        for (int r = 0; r < 2; r++)
+            for (int x = 0; x < 2; x++) {
+                const u8* src = GP(pixels) + r * 8 + x * 3;
+                const u8* dst = g_upload.bytes + r * 8 + x * 4;
+                assert(dst[0] == src[0] && dst[1] == src[1] && dst[2] == src[2] && dst[3] == 0xff);
+            }
+        /* GL_RGBA4 / GL_UNSIGNED_SHORT_4_4_4_4: NVN_FORMAT_RGBA4 has R in the low bits, so the view swizzles ABGR */
+        {
+            NvnTexture n;
+            cpu.x[5] = 0, cpu.x[6] = 0x1908, cpu.x[7] = 0x8033; /* border, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4 */
+            call("_glTexImage2D", 0x0de1, 0, 0x8056, 2, 2);     /* GL_RGBA4 */
+            assert(gl_nvn_texture(gr32(names + 4), &n) && n.d.format == NVN_FORMAT_RGBA4 &&
+                   n.d.swizzle == (NVN_TEXTURE_SWIZZLE_A | NVN_TEXTURE_SWIZZLE_B << 3 |
+                                   NVN_TEXTURE_SWIZZLE_G << 6 | NVN_TEXTURE_SWIZZLE_R << 9 | NVN_TEX_SWIZZLE_SET));
+        }
         call("_glBindTexture", 0x0de1, t, 0, 0, 0);
         call("_glGenerateMipmap", 0x0de1, 0, 0, 0, 0); /* level 1 from level 0, by the GPU */
         assert(g_levels.count == 1 && g_levels.base == 0 && g_levels.top == 1 && snx_gl_texture(t)->defined == 3);
