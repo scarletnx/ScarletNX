@@ -86,6 +86,7 @@ const SnxConsoleSetting g_console_settings[] = {
     {"smaa_quality", OTHERS(NA(SWITCH_GPU))},
     {"smaa_edges", OTHERS(NA(SWITCH_GPU))},
     {"jitter", OTHERS(NA(SWITCH_GPU))},
+    {"depth_rule", OTHERS(NA(SWITCH_GPU))},
     {"fsr_sharpness", OTHERS(NA(SWITCH_GPU))},
     {"dlss_runtime", OTHERS(NA(SWITCH_GPU))},
     {"dlss_preset", OTHERS(NA(SWITCH_GPU))},
