@@ -12,6 +12,7 @@ padding
 rounding
 setting
 settings
+shading
 staging
 tiling
 warning
