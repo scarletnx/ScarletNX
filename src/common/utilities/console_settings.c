@@ -151,6 +151,7 @@ const SnxConsoleSetting g_console_settings[] = {
     {"gamepad_deadzone", {[G] = NA(NO_STICK), [D] = NA(NO_STICK)}},
     {"gamepad_rumble", {[C] = NA(NO_MOTOR), [V] = NA(NO_MOTOR)}},
     {.key = "gamepad_background"},
+    {"gamepad_script", OTHERS(NA(PLAYERS))},
     {"gamepad_joycon_pair", OTHERS(NA(SWITCH_PADS))},
     {"gamepad_assign", OTHERS(NA(PLAYERS))},
     {"controller_applet", OTHERS(NA(SWITCH_PADS))},
