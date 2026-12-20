@@ -956,7 +956,7 @@ static void directive_version(Glslc* g, const GlslcToken* hash) {
         case 300:
         case 310:
         case 320:
-            if (!es)
+            if (!es && !g->bare_es_version)
                 glslc_fail(g, n.site,
                            "#version %u without es is desktop GLSL, which glslc does not compile: GLSL ES is "
                            "'#version %u es'",

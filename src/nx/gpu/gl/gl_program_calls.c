@@ -75,7 +75,7 @@ static void source(u32 ctx, u32 shader, i32 count, u64 strings, u64 lengths) {
             u64 at = gr64(strings + 8 * (u64)i);
             i32 len = lengths ? (i32)gr32(lengths + 4 * (u64)i) : -1;
             const char* t = text(at);
-            size_t l = !t ? 0 : len < 0 ? strlen(t) : (size_t)len;
+            size_t l = !t ? 0 : len < 0 ? strlen(t) : strnlen(t, (size_t)len);
             if (pass) memcpy(to + n, t, l);
             n += l;
         }
