@@ -32,6 +32,8 @@ typedef struct MtlReleaseEntry {
     u32 syncpt_id;
     u8 data[16];
     int is_syncpt;
+    u32* slots; /* a samples-passed report: the visibility slots whose sum is data's first len bytes (8 at most) */
+    u32 slot_count;
     struct MtlReleaseEntry* next;
 } MtlReleaseEntry;
 
@@ -76,6 +78,18 @@ typedef struct MtlTex {
     u64 last_used_frame;
     int discarded;
     int has_draws;
+    /* a texture made from guest memory: what it was made of, and since when the bytes have not changed */
+    int uploaded;
+    u32 up_type, up_depth, up_levels, up_view;
+    u32 up_written; /* vk_ww_now, before the bytes were read */
+    u32 up_epoch;   /* the epoch of the last check */
+    u64 up_gen;     /* gpu_mem_generation, before the bytes were read */
+    u64 up_size;
+    const u8* up_host; /* NULL where the range has no contiguous host address */
+    /* a render target whose rows are padded to whole GOBs is wider than the texture that a shader samples: the part that
+       the texture's descriptor names, copied (mtl_tex_crop) */
+    struct MtlTex* crop;
+    u32 version, crop_version; /* counts what wrote the target. In a crop: the target's when it was copied */
     struct MtlTex* next;
 } MtlTex;
 
@@ -143,7 +157,6 @@ typedef struct MtlState {
     char start_failure[256];
     int headless;
 } MtlState;
-
 extern MtlState g_mtl;
 
 /* mtl_memory.m */
@@ -151,8 +164,11 @@ int mtl_mem_init(void);
 void mtl_mem_shutdown(void);
 void mtl_mem_begin_frame(u32 slot);
 id<MTLBuffer> mtl_mem_stage(u32 slot, const void* src, size_t len, size_t align, size_t* out_offset);
+id<MTLBuffer> mtl_mem_snapshot(u32 slot, u64 gva, size_t len, size_t align, size_t* out_offset);
 id<MTLBuffer> mtl_mem_stage_guest(u32 slot, u64 gva, size_t len, size_t align, size_t* out_offset);
 id<MTLBuffer> mtl_mem_gpu_buf(u64 gva, size_t len, int create, size_t* out_offset);
+u32 mtl_mem_stage_gen(void);
+id<MTLBuffer> mtl_mem_guest_buf(u64 gva, size_t len, int write, size_t* out_offset);
 id<MTLBuffer> mtl_mem_wrap_nocopy(void* host_ptr, size_t len, size_t* out_offset);
 void mtl_mem_text(char* out, size_t size);
 u64 mtl_mem_blocks(void);
@@ -193,22 +209,30 @@ int mtl_tex_init(void);
 void mtl_tex_shutdown(void);
 MTLPixelFormat mtl_rt_pixel_format(u32 nvn_fmt, int* out_is_depth);
 MtlTex* mtl_tex_get_rt(const DsSurf* s);
+void mtl_samples_reset(u32 owner);
+void mtl_samples_enable(u32 owner, int on);
+u32* mtl_samples_take(u32 owner, u32* count);
+u64 mtl_samples_sum(const u32* slots, u32 count);
 MtlTex* mtl_tex_find_by_gva(u64 gva, u32 w, u32 h);
 void mtl_tex_invalidate(u64 gva);
+id<MTLTexture> mtl_tex_image(u64 tex_pool, u32 tex_max, u32 handle);
 MtlTex* mtl_tex_for_cpu(u64 cpu_addr, u32 w, u32 h);
 id<MTLTexture> mtl_tex_for_handle(u64 tex_pool, u32 tex_max, u32 handle);
 id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int* out_scaled);
+id<MTLTexture> mtl_tex_texels(u64 tex_pool, u32 tex_max, u32 handle, int int_typed);
 id<MTLTexture> mtl_tex_fallback(void);
 id<MTLTexture> mtl_tex_fallback_3d(void);
 id<MTLTexture> mtl_tex_fallback_cube(void);
 id<MTLSamplerState> mtl_tex_default_sampler(void);
 id<MTLSamplerState> mtl_sampler_for_tsc(u64 pool, u32 max, u32 idx, int shadow);
 void mtl_tex_sync_stencil(MtlTex* mt);
+void mtl_tex_crop(u64 tex_pool, u32 tex_max, u32 handle);
 
 /* mtl_render.m */
 int mtl_render_init(void);
 void mtl_render_shutdown(void);
 void mtl_render_end(void);
+void mtl_render_texture_barrier(void);
 void mtl_render_clear(const DsState* ds, const DrawClear* c, const DrawOwner* o);
 void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o);
 void mtl_render_draw_texture(const DsState* ds, const DrawTexture* t);

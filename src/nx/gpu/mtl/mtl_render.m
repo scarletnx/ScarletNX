@@ -9,6 +9,7 @@
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/texture/descriptor.h"
+#include "nx/gpu/vk/quad_indices.h"
 #include "nx/gpu/vk/xfb_stores.h"
 
 #define MTL_PSO_BUCKETS 256u
@@ -19,6 +20,12 @@ typedef struct MtlPsoEntry {
     int failed;
     struct MtlPsoEntry* next;
 } MtlPsoEntry;
+
+/* the raster state that an encoder has, compared as bytes (no padding) */
+typedef struct {
+    float bias[3]; /* ds_depth_bias's order: constant, clamp, slope */
+    u8 cull, cw, clamp, pad;
+} MtlRaster;
 
 static MtlPsoEntry* g_pso_buckets[MTL_PSO_BUCKETS];
 static MtlPsoEntry* g_pso_fast[1024];
@@ -40,13 +47,14 @@ static id<MTLDepthStencilState> g_cur_dss;
 static MTLViewport g_cur_vp;
 static MTLScissorRect g_cur_sc;
 static int g_cur_vp_valid = 0;
+static MtlRaster g_cur_raster;
+static int g_cur_raster_valid = 0;
 static int g_cur_sc_valid = 0;
 static u32 g_cur_vs_rs = UINT32_MAX, g_cur_fs_rs = UINT32_MAX;
-static u32 g_cur_vs_pc = UINT32_MAX, g_cur_fs_pc = UINT32_MAX;
-static __unsafe_unretained id<MTLSamplerState> g_cur_fs_smp[16];
+static u32 g_cur_vs_pc = UINT32_MAX, g_cur_fs_pc = UINT32_MAX;static __unsafe_unretained id<MTLSamplerState> g_cur_fs_smp[16];
 static __unsafe_unretained id<MTLSamplerState> g_cur_vs_smp[16];
-static __unsafe_unretained id<MTLTexture> g_cur_fs_tex[64];
-static __unsafe_unretained id<MTLTexture> g_cur_vs_tex[64];
+static id<MTLTexture> g_cur_fs_tex[64];
+static id<MTLTexture> g_cur_vs_tex[64];
 static __unsafe_unretained id<MTLBuffer> g_cur_fs_buf[31];
 static __unsafe_unretained id<MTLBuffer> g_cur_vs_buf[31];
 static size_t g_cur_fs_boff[31];
@@ -68,6 +76,7 @@ typedef struct MtlVbSlotCache {
     size_t off;
 } MtlVbSlotCache;
 static MtlCbSlotCache g_cb_sc[2][18];
+static MTLRenderStages g_rp_writes; /* the stages of the open pass that write guest memory */
 static MtlVbSlotCache g_vb_sc[14];
 static pthread_mutex_t g_pso_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -154,6 +163,95 @@ static id<MTLDepthStencilState> get_dss(const DsDynamic* dyn) {
     return g_dss_default;
 }
 
+/* The samples-passed counters (renderer.h samples_reset). Metal counts into a slot of a buffer that the pass names, and
+   a slot counts once in a pass. So an owner's count is the sum of the slots that its draws used since its reset: one
+   for each pass, and a new one after a report. The slots go around: the ring is longer than the passes in flight. */
+enum { MTL_VIS_SLOTS = 8192, MTL_VIS_LIST = 512, MTL_VIS_OWNERS = 8 };
+typedef struct {
+    u32 owner;
+    u8 used, on, counting, overflow;
+    u32 count;
+    u32 slots[MTL_VIS_LIST];
+} MtlSamples;
+static MtlSamples g_samples[MTL_VIS_OWNERS];
+static id<MTLBuffer> g_vis_buf;
+static u32 g_vis_next;
+static const MtlSamples* g_vis_cur; /* whose slot the encoder counts into, NULL for none */
+
+static MtlSamples* samples_of(u32 owner) {
+    for (u32 i = 0; i < MTL_VIS_OWNERS; i++)
+        if (g_samples[i].used && g_samples[i].owner == owner) return &g_samples[i];
+    for (u32 i = 0; i < MTL_VIS_OWNERS; i++)
+        if (!g_samples[i].used) {
+            g_samples[i].used = 1;
+            g_samples[i].owner = owner;
+            return &g_samples[i];
+        }
+    LOG_LIMIT(1, "mtl: more than %d owners count samples: the others report a made-up count\n", MTL_VIS_OWNERS);
+    return NULL;
+}
+void mtl_samples_reset(u32 owner) {
+    pthread_mutex_lock(&g_mtl.lock);
+    MtlSamples* s = samples_of(owner);
+    if (s) {
+        s->counting = 1;
+        s->overflow = 0;
+        s->count = 0;
+        if (g_vis_cur == s) g_vis_cur = NULL;
+    }
+    pthread_mutex_unlock(&g_mtl.lock);
+}
+void mtl_samples_enable(u32 owner, int on) {
+    pthread_mutex_lock(&g_mtl.lock);
+    MtlSamples* s = samples_of(owner);
+    if (s) s->on = on != 0;
+    pthread_mutex_unlock(&g_mtl.lock);
+}
+/* A copy of the slots of the owner's count so far, for the caller to free, or NULL when there is no count to give.
+   The caller holds g_mtl.lock. */
+u32* mtl_samples_take(u32 owner, u32* count) {
+    MtlSamples* s = samples_of(owner);
+    if (!s || !s->counting || s->overflow || !g_vis_buf) return NULL;
+    u32* out = (u32*)malloc((s->count ? s->count : 1u) * sizeof *out);
+    if (!out) return NULL;
+    memcpy(out, s->slots, s->count * sizeof *out);
+    *count = s->count;
+    if (g_vis_cur == s) g_vis_cur = NULL; /* later draws are not in this report */
+    return out;
+}
+/* the sum of the slots, whose passes the GPU finished */
+u64 mtl_samples_sum(const u32* slots, u32 count) {
+    const u8* at = (const u8*)g_vis_buf.contents;
+    u64 sum = 0;
+    for (u32 i = 0; i < count; i++) {
+        u64 v;
+        memcpy(&v, at + (size_t)slots[i] * 8u, 8);
+        sum += v;
+    }
+    return sum;
+}
+static void set_samples(id<MTLRenderCommandEncoder> enc, u32 owner) {
+    MtlSamples* s = NULL;
+    for (u32 i = 0; i < MTL_VIS_OWNERS; i++)
+        if (g_samples[i].used && g_samples[i].owner == owner && g_samples[i].on && g_samples[i].counting)
+            s = &g_samples[i];
+    if (s && s->overflow) s = NULL;
+    if (s && s == g_vis_cur) return;
+    if (s && s->count == MTL_VIS_LIST) {
+        s->overflow = 1; /* no report came for many passes: the next one is made up, until a reset */
+        s = NULL;
+    }
+    if (!s) {
+        [enc setVisibilityResultMode:MTLVisibilityResultModeDisabled offset:0];
+        g_vis_cur = NULL;
+        return;
+    }
+    const u32 slot = g_vis_next++ % MTL_VIS_SLOTS;
+    s->slots[s->count++] = slot;
+    [enc setVisibilityResultMode:MTLVisibilityResultModeCounting offset:(NSUInteger)slot * 8u];
+    g_vis_cur = s;
+}
+
 int mtl_render_init(void) {
     pthread_mutex_lock(&g_pso_lock);
     memset(g_pso_buckets, 0, sizeof g_pso_buckets);
@@ -163,6 +261,7 @@ int mtl_render_init(void) {
         dsd.depthCompareFunction = MTLCompareFunctionLessEqual;
         dsd.depthWriteEnabled = YES;
         g_dss_default = [g_mtl.device newDepthStencilStateWithDescriptor:dsd];
+        g_vis_buf = [g_mtl.device newBufferWithLength:MTL_VIS_SLOTS * 8u options:MTLResourceStorageModeShared];
 
         MTLDepthStencilDescriptor* off_dsd = [[MTLDepthStencilDescriptor alloc] init];
         off_dsd.depthCompareFunction = MTLCompareFunctionAlways;
@@ -255,6 +354,18 @@ static MTLBlendFactor mtl_blend_factor(u8 f) {
 
 static int g_rp_has_draws = 0;
 static u32 g_rp_draws = 0;
+/* the game's texture barrier in the open pass. A draw after it that samples a target of the pass sees the draws before
+   it only when they are in a pass that ended (their texels are in tile memory until then) */
+static int g_rp_barrier = 0;
+void mtl_render_texture_barrier(void) { g_rp_barrier = 1; }
+static void end_pass_sampled(u64 gva) {
+    pthread_mutex_lock(&g_mtl.lock);
+    int hit = g_rp_barrier && g_rp_draws && g_mtl.active_rp && gva == g_mtl.rp_depth_gva;
+    for (u32 i = 0; i < g_mtl.rp_color_count && g_rp_barrier && g_rp_draws && g_mtl.active_rp; i++)
+        hit |= gva == g_mtl.rp_color_gva[i];
+    if (hit) mtl_render_end();
+    pthread_mutex_unlock(&g_mtl.lock);
+}
 typedef struct MtlPendingClear {
     int valid;
     DsTargets tgt;
@@ -265,6 +376,29 @@ typedef struct MtlPendingClear {
     u32 stencil;
 } MtlPendingClear;
 static MtlPendingClear g_pclr;
+
+static void reset_pass_caches(void) {
+    g_cur_pso = nil;
+    g_cur_dss = nil;
+    g_cur_sref0 = UINT32_MAX;
+    g_cur_sref1 = UINT32_MAX;
+    g_cur_vp_valid = 0;
+    g_cur_sc_valid = 0;
+    g_cur_vs_rs = UINT32_MAX;
+    g_cur_fs_rs = UINT32_MAX;
+    g_cur_vs_pc = UINT32_MAX;
+    g_cur_fs_pc = UINT32_MAX;
+    memset(g_cur_fs_smp, 0, sizeof g_cur_fs_smp);
+    memset(g_cur_vs_smp, 0, sizeof g_cur_vs_smp);
+    for (int i = 0; i < 64; i++) {
+        g_cur_fs_tex[i] = nil;
+        g_cur_vs_tex[i] = nil;
+    }
+    memset(g_cur_fs_buf, 0, sizeof g_cur_fs_buf);
+    memset(g_cur_vs_buf, 0, sizeof g_cur_vs_buf);
+    memset(g_rp_color_mt, 0, sizeof g_rp_color_mt);
+    memset(g_mtl.rp_color_gva, 0, sizeof g_mtl.rp_color_gva);
+}
 static _Atomic u64 g_prof_tex_ns = 0;
 static _Atomic u64 g_prof_stage_ns = 0;
 static _Atomic u64 g_prof_draw_ns = 0;
@@ -300,6 +434,7 @@ static id<MTLRenderCommandEncoder> open_render_pass(const DsTargets* t, const Mt
             }
             rp.colorAttachments[i].storeAction = (mt->discarded) ? MTLStoreActionDontCare : MTLStoreActionStore;
             mt->discarded = 0;
+            mt->version++;
             g_rp_color_mt[i] = mt;
             if (!rw) { rw = mt->w; rh = mt->h; orig_w = mt->orig_w; orig_h = mt->orig_h; }
             any_att = 1;
@@ -327,9 +462,10 @@ static id<MTLRenderCommandEncoder> open_render_pass(const DsTargets* t, const Mt
                     } else {
                         rp.stencilAttachment.loadAction = dt->discarded ? MTLLoadActionDontCare : MTLLoadActionLoad;
                     }
-                    rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+                    rp.stencilAttachment.storeAction = MTLStoreActionStore; /* a later pass can load it */
                 }
                 dt->discarded = 0;
+                dt->version++;
                 if (!rw) { rw = dt->w; rh = dt->h; orig_w = dt->orig_w; orig_h = dt->orig_h; }
                 any_att = 1;
             }
@@ -345,9 +481,13 @@ static id<MTLRenderCommandEncoder> open_render_pass(const DsTargets* t, const Mt
             orig_h = 1;
         }
         id<MTLCommandBuffer> cb = mtl_cmd_get();
+        rp.visibilityResultBuffer = g_vis_buf;
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (!enc) return nil;
+        g_vis_cur = NULL;
         enc.label = @"snx_mtl_rp";
+        g_rp_writes = 0;
+        g_cur_raster_valid = 0; /* a new encoder has Metal's defaults */
 
         g_mtl.active_rp = enc;
         g_mtl.rp_color_count = cnt;
@@ -397,17 +537,16 @@ static void flush_pending_clear(void) {
         g_mtl.rp_h = 0;
         g_mtl.rp_discard_mask = 0;
         g_rp_has_draws = 0;
-        memset(g_rp_color_mt, 0, sizeof g_rp_color_mt);
-        memset(g_mtl.rp_color_gva, 0, sizeof g_mtl.rp_color_gva);
     }
 }
 
+enum { MTL_COMMIT_PASSES = 3 };
 void mtl_render_end(void) {
     pthread_mutex_lock(&g_mtl.lock);
     if (g_pclr.valid) flush_pending_clear();
     if (g_mtl.active_rp) {
-        u32 nd = g_rp_draws;
         g_rp_draws = 0;
+        g_rp_barrier = 0;
         [g_mtl.active_rp endEncoding];
         g_mtl.active_rp = nil;
         if (g_mtl.rp_depth_gva) {
@@ -424,24 +563,11 @@ void mtl_render_end(void) {
         g_mtl.rp_h = 0;
         g_mtl.rp_discard_mask = 0;
         g_rp_has_draws = 0;
-        g_cur_pso = nil;
-        g_cur_dss = nil;
-        g_cur_sref0 = UINT32_MAX;
-        g_cur_sref1 = UINT32_MAX;
-        g_cur_vp_valid = 0;
-        g_cur_sc_valid = 0;
-        g_cur_vs_rs = UINT32_MAX;
-        g_cur_fs_rs = UINT32_MAX;
-        g_cur_vs_pc = UINT32_MAX;
-        g_cur_fs_pc = UINT32_MAX;
-        memset(g_cur_fs_smp, 0, sizeof g_cur_fs_smp);
-        memset(g_cur_vs_smp, 0, sizeof g_cur_vs_smp);
-        memset(g_cur_fs_tex, 0, sizeof g_cur_fs_tex);
-        memset(g_cur_vs_tex, 0, sizeof g_cur_vs_tex);
-        memset(g_cur_fs_buf, 0, sizeof g_cur_fs_buf);
-        memset(g_cur_vs_buf, 0, sizeof g_cur_vs_buf);
-        memset(g_rp_color_mt, 0, sizeof g_rp_color_mt);
-        memset(g_mtl.rp_color_gva, 0, sizeof g_mtl.rp_color_gva);
+        reset_pass_caches();
+        /* the GPU starts on a frame's first passes while the CPU records the others: a game that waits for the end of
+           each frame before it submits the next one waits for both, one after the other, without this */
+        static u32 passes;
+        if (++passes % MTL_COMMIT_PASSES == 0) mtl_cmd_commit();
     }
     pthread_mutex_unlock(&g_mtl.lock);
 }
@@ -482,6 +608,57 @@ static MTLPrimitiveType mtl_primitive(u32 topo) {
     case 8: return MTLPrimitiveTypeTriangleStrip;
     default: return MTLPrimitiveTypeTriangle;
     }
+}
+
+/* The topologies Metal lacks (line loops, fans, quads, quad strips, polygons) and inline indices, as 32-bit indices of
+   lines or triangles in out: 0 when the draw needs none. The provoking vertex goes first, where Metal takes it */
+static u32 made_indices(const DsState* ds, const DrawCall* dc, u32 topo, u32** out) {
+    const int quads = topo == 7 || topo == 8, fan = topo == 6 || topo == 9;
+    if (dc->indirect || !dc->count || dc->count > 1u << 24) return 0;
+    if (!quads && !fan && topo != 2 && dc->indexed != 3) return 0;
+    const u32 n = dc->count, esz = dc->indexed == 3 ? 4 : ds->index.format == 0 ? 1 : ds->index.format == 1 ? 2 : 4;
+    const int last = ds->rkey.provoking_last != 0;
+    u32* in = malloc((size_t)n * 4);
+    u32* o = malloc((size_t)n * 12 + 12);
+    u32 m = 0;
+    if (!in || !o) goto done;
+    if (dc->indexed == 3)
+        memcpy(in, dc->inline_indices + dc->first, (size_t)n * 4);
+    else if (dc->indexed) {
+        u8* raw = (u8*)in + (size_t)n * (4 - esz); /* widened in place, from the front */
+        gmem_read(ds->index.addr + (u64)dc->first * esz, raw, (u64)n * esz);
+        for (u32 i = 0; i < n; i++) in[i] = esz == 1 ? raw[i] : esz == 2 ? snx_ld_le16(raw + (size_t)i * 2) : in[i];
+    } else
+        for (u32 i = 0; i < n; i++) in[i] = dc->first + i;
+    const int restart = dc->indexed && ds->index.restart;
+    if (quads) {
+        m = 6 * snx_quad_indices((const u8*)in, 4, n, topo == 8, last, restart, ds->index.restart_index, (u8*)o);
+        for (u32 i = 0; last && i + 2 < m; i += 3) {
+            const u32 c = o[i + 2];
+            o[i + 2] = o[i + 1], o[i + 1] = o[i], o[i] = c;
+        }
+    } else if (!fan && topo != 2) {
+        memcpy(o, in, (size_t)n * 4); /* inline indices of a topology Metal has: its restart index is all ones too */
+        m = n;
+    } else
+        for (u32 a = 0, e; a < n; a = e + 1) {
+            for (e = a; e < n && !(restart && in[e] == ds->index.restart_index); e++) {}
+            if (fan)
+                for (u32 i = a + 1; i + 1 < e; i++) {
+                    const u32 t[3] = {in[a], in[i], in[i + 1]};
+                    for (u32 k = 0; k < 3; k++) o[m++] = t[(k + (last ? 2 : 1)) % 3];
+                }
+            else if (e - a > 1)
+                for (u32 i = a; i < e; i++) o[m++] = in[i], o[m++] = in[i + 1 < e ? i + 1 : a];
+        }
+done:
+    free(in);
+    if (!m) {
+        free(o);
+        o = NULL;
+    }
+    *out = o;
+    return m;
 }
 
 static MTLVertexFormat mtl_vertex_format(u32 size, u32 ty, int bgra) {
@@ -678,10 +855,10 @@ static u32 read_cbuf_word(const DsState* ds, int stage, u32 bank, u32 byte_off) 
 }
 
 static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* sh, const DsState* ds,
-                             int stage, int is_frag) {
+                             int stage, int is_frag, const DrawCall* dc) {
     if (!sh) return;
-    const u32 cur_frame = g_mtl.frame_idx;
-    const u32 slot = cur_frame % MTL_FRAMES_IN_FLIGHT;
+    const u32 cur_frame = mtl_mem_stage_gen(); /* what a slot cache holds is of */
+    const u32 slot = g_mtl.frame_idx % MTL_FRAMES_IN_FLIGHT;
     const DsBindings* bind = &ds->bind;
     const u8* cb_ptr[18];
     u32 cb_len[18];
@@ -776,7 +953,15 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
     if (sh->pc_bind != UINT32_MAX) {
         float pc[32];
         memset(pc, 0, sizeof pc);
+        /* the instance ID is InstanceIndex less BaseInstance plus this word, and an indirect draw's base vertex and
+           base instance are its record's (SH_PUSH_GPU_), as vk/render.c pushes them */
+        const u32 id_base = dc->indirect ? 0 : dc->base_instance - ds->dyn.depth_word;
+        const u32 params = dc->indirect ? dc->params : 0;
+        memcpy(&pc[0], &id_base, sizeof id_base);
+        memcpy(&pc[2], &params, sizeof params);
         pc[1] = ds->dyn.depth_mode ? 0.0f : 1.0f;
+        pc[12] = (dc->state_flags & DS_DRAW_POINT_SIZE) && dc->point_size > 0 ? dc->point_size : 1.0f;
+        for (u32 i = 14; i < 20; i++) pc[i] = 1.0f;
         if (!ds->vp.transform_on) {
             u32 ww = ds->dyn.clip_width ? ds->dyn.clip_width : g_mtl.rp_orig_w;
             u32 wh = ds->dyn.clip_height ? ds->dyn.clip_height : g_mtl.rp_orig_h;
@@ -795,7 +980,7 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
     const u32 ntex = sh->ntex_active;
     if (ntex > 0) {
         id<MTLTexture> fallback = mtl_tex_fallback();
-        __unsafe_unretained id<MTLTexture>* cur_tex = is_frag ? g_cur_fs_tex : g_cur_vs_tex;
+        __strong id<MTLTexture>* cur_tex = is_frag ? g_cur_fs_tex : g_cur_vs_tex;
         __unsafe_unretained id<MTLSamplerState>* cur_smp = is_frag ? g_cur_fs_smp : g_cur_vs_smp;
         for (u32 ti = 0; ti < ntex; ti++) {
             u32 i = sh->tex_slots[ti];
@@ -819,18 +1004,23 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
                         }
                         if (h) {
                             int sc = 0;
-                            tex = mtl_tex_for_handle_ex(bind->tex_pool, bind->tex_max, h, &sc);
+                            tex = mtl_tex_texels(bind->tex_pool, bind->tex_max, h, (int)(sh->si.tex_int_mask >> i & 1));
+                            if (!tex) tex = mtl_tex_for_handle_ex(bind->tex_pool, bind->tex_max, h, &sc);
                             smp = mtl_sampler_for_tsc(bind->smp_pool, bind->smp_max, (h >> 20) & 0xFFFu, st->shadow != 0);
                             if (sc && i < 32) rs_mask |= (1u << i);
                         }
-                    if (tex == fallback || (st->type == 3 && tex.textureType != MTLTextureTypeCube) ||
-                        (st->type == 2 && tex.textureType != MTLTextureType3D)) {
+                    const MTLTextureType tt = tex.textureType;
+                    const int is_cube = tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray;
+                    if (tex == fallback || (st->type == 3 && !is_cube) || (st->type == 2 && tt != MTLTextureType3D)) {
                         if (st->type == 2) tex = mtl_tex_fallback_3d();
                         else if (st->type == 3) tex = mtl_tex_fallback_cube();
-                    } else if (st->type == 1) {
-                        MTLTextureType want = st->array ? MTLTextureType2DArray : MTLTextureType2D;
+                    }
+                    if (st->type == 1 || st->type == 3) {
+                        MTLTextureType want = st->type == 3 ? (st->array ? MTLTextureTypeCubeArray : MTLTextureTypeCube)
+                                              : st->array   ? MTLTextureType2DArray
+                                                            : MTLTextureType2D;
                         if (tex.textureType != want &&
-                            (tex.textureType == MTLTextureType2D || tex.textureType == MTLTextureType2DArray)) {
+                            (st->type == 3 || tt == MTLTextureType2D || tt == MTLTextureType2DArray)) {
                             typedef struct {
                                 __unsafe_unretained id<MTLTexture> src;
                                 MTLTextureType want;
@@ -844,8 +1034,9 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
                                 id<MTLTexture> base = tex.parentTexture ? tex.parentTexture : tex;
                                 id<MTLTexture> v = [base newTextureViewWithPixelFormat:tex.pixelFormat
                                                                          textureType:want
-                                                                              levels:NSMakeRange(0, tex.mipmapLevelCount)
-                                                                              slices:NSMakeRange(0, 1)
+                                                                              levels:NSMakeRange(tex.parentTexture ? tex.parentRelativeLevel : 0,
+                                                                                                 tex.mipmapLevelCount)
+                                                                              slices:NSMakeRange(0, st->type == 3 ? 6 : 1)
                                                                              swizzle:tex.swizzle];
                                 if (v) {
                                     g_tvc[tvi].src = tex;
@@ -899,6 +1090,17 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
         }
     }
 
+    for (int i = 0; i < sh->si.nimg && i < 8; i++) {
+        const u32 mi = sh->img_bind[i];
+        if (mi == UINT32_MAX || !bind->tex_pool) continue;
+        const u32 bank = sh->si.img[i].bindless ? sh->si.img[i].bl_cbuf : bind->tex_bank;
+        id<MTLTexture> tex = mtl_tex_image(bind->tex_pool, bind->tex_max, read_cbuf_word(ds, stage, bank, sh->si.img[i].cbuf_off * 4u));
+        if (!tex) continue;
+        if (is_frag) [enc setFragmentTexture:tex atIndex:mi];
+        else [enc setVertexTexture:tex atIndex:mi];
+        if (mi < 64) (is_frag ? g_cur_fs_tex : g_cur_vs_tex)[mi] = tex;
+    }
+
     /* Bind global storage buffers (SSBOs) from constant buffer descriptors */
     const u32 nssbo = sh->nssbo_active;
     for (u32 si = 0; si < nssbo; si++) {
@@ -925,18 +1127,10 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
         if (!addr) continue;
         if (!sz) sz = 65536u;
         else if (sz > 16777216u) sz = 16777216u;
-        if (mb < 31 && sz <= 4096u) {
-            const u8* hp = gmem_cpu_bytes(addr, sz);
-            if (hp) {
-                if (is_frag) [enc setFragmentBytes:hp length:sz atIndex:mb];
-                else [enc setVertexBytes:hp length:sz atIndex:mb];
-                cur_buf[mb] = nil;
-                cur_boff[mb] = 0;
-                continue;
-            }
-        }
         size_t boff = 0;
-        id<MTLBuffer> sbuf = mtl_mem_gpu_buf(addr, sz, 0, &boff);
+        const int writes = (sh->si.gbuf_wmask >> i) & 1u;
+        id<MTLBuffer> sbuf = mtl_mem_gpu_buf(addr, sz, writes, &boff);
+        if (sbuf && writes) g_rp_writes |= is_frag ? MTLRenderStageFragment : MTLRenderStageVertex;
         if (!sbuf) sbuf = mtl_mem_stage_guest(slot, addr, sz, 16, &boff);
         if (sbuf && mb < 31 && (cur_buf[mb] != sbuf || cur_boff[mb] != boff)) {
             if (is_frag) [enc setFragmentBuffer:sbuf offset:boff atIndex:mb];
@@ -945,6 +1139,63 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
             cur_boff[mb] = boff;
         }
     }
+}
+
+/* The viewport of a draw: vk_viewport_from (vk/render.c), then Vulkan's y down in clip space to Metal's y up. The
+   scales are those of the target to the console's. */
+static MTLViewport mtl_viewport(const DsState* ds, double scale_x, double scale_y) {
+    const DsDynamic* d = &ds->dyn;
+    const DsViewports* v = &ds->vp;
+    double x, y, w, h, zn = 0.0, zf = 1.0;
+    if (!v->transform_on) {
+        x = d->clip_x;
+        y = d->clip_y;
+        w = d->clip_width ? d->clip_width : g_mtl.rp_orig_w; /* the push constants' size (bind_stage_cbufs) */
+        h = d->clip_height ? d->clip_height : g_mtl.rp_orig_h;
+    } else {
+        const float *s = v->scale[0], *t = v->translate[0];
+        const double ax = s[0] < 0 ? -s[0] : s[0];
+        x = t[0] - ax;
+        y = t[1] - s[1];
+        w = 2.0 * ax;
+        h = 2.0 * s[1];
+        zn = v->z_near[0];
+        zf = v->z_far[0];
+        if (s[2] != 0.0f || t[2] != 0.0f) {
+            zn = t[2] - (d->depth_mode ? 0.0f : s[2]);
+            zf = t[2] + s[2];
+        }
+        zn = zn < 0.0 ? 0.0 : zn > 1.0 ? 1.0 : zn;
+        zf = zf < 0.0 ? 0.0 : zf > 1.0 ? 1.0 : zf;
+    }
+    if (d->window_origin & DS_ORIGIN_LOWER_LEFT) {
+        y += d->clip_height;
+        h = -h;
+    }
+    if (v->transform_on && (v->swizzle[0] & DS_SWIZZLE_MASK) == DS_SWIZZLE_NEGATIVE_Y) {
+        y += h;
+        h = -h;
+    }
+    return (MTLViewport){x * scale_x, (y + h) * scale_y, w * scale_x, -h * scale_y, zn, zf};
+}
+
+/* The cull mode, the facing, the depth bias and the depth clamp of a draw, where they differ from the last draw's in
+   this encoder */
+static void set_raster(id<MTLRenderCommandEncoder> enc, const DsState* ds, u32 topology) {
+    const DsDynamic* d = &ds->dyn;
+    const int cw = (d->front_cw != 0) != ((d->window_origin & DS_ORIGIN_FLIP_Y) != 0);
+    MtlRaster r = {.cull = d->cull, .cw = (u8)cw, .clamp = ds->rkey.depth_clamp};
+    const u32 bias_bit = topology == 0 ? 0u : topology <= 3 ? 1u : 2u;
+    if ((d->bias_on >> bias_bit) & 1u) ds_depth_bias(d, g_rs_scale, r.bias);
+    if (g_cur_raster_valid && !memcmp(&r, &g_cur_raster, sizeof r)) return;
+    g_cur_raster = r;
+    g_cur_raster_valid = 1;
+    [enc setCullMode:r.cull == DS_CULL_FRONT  ? MTLCullModeFront
+                     : r.cull == DS_CULL_BACK ? MTLCullModeBack
+                                              : MTLCullModeNone];
+    [enc setFrontFacingWinding:r.cw ? MTLWindingClockwise : MTLWindingCounterClockwise];
+    [enc setDepthBias:r.bias[0] slopeScale:r.bias[2] clamp:r.bias[1]];
+    [enc setDepthClipMode:r.clamp ? MTLDepthClipModeClamp : MTLDepthClipModeClip];
 }
 
 void mtl_render_clear(const DsState* ds, const DrawClear* c, const DrawOwner* o) {
@@ -1007,8 +1258,10 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
                 const ShTex* st = &fs->si.tex[ti];
                 u32 bank = st->bindless ? st->bl_cbuf : bd->tex_bank;
                 u32 h = read_cbuf_word(ds, ST_FS, bank, st->cbuf_off * 4u);
+                mtl_tex_crop(bd->tex_pool, bd->tex_max, h);
                 u32 idx = h & 0xFFFFFu, tic[8];
                 if (!h || idx > bd->tex_max || gmem_read(bd->tex_pool + (u64)idx * 32u, tic, sizeof tic) != 0) continue;
+                end_pass_sampled((u64)(tic[2] & 0xFFFFu) << 32 | tic[1]);
                 const u32 ct = (tic[0] >> 7) & 7u, f7 = tic[0] & 0x7Fu;
                 if ((ct == 3 || ct == 4) && f7 != 0x0E && f7 != 0x29 && f7 != 0x2A && f7 != 0x2B) {
                     fv.tex_int |= 1ull << ti;
@@ -1077,21 +1330,12 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
             ? ((double)g_mtl.rp_w / (double)g_mtl.rp_orig_w) : 1.0;
         const double rpy = (g_mtl.rp_orig_h && g_mtl.rp_orig_h != g_mtl.rp_h)
             ? ((double)g_mtl.rp_h / (double)g_mtl.rp_orig_h) : 1.0;
-        double vx = 0, vy = 0, vw = (double)g_mtl.rp_w, vh = (double)g_mtl.rp_h;
-        double zn = ds->vp.z_near[0], zf = ds->vp.z_far[0];
-        if (ds->vp.transform_on) {
-            u32 cx = ds->vp.clip_x[0], cy = ds->vp.clip_y[0];
-            u32 cw = cx >> 16, ch = cy >> 16;
-            if (cw > 0 && ch > 0) {
-                vx = (double)(cx & 0xFFFFu) * rpx;
-                vy = (double)(cy & 0xFFFFu) * rpy;
-                vw = (double)cw * rpx;
-                vh = (double)ch * rpy;
-            }
+        MTLViewport vp = mtl_viewport(ds, rpx, rpy);
+        if (vp.width <= 0.0 || vp.height == 0.0) { /* an empty guest viewport clips everything */
+            pthread_mutex_unlock(&g_mtl.lock);
+            return;
         }
-        if (zn < 0.0) zn = 0.0;
-        if (zf > 1.0 || zf <= zn) zf = 1.0;
-        MTLViewport vp = { vx, vy, vw, vh, zn, zf };
+        const double vw = vp.width, vh = vp.height < 0.0 ? -vp.height : vp.height;
         if (ds->tgt.count > 0 && ds->tgt.color[0].gva == g_mtl.last_present_rt_gva &&
             vw >= 320.0 * rpx && vh >= 180.0 * rpy) {
             g_mtl.last_pres_vp_w = (u32)(vw + 0.5);
@@ -1108,8 +1352,14 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
             u32 scx = ds->vp.scissor_x[0], scy = ds->vp.scissor_y[0];
             u32 x0 = (u32)((double)(scx & 0xFFFFu) * rpx + 0.5);
             u32 x1 = (u32)((double)(scx >> 16) * rpx + 0.5);
-            u32 y0 = (u32)((double)(scy & 0xFFFFu) * rpy + 0.5);
-            u32 y1 = (u32)((double)(scy >> 16) * rpy + 0.5);
+            u32 gy0 = scy & 0xFFFFu, gy1 = scy >> 16;
+            if (ds->dyn.window_origin & DS_ORIGIN_LOWER_LEFT) {
+                const u32 clip_h = ds->dyn.clip_height, top = gy1 < clip_h ? clip_h - gy1 : 0;
+                gy1 = gy0 < clip_h ? clip_h - gy0 : 0;
+                gy0 = top;
+            }
+            u32 y0 = (u32)((double)gy0 * rpy + 0.5);
+            u32 y1 = (u32)((double)gy1 * rpy + 0.5);
             if (x1 > x0 && y1 > y0 && x0 < g_mtl.rp_w && y0 < g_mtl.rp_h) {
                 sx = x0;
                 sy = y0;
@@ -1125,6 +1375,9 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         }
     }
 
+    set_raster(enc, ds, dc->topology);
+    if (g_vis_buf) set_samples(enc, ds->owner);
+
     /* Bind vertex buffers for active streams directly via staging ring (no malloc/free!) */
     if (vs->fn.vertexAttributes.count > 0) {
         const u32 slot = g_mtl.frame_idx % MTL_FRAMES_IN_FLIGHT;
@@ -1134,7 +1387,7 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
             g_cur_vs_boff[30] = 0;
         }
 
-        const u32 cur_frame = g_mtl.frame_idx;
+        const u32 cur_frame = mtl_mem_stage_gen();
         for (u32 s = 0; s < 14 && s < DS_STREAMS; s++) {
             u64 vaddr = ds->vbuf.addr[s];
             if (!((ds->vfmt.stream_on >> s) & 1u) || !vaddr) continue;
@@ -1151,6 +1404,8 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
             if (vc->frame == cur_frame && vc->addr == vaddr && vc->size >= sz && vc->buf) {
                 vb = vc->buf;
                 voff = vc->off;
+            } else if (!(vaddr & 3) && (vb = mtl_mem_guest_buf(vaddr, (size_t)sz, 0, &voff)) != nil) {
+                /* read in place */
             } else if (sz > 4u * 1024u * 1024u) {
                 static MtlVbSlotCache g_big_vb[8];
                 static u32 g_big_vb_rr = 0;
@@ -1174,7 +1429,8 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
                     vb = mtl_mem_gpu_buf(vaddr, (size_t)sz, 0, &voff);
                     if (!vb) {
                         id<MTLBuffer> tb = [g_mtl.device newBufferWithLength:(size_t)sz options:MTLResourceStorageModeShared];
-                        if (tb && gmem_read(vaddr, tb.contents, (size_t)sz) == 0) {
+                        if (tb) {
+                            gmem_read(vaddr, tb.contents, (size_t)sz);
                             vb = tb;
                             voff = 0;
                         }
@@ -1199,8 +1455,8 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         }
     }
 
-    bind_stage_cbufs(enc, vs, ds, ST_VS, 0);
-    if (fs) bind_stage_cbufs(enc, fs, ds, ST_FS, 1);
+    bind_stage_cbufs(enc, vs, ds, ST_VS, 0, dc);
+    if (fs) bind_stage_cbufs(enc, fs, ds, ST_FS, 1, dc);
 
     if (ds->prog.xfb_on && vs->ssbo_bind[11] != UINT32_MAX) { @autoreleasepool {
         static u32 g_xfb_end[64][4];
@@ -1240,6 +1496,7 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
                 size_t need = (size_t)xr.start[b] + (size_t)xr.used[b];
                 if (need > 1048576u) need = 1048576u;
                 id<MTLBuffer> gb = mtl_mem_gpu_buf(ds->bind.xfb[b].addr, need, 1, &xoff);
+                if (gb) g_rp_writes |= MTLRenderStageVertex;
                 if (gb) {
                     xb = gb;
                     xoff += xr.start[b];
@@ -1255,7 +1512,16 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         memset(g_vb_sc, 0, sizeof g_vb_sc);
     } }
 
+    /* what an earlier draw of this pass wrote from its vertex program (a capture's vertices) is there for this one */
+    if (g_rp_writes & MTLRenderStageVertex)
+        [enc memoryBarrierWithScope:MTLBarrierScopeBuffers afterStages:MTLRenderStageVertex beforeStages:MTLRenderStageVertex];
     MTLPrimitiveType prim = mtl_primitive(dc->topology);
+    if (ds->dyn.cull == DS_CULL_FRONT_AND_BACK && dc->topology >= 4 && !ds->prog.xfb_on) {
+        pthread_mutex_unlock(&g_mtl.lock); /* Metal has no such mode, and no fragment comes of it */
+        return;
+    }
+    u32* made = NULL;
+    const u32 made_n = made_indices(ds, dc, dc->topology, &made);
     if (dc->indirect) {
         const u32 slot = g_mtl.frame_idx % MTL_FRAMES_IN_FLIGHT;
         const u32 nrec = dc->draw_count ? dc->draw_count : 1u;
@@ -1302,7 +1568,7 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
                                 vertexStart:iw[2]
                                 vertexCount:iw[0]
                               instanceCount:iw[1]
-                               baseInstance:iw[4]];
+                               baseInstance:iw[3]];
                     }
                 }
             } else if (dc->indexed == 1 && ds->index.addr) {
@@ -1312,8 +1578,9 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
                 if (ib_sz > 67108864ull) ib_sz = 67108864ull;
                 static MtlVbSlotCache g_ind_ib_sc[8];
                 static u32 g_ind_ib_rr = 0;
-                id<MTLBuffer> ib = nil;
-                for (u32 k = 0; k < 8u; k++) {
+                id<MTLBuffer> ib = mtl_mem_guest_buf(ds->index.addr, (size_t)ib_sz, 0, &ib_off);
+                const int no_copy = ib != nil;
+                for (u32 k = 0; !ib && k < 8u; k++) {
                     MtlVbSlotCache* sc = &g_ind_ib_sc[k];
                     if (sc->buf && ds->index.addr >= sc->addr &&
                         ds->index.addr + ib_sz <= sc->addr + sc->size) {
@@ -1338,7 +1605,8 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
                         if (ib_sz > 4u * 1024u * 1024u && g_mtl.device) {
                             id<MTLBuffer> tb = [g_mtl.device newBufferWithLength:(size_t)ib_sz
                                                                         options:MTLResourceStorageModeShared];
-                            if (tb && gmem_read(ds->index.addr, tb.contents, (size_t)ib_sz) == 0) {
+                            if (tb) {
+                                gmem_read(ds->index.addr, tb.contents, (size_t)ib_sz);
                                 ib = tb;
                                 ib_off = 0;
                             }
@@ -1346,7 +1614,7 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
                             ib = mtl_mem_stage_guest(slot, ds->index.addr, (size_t)ib_sz, 16, &ib_off);
                         }
                     }
-                    if (ib) {
+                    if (ib && !no_copy) {
                         g_ind_ib_sc[g_ind_ib_rr++ & 7u] = (MtlVbSlotCache){ ds->index.addr, ib_sz, g_mtl.frame_idx, ib, ib_off };
                     }
                 }
@@ -1368,6 +1636,22 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
                 }
             }
         }
+    } else if (made_n) {
+        size_t off = 0;
+        id<MTLBuffer> ib = mtl_mem_stage(g_mtl.frame_idx % MTL_FRAMES_IN_FLIGHT, made, (size_t)made_n * 4, 16, &off);
+        free(made);
+        const int made_line = dc->topology == 2, made_tri = dc->topology >= 6 && dc->topology <= 9;
+        if (ib)
+            [enc drawIndexedPrimitives:made_line ? MTLPrimitiveTypeLine : made_tri ? MTLPrimitiveTypeTriangle : prim
+                            indexCount:made_n
+                             indexType:MTLIndexTypeUInt32
+                           indexBuffer:ib
+                     indexBufferOffset:off
+                         instanceCount:dc->instances ? dc->instances : 1
+                            baseVertex:dc->indexed ? (NSInteger)(i32)dc->base_vertex : 0
+                          baseInstance:dc->base_instance];
+    } else if (dc->topology == 2 || (dc->topology >= 6 && dc->topology <= 9)) {
+        /* nothing whole to draw */
     } else if (dc->indexed == 1 && ds->index.addr && dc->count) {
         const u32 slot = g_mtl.frame_idx % MTL_FRAMES_IN_FLIGHT;
         MTLIndexType itype = (ds->index.format == 2) ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
@@ -1382,8 +1666,8 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
             if (tmp8 && tmp16) {
                 const u64 iaddr = ds->index.addr + (u64)dc->first;
                 const u8* hp = gmem_cpu_bytes(iaddr, cnt);
-                int ok_i = hp ? 1 : (gmem_read(iaddr, tmp8, cnt) == 0);
-                if (ok_i) {
+                if (!hp) gmem_read(iaddr, tmp8, cnt);
+                {
                     const u8* src8 = hp ? hp : tmp8;
                     if (ds->index.restart) {
                         for (u32 k = 0; k < cnt; k++) {
@@ -1401,7 +1685,9 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         } else {
             size_t elem = (itype == MTLIndexTypeUInt16) ? 2 : 4;
             size_t bytes = (size_t)dc->count * elem;
-            ib = mtl_mem_stage_guest(slot, ds->index.addr + (u64)dc->first * elem, bytes, 16, &off);
+            const u64 iaddr = ds->index.addr + (u64)dc->first * elem;
+            ib = mtl_mem_guest_buf(iaddr, bytes, 0, &off);
+            if (!ib) ib = mtl_mem_stage_guest(slot, iaddr, bytes, 16, &off);
         }
         if (ib) {
             [enc drawIndexedPrimitives:prim
@@ -1410,7 +1696,7 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
                            indexBuffer:ib
                      indexBufferOffset:off
                          instanceCount:dc->instances ? dc->instances : 1
-                            baseVertex:(NSInteger)dc->base_vertex
+                            baseVertex:(NSInteger)(i32)dc->base_vertex
                           baseInstance:dc->base_instance];
         }
     } else if (!dc->indexed) {

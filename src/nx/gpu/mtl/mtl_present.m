@@ -3,6 +3,10 @@
 /* Native Metal presentation via CAMetalLayer: owns SDL_MetalView, uploads guest framebuffers (linear or Maxwell
    block-linear) through the shared staging ring, and renders them with a fullscreen triangle (crop + flip flags). */
 #import "nx/gpu/mtl/mtl_internal.h"
+#import <QuartzCore/QuartzCore.h>
+#if !TARGET_OS_IPHONE
+#import <AppKit/AppKit.h>
+#endif
 #include <string.h>
 #include "nx/gpu/texture/blocklinear.h"
 #include "nx/hle/services/nvdrv.h"
@@ -92,6 +96,29 @@ static void unswizzle_bl_2d(u8* dst, const u8* src, u32 w, u32 h, u32 bpp, u32 b
     }
 }
 
+/* An adaptive display (ProMotion) drops to 48 Hz on its own, and a game that presents 60 frames a second then waits for
+   a drawable in each one. A display link that asks for 60 Hz and up keeps the display there */
+@interface SnxDisplayRate : NSObject
+- (void)tick:(CADisplayLink*)link;
+@end
+@implementation SnxDisplayRate
+- (void)tick:(CADisplayLink*)link {
+    (void)link;
+}
+@end
+static void hold_display_rate(void* view) {
+    if (@available(macOS 14.0, iOS 15.0, *)) {
+        SnxDisplayRate* target = [SnxDisplayRate new];
+#if TARGET_OS_IPHONE
+        (void)view;
+        CADisplayLink* link = [CADisplayLink displayLinkWithTarget:target selector:@selector(tick:)];
+#else
+        CADisplayLink* link = [(__bridge NSView*)view displayLinkWithTarget:target selector:@selector(tick:)];
+#endif
+        link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
+        [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes]; /* which keeps the link */
+    }
+}
 int mtl_present_init(void) {
     @autoreleasepool {
         if (g_mtl.headless) return 1;
@@ -165,6 +192,7 @@ int mtl_present_init(void) {
         smp.tAddressMode = MTLSamplerAddressModeClampToEdge;
 
         g_mtl.metal_view = view;
+        hold_display_rate(view);
         g_mtl.layer = layer;
         g_mtl.present_pso = pipe;
         g_mtl.present_sampler = [g_mtl.device newSamplerStateWithDescriptor:smp];
@@ -311,6 +339,7 @@ void mtl_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 b
         }
 
         static u64 g_pt_last_ns = 0, g_pt_sem_ns = 0, g_pt_nd_ns = 0, g_pt_n = 0;
+static u32 g_pt_skipped;
         u64 _pt0 = plat_ns();
         dispatch_semaphore_wait(g_mtl.inflight_sem, DISPATCH_TIME_FOREVER);
         u64 _pt1 = plat_ns();
@@ -390,8 +419,19 @@ void mtl_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 b
             }
         }
 
+        /* A display that refreshes below the game's rate, or a covered window, gives drawables back late. The game must
+           not wait for them: past 4 ms the frame is drawn but not shown. One goes out in each 100 ms whatever happens */
+        static dispatch_semaphore_t free_drawables;
+        static u64 last_shown_ns;
+        if (!free_drawables) free_drawables = dispatch_semaphore_create(MTL_FRAMES_IN_FLIGHT - 1);
+        const dispatch_semaphore_t drawables = free_drawables;
         u64 _nd0 = plat_ns();
-        id<CAMetalDrawable> drawable = [g_mtl.layer nextDrawable];
+        const int held = dispatch_semaphore_wait(drawables, dispatch_time(DISPATCH_TIME_NOW, 4000000)) == 0;
+        const int skipped = !held && _nd0 - last_shown_ns < 100000000ull;
+        id<CAMetalDrawable> drawable = skipped ? nil : [g_mtl.layer nextDrawable];
+        if (!skipped) last_shown_ns = _nd0;
+        if (!drawable && held) dispatch_semaphore_signal(drawables);
+        g_pt_skipped += (u32)skipped;
         u64 _nd1 = plat_ns();
         atomic_store_explicit(&g_mtl.last_present_ns, _nd1, memory_order_relaxed);
         g_pt_nd_ns += (_nd1 - _nd0);
@@ -399,14 +439,15 @@ void mtl_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 b
         if (g_pt_n == 60u) {
             u64 dt = g_pt_last_ns ? (_nd1 - g_pt_last_ns) : 0;
             double fps = dt ? (60.0 * 1e9 / (double)dt) : 0.0;
-            LOG("mtl: pace/60 fps=%.1f sem=%.2fms/f nextDrawable=%.2fms/f\n",
-                fps, (double)g_pt_sem_ns / 60e6, (double)g_pt_nd_ns / 60e6);
+            LOG("mtl: pace/60 fps=%.1f sem=%.2fms/f nextDrawable=%.2fms/f not shown=%u\n",
+                fps, (double)g_pt_sem_ns / 60e6, (double)g_pt_nd_ns / 60e6, g_pt_skipped);
+            g_pt_skipped = 0;
             g_pt_last_ns = _nd1;
             g_pt_sem_ns = 0;
             g_pt_nd_ns = 0;
             g_pt_n = 0;
         }
-        if (!drawable) {
+        if (!drawable && !skipped) {
             LOG_LIMIT(8, "mtl: nextDrawable nil at frame=%llu\n",
                       (unsigned long long)atomic_load_explicit(&g_mtl.frames_presented, memory_order_relaxed));
         }
@@ -437,6 +478,7 @@ void mtl_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 b
             }
             [drawable addPresentedHandler:^(id<MTLDrawable> d) {
                 (void)d;
+                if (held) dispatch_semaphore_signal(drawables);
                 u64 now = plat_ns();
                 u64 prev = atomic_exchange_explicit(&g_mtl.last_present_ns, now, memory_order_relaxed);
                 if (prev && now > prev) {

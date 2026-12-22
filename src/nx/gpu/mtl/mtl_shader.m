@@ -3,6 +3,8 @@
 /* Native Metal shader pipeline: Maxwell/NVN -> SPIR-V (shader_to_spirv / shader_compute_to_spirv) -> MSL via
    SPIRV-Cross C API -> cached MTLLibrary / MTLFunction with fastMathEnabled. */
 #import "nx/gpu/mtl/mtl_internal.h"
+#include "common/utilities/ascii.h"
+#include "nx/runtime/platform/plat.h"
 #include "nx/gpu/shader/sm86.h"
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +20,7 @@ typedef struct MtlShGvaCache {
     u64 gva;
     int stage;
     int is_compute;
-    int xfb_on;
+    u64 xfb; /* 0, or the hash of the transform feedback layout */
     u32 ints;
     u32 sints;
     u32 clip_en;
@@ -37,6 +39,10 @@ static void configure_caps_for_metal(void) {
     /* Configure conservative Apple Metal friendly caps on the shared SPIR-V translator */
     g_spirv_translate.float16 = 1;
     g_spirv_translate.float64 = 0;
+    /* Apple's GPUs convert each of the 2^32 floats to half as round to nearest even does, subnormals too (all of them
+       compared on an M4 Max). Without this, each conversion is some 60 integer operations: one upscale pass of 1080p
+       took 13 ms of a frame */
+    g_spirv_translate.half_rounding = 1;
     g_spirv_translate.uniform_cbufs = 18;
     g_spirv_translate.texture_arrays = 0;
     g_spirv_translate.tex_table = 0;
@@ -146,6 +152,103 @@ static void reflect_resource_bindings(spvc_compiler compiler, spvc_resources res
     }
 }
 
+/* A Maxwell BRA to itself after the program's end becomes a case that selects itself for ever ("case 1640u: { _186 =
+   1640u; break; }"). This gives those the case that ends the loop. A regular expression did this in 0.8 s for the
+   700 KB of a large shader, this takes one pass. */
+static NSString* break_self_traps(const char* msl) {
+    static const char end[] = "4294967295u";
+    size_t cases = 0;
+    for (const char* p = msl; (p = strstr(p, "case ")); p += 5) cases++;
+    if (!cases) return [NSString stringWithUTF8String:msl];
+    char* out = malloc(strlen(msl) + cases * sizeof end + 1);
+    if (!out) return nil;
+    size_t n = 0;
+    const char* from = msl;
+    for (const char* p = msl; (p = strstr(p, "case "));) {
+        const char* num = p += 5;
+        const size_t len = strspn(num, "0123456789");
+        p = num + len;
+        if (!len || strncmp(p, "u:", 2)) continue;
+        p += 2;
+        p += strspn(p, " \t\r\n");
+        if (*p++ != '{') {
+            p--;
+            continue;
+        }
+        const char* stop = p + strcspn(p, "{}");
+        for (const char* q = p; (q = memchr(q, '=', (size_t)(stop - q))); q++) {
+            const char* v = q + 1 + strspn(q + 1, " ");
+            if (strncmp(v, num, len) || strncmp(v + len, "u;", 2) || q[-1] != ' ') continue;
+            memcpy(out + n, from, (size_t)(v - from));
+            n += (size_t)(v - from);
+            memcpy(out + n, end, sizeof end - 1);
+            n += sizeof end - 1;
+            from = v + len + 1;
+            break;
+        }
+        p = stop;
+    }
+    strcpy(out + n, from);
+    NSString* s = [NSString stringWithUTF8String:out];
+    free(out);
+    return s;
+}
+
+/* A Metal function has 16 sampler slots, and SPIRV-Cross gives one to each texture, also to those that the shader
+   only reads with texel coordinates. This drops the samplers that nothing uses and numbers the others again. */
+static NSString* pack_samplers(MtlShader* sh, NSString* src) {
+    if (![src containsString:@"[[sampler(16)]]"]) return src;
+    NSRegularExpression* re =
+        [NSRegularExpression regularExpressionWithPattern:@",?\\s*sampler\\s+([A-Za-z0-9_]+)\\s*\\[\\[sampler\\(([0-9]+)\\)\\]\\]"
+                                                  options:0
+                                                    error:nil];
+    /* the entry point's parameters, and how often the text names each sampler (one pass: a large shader has 700 KB) */
+    const NSRange entry = [src rangeOfString:@" main0("];
+    if (entry.location == NSNotFound) return src;
+    const NSRange body = [src rangeOfString:@"\n{" options:0 range:NSMakeRange(entry.location, src.length - entry.location)];
+    if (body.location == NSNotFound) return src;
+    NSArray<NSTextCheckingResult*>* all = [re matchesInString:src options:0 range:NSMakeRange(entry.location, body.location - entry.location)];
+    NSCountedSet<NSString*>* uses = [NSCountedSet set];
+    const char* text = src.UTF8String;
+    for (const char* p = text; (p = strstr(p, "Smplr")); p += 5) {
+        const char* b = p;
+        while (b > text && (b[-1] == '_' || snx_is_alnum(b[-1]))) b--;
+        size_t len = (size_t)(p - b) + 5;
+        while (b[len] == '_' || snx_is_alnum(b[len])) len++;
+        [uses addObject:[[NSString alloc] initWithBytes:b length:len encoding:NSUTF8StringEncoding]];
+    }
+    NSMutableString* out = [src mutableCopy];
+    u32 to[MTL_MAX_TEX_SLOTS];
+    memset(to, 0xFF, sizeof to);
+    u32 n = 0;
+    NSString* first = nil;
+    NSMutableArray<NSString*>* over = [NSMutableArray array];
+    NSMutableArray<NSString*>* decl = [NSMutableArray arrayWithCapacity:all.count];
+    for (NSTextCheckingResult* m in all) {
+        NSString* name = [src substringWithRange:[m rangeAtIndex:1]];
+        const u32 old = (u32)[src substringWithRange:[m rangeAtIndex:2]].intValue;
+        if ([uses countForObject:name] <= 1) {
+            [decl addObject:@""];
+        } else if (n == 16) {
+            [decl addObject:@""];
+            [over addObject:name];
+        } else {
+            if (!first) first = name;
+            if (old < MTL_MAX_TEX_SLOTS) to[old] = n;
+            [decl addObject:[NSString stringWithFormat:@", sampler %@ [[sampler(%u)]]", name, n++]];
+        }
+    }
+    for (NSUInteger i = all.count; i-- > 0;) [out replaceCharactersInRange:all[i].range withString:decl[i]];
+    /* shortcut: past 16 used samplers the rest take the first one, argument buffers when a game needs more */
+    for (NSString* name in over) {
+        WARN_LIMIT(4, "mtl: shader %llx uses more than 16 samplers\n", (unsigned long long)sh->key);
+        [out replaceOccurrencesOfString:name withString:first options:0 range:NSMakeRange(0, out.length)];
+    }
+    for (u32 i = 0; i < MTL_MAX_TEX_SLOTS; i++)
+        if (sh->smp_bind[i] != UINT32_MAX) sh->smp_bind[i] = sh->smp_bind[i] < MTL_MAX_TEX_SLOTS ? to[sh->smp_bind[i]] : UINT32_MAX;
+    return out;
+}
+
 static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64 code_gva) {
     @autoreleasepool {
         init_bindings(sh);
@@ -192,21 +295,6 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
             return 0;
         }
 
-        /* PROBE-OVR: temporary, remove before any commit */
-        {
-            char ovr[512];
-            snprintf(ovr, sizeof ovr, "%s/snx-lab/msl-override/%llx.metal", getenv("HOME"), (unsigned long long)sh->key);
-            FILE* ovf = fopen(ovr, "rb");
-            if (ovf) {
-                static char ovbuf[1 << 20];
-                size_t ovn = fread(ovbuf, 1, sizeof ovbuf - 1, ovf);
-                ovbuf[ovn] = 0;
-                fclose(ovf);
-                msl_src = ovbuf;
-                fprintf(stderr, "MSL override %llx (%zu bytes)\n", (unsigned long long)sh->key, ovn);
-            }
-        }
-        /* PROBE-OVR end */
         spvc_resources resources = NULL;
         if (spvc_compiler_create_shader_resources(compiler, &resources) == SPVC_SUCCESS) {
             reflect_resource_bindings(compiler, resources, SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, sh);
@@ -232,7 +320,7 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
 
         /* Apple Silicon perf fix: SPIRV-Cross emits [[clang::optnone]] on spvFMul/spvFAdd/spvFSub
            for SPIR-V NoContraction, causing 10-30x GPU slowdown (87ms M4 / 870ms A16 on 438KB shaders). */
-        NSString* src = [NSString stringWithUTF8String:msl_src];
+        NSString* src = break_self_traps(msl_src);
         if (src) {
             src = [src stringByReplacingOccurrencesOfString:@"[[clang::optnone]] " withString:@""];
             if ([src containsString:@"65536u < "]) {
@@ -247,51 +335,12 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
                                                    withTemplate:@"(1024u < $1)"];
                 }
             }
-            /* Break unreachable Maxwell SELF: BRA SELF traps (e.g. case 1640u: _186 = 1640u; break;) */
-            NSRegularExpression* slre =
-                [NSRegularExpression regularExpressionWithPattern:@"(case ([0-9]+u):\\s*\\{[^{}]*?)(_[0-9]+)\\s*=\\s*\\2;"
-                                                        options:0
-                                                          error:nil];
-            if (slre) {
-                src = [slre stringByReplacingMatchesInString:src
-                                                     options:0
-                                                       range:NSMakeRange(0, src.length)
-                                                withTemplate:@"$1$3 = 4294967295u;"];
-            }
             /* Safety guard on any remaining Metal GPU infinite for(;;) loops on A16 */
             if ([src containsString:@"for (;;)"]) {
                 src = [src stringByReplacingOccurrencesOfString:@"for (;;)"
                                                      withString:@"for (uint _snx_g = 0u; _snx_g < 2048u; _snx_g++)"];
             }
-            /* Apple Silicon Metal caps [[sampler(N)]] at 0..15; remap any sampler(16+) to sampler(0) */
-            if ([src containsString:@"[[sampler(16)]]"]) {
-                NSRegularExpression* s0re =
-                    [NSRegularExpression regularExpressionWithPattern:@"sampler\\s+([A-Za-z0-9_]+)\\s*\\[\\[sampler\\(0\\)\\]\\]"
-                                                            options:0
-                                                              error:nil];
-                NSTextCheckingResult* s0m = s0re ? [s0re firstMatchInString:src options:0 range:NSMakeRange(0, src.length)] : nil;
-                NSString* first_smp = s0m ? [src substringWithRange:[s0m rangeAtIndex:1]] : nil;
-                NSRegularExpression* overre =
-                    [NSRegularExpression regularExpressionWithPattern:@",?\\s*sampler\\s+([A-Za-z0-9_]+)\\s*\\[\\[sampler\\((1[6-9]|[2-9][0-9])\\)\\]\\]"
-                                                            options:0
-                                                              error:nil];
-                if (first_smp && overre) {
-                    NSArray<NSTextCheckingResult*>* matches = [overre matchesInString:src options:0 range:NSMakeRange(0, src.length)];
-                    NSMutableArray<NSString*>* names = [NSMutableArray arrayWithCapacity:matches.count];
-                    for (NSTextCheckingResult* m in matches) {
-                        [names addObject:[src substringWithRange:[m rangeAtIndex:1]]];
-                    }
-                    if (names.count > 0) {
-                        src = [overre stringByReplacingMatchesInString:src
-                                                               options:0
-                                                                 range:NSMakeRange(0, src.length)
-                                                          withTemplate:@""];
-                        for (NSString* nm in names) {
-                            src = [src stringByReplacingOccurrencesOfString:nm withString:first_smp];
-                        }
-                    }
-                }
-            }
+            src = pack_samplers(sh, src);
             if ([src containsString:@"simd_min("]) {
                 NSRegularExpression* re =
                     [NSRegularExpression regularExpressionWithPattern:@"\\(_[0-9]+\\s*\\?\\s*(_[0-9]+)\\s*:\\s*simd_min\\(_[0-9]+\\)\\)"
@@ -308,6 +357,7 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
         spvc_context_destroy(ctx);
         if (!src) return 0;
 
+        const u64 t0 = plat_ns();
         NSError* err = nil;
         MTLCompileOptions* mopts = [[MTLCompileOptions alloc] init];
         /* Maxwell shaders use infinities and NaNs (MUFU.LG2 of zero is -inf): fast math lets the compiler assume
@@ -319,6 +369,10 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
             mopts.fastMathEnabled = NO;
         }
         id<MTLLibrary> lib = [g_mtl.device newLibraryWithSource:src options:mopts error:&err];
+        const u64 ms = (plat_ns() - t0) / 1000000;
+        if (ms > 200)
+            LOGV("mtl: shader %llx took %llu ms to compile (%lu characters)\n", (unsigned long long)sh->key,
+                 (unsigned long long)ms, (unsigned long)src.length);
         if (!lib) {
             WARN_LIMIT(16, "mtl: MTLLibrary compile failed (stage=%d, gva=%llx, key=%llx): %s\n",
                        sh->stage, (unsigned long long)code_gva, (unsigned long long)sh->key,
@@ -404,6 +458,7 @@ static MtlShader* shader_lookup_or_create(u64 code_gva, int stage, u32 max_bytes
     static u64 g_bad_gvas[256];
     static u32 g_bad_n = 0;
     const int xfb_on = (ds && ds->prog.xfb_on && stage == ST_VS) ? 1 : 0;
+    const u64 xfb = xfb_on ? snx_fnv1a(SNX_FNV_BASIS, &ds->xfb, sizeof ds->xfb) | 1 : 0;
     u32 attr_ints = 0, attr_sints = 0;
     if (ds && stage == ST_VS) {
         for (u32 loc = 0; loc < DS_ATTRS && loc < 32; loc++) {
@@ -417,12 +472,13 @@ static MtlShader* shader_lookup_or_create(u64 code_gva, int stage, u32 max_bytes
     }
     const u32 clip_en = (ds && !is_compute && stage == ST_VS && !ds->vp.transform_on)
         ? SNX_SH_WINDOW_XY : 0u;
-    const u64 gh = (code_gva * 0x9e3779b97f4a7c15ull) ^ ((u64)(stage + 1) * 0x517cc1b727220a95ull) ^ (u64)is_compute ^ ((u64)clip_en << 17);
+    const u64 gh = (code_gva * 0x9e3779b97f4a7c15ull) ^ ((u64)(stage + 1) * 0x517cc1b727220a95ull) ^ (u64)is_compute ^ ((u64)clip_en << 17) ^ xfb ^
+                   (fv == &fv0 ? 0 : snx_fnv1a(SNX_FNV_BASIS, fv, sizeof *fv)); /* a draw looks up both forms */
     const u32 gc_idx = (u32)((gh >> 40) & (MTL_SH_GVA_CACHE_N - 1u));
     MtlShGvaCache* gc = &g_sh_gva_cache[gc_idx];
     MtlShader* gsh = gc->sh;
-    if (!xfb_on && gsh && gc->gva == code_gva && gc->stage == stage && gc->is_compute == is_compute &&
-        gc->xfb_on == 0 && gc->ints == attr_ints && gc->sints == attr_sints && gc->clip_en == clip_en &&
+    if (gsh && gc->gva == code_gva && gc->stage == stage && gc->is_compute == is_compute &&
+        gc->xfb == xfb && gc->ints == attr_ints && gc->sints == attr_sints && gc->clip_en == clip_en &&
         !memcmp(&gc->fv, fv, sizeof *fv)) {
         u8 head[MTL_SH_HEAD_BYTES];
         if (gmem_read(code_gva, head, sizeof head) == 0 && snx_fnv1a(SNX_FNV_BASIS, head, sizeof head) == gc->head)
@@ -501,7 +557,7 @@ static MtlShader* shader_lookup_or_create(u64 code_gva, int stage, u32 max_bytes
     pthread_mutex_lock(&g_sh_lock);
     for (MtlShader* s = g_sh_buckets[bucket]; s; s = s->next) {
         if (s->key == key && s->stage == stage) {
-            if (!xfb_on) g_sh_gva_cache[gc_idx] = (MtlShGvaCache){ code_gva, stage, is_compute, 0, attr_ints, attr_sints, clip_en, *fv, head_hash, s };
+            g_sh_gva_cache[gc_idx] = (MtlShGvaCache){ code_gva, stage, is_compute, xfb, attr_ints, attr_sints, clip_en, *fv, head_hash, s };
             pthread_mutex_unlock(&g_sh_lock);
             free(code_buf);
             return s->failed ? NULL : s;
@@ -526,6 +582,20 @@ static MtlShader* shader_lookup_or_create(u64 code_gva, int stage, u32 max_bytes
         sh->si.cs_local[1] = cs->block[1];
         sh->si.cs_local[2] = cs->block[2];
         sh->si.shared_size = (int)cs->shared;
+    }
+    /* the key's fields, for the translators of both consoles */
+    if (ds && ds->prog.xfb_on && eff_stage == ST_VS) sh->si.xfb = ds->xfb;
+    if (eff_stage == ST_FS) {
+        sh->si.tex_int_mask = fv->tex_int;
+        sh->si.tex_sint_mask = fv->tex_sint;
+        sh->si.rt_int_mask = fv->rt_int;
+        sh->si.rt_sint_mask = fv->rt_sint;
+        sh->si.in_unfed_mask = fv->in_unfed;
+    }
+    if (eff_stage == ST_VS) {
+        sh->si.attr_int_mask = attr_ints;
+        sh->si.attr_sint_mask = attr_sints;
+        sh->si.clip_enable = clip_en;
     }
     if (g_shader_sm86) {
         Sm86Program p;
@@ -567,19 +637,6 @@ static MtlShader* shader_lookup_or_create(u64 code_gva, int stage, u32 max_bytes
         g_cb_cs = cs;
         g_cb_stage = stage;
         g_shader_cb_read = mtl_cb_read;
-        if (ds && ds->prog.xfb_on && eff_stage == ST_VS) sh->si.xfb = ds->xfb;
-        if (eff_stage == ST_FS) {
-            sh->si.tex_int_mask = fv->tex_int;
-            sh->si.tex_sint_mask = fv->tex_sint;
-            sh->si.rt_int_mask = fv->rt_int;
-            sh->si.rt_sint_mask = fv->rt_sint;
-            sh->si.in_unfed_mask = fv->in_unfed;
-        }
-        if (eff_stage == ST_VS) {
-            sh->si.attr_int_mask = attr_ints;
-            sh->si.attr_sint_mask = attr_sints;
-            sh->si.clip_enable = clip_en;
-        }
         spv = shader_to_spirv(code_buf, xlate_bytes, eff_stage, &sh->si, &words,
                               SH_FTZ_NATIVE, 0, 0, is_compute ? 1 : 0);
         g_shader_cb_read = NULL;
@@ -587,18 +644,6 @@ static MtlShader* shader_lookup_or_create(u64 code_gva, int stage, u32 max_bytes
         g_cb_cs = NULL;
         pthread_mutex_unlock(&g_cb_lock);
     } else {
-        if (ds && ds->prog.xfb_on && eff_stage == ST_VS) sh->si.xfb = ds->xfb;
-        if (eff_stage == ST_FS) {
-            sh->si.tex_int_mask = fv->tex_int;
-            sh->si.tex_sint_mask = fv->tex_sint;
-            sh->si.rt_int_mask = fv->rt_int;
-            sh->si.rt_sint_mask = fv->rt_sint;
-        }
-        if (eff_stage == ST_VS) {
-            sh->si.attr_int_mask = attr_ints;
-            sh->si.attr_sint_mask = attr_sints;
-            sh->si.clip_enable = clip_en;
-        }
         spv = shader_to_spirv(code_buf, xlate_bytes, eff_stage, &sh->si, &words,
                               SH_FTZ_NATIVE, 0, 0, is_compute ? 1 : 0);
     }
@@ -623,7 +668,7 @@ static MtlShader* shader_lookup_or_create(u64 code_gva, int stage, u32 max_bytes
     pthread_mutex_lock(&g_sh_lock);
     sh->next = g_sh_buckets[bucket];
     g_sh_buckets[bucket] = sh;
-    if (!xfb_on) g_sh_gva_cache[gc_idx] = (MtlShGvaCache){ code_gva, stage, is_compute, 0, attr_ints, attr_sints, clip_en, *fv, head_hash, sh };
+    g_sh_gva_cache[gc_idx] = (MtlShGvaCache){ code_gva, stage, is_compute, xfb, attr_ints, attr_sints, clip_en, *fv, head_hash, sh };
     pthread_mutex_unlock(&g_sh_lock);
 
     return ok ? sh : NULL;

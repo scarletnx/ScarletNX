@@ -3,6 +3,10 @@
 /* Native Metal renderer (Phase 1): MTLDevice, unified memory staging ring, CAMetalLayer presentation, and
    MTLSharedEvent timeline sync satisfying the Renderer interface (gpu/renderer.h). */
 #import "nx/gpu/mtl/mtl_internal.h"
+#include "nx/memory/mem.h"
+#include "nx/gpu/vk/vk.h"
+#include "common/utilities/endian.h"
+#include "nx/gpu/maxwell/maxwell_dma_regs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,7 +76,9 @@ static int mtl_start(void) {
             return 0;
         }
         g_mtl.device = dev;
-        g_mtl.queue = [dev newCommandQueue];
+        /* over the default of 64, commandBuffer waits for the end of one with g_mtl.lock held, and the handler of that end
+           takes the lock: a frame of some 190 passes stopped there. The frames in flight never have this many */
+        g_mtl.queue = [dev newCommandQueueWithMaxCommandBufferCount:1024];
         if (!g_mtl.queue) {
             snprintf(g_mtl.start_failure, sizeof g_mtl.start_failure, "newCommandQueue returned nil");
             WARN("mtl: %s\n", g_mtl.start_failure);
@@ -150,6 +156,12 @@ void mtl_release_drain_done(u64 completed_val) {
             if (e->syncpt_id < 64) atomic_fetch_add_explicit(&g_mtl.syncpt_done[e->syncpt_id], 1, memory_order_release);
             syncpt_incr(e->syncpt_id);
         } else if (e->gva && e->len) {
+            if (e->slots) {
+                const u64 sum = mtl_samples_sum(e->slots, e->slot_count);
+                snx_st_le32(e->data, (u32)sum);
+                if (e->len > 4) snx_st_le32(e->data + 4, (u32)(sum >> 32));
+                free(e->slots);
+            }
             gmem_write(e->gva, e->data, e->len);
         }
         free(e);
@@ -170,7 +182,6 @@ void mtl_cmd_commit(void) {
     }
     const u64 sig = atomic_fetch_add_explicit(&g_mtl.next_event_val, 1, memory_order_acq_rel) + 1;
     if (g_mtl.event) [cb encodeSignalEvent:g_mtl.event value:sig];
-    pthread_mutex_unlock(&g_mtl.lock);
 
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done_cb) {
         if (done_cb.error) {
@@ -197,7 +208,10 @@ void mtl_cmd_commit(void) {
         }
         mtl_release_drain_done(sig);
     }];
+    /* with the lock: another thread's commit between the value and this one would put its command buffer first, and its
+       end would then stand for the end of this one too */
     [cb commit];
+    pthread_mutex_unlock(&g_mtl.lock);
 }
 
 void mtl_cmd_wait_idle(void) {
@@ -213,12 +227,14 @@ void mtl_cmd_wait_idle(void) {
 
 static const char* mtl_start_failure(void) { return g_mtl.start_failure; }
 static const char* mtl_device_name(void) { return g_mtl.device_name; }
-static void mtl_mem_may_have_changed(void) {}
+static void mtl_mem_may_have_changed(void) { vk_ww_new_epoch(); }
 static int mtl_xfb_control(u32 owner, u64 control, u32 what, u32 stride, DrawOwner* o) {
     (void)owner; (void)control; (void)what; (void)stride; (void)o;
     return 0;
 }
-static void mtl_method_barrier(int kind) { (void)kind; }
+static void mtl_method_barrier(int kind) {
+    if (kind == 0) mtl_render_texture_barrier();
+}
 static int mtl_blit(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, int dh, double sx, double sy,
                     double sdx, double sdy) {
     if (!s || !d || !s->addr || !d->addr || dw <= 0 || dh <= 0) return 0;
@@ -271,7 +287,7 @@ static int mtl_blit(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, in
                          destinationLevel:0
                         destinationOrigin:MTLOriginMake((NSUInteger)dx, (NSUInteger)dy, 0)];
                     [blit endEncoding];
-                    mt_d->has_draws = mt_s->has_draws;
+                    mt_d->has_draws = mt_s->has_draws, mt_d->version++;
                     LOG_LIMIT(8, "mtl: depth-blit OK %llx -> %llx (%dx%d)\n",
                               (unsigned long long)s->addr, (unsigned long long)d->addr, dw, dh);
                     pthread_mutex_unlock(&g_mtl.lock);
@@ -311,7 +327,7 @@ static int mtl_blit(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, in
         /* present blit failed, try direct blit as fallback */
         ok = mtl_present_blit_tex(cb, mt_s->tex, mt_d->tex, dx, dy, dw, dh, sx, sy, sdx, sdy);
         if (ok) {
-            mt_d->has_draws = mt_s->has_draws;
+            mt_d->has_draws = mt_s->has_draws, mt_d->version++;
             pthread_mutex_unlock(&g_mtl.lock);
             return 1;
         }
@@ -339,7 +355,7 @@ static int mtl_blit(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, in
                              destinationLevel:0
                             destinationOrigin:MTLOriginMake((NSUInteger)dx, (NSUInteger)dy, 0)];
                         [blit endEncoding];
-                        mt_d->has_draws = mt_s->has_draws;
+                        mt_d->has_draws = mt_s->has_draws, mt_d->version++;
                         pthread_mutex_unlock(&g_mtl.lock);
                         return 1;
                     }
@@ -351,7 +367,7 @@ static int mtl_blit(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, in
         mtl_render_end();
         id<MTLCommandBuffer> cb = mtl_cmd_get();
         int ok = mtl_present_blit_tex(cb, mt_s->tex, mt_d->tex, dx, dy, dw, dh, sx, sy, sdx, sdy);
-        if (ok) mt_d->has_draws = mt_s->has_draws;
+        if (ok) mt_d->has_draws = mt_s->has_draws, mt_d->version++;
         pthread_mutex_unlock(&g_mtl.lock);
         if (ok) return 1;
     }
@@ -368,21 +384,87 @@ static int mtl_blit_filter(const Surf2D* s, const Surf2D* d, int dx, int dy, int
 }
 static int mtl_vic_compose(const VicJob* j) { (void)j; return 0; }
 static int mtl_nvdec_write(const NvdecPic* p) { (void)p; return 0; }
-static int mtl_dma_copy(const GpuDmaOp* o) {
-    if (!o) return 0;
-    /* addr is a GPU virtual address: only gmem_read and gmem_write reach it. Pitch linear to pitch linear, line by
-       line. The rest is not done here, and the caller logs that nothing was copied */
-    if (o->src.bl || o->dst.bl || o->remap || o->fill || o->shuffle || !o->lines || !o->line_in ||
-        o->line_in != o->line_out || !o->src.addr || !o->dst.addr)
-        return 0;
-    mtl_cmd_wait_idle(); /* GPU results over the source land first */
-    u8* line = malloc(o->line_in);
-    if (!line) return 0;
-    for (u32 k = 0; k < o->lines; k++) {
-        gmem_read(o->src.addr + (u64)((i64)k * (i32)o->src.pitch), line, o->line_in);
-        gmem_write(o->dst.addr + (u64)((i64)k * (i32)o->dst.pitch), line, o->line_in);
+/* the n bytes of line y's byte x of a side, in runs that stay contiguous: 16 bytes of a GOB's row in a block linear
+   surface, whose lines past its height read as 0 and take no writes */
+static void dma_line(const GpuDmaSide* s, u32 y, u8* line, u32 n, int write) {
+    if (!s->bl) {
+        const u64 at = s->addr + (u64)((i64)y * gpu_dma_pitch(s));
+        if (write)
+            gmem_write_raw(at, line, n);
+        else
+            gmem_read_raw(at, line, n);
+        return;
     }
-    free(line);
+    if (s->oy + y >= s->h) {
+        if (!write) memset(line, 0, n);
+        return;
+    }
+    const u64 row = s->addr + bl_offset(0, s->oy + y, s->z, s->wb, s->h, s->bh, s->bd);
+    for (u32 x = 0, k; x < n; x += k) {
+        const u64 at = row + bl_offset(s->ox + x, 0, 0, s->wb, s->h, s->bh, s->bd);
+        k = 16u - ((s->ox + x) & 15u);
+        if (k > n - x) k = n - x;
+        if (write)
+            gmem_write_raw(at, line + x, k);
+        else
+            gmem_read_raw(at, line + x, k);
+    }
+}
+/* the remap of a line: each component of out from a component of in, constant A or B, or left as it is. A component
+   that the source does not have is 0 */
+static void dma_remap_line(const GpuDmaOp* o, const u8* in, u8* out) {
+    for (u32 i = 0; i < o->width; i++, out += o->cs * o->nd)
+        for (u32 k = 0; k < o->nd; k++) {
+            const u32 sel = o->sel[k];
+            u8 c[4] = {0};
+            if (sel >= REMAP_SWIZZLE_NO_WRITE) continue;
+            if (sel == REMAP_SWIZZLE_CONST_A || sel == REMAP_SWIZZLE_CONST_B)
+                snx_st_le32(c, sel == REMAP_SWIZZLE_CONST_A ? o->const_a : o->const_b);
+            else if (!o->fill && sel < o->ns)
+                memcpy(c, in + (i * o->ns + sel) * o->cs, o->cs);
+            memcpy(out + k * o->cs, c, o->cs);
+        }
+}
+/* A launch of the copy engine, done in guest memory.
+   shortcut: the CPU moves the bytes, because textures are made from guest memory on the CPU too; a kernel when they are
+   not. A render target's texels are not in guest memory, so a copy from one gives the bytes under it */
+static int mtl_dma_copy(const GpuDmaOp* o) {
+    if (!o || !o->lines || !o->line_out || (!o->fill && !o->line_in) || !o->dst.addr || (!o->fill && !o->snap && !o->src.addr))
+        return 0;
+    const int remap = o->remap && (o->fill || o->shuffle);
+    if (!remap && o->line_in != o->line_out) return 0;
+    const u32 lines = o->lines;
+    const u64 in_bytes = o->fill ? 0 : (u64)o->line_in * lines;
+    u8* in = malloc((size_t)in_bytes + o->line_out); /* the source's lines, and a line of the destination */
+    if (!in) return 0;
+    u8* out = in + in_bytes;
+    u64 b[2];
+    if (!o->fill && o->snap) {
+        const int packed = gpu_dma_sparse(&o->src, lines, o->line_in);
+        const i64 low = gpu_dma_low(&o->src, lines);
+        for (u32 y = 0; y < lines; y++)
+            memcpy(in + (u64)y * o->line_in,
+                   o->snap + (packed ? (u64)y * o->line_in : (u64)((i64)y * gpu_dma_pitch(&o->src) - low)), o->line_in);
+    }
+    if ((!o->fill && !o->snap) || o->keep) mtl_cmd_wait_idle(); /* GPU results over what is read land first */
+    if (!o->fill && !o->snap) {
+        gpu_dma_side_bounds(&o->src, lines, o->line_in, b);
+        gmem_need(b[0], b[1] - b[0]);
+        for (u32 y = 0; y < lines; y++) dma_line(&o->src, y, in + (u64)y * o->line_in, o->line_in, 0);
+    }
+    gpu_dma_side_bounds(&o->dst, lines, o->line_out, b);
+    gmem_before_write(b[0], b[1] - b[0], 0);
+    for (u32 y = 0; y < lines; y++) {
+        u8* line = o->fill ? NULL : in + (u64)y * o->line_in;
+        if (remap) {
+            if (o->keep) dma_line(&o->dst, y, out, o->line_out, 0);
+            dma_remap_line(o, line, out);
+            line = out;
+        }
+        dma_line(&o->dst, y, line, o->line_out, 1);
+    }
+    gpu_mem_written(b[0], b[1] - b[0]);
+    free(in);
     mtl_tex_invalidate(o->dst.addr);
     return 1;
 }
@@ -446,6 +528,18 @@ static void mtl_stream_incr(u32 id) {
     if (immediate) mtl_release_drain_done(done);
 }
 
+/* Queues e behind the work recorded so far. The caller holds g_mtl.lock, which this releases. */
+static void mtl_release_queue(MtlReleaseEntry* e) {
+    e->event_val = atomic_load_explicit(&g_mtl.next_event_val, memory_order_relaxed) + (g_mtl.active_cb ? 1 : 0);
+    if (g_mtl.rel_tail) g_mtl.rel_tail->next = e;
+    else g_mtl.rel_head = e;
+    g_mtl.rel_tail = e;
+    const u64 done = atomic_load_explicit(&g_mtl.done_event_val, memory_order_acquire);
+    const int immediate = (!g_mtl.active_cb && e->event_val <= done);
+    pthread_mutex_unlock(&g_mtl.lock);
+    if (immediate) mtl_release_drain_done(done);
+}
+
 static void mtl_release_write(u64 gva, const void* data, u32 len) {
     if (!gva || !data || !len) return;
     if (len > sizeof(((MtlReleaseEntry*)0)->data)) {
@@ -459,14 +553,7 @@ static void mtl_release_write(u64 gva, const void* data, u32 len) {
     e->len = len;
     memcpy(e->data, data, len);
     pthread_mutex_lock(&g_mtl.lock);
-    e->event_val = atomic_load_explicit(&g_mtl.next_event_val, memory_order_relaxed) + (g_mtl.active_cb ? 1 : 0);
-    if (g_mtl.rel_tail) g_mtl.rel_tail->next = e;
-    else g_mtl.rel_head = e;
-    g_mtl.rel_tail = e;
-    const u64 done = atomic_load_explicit(&g_mtl.done_event_val, memory_order_acquire);
-    const int immediate = (!g_mtl.active_cb && e->event_val <= done);
-    pthread_mutex_unlock(&g_mtl.lock);
-    if (immediate) mtl_release_drain_done(done);
+    mtl_release_queue(e);
 }
 
 static void mtl_release_need(u64 a, u64 n) {
@@ -479,12 +566,35 @@ static u32 mtl_release_value(u32 id) {
     return atomic_load_explicit(&g_mtl.syncpt_done[id], memory_order_acquire);
 }
 static u32 mtl_release_value_at_least(u32 id) { return mtl_release_value(id); }
-static int mtl_render_predicate(u64 a, int equal, u32* pred) { (void)a; (void)equal; (void)pred; return -1; }
+/* Metal has no conditional rendering. While a count that the comparison needs is pending, the draws run: that is what
+   a visible object gives, and a wait here would stop the GPU at each test. */
+static int mtl_render_predicate(u64 a, int equal, u32* pred) {
+    (void)equal;
+    (void)pred;
+    int pending = 0;
+    pthread_mutex_lock(&g_mtl.lock);
+    for (const MtlReleaseEntry* e = g_mtl.rel_head; e && !pending; e = e->next)
+        pending = e->slots && (e->gva == a || e->gva == a + 16);
+    pthread_mutex_unlock(&g_mtl.lock);
+    return pending ? 1 : -1;
+}
 static void mtl_render_predicate_drop(u32 pred) { (void)pred; }
-static void mtl_samples_reset(u32 owner) { (void)owner; }
-static void mtl_samples_enable(u32 owner, int on) { (void)owner; (void)on; }
 static int mtl_samples_report(u32 owner, u64 gva, u32 len, u64 ticks) {
-    (void)owner; (void)gva; (void)len; (void)ticks; return 0;
+    if (!gva || (len != 4 && len != 16)) return 0;
+    MtlReleaseEntry* e = (MtlReleaseEntry*)calloc(1, sizeof *e);
+    if (!e) return 0;
+    pthread_mutex_lock(&g_mtl.lock);
+    e->slots = mtl_samples_take(owner, &e->slot_count);
+    if (!e->slots) {
+        pthread_mutex_unlock(&g_mtl.lock);
+        free(e);
+        return 0;
+    }
+    e->gva = gva;
+    e->len = len;
+    snx_st_le64(e->data + 8, ticks);
+    mtl_release_queue(e);
+    return 1;
 }
 static void mtl_stream_end(void) { mtl_cmd_commit(); }
 static void mtl_release_retire(u32 id) {

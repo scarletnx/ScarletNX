@@ -3,6 +3,7 @@
 /* Native Metal compute renderer (Phase 2): caches MTLComputePipelineState, binds constant buffers via the shared
    staging ring, and dispatches threadgroups through MTLComputeCommandEncoder. */
 #import "nx/gpu/mtl/mtl_internal.h"
+#include "nx/memory/mem.h"
 #include <stdlib.h>
 #include <string.h>
 #include "nx/runtime/platform/log.h"
@@ -93,8 +94,8 @@ static u32 cs_read_cbuf_word(const DispatchState* d, u32 bank, u32 byte_off) {
 }
 
 void mtl_compute_dispatch(const DispatchState* d) {
-    if (!d || !d->code || d->indirect) return;
-    if (!d->grid[0] || !d->grid[1] || !d->grid[2]) return;
+    if (!d || !d->code) return;
+    if (!d->indirect && (!d->grid[0] || !d->grid[1] || !d->grid[2])) return;
     if (!d->block[0] || !d->block[1] || !d->block[2]) return;
 
     MtlShader* cs = mtl_shader_get_compute_ds(d->code, d->code_bytes, d);
@@ -105,6 +106,11 @@ void mtl_compute_dispatch(const DispatchState* d) {
     /* End any open render pass before switching to compute encoder */
     pthread_mutex_lock(&g_mtl.lock);
     mtl_render_end();
+    if (cs && d->tex_pool)
+        for (u32 ti = 0; ti < cs->ntex_active; ti++) {
+            const ShTex* st = &cs->si.tex[cs->tex_slots[ti]];
+            mtl_tex_crop(d->tex_pool, d->tex_max, cs_read_cbuf_word(d, st->bindless ? st->bl_cbuf : d->tex_bank, st->cbuf_off * 4u));
+        }
     atomic_fetch_add_explicit(&g_mtl.stat_dispatches, 1, memory_order_relaxed);
 
     @autoreleasepool {
@@ -151,7 +157,8 @@ void mtl_compute_dispatch(const DispatchState* d) {
                     u32 bank = st->bindless ? st->bl_cbuf : d->tex_bank;
                     u32 h = cs_read_cbuf_word(d, bank, st->cbuf_off * 4u);
                     if (h) {
-                        tex = mtl_tex_for_handle(d->tex_pool, d->tex_max, h);
+                        tex = mtl_tex_texels(d->tex_pool, d->tex_max, h, (int)(cs->si.tex_int_mask >> i & 1));
+                        if (!tex) tex = mtl_tex_for_handle(d->tex_pool, d->tex_max, h);
                         smp = mtl_sampler_for_tsc(d->smp_pool, d->smp_max, (h >> 20) & 0xFFFu, st->shadow != 0);
                     }
                     if (tex == fallback) {
@@ -164,16 +171,12 @@ void mtl_compute_dispatch(const DispatchState* d) {
             }
         }
 
-        /* Bind compute storage images (image2D/image3D) - disabled while isolating blank 3D scene */
-        for (int i = 0; i < 0 && i < cs->si.nimg && i < 8; i++) {
-            u32 mi = cs->img_bind[i];
-            if (mi == UINT32_MAX || mi >= 64) continue;
-            u32 bank = cs->si.img[i].bindless ? cs->si.img[i].bl_cbuf : d->tex_bank;
-            u32 h = d->tex_pool ? cs_read_cbuf_word(d, bank, cs->si.img[i].cbuf_off * 4u) : 0;
-            id<MTLTexture> tex = h ? mtl_tex_for_handle(d->tex_pool, d->tex_max, h) : nil;
-            if (tex && (tex.usage & MTLTextureUsageShaderWrite)) {
-                [enc setTexture:tex atIndex:mi];
-            }
+        for (int i = 0; i < cs->si.nimg && i < 8; i++) {
+            const u32 mi = cs->img_bind[i];
+            if (mi == UINT32_MAX || !d->tex_pool) continue;
+            const u32 bank = cs->si.img[i].bindless ? cs->si.img[i].bl_cbuf : d->tex_bank;
+            id<MTLTexture> tex = mtl_tex_image(d->tex_pool, d->tex_max, cs_read_cbuf_word(d, bank, cs->si.img[i].cbuf_off * 4u));
+            if (tex) [enc setTexture:tex atIndex:mi];
         }
 
         /* Bind compute storage buffers (SSBOs) from constant buffer descriptors using persistent GPU buffers */
@@ -199,7 +202,8 @@ void mtl_compute_dispatch(const DispatchState* d) {
             if ((cs->si.gbuf_wmask >> i) & 1u) {
                 sbuf = mtl_mem_gpu_buf(addr, sz, 1, &boff);
             } else {
-                sbuf = mtl_mem_gpu_buf(addr, sz, 0, &boff);
+                sbuf = mtl_mem_snapshot(slot, addr, sz, 16, &boff);
+                if (!sbuf) sbuf = mtl_mem_gpu_buf(addr, sz, 0, &boff);
                 if (!sbuf) sbuf = mtl_mem_stage_guest(slot, addr, sz, 16, &boff);
             }
             if (sbuf) [enc setBuffer:sbuf offset:boff atIndex:mb];
@@ -218,8 +222,15 @@ void mtl_compute_dispatch(const DispatchState* d) {
             if (sm <= 32768u) [enc setThreadgroupMemoryLength:sm atIndex:0];
         }
 
-        [enc dispatchThreadgroups:MTLSizeMake(d->grid[0], d->grid[1], d->grid[2])
-            threadsPerThreadgroup:MTLSizeMake(d->block[0], d->block[1], d->block[2])];
+        const MTLSize block = MTLSizeMake(d->block[0], d->block[1], d->block[2]);
+        if (d->indirect) {
+            size_t at = 0;
+            id<MTLBuffer> grid = mtl_mem_snapshot(slot, d->indirect, 12, 16, &at);
+            if (!grid) grid = mtl_mem_guest_buf(d->indirect, 12, 0, &at);
+            if (!grid) grid = mtl_mem_stage_guest(slot, d->indirect, 12, 16, &at);
+            if (grid) [enc dispatchThreadgroupsWithIndirectBuffer:grid indirectBufferOffset:at threadsPerThreadgroup:block];
+        } else
+            [enc dispatchThreadgroups:MTLSizeMake(d->grid[0], d->grid[1], d->grid[2]) threadsPerThreadgroup:block];
         [enc endEncoding];
     }
     pthread_mutex_unlock(&g_mtl.lock);

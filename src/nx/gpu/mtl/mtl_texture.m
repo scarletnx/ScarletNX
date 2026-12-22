@@ -3,6 +3,7 @@
 /* Native Metal render target & texture cache: NVN/Maxwell RT/zeta format codes -> MTLPixelFormat, private GPU
    render targets with ShaderRead|ShaderWrite|RenderTarget usage, and lookup by guest VA. */
 #import "nx/gpu/mtl/mtl_internal.h"
+#include "nx/gpu/vk/vk.h"
 #include "nx/gpu/mtl/mtl_bcn.h"
 #include <math.h>
 #include <stdlib.h>
@@ -27,9 +28,36 @@ typedef struct MtlHandleCache {
     u32 handle;
     u32 frame;
     u8 is_scaled;
-    __unsafe_unretained id<MTLTexture> tex;
+    id<MTLTexture> tex;
 } MtlHandleCache;
+static _Atomic u64 g_tex_restale; /* textures made again as guest memory changed */
 static MtlHandleCache g_handle_cache[MTL_HANDLE_CACHE_N];
+static u32 g_handle_cache_frame = UINT32_MAX;
+
+static u32 g_targets_made; /* counts the render targets made */
+static void hc_put(u32 idx, u64 pool, u32 handle, u32 frame, u8 scaled, id<MTLTexture> tex) {
+    MtlHandleCache* e = &g_handle_cache[idx];
+    e->pool = pool;
+    e->handle = handle;
+    e->frame = frame;
+    e->is_scaled = scaled;
+    e->tex = tex;
+}
+
+static void hc_begin_frame(u32 frame) {
+    if (g_handle_cache_frame == frame) return;
+    g_handle_cache_frame = frame;
+    for (u32 i = 0; i < MTL_HANDLE_CACHE_N; i++) {
+        MtlHandleCache* e = &g_handle_cache[i];
+        if (e->tex && (u32)(frame - e->frame) >= MTL_FRAMES_IN_FLIGHT) {
+            e->tex = nil;
+            e->pool = 0;
+            e->handle = 0;
+            e->frame = 0;
+            e->is_scaled = 0;
+        }
+    }
+}
 static pthread_mutex_t g_tex_lock = PTHREAD_MUTEX_INITIALIZER;
 
 int mtl_pixel_format_int_class(MTLPixelFormat f) {
@@ -230,6 +258,7 @@ void mtl_tex_invalidate(u64 gva) {
                     }
                 }
                 *pp = t->next;
+                if (t->crop) t->crop->tex = nil, free(t->crop);
                 t->tex = nil;
                 free(t);
             } else {
@@ -240,6 +269,7 @@ void mtl_tex_invalidate(u64 gva) {
     pthread_mutex_unlock(&g_tex_lock);
 }
 
+static void tex_parts_clear(void);
 void mtl_tex_shutdown(void) {
     for (u32 i = 0; i < MTL_HANDLE_CACHE_N; i++) {
         g_handle_cache[i].tex = nil;
@@ -262,6 +292,7 @@ void mtl_tex_shutdown(void) {
     pthread_mutex_unlock(&g_tex_lock);
     g_default_sampler = nil;
     g_fallback_tex = nil;
+    tex_parts_clear();
     g_fallback_tex_3d = nil;
 }
 
@@ -310,6 +341,12 @@ static pthread_mutex_t g_smp_lock = PTHREAD_MUTEX_INITIALIZER;
 id<MTLSamplerState> mtl_sampler_for_tsc(u64 pool, u32 max, u32 idx, int shadow) {
     u32 tsc[8];
     if (!pool || idx > max || gmem_read(pool + (u64)idx * 32u, tsc, sizeof tsc) != 0) return g_default_sampler;
+    /* the compare mode is what the shader declares (vk_tex_bind_sampler): a shadow sampler compares with LEQUAL when
+       its TSC names no function, any other sampler does not compare */
+    if (shadow) {
+        if (!((tsc[0] >> 9) & 1)) tsc[0] = (tsc[0] & ~(7u << 10)) | 1u << 9 | 3u << 10;
+    } else
+        tsc[0] &= ~(1u << 9);
     u32 j = (u32)snx_fnv1a(SNX_FNV_BASIS, tsc, sizeof tsc) & (MTL_SMP_TAB - 1);
     pthread_mutex_lock(&g_smp_lock);
     for (u32 probe = 0; probe < MTL_SMP_TAB && g_smp_tab[j].s; probe++, j = (j + 1) & (MTL_SMP_TAB - 1)) {
@@ -335,12 +372,6 @@ id<MTLSamplerState> mtl_sampler_for_tsc(u64 pool, u32 max, u32 idx, int shadow) 
         sd.rAddressMode = mtl_wrap(sf.wrap_p);
         float minl = (float)sf.min_lod / 256.f, maxl = (float)sf.max_lod / 256.f;
         sd.lodMinClamp = minl;
-    /* the compare mode is what the shader declares (vk_tex_bind_sampler): a shadow sampler compares with LEQUAL when
-       its TSC names no function, any other sampler does not compare */
-    if (shadow) {
-        if (!((tsc[0] >> 9) & 1)) tsc[0] = (tsc[0] & ~(7u << 10)) | 1u << 9 | 3u << 10;
-    } else
-        tsc[0] &= ~(1u << 9);
         sd.lodMaxClamp = sf.mip <= 1 ? minl + 0.25f : (maxl < minl ? minl : maxl);
         if (sf.mip >= 2 && sf.anisotropy && !sf.compare) sd.maxAnisotropy = (NSUInteger)aniso_lut[sf.anisotropy];
         if (sf.compare) sd.compareFunction = k_tsc_cmp[sf.compare_op & 7];
@@ -463,6 +494,7 @@ MtlTex* mtl_tex_get_rt(const DsSurf* s) {
         pthread_mutex_lock(&g_tex_lock);
         entry->next = g_tex_buckets[bucket];
         g_tex_buckets[bucket] = entry;
+        g_targets_made++;
         pthread_mutex_unlock(&g_tex_lock);
         atomic_fetch_add_explicit(&g_tex_cache_misses, 1, memory_order_relaxed);
         return entry;
@@ -775,10 +807,23 @@ static MTLPixelFormat tic_fmt_to_mtl(u32 w0, u32 srgb, u32* out_bpp, u32* out_bw
 /* A 2D array texture over render targets: a guest array (one TIC, layers a fixed stride apart) is drawn as one 2D
    target for each layer, and sampled as one array. Gives the array texture and makes each layer's target a slice of
    it; later passes then draw straight into the slices. NULL when the texels' size is not known. */
+static u32 align_up32(u32 v, u32 a) { return (v + a - 1) & ~(a - 1); }
 static u32 mtl_fmt_bytes(MTLPixelFormat f) {
     switch (f) {
     case MTLPixelFormatR8Unorm: return 1;
+    case MTLPixelFormatR16Unorm:
+    case MTLPixelFormatR16Float:
+    case MTLPixelFormatDepth16Unorm:
+    case MTLPixelFormatRG8Unorm: return 2;
+    case MTLPixelFormatRGBA16Unorm:
+    case MTLPixelFormatRG32Float:
     case MTLPixelFormatRGBA16Float: return 8;
+    case MTLPixelFormatRGBA32Float: return 16;
+    case MTLPixelFormatRG16Unorm:
+    case MTLPixelFormatRG16Snorm:
+    case MTLPixelFormatRG16Float:
+    case MTLPixelFormatRGB10A2Unorm:
+    case MTLPixelFormatRGB9E5Float:
     case MTLPixelFormatDepth32Float:
     case MTLPixelFormatDepth32Float_Stencil8:
     case MTLPixelFormatRGBA8Unorm:
@@ -848,6 +893,290 @@ static id<MTLTexture> mtl_tex_rt_array(MtlTex* base, u32 layers, u32 block_log2)
     }
 }
 
+static int tic_is_block_format(u32 fmt7) {
+    return fmt7 == 0x10u || fmt7 == 0x11u || fmt7 == 0x17u || (fmt7 >= 0x24u && fmt7 <= 0x28u) || fmt7 >= 0x40u;
+}
+
+/* The cached texture that the TIC names: a render target at its address whose texels can be read in the TIC's format,
+   or a texture made from guest memory by the same TIC fields. The newest entry is the first in its bucket. */
+/* A texture of layers or levels that the game draws one by one, each a target of its own at the address of its part of
+   the layout: a cube of reflections, a face and a level in each frame. The texture is made from guest memory, and the
+   targets are copied over their parts before a pass that samples it (tex_parts_update). Without this, a shader read
+   the first face alone, which is no cube, and the walls of a cave had no light from around them */
+#define TEX_PARTS_N   4096u
+#define TEX_PARTS_MAX 96u
+typedef struct {
+    u32 tic[8];
+    u32 targets_made; /* g_targets_made when the parts were looked for */
+    u32 n;            /* 0: no part of it is a target */
+    id<MTLTexture> tex;
+    struct TexPart {
+        u64 gva;
+        u32 version;
+        u16 w, h, layer, level;
+    }* part; /* TEX_PARTS_MAX of them, once there is one */
+} TexParts;
+static TexParts g_tex_parts[TEX_PARTS_N];
+static int g_guest_only; /* mtl_tex_for_handle_ex makes the texture from guest memory: no target serves */
+static void tex_parts_clear(void) {
+    for (u32 i = 0; i < TEX_PARTS_N; i++) {
+        free(g_tex_parts[i].part);
+        g_tex_parts[i] = (TexParts){0};
+    }
+}
+static TexParts* tex_parts_slot(const u32 tic[8]) { /* the entry of a descriptor, or the one it can take */
+    const u32 h = (u32)snx_fnv1a(SNX_FNV_BASIS, tic, 32);
+    for (u32 k = 0; k < 8; k++) {
+        TexParts* tp = &g_tex_parts[(h + k) & (TEX_PARTS_N - 1)];
+        if (!memcmp(tp->tic, tic, sizeof tp->tic) || !(tp->tic[0] | tp->tic[1])) return tp;
+    }
+    return &g_tex_parts[(h + (h >> 16) % 8) & (TEX_PARTS_N - 1)];
+}
+
+static MtlTex* tex_find_for_tic(const TicFields* f) {
+    const u32 fmt7 = f->format & 0x7Fu, bucket = (u32)((f->address >> 12) & (MTL_TEX_BUCKETS - 1));
+    const int block = tic_is_block_format(fmt7);
+    u32 bytes = 0;
+    if (tic_fmt_to_mtl(f->format, 0, &bytes, NULL, NULL) == MTLPixelFormatInvalid) bytes = 0;
+    MtlTex* other_size = NULL;
+    pthread_mutex_lock(&g_tex_lock);
+    for (MtlTex* t = g_tex_buckets[bucket]; t; t = t->next) {
+        if (t->gva != f->address || !t->tex) continue;
+        const int same_size = (t->w == f->width || t->orig_w == f->width) && (t->h == f->height || t->orig_h == f->height);
+        if (t->uploaded) {
+            if (!same_size || t->nvn_fmt != f->format || t->up_type != f->type || t->up_depth != f->depth ||
+                t->up_levels != f->levels || t->up_view != (f->base_level | f->max_level << 4))
+                continue;
+        } else if (g_guest_only || block || (bytes && mtl_fmt_bytes(t->mtl_fmt) && mtl_fmt_bytes(t->mtl_fmt) != bytes))
+            continue; /* a target that the game freed: its memory holds another texture now */
+        else if (!same_size) {
+            if (!other_size) other_size = t;
+            continue;
+        }
+        pthread_mutex_unlock(&g_tex_lock);
+        return t;
+    }
+    pthread_mutex_unlock(&g_tex_lock);
+    return other_size;
+}
+
+/* Whether guest memory changed since the texture was made from it. Each epoch of the CPU's writes asks once. */
+static int tex_upload_is_stale(MtlTex* t) {
+    const u32 epoch = vk_ww_epoch();
+    if (t->up_epoch == epoch && gpu_mem_generation() == t->up_gen) return 0;
+    if (gpu_mem_dirty_since(t->up_gen, t->gva, t->up_size)) return 1;
+    if (t->up_host) {
+        vk_lock();
+        const int written = vk_written_since(t->up_host, t->up_size, t->up_written);
+        vk_unlock();
+        if (written > 0) return 1;
+    }
+    t->up_epoch = epoch;
+    return 0;
+}
+
+/* The crop of the target t that the descriptor f samples, or NULL where it samples t itself. A crop is only for a width
+   that the padding of a row to a GOB explains: the 3D engine takes a target's width with the padding, and a shader's
+   normalized coordinates count from the width without it. One game keeps its exposure in a texture of 2x1 of 16 bytes
+   each. Its tone map read past both texels of a 4x1 target, found no exposure, and drew a character in plain white */
+static MtlTex* tex_crop_of(MtlTex* t, const TicFields* f) {
+    if (!t || !t->tex || t->uploaded || (f->type != 1 && f->type != 7) || (f->format & 0x7Fu) == 0x0Eu) return NULL;
+    const u32 bpp = mtl_fmt_bytes(t->mtl_fmt);
+    if (!bpp || f->width >= t->orig_w || f->height > t->orig_h || align_up32(f->width * bpp, 64) != t->orig_w * bpp) return NULL;
+    if (t->crop && t->crop->orig_w == f->width && t->crop->orig_h == f->height) return t->crop;
+    if (!t->crop) t->crop = calloc(1, sizeof *t->crop);
+    MtlTex* c = t->crop;
+    if (!c) return NULL;
+    MTLTextureDescriptor* td = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:t->tex.pixelFormat
+                                     width:MAX((u64)f->width * t->w / t->orig_w, 1)
+                                    height:MAX((u64)f->height * t->h / t->orig_h, 1)
+                                 mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageShaderRead;
+    *c = (MtlTex){.gva = t->gva, .w = (u32)td.width, .h = (u32)td.height, .orig_w = f->width, .orig_h = f->height,
+                  .nvn_fmt = t->nvn_fmt, .is_depth = t->is_depth, .mtl_fmt = t->mtl_fmt, .has_draws = 1,
+                  .crop_version = t->version - 1};
+    c->tex = [g_mtl.device newTextureWithDescriptor:td];
+    return c->tex ? c : NULL;
+}
+/* Brings the crop that the handle samples up to date. Called before the draw's pass or the dispatch's encoder opens: the
+   copy ends the pass that is open. */
+/* the target that is part of the texture f: at gva, of w by h texels, its rows possibly padded to a GOB */
+static MtlTex* tex_part_target(u64 gva, u32 w, u32 h, u32 bpp, MTLPixelFormat fmt) {
+    MtlTex* hit = NULL;
+    pthread_mutex_lock(&g_tex_lock);
+    for (MtlTex* t = g_tex_buckets[(u32)((gva >> 12) & (MTL_TEX_BUCKETS - 1))]; t && !hit; t = t->next)
+        if (t->gva == gva && !t->uploaded && t->tex && t->w == t->orig_w && t->tex.pixelFormat == fmt &&
+            t->tex.textureType == MTLTextureType2D && t->h == h && (t->w == w || t->w == align_up32(w * bpp, 64) / bpp))
+            hit = t;
+    pthread_mutex_unlock(&g_tex_lock);
+    return hit;
+}
+static void tex_parts_update(const u32 tic[8], const TicFields* f, u64 pool, u32 max, u32 handle) {
+    u32 bpp, bw, bh;
+    if (f->header != 3 || f->type == 2 || f->type == 7 || f->type == 0 || f->tile_w ||
+        !(f->levels > 1 || f->type == 3 || f->type == 8)) /* layers alone: mtl_tex_rt_array */
+        return;
+    TexParts* tp = tex_parts_slot(tic);
+    const int same = !memcmp(tp->tic, tic, sizeof tp->tic);
+    if (!same || tp->targets_made != g_targets_made) {
+        const MTLPixelFormat fmt = tic_fmt_to_mtl(f->format, f->srgb, &bpp, &bw, &bh);
+        const u32 layers = f->type == 3 ? 6 : f->type == 5 ? f->depth : f->type == 8 ? 6 * f->depth : 1;
+        const u32 levels = MIN(f->levels, 16u);
+        size_t off[16] = {0};
+        if (!same) {
+            free(tp->part);
+            *tp = (TexParts){0};
+            memcpy(tp->tic, tic, sizeof tp->tic);
+        }
+        tp->targets_made = g_targets_made;
+        if (fmt == MTLPixelFormatInvalid || bw != 1 || bh != 1) return;
+        const size_t stride = mtl_bl_layer_bytes(f->width, f->height, 1, 1, 1, bpp, f->block_h, f->block_d, 0, levels, off);
+        u32 n = 0, beyond = 0; /* beyond: parts other than the first, which alone is the target of a plain texture */
+        for (u32 l = 0; l < layers; l++)
+            for (u32 m = 0; m < levels && n < TEX_PARTS_MAX; m++) {
+                const u32 w = MAX(f->width >> m, 1u), h = MAX(f->height >> m, 1u);
+                const u64 gva = f->address + l * stride + off[m];
+                if (!tex_part_target(gva, w, h, bpp, fmt)) continue;
+                if (!tp->part && !(tp->part = calloc(TEX_PARTS_MAX, sizeof *tp->part))) return;
+                if (n >= tp->n || tp->part[n].gva != gva) tp->part[n].version = ~0u; /* no target's: it is copied */
+                tp->part[n].gva = gva;
+                tp->part[n].w = (u16)w, tp->part[n].h = (u16)h, tp->part[n].layer = (u16)l, tp->part[n].level = (u16)m;
+                n++;
+                beyond |= l | m;
+            }
+        tp->n = beyond ? n : 0;
+        if (tp->n && !tp->tex) {
+            g_guest_only = 1;
+            id<MTLTexture> made = mtl_tex_for_handle_ex(pool, max, handle, NULL);
+            g_guest_only = 0;
+            const MTLTextureType want = f->type == 3   ? MTLTextureTypeCube
+                                        : f->type == 5 ? MTLTextureType2DArray
+                                        : f->type == 8 ? MTLTextureTypeCubeArray
+                                                       : MTLTextureType2D;
+            tp->tex = made.textureType == want && made.pixelFormat == fmt ? made : nil;
+            LOG("mtl: a texture of %u layers and %u levels at %llx has %u parts that are targets%s\n", layers, levels,
+                (unsigned long long)f->address, tp->n, tp->tex ? "" : ", but it could not be made");
+        }
+    }
+    if (!tp->n || !tp->tex) return;
+    id<MTLTexture> full = tp->tex.parentTexture ? tp->tex.parentTexture : tp->tex;
+    id<MTLBlitCommandEncoder> blit = nil;
+    tic_fmt_to_mtl(f->format, f->srgb, &bpp, &bw, &bh);
+    for (u32 k = 0; k < tp->n; k++) {
+        MtlTex* t = tex_part_target(tp->part[k].gva, tp->part[k].w, tp->part[k].h, bpp, full.pixelFormat);
+        if (!t || t->version == tp->part[k].version || tp->part[k].level >= full.mipmapLevelCount) continue;
+        if (!blit) {
+            mtl_render_end();
+            blit = [mtl_cmd_get() blitCommandEncoder];
+        }
+        [blit copyFromTexture:t->tex
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(tp->part[k].w, tp->part[k].h, 1)
+                    toTexture:full
+             destinationSlice:tp->part[k].layer
+             destinationLevel:tp->part[k].level
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        tp->part[k].version = t->version;
+    }
+    [blit endEncoding];
+}
+
+void mtl_tex_crop(u64 tex_pool, u32 tex_max, u32 handle) {
+    const u32 idx = handle & 0xFFFFFu;
+    u32 tic[8];
+    if (!handle || !tex_pool || idx > tex_max || gmem_read(tex_pool + (u64)idx * 32u, tic, sizeof tic) != 0) return;
+    TicFields f;
+    tic_decode(tic, &f);
+    if (!f.address || !f.width || !f.height) return;
+    pthread_mutex_lock(&g_mtl.lock);
+    tex_parts_update(tic, &f, tex_pool, tex_max, handle);
+    MtlTex* t = tex_find_for_tic(&f);
+    MtlTex* c = tex_crop_of(t, &f);
+    if (c && c->crop_version != t->version) {
+        mtl_render_end();
+        id<MTLBlitCommandEncoder> blit = [mtl_cmd_get() blitCommandEncoder];
+        [blit copyFromTexture:t->tex
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(c->w, c->h, 1)
+                    toTexture:c->tex
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        c->crop_version = t->version;
+    }
+    pthread_mutex_unlock(&g_mtl.lock);
+}
+
+static void tex_drop(MtlTex* t) {
+    pthread_mutex_lock(&g_tex_lock);
+    MtlTex** pp = &g_tex_buckets[(u32)((t->gva >> 12) & (MTL_TEX_BUCKETS - 1))];
+    while (*pp && *pp != t) pp = &(*pp)->next;
+    if (*pp) *pp = t->next;
+    pthread_mutex_unlock(&g_tex_lock);
+    if (t->crop) t->crop->tex = nil, free(t->crop);
+    t->tex = nil;
+    free(t);
+}
+
+static MTLTextureSwizzleChannels tic_swizzle(u32 format) {
+    static const u8 map[8] = {MTLTextureSwizzleZero,  MTLTextureSwizzleZero, MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                              MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha, MTLTextureSwizzleOne, MTLTextureSwizzleOne};
+    return MTLTextureSwizzleChannelsMake(map[format >> 19 & 7], map[format >> 22 & 7], map[format >> 25 & 7],
+                                         map[format >> 28 & 7]);
+}
+/* A buffer texture (a descriptor of header 0): texels of guest memory with no layout, which the shader fetches from a 2D
+   image with rows of 2^SH_TEXEL_ROW_SHIFT texels (shader.h). A linear texture over the buffer that holds the memory shows
+   them with no copy. nil when the handle is not one. int_typed: the shader reads integers. A shader that reads floats
+   takes 32-bit integers as their bits. The caller holds g_mtl.lock */
+id<MTLTexture> mtl_tex_texels(u64 tex_pool, u32 tex_max, u32 handle, int int_typed) {
+    enum { SEEN = 256 };
+    static struct { id<MTLBuffer> buf; size_t off; u32 width, format; int ints; id<MTLTexture> tex; } seen[SEEN];
+    const u32 idx = handle & 0xFFFFFu;
+    u32 tic[8], bpp, bw, bh;
+    if (!tex_pool || idx > tex_max || gmem_read(tex_pool + (u64)idx * 32u, tic, sizeof tic) != 0) return nil;
+    TicFields f;
+    tic_decode(tic, &f);
+    if (f.header != 0 || !f.address) return nil;
+    MTLPixelFormat fmt = tic_fmt_to_mtl(f.format, 0, &bpp, &bw, &bh);
+    if (!int_typed) {
+        if (fmt == MTLPixelFormatR32Uint || fmt == MTLPixelFormatR32Sint) fmt = MTLPixelFormatR32Float;
+        if (fmt == MTLPixelFormatRG32Uint) fmt = MTLPixelFormatRG32Float;
+        if (fmt == MTLPixelFormatRGBA32Uint) fmt = MTLPixelFormatRGBA32Float;
+    }
+    if (fmt == MTLPixelFormatInvalid || bw != 1 || bh != 1) {
+        LOG_LIMIT(8, "mtl: a buffer texture of format %#x reads as zero\n", f.format & 0xFFFFu);
+        return nil;
+    }
+    const u32 row = 1u << SH_TEXEL_ROW_SHIFT, rows = MIN((f.buffer_width + row - 1) >> SH_TEXEL_ROW_SHIFT, 16384u);
+    const u32 width = MIN(f.buffer_width, row);
+    /* one row takes the length of its texels, and more rows each take a whole one */
+    const size_t align = [g_mtl.device minimumLinearTextureAlignmentForPixelFormat:fmt];
+    const size_t stride = align_up32(width * bpp, (u32)align), len = stride * rows;
+    size_t off = 0;
+    id<MTLBuffer> buf = mtl_mem_gpu_buf(f.address, len, 0, &off);
+    if (!buf || off % align || off + len > buf.length) buf = mtl_mem_stage_guest(g_mtl.frame_idx % MTL_FRAMES_IN_FLIGHT, f.address, len, align, &off);
+    if (!buf) return nil;
+    const u32 at = (u32)((off >> 4) * 31 + width + f.format) % SEEN;
+    if (seen[at].buf == buf && seen[at].off == off && seen[at].width == f.buffer_width && seen[at].format == f.format &&
+        seen[at].ints == int_typed)
+        return seen[at].tex;
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:width height:rows mipmapped:NO];
+    td.storageMode = buf.storageMode;
+    td.usage = MTLTextureUsageShaderRead;
+    td.swizzle = tic_swizzle(f.format);
+    id<MTLTexture> tex = [buf newTextureWithDescriptor:td offset:off bytesPerRow:stride];
+    seen[at].buf = buf, seen[at].off = off, seen[at].width = f.buffer_width, seen[at].format = f.format, seen[at].ints = int_typed;
+    seen[at].tex = tex;
+    return tex;
+}
+
 id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int* out_scaled) {
     if (out_scaled) *out_scaled = 0;
     u32 idx = handle & 0xFFFFFu;
@@ -855,7 +1184,8 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
 
     const u32 hidx = (u32)(((tex_pool >> 8) ^ (handle * 0x9e3779b9u)) & (MTL_HANDLE_CACHE_N - 1u));
     const u32 cur_f = g_mtl.frame_idx;
-    if (g_handle_cache[hidx].frame == cur_f && g_handle_cache[hidx].pool == tex_pool &&
+    hc_begin_frame(cur_f);
+    if (!g_guest_only && g_handle_cache[hidx].frame == cur_f && g_handle_cache[hidx].pool == tex_pool &&
         g_handle_cache[hidx].handle == handle && g_handle_cache[hidx].tex) {
         if (out_scaled) *out_scaled = g_handle_cache[hidx].is_scaled;
         return g_handle_cache[hidx].tex;
@@ -868,21 +1198,35 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
     TicFields f;
     tic_decode(tic, &f);
     if (!f.address || !f.width || !f.height) {
-        g_handle_cache[hidx] = (MtlHandleCache){ tex_pool, handle, cur_f, 0, g_fallback_tex };
+        hc_put(hidx, tex_pool, handle, cur_f, 0, g_fallback_tex);
         return g_fallback_tex;
+    }
+
+    if (!g_guest_only && (f.levels > 1 || f.type == 3 || f.type == 8)) {
+        const TexParts* tp = tex_parts_slot(tic);
+        if (tp->n && tp->tex && !memcmp(tp->tic, tic, sizeof tic)) {
+            hc_put(hidx, tex_pool, handle, cur_f, 0, tp->tex);
+            return tp->tex;
+        }
     }
 
     /* Fast path: if a render target or uploaded texture already lives at this address, reuse it */
     const u32 fmt7 = f.format & 0x7Fu;
-    MtlTex* existing = mtl_tex_find_by_gva(f.address, f.width, f.height);
-    if (!existing) existing = mtl_tex_find_by_gva(f.address, 0, 0);
+    MtlTex* existing = tex_find_for_tic(&f);
+    if (existing && existing->uploaded && tex_upload_is_stale(existing)) {
+        atomic_fetch_add_explicit(&g_tex_restale, 1, memory_order_relaxed);
+        tex_drop(existing);
+        existing = NULL;
+    }
     if (existing && existing->tex) {
         existing->last_used_frame = g_mtl.frame_idx;
-        if (f.type == 5 && f.depth > 1u && f.header == 3) {
+        MtlTex* crop = tex_crop_of(existing, &f);
+        if (crop && crop->crop_version == existing->version) existing = crop;
+        if (!existing->uploaded && f.type == 5 && f.depth > 1u && f.header == 3) {
             id<MTLTexture> arr = mtl_tex_rt_array(existing, f.depth, f.block_h);
             if (arr) {
                 if (out_scaled) *out_scaled = 0;
-                g_handle_cache[hidx] = (MtlHandleCache){ tex_pool, handle, cur_f, 0, arr };
+                hc_put(hidx, tex_pool, handle, cur_f, 0, arr);
                 return arr;
             }
         }
@@ -905,7 +1249,7 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
                 }
                 if (existing->stencil_f32_tex) {
                     if (out_scaled) *out_scaled = sc;
-                    g_handle_cache[hidx] = (MtlHandleCache){ tex_pool, handle, cur_f, sc, existing->stencil_f32_tex };
+                    hc_put(hidx, tex_pool, handle, cur_f, sc, existing->stencil_f32_tex);
                     return existing->stencil_f32_tex;
                 }
             }
@@ -919,7 +1263,7 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
                 if (s_zero) [s_zero replaceRegion:MTLRegionMake2D(0,0,1,1) mipmapLevel:0 withBytes:&z bytesPerRow:4];
             }
             if (s_zero) {
-                g_handle_cache[hidx] = (MtlHandleCache){ tex_pool, handle, cur_f, 0, s_zero };
+                hc_put(hidx, tex_pool, handle, cur_f, 0, s_zero);
                 return s_zero;
             }
         }
@@ -935,33 +1279,34 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
                                                                         MTLTextureSwizzleOne)];
             if (dv) {
                 if (out_scaled) *out_scaled = sc;
-                g_handle_cache[hidx] = (MtlHandleCache){ tex_pool, handle, cur_f, sc, dv };
+                hc_put(hidx, tex_pool, handle, cur_f, sc, dv);
                 return dv;
             }
         }
         if (out_scaled) *out_scaled = sc;
-        g_handle_cache[hidx] = (MtlHandleCache){ tex_pool, handle, cur_f, sc, existing->tex };
+        hc_put(hidx, tex_pool, handle, cur_f, sc, existing->tex);
         return existing->tex;
     }
 
-    /* Support 2D (1,7), 3D (2), Cube (3), and 2D Array (5) */
+    /* 2D (1, 7), 3D (2), cube (3), 2D array (5) and cube array (8) */
     const int is_3d = (f.type == 2);
-    const int is_cube = (f.type == 3);
+    const int is_cubes = (f.type == 8); /* an array of cubes: depth counts the cubes */
+    const int is_cube = (f.type == 3 || is_cubes);
     const int is_arr = (f.type == 5);
     if (f.type != 1 && f.type != 7 && !is_3d && !is_cube && !is_arr) {
         LOG_LIMIT(16, "mtl: tex-skip type=%u fmt=%#x hdr=%u %ux%u\n", f.type, fmt7, f.header, f.width, f.height);
-        g_handle_cache[hidx] = (MtlHandleCache){ tex_pool, handle, cur_f, 0, g_fallback_tex };
+        hc_put(hidx, tex_pool, handle, cur_f, 0, g_fallback_tex);
         return g_fallback_tex;
     }
     if (f.header != 2 && f.header != 3) {
         LOG_LIMIT(16, "mtl: tex-skip hdr=%u type=%u fmt=%#x %ux%u\n", f.header, f.type, fmt7, f.width, f.height);
-        g_handle_cache[hidx] = (MtlHandleCache){ tex_pool, handle, cur_f, 0, g_fallback_tex };
+        hc_put(hidx, tex_pool, handle, cur_f, 0, g_fallback_tex);
         return g_fallback_tex;
     }
-    const u32 layers = is_cube ? 6u : is_arr ? f.depth : 1u;
+    const u32 layers = is_cubes ? 6u * f.depth : is_cube ? 6u : is_arr ? f.depth : 1u;
     const u32 d3 = is_3d ? f.depth : 1u;
     if ((fmt7 == 0x29u || fmt7 == 0x0Eu) && f.width >= 1280u) {
-        g_handle_cache[hidx] = (MtlHandleCache){ tex_pool, handle, cur_f, 0, g_fallback_tex };
+        hc_put(hidx, tex_pool, handle, cur_f, 0, g_fallback_tex);
         return g_fallback_tex;
     }
     if (f.width > 4096 || f.height > 4096 || d3 > 512 || layers > 256 || !layers || !d3) {
@@ -1005,7 +1350,8 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
         : (size_t)(f.pitch ? f.pitch : row_bytes) * blocks_h * d3;
     u32 upload_levels = 1u;
     size_t mip_offs[16] = {0};
-    if (is_cube && f.header == 3 && !is_3d && !ios_bcn && f.levels > 1u) {
+    const int unpacked = fmt7 == 0x0Eu || fmt7 == 0x29u || fmt7 == 0x2Au || fmt7 == 0x2Bu; /* below, level 0 alone */
+    if (f.type != 7 && f.header == 3 && !is_3d && !ios_bcn && !unpacked && f.levels > 1u) {
         u32 md = (f.width > f.height) ? f.width : f.height;
         u32 mm = 1u;
         while ((1u << mm) <= md && mm < 16u) mm++;
@@ -1027,12 +1373,16 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
 
     u8* src = (u8*)malloc(src_bytes);
     if (!src) return g_fallback_tex;
-    if (gmem_read(f.address, src, src_bytes) != 0) {
-        LOG_LIMIT(16, "mtl: tex-skip gmem_read fail addr=%llx sz=%zu type=%u %ux%u\n",
+    /* all before the bytes are read: a write from here on makes the next check find the texture old */
+    const u8* up_host = gmem_cpu_bytes(f.address, src_bytes);
+    const u64 up_gen = gpu_mem_generation();
+    vk_lock();
+    if (up_host) (void)vk_ww_take(up_host, src_bytes);
+    const u32 up_epoch = vk_ww_epoch(), up_written = vk_ww_now();
+    vk_unlock();
+    if (gmem_read(f.address, src, src_bytes) != 0) /* an unmapped page reads as zero: the rest is still the texture */
+        LOG_LIMIT(16, "mtl: texture runs past its mapping addr=%llx sz=%zu type=%u %ux%u\n",
                   (unsigned long long)f.address, src_bytes, f.type, f.width, f.height);
-        free(src);
-        return g_fallback_tex;
-    }
 
     const size_t lin_slice_bytes = (size_t)row_bytes * blocks_h * d3;
     u8* linear = src;
@@ -1063,7 +1413,7 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
         linear = tmp;
         upload_pitch = row_bytes;
     }
-    if (fmt7 == 0x0Eu || fmt7 == 0x29u || fmt7 == 0x2Au || fmt7 == 0x2Bu) {
+    if (unpacked) {
         const size_t ntexels = (size_t)f.width * f.height * d3 * layers;
         u32* words = (u32*)linear;
         float* fdst = (float*)linear;
@@ -1105,6 +1455,7 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
 
     @autoreleasepool {
         MTLTextureType texType = is_3d ? MTLTextureType3D
+                               : is_cubes ? MTLTextureTypeCubeArray
                                : is_cube ? MTLTextureTypeCube
                                : is_arr ? MTLTextureType2DArray
                                : MTLTextureType2D;
@@ -1114,7 +1465,7 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
         td.width = f.width;
         td.height = f.height;
         td.depth = d3;
-        td.arrayLength = is_arr ? layers : 1u;
+        td.arrayLength = is_arr ? layers : is_cubes ? f.depth : 1u;
         td.mipmapLevelCount = upload_levels;
         td.storageMode = MTLStorageModeShared;
         td.usage = MTLTextureUsageShaderRead;
@@ -1193,7 +1544,9 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
             if (sz == 3u) sz = 2u;
             if (sw == 3u) sw = 2u;
         }
-        if (sx != 2 || sy != 3 || sz != 4 || sw != 5) {
+        /* the levels that the view shows: a texture that the game streams names the ones that are in memory */
+        const u32 lv0 = MIN(f.base_level, upload_levels - 1u), lv1 = MIN(MAX(f.max_level, lv0), upload_levels - 1u);
+        if (sx != 2 || sy != 3 || sz != 4 || sw != 5 || lv0 || lv1 + 1u != upload_levels) {
             static const MTLTextureSwizzle map[8] = {
                 MTLTextureSwizzleZero,  /* 0: ZERO */
                 MTLTextureSwizzleZero,  /* 1: ZERO (unused/int) */
@@ -1207,13 +1560,14 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
             MTLTextureSwizzleChannels swz = MTLTextureSwizzleChannelsMake(map[sx], map[sy], map[sz], map[sw]);
             id<MTLTexture> view = [tex newTextureViewWithPixelFormat:pfmt
                                                        textureType:texType
-                                                            levels:NSMakeRange(0, upload_levels)
+                                                            levels:NSMakeRange(lv0, lv1 - lv0 + 1u)
                                                             slices:NSMakeRange(0, layers)
                                                            swizzle:swz];
             if (view) tex = view;
         }
         atomic_fetch_add_explicit(&g_tex_upload_bytes, upload_bytes, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_tex_cache_misses, 1, memory_order_relaxed);
+        hc_put(hidx, tex_pool, handle, cur_f, 0, tex);
 
         MtlTex* entry = skip_bucket_cache ? NULL : (MtlTex*)calloc(1, sizeof *entry);
         if (entry) {
@@ -1224,6 +1578,16 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
             entry->mtl_fmt = pfmt;
             entry->tex = tex;
             entry->last_used_frame = g_mtl.frame_idx;
+            entry->uploaded = 1;
+            entry->up_type = f.type;
+            entry->up_depth = f.depth;
+            entry->up_levels = f.levels;
+            entry->up_view = f.base_level | f.max_level << 4;
+            entry->up_written = up_written;
+            entry->up_epoch = up_epoch;
+            entry->up_gen = up_gen;
+            entry->up_size = src_bytes;
+            entry->up_host = up_host;
             u32 bucket = (u32)((f.address >> 12) & (MTL_TEX_BUCKETS - 1));
             pthread_mutex_lock(&g_tex_lock);
             entry->next = g_tex_buckets[bucket];
@@ -1236,4 +1600,71 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
 
 id<MTLTexture> mtl_tex_for_handle(u64 tex_pool, u32 tex_max, u32 handle) {
     return mtl_tex_for_handle_ex(tex_pool, tex_max, handle, NULL);
+}
+
+/* The texture that a program writes as a storage image: one for the address, size and format of the TIC, which later
+   samples of the same address find (tex_find_for_tic). It starts at zero: guest memory's bytes are not read into it.
+   nil for a kind that Metal has no writable texture for. */
+id<MTLTexture> mtl_tex_image(u64 tex_pool, u32 tex_max, u32 handle) {
+    const u32 idx = handle & 0xFFFFFu;
+    u32 tic[8];
+    if (!tex_pool || !handle || idx > tex_max || gmem_read(tex_pool + (u64)idx * 32u, tic, sizeof tic) != 0) return nil;
+    TicFields f;
+    tic_decode(tic, &f);
+    const int is_3d = f.type == 2, is_arr = f.type == 5;
+    if (!f.address || !f.width || !f.height || (!is_3d && !is_arr && f.type != 1 && f.type != 7)) {
+        LOG_LIMIT(4, "mtl: a storage image of type %u is not written\n", f.type);
+        return nil;
+    }
+    u32 bpp, bw, bh;
+    const MTLPixelFormat fmt = tic_fmt_to_mtl(f.format, 0, &bpp, &bw, &bh);
+    if (fmt == MTLPixelFormatInvalid || bw != 1 || bh != 1) {
+        LOG_LIMIT(4, "mtl: a storage image of format %#x is not written\n", f.format & 0x7Fu);
+        return nil;
+    }
+    const MTLTextureType type = is_3d ? MTLTextureType3D : is_arr ? MTLTextureType2DArray : MTLTextureType2D;
+    const u32 bucket = (u32)((f.address >> 12) & (MTL_TEX_BUCKETS - 1));
+    id<MTLTexture> found = nil;
+    pthread_mutex_lock(&g_tex_lock);
+    for (MtlTex* t = g_tex_buckets[bucket]; t && !found; t = t->next)
+        if (t->gva == f.address && !t->uploaded && t->w == f.width && t->h == f.height && t->mtl_fmt == fmt && t->tex &&
+            t->tex.textureType == type && (t->tex.usage & MTLTextureUsageShaderWrite) &&
+            (is_3d ? t->tex.depth : t->tex.arrayLength) >= (is_3d || is_arr ? f.depth : 1u)) {
+            t->last_used_frame = g_mtl.frame_idx;
+            found = t->tex;
+        }
+    pthread_mutex_unlock(&g_tex_lock);
+    if (found) return found;
+    @autoreleasepool {
+        MTLTextureDescriptor* td = [[MTLTextureDescriptor alloc] init];
+        td.textureType = type;
+        td.pixelFormat = fmt;
+        td.width = f.width;
+        td.height = f.height;
+        td.depth = is_3d ? f.depth : 1u;
+        td.arrayLength = is_arr ? f.depth : 1u;
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+        if (!is_3d && !is_arr) td.usage |= MTLTextureUsageRenderTarget;
+        id<MTLTexture> tex = [g_mtl.device newTextureWithDescriptor:td];
+        MtlTex* e = tex ? (MtlTex*)calloc(1, sizeof *e) : NULL;
+        if (!e) return nil;
+        LOG_LIMIT(16, "mtl: storage image %llx %ux%ux%u type=%u fmt=%#x\n", (unsigned long long)f.address, f.width, f.height,
+                  f.depth, f.type, f.format & 0x7Fu);
+        e->gva = f.address;
+        e->w = e->orig_w = f.width;
+        e->h = e->orig_h = f.height;
+        e->nvn_fmt = f.format;
+        e->mtl_fmt = fmt;
+        e->tex = tex;
+        e->last_used_frame = g_mtl.frame_idx;
+        pthread_mutex_lock(&g_tex_lock);
+        e->next = g_tex_buckets[bucket];
+        g_tex_buckets[bucket] = e;
+        pthread_mutex_unlock(&g_tex_lock);
+        /* samples of this frame that found guest memory's copy look again */
+        for (u32 i = 0; i < MTL_HANDLE_CACHE_N; i++)
+            if (g_handle_cache[i].pool == tex_pool && (g_handle_cache[i].handle & 0xFFFFFu) == idx) g_handle_cache[i].tex = nil;
+        return tex;
+    }
 }
