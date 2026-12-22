@@ -378,7 +378,7 @@ set(components core kernel hle video gpu platform shader vk)
 if(APPLE)
     snx_component(mtl gpu/mtl/mtl_renderer.m gpu/mtl/mtl_memory.m gpu/mtl/mtl_present.m
                       gpu/mtl/mtl_shader.m gpu/mtl/mtl_texture.m gpu/mtl/mtl_render.m gpu/mtl/mtl_compute.m
-                      gpu/mtl/mtl_texconv.m gpu/mtl/mtl_shader_file.m)
+                      gpu/mtl/mtl_texconv.m gpu/mtl/mtl_shader_file.m gpu/mtl/mtl_ui.m)
     # the text that mtl_shader_file.m keeps is of the converter and of the passes over its output: their hash
     set(mtl_text_sources "${CMAKE_CURRENT_SOURCE_DIR}/gpu/mtl/mtl_shader.m" "${PROJECT_SOURCE_DIR}/cmake/dependencies.cmake"
                          "${PROJECT_SOURCE_DIR}/cpmfile.json")

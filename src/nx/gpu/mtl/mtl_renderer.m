@@ -190,6 +190,14 @@ void mtl_cmd_commit(void) {
                       done_cb.error.localizedDescription.UTF8String ?: "?");
         }
         double gpu_ms = (done_cb.GPUEndTime - done_cb.GPUStartTime) * 1000.0;
+        /* the time that the GPU was busy: what command buffers overlap counts once. The handlers run one at a time */
+        static double busy_to;
+        if (gpu_ms > 0.0) {
+            const double from = done_cb.GPUStartTime > busy_to ? done_cb.GPUStartTime : busy_to;
+            if (done_cb.GPUEndTime > from)
+                atomic_fetch_add_explicit(&g_mtl.gpu_busy_ns, (u64)((done_cb.GPUEndTime - from) * 1e9), memory_order_relaxed);
+            if (done_cb.GPUEndTime > busy_to) busy_to = done_cb.GPUEndTime;
+        }
         if (gpu_ms > 0.0 && gpu_ms < 5000.0) {
             static _Atomic u64 g_gpu_sum_us = 0, g_gpu_max_us = 0, g_gpu_cnt = 0;
             u64 us = (u64)(gpu_ms * 1000.0);

@@ -229,6 +229,7 @@ static void slow_frame(u64 now) {
 }
 
 void mtl_present_shutdown(void) {
+    mtl_ui_shutdown();
     g_mtl.last_display_tex = nil;
     g_mtl.present_tex = nil;
     g_mtl.present_sampler = nil;
@@ -286,6 +287,7 @@ static void encode_present_drawable(id<MTLCommandBuffer> cb, id<CAMetalDrawable>
         [enc setFragmentSamplerState:g_mtl.present_sampler atIndex:0];
         [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     }
+    mtl_ui_draw(enc, drawable.texture.pixelFormat, (int)drawable.texture.width, (int)drawable.texture.height);
     [enc endEncoding];
 }
 
@@ -457,6 +459,7 @@ static u32 g_pt_skipped;
         u64 _nd1 = plat_ns();
         atomic_store_explicit(&g_mtl.last_present_ns, _nd1, memory_order_relaxed);
         slow_frame(_nd1);
+        mtl_ui_frame(_nd1);
         g_pt_nd_ns += (_nd1 - _nd0);
         g_pt_n++;
         if (g_pt_n == 60u) {
