@@ -818,7 +818,9 @@ static id<MTLRenderPipelineState> get_pso(MtlShader* vs, MtlShader* fs, const Ds
         }
 
         NSError* err = nil;
+        const u64 t0 = plat_ns();
         id<MTLRenderPipelineState> pso = [g_mtl.device newRenderPipelineStateWithDescriptor:desc error:&err];
+        mtl_slow(MTL_SLOW_PIPELINE, t0);
         if (!pso) {
             WARN_LIMIT(16, "mtl: PSO create failed: %s\n", err ? err.localizedDescription.UTF8String : "unknown");
             atomic_fetch_add_explicit(&g_mtl.stat_pso_fail, 1, memory_order_relaxed);
@@ -867,10 +869,10 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
     size_t* cur_boff = is_frag ? g_cur_fs_boff : g_cur_vs_boff;
 
     const int sc_idx = is_frag ? 1 : 0;
-    const u32 ncb = sh->ncb_active;
+    const u32 ncb = sh->binds.ncb_active;
     for (u32 ci = 0; ci < ncb; ci++) {
-        u32 i = sh->cb_slots[ci];
-        u32 mb = sh->cb_bind[i];
+        u32 i = sh->binds.cb_slots[ci];
+        u32 mb = sh->binds.cb_bind[i];
         if (bind->cb_inline[stage][i] == DS_CB_MEMORY && !bind->cb_addr[stage][i]) continue;
         u64 addr = bind->cb_addr[stage][i];
         u32 size = bind->cb_size[stage][i] ? bind->cb_size[stage][i] : 16384u;
@@ -929,28 +931,28 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
     }
 
     /* Bind resolution-scale uniform buffer (SNX_VKB_RS) and push constants once per slot per pass */
-    if (sh->rs_bind != UINT32_MAX && g_rs_buf) {
+    if (sh->binds.rs_bind != UINT32_MAX && g_rs_buf) {
         if (is_frag) {
-            if (g_cur_fs_rs != sh->rs_bind) {
-                [enc setFragmentBuffer:g_rs_buf offset:0 atIndex:sh->rs_bind];
-                g_cur_fs_rs = sh->rs_bind;
-                if (sh->rs_bind < 31) { cur_buf[sh->rs_bind] = g_rs_buf; cur_boff[sh->rs_bind] = 0; }
+            if (g_cur_fs_rs != sh->binds.rs_bind) {
+                [enc setFragmentBuffer:g_rs_buf offset:0 atIndex:sh->binds.rs_bind];
+                g_cur_fs_rs = sh->binds.rs_bind;
+                if (sh->binds.rs_bind < 31) { cur_buf[sh->binds.rs_bind] = g_rs_buf; cur_boff[sh->binds.rs_bind] = 0; }
             }
-        } else if (g_cur_vs_rs != sh->rs_bind) {
-            [enc setVertexBuffer:g_rs_buf offset:0 atIndex:sh->rs_bind];
-            g_cur_vs_rs = sh->rs_bind;
-            if (sh->rs_bind < 31) { cur_buf[sh->rs_bind] = g_rs_buf; cur_boff[sh->rs_bind] = 0; }
+        } else if (g_cur_vs_rs != sh->binds.rs_bind) {
+            [enc setVertexBuffer:g_rs_buf offset:0 atIndex:sh->binds.rs_bind];
+            g_cur_vs_rs = sh->binds.rs_bind;
+            if (sh->binds.rs_bind < 31) { cur_buf[sh->binds.rs_bind] = g_rs_buf; cur_boff[sh->binds.rs_bind] = 0; }
         }
     }
-    if (sh->smap_bind != UINT32_MAX && g_smap_buf) {
-        u32 mb = sh->smap_bind;
+    if (sh->binds.smap_bind != UINT32_MAX && g_smap_buf) {
+        u32 mb = sh->binds.smap_bind;
         if (mb >= 31 || cur_buf[mb] != g_smap_buf || cur_boff[mb] != 0) {
             if (is_frag) [enc setFragmentBuffer:g_smap_buf offset:0 atIndex:mb];
             else [enc setVertexBuffer:g_smap_buf offset:0 atIndex:mb];
             if (mb < 31) { cur_buf[mb] = g_smap_buf; cur_boff[mb] = 0; }
         }
     }
-    if (sh->pc_bind != UINT32_MAX) {
+    if (sh->binds.pc_bind != UINT32_MAX) {
         float pc[32];
         memset(pc, 0, sizeof pc);
         /* the instance ID is InstanceIndex less BaseInstance plus this word, and an indirect draw's base vertex and
@@ -970,22 +972,22 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
         }
         memcpy(&pc[6], &ds->dyn.alpha_ref, 4);
         memcpy(&pc[11], &ds->dyn.clip_height, sizeof(u32));
-        if (is_frag) [enc setFragmentBytes:pc length:sizeof pc atIndex:sh->pc_bind];
-        else [enc setVertexBytes:pc length:sizeof pc atIndex:sh->pc_bind];
-        if (sh->pc_bind < 31) { cur_buf[sh->pc_bind] = nil; cur_boff[sh->pc_bind] = 0; }
+        if (is_frag) [enc setFragmentBytes:pc length:sizeof pc atIndex:sh->binds.pc_bind];
+        else [enc setVertexBytes:pc length:sizeof pc atIndex:sh->binds.pc_bind];
+        if (sh->binds.pc_bind < 31) { cur_buf[sh->binds.pc_bind] = nil; cur_boff[sh->binds.pc_bind] = 0; }
     }
 
     /* Bind textures & samplers reflected from SPIRV-Cross using staged cbuf fast-read + per-pass dedup */
     u32 rs_mask = 0;
-    const u32 ntex = sh->ntex_active;
+    const u32 ntex = sh->binds.ntex_active;
     if (ntex > 0) {
         id<MTLTexture> fallback = mtl_tex_fallback();
         __strong id<MTLTexture>* cur_tex = is_frag ? g_cur_fs_tex : g_cur_vs_tex;
         __unsafe_unretained id<MTLSamplerState>* cur_smp = is_frag ? g_cur_fs_smp : g_cur_vs_smp;
         for (u32 ti = 0; ti < ntex; ti++) {
-            u32 i = sh->tex_slots[ti];
-            u32 mt = sh->tex_bind[i];
-            u32 ms = sh->smp_bind[i];
+            u32 i = sh->binds.tex_slots[ti];
+            u32 mt = sh->binds.tex_bind[i];
+            u32 ms = sh->binds.smp_bind[i];
             id<MTLTexture> tex = fallback;
             id<MTLSamplerState> smp = mtl_tex_default_sampler();
             if (mt != UINT32_MAX) {
@@ -1062,7 +1064,7 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
             }
         }
     }
-    if (is_frag && g_rs_scale != 1.0f && rs_mask != 0 && sh->pc_bind != UINT32_MAX) {
+    if (is_frag && g_rs_scale != 1.0f && rs_mask != 0 && sh->binds.pc_bind != UINT32_MAX) {
         typedef struct MtlPcMaskEntry {
             u32 mask;
             id<MTLBuffer> buf;
@@ -1083,15 +1085,15 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
                 g_pc_masks[pm_idx].buf = pbuf;
             }
         }
-        if (pbuf && (sh->pc_bind >= 31 || cur_buf[sh->pc_bind] != pbuf || cur_boff[sh->pc_bind] != 0)) {
-            [enc setFragmentBuffer:pbuf offset:0 atIndex:sh->pc_bind];
+        if (pbuf && (sh->binds.pc_bind >= 31 || cur_buf[sh->binds.pc_bind] != pbuf || cur_boff[sh->binds.pc_bind] != 0)) {
+            [enc setFragmentBuffer:pbuf offset:0 atIndex:sh->binds.pc_bind];
             g_cur_fs_pc = UINT32_MAX;
-            if (sh->pc_bind < 31) { cur_buf[sh->pc_bind] = pbuf; cur_boff[sh->pc_bind] = 0; }
+            if (sh->binds.pc_bind < 31) { cur_buf[sh->binds.pc_bind] = pbuf; cur_boff[sh->binds.pc_bind] = 0; }
         }
     }
 
     for (int i = 0; i < sh->si.nimg && i < 8; i++) {
-        const u32 mi = sh->img_bind[i];
+        const u32 mi = sh->binds.img_bind[i];
         if (mi == UINT32_MAX || !bind->tex_pool) continue;
         const u32 bank = sh->si.img[i].bindless ? sh->si.img[i].bl_cbuf : bind->tex_bank;
         id<MTLTexture> tex = mtl_tex_image(bind->tex_pool, bind->tex_max, read_cbuf_word(ds, stage, bank, sh->si.img[i].cbuf_off * 4u));
@@ -1102,10 +1104,10 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
     }
 
     /* Bind global storage buffers (SSBOs) from constant buffer descriptors */
-    const u32 nssbo = sh->nssbo_active;
+    const u32 nssbo = sh->binds.nssbo_active;
     for (u32 si = 0; si < nssbo; si++) {
-        u32 i = sh->ssbo_slots[si];
-        u32 mb = sh->ssbo_bind[i];
+        u32 i = sh->binds.ssbo_slots[si];
+        u32 mb = sh->binds.ssbo_bind[i];
         u32 raw = sh->si.gbuf_cbuf_off[i];
         if (raw & 0xC0000000u) {
             LOG_LIMIT(4, "mtl: ssbo-table-skip stage=%d raw=%08x\n", stage, raw);
@@ -1273,7 +1275,7 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
                 }
             }
         }
-        fv.in_unfed = fs->in_loc_mask & ~vs->out_loc_mask;
+        fv.in_unfed = fs->binds.in_loc_mask & ~vs->binds.out_loc_mask;
         if (fv.rt_int | fv.rt_sint | fv.tex_int | fv.tex_sint | fv.in_unfed) {
             MtlShader* v = mtl_shader_get_fs_variant(fs_addr, ds, &fv);
             if (v) fs = v;
@@ -1462,7 +1464,7 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     bind_stage_cbufs(enc, vs, ds, ST_VS, 0, dc);
     if (fs) bind_stage_cbufs(enc, fs, ds, ST_FS, 1, dc);
 
-    if (ds->prog.xfb_on && vs->ssbo_bind[11] != UINT32_MAX) { @autoreleasepool {
+    if (ds->prog.xfb_on && vs->binds.ssbo_bind[11] != UINT32_MAX) { @autoreleasepool {
         static u32 g_xfb_end[64][4];
         static id<MTLBuffer> g_xfb_dummy_buf = nil;
         if (!g_xfb_dummy_buf && g_mtl.device) {
@@ -1485,14 +1487,14 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
         SnxXfbRange xr;
         snx_xfb_range((u32)limit, per, stride, words, size, from, &xr);
         u32 params[5] = { dc->first, dc->base_instance, n, xr.limit, xr.bound };
-        const u32 mb_p = vs->ssbo_bind[11];
+        const u32 mb_p = vs->binds.ssbo_bind[11];
         if (mb_p < 31) {
             [enc setVertexBytes:params length:sizeof params atIndex:mb_p];
             g_cur_vs_buf[mb_p] = nil;
             g_cur_vs_boff[mb_p] = 0;
         }
         for (u32 b = 0; b < 4; b++) {
-            const u32 mb = vs->ssbo_bind[12 + b];
+            const u32 mb = vs->binds.ssbo_bind[12 + b];
             if (mb == UINT32_MAX || mb >= 31) continue;
             id<MTLBuffer> xb = g_xfb_dummy_buf;
             size_t xoff = 0;

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "nx/runtime/platform/log.h"
+#include "nx/runtime/platform/plat.h"
 
 #define MTL_CSO_BUCKETS 128u
 
@@ -57,7 +58,9 @@ static id<MTLComputePipelineState> get_cso(MtlShader* cs) {
 
     @autoreleasepool {
         NSError* err = nil;
+        const u64 t0 = plat_ns();
         id<MTLComputePipelineState> pso = [g_mtl.device newComputePipelineStateWithFunction:cs->fn error:&err];
+        mtl_slow(MTL_SLOW_PIPELINE, t0);
         if (!pso) {
             WARN_LIMIT(16, "mtl: compute PSO create failed: %s\n",
                        err ? err.localizedDescription.UTF8String : "unknown");
@@ -107,8 +110,8 @@ void mtl_compute_dispatch(const DispatchState* d) {
     pthread_mutex_lock(&g_mtl.lock);
     mtl_render_end();
     if (cs && d->tex_pool)
-        for (u32 ti = 0; ti < cs->ntex_active; ti++) {
-            const ShTex* st = &cs->si.tex[cs->tex_slots[ti]];
+        for (u32 ti = 0; ti < cs->binds.ntex_active; ti++) {
+            const ShTex* st = &cs->si.tex[cs->binds.tex_slots[ti]];
             mtl_tex_crop(d->tex_pool, d->tex_max, cs_read_cbuf_word(d, st->bindless ? st->bl_cbuf : d->tex_bank, st->cbuf_off * 4u));
         }
     for (int i = 0; i < cs->si.nimg && i < 8 && d->tex_pool; i++)
@@ -127,7 +130,7 @@ void mtl_compute_dispatch(const DispatchState* d) {
 
         const u32 slot = g_mtl.frame_idx % MTL_FRAMES_IN_FLIGHT;
         for (u32 i = 0; i < DX_CBUFS; i++) {
-            u32 mb = cs->cb_bind[i];
+            u32 mb = cs->binds.cb_bind[i];
             if (mb == UINT32_MAX || !(d->cb_on & (1u << i))) continue;
             u32 size = d->cb_size[i] ? d->cb_size[i] : 65536u;
             if (size > 65536u) size = 65536u;
@@ -146,13 +149,13 @@ void mtl_compute_dispatch(const DispatchState* d) {
         }
 
         /* Bind compute textures and samplers */
-        if (cs->ntex_active > 0) {
+        if (cs->binds.ntex_active > 0) {
             id<MTLTexture> fallback = mtl_tex_fallback();
-            for (u32 ti = 0; ti < cs->ntex_active; ti++) {
+            for (u32 ti = 0; ti < cs->binds.ntex_active; ti++) {
                 id<MTLSamplerState> smp = mtl_tex_default_sampler();
-                u32 i = cs->tex_slots[ti];
-                u32 mt = cs->tex_bind[i];
-                u32 ms = cs->smp_bind[i];
+                u32 i = cs->binds.tex_slots[ti];
+                u32 mt = cs->binds.tex_bind[i];
+                u32 ms = cs->binds.smp_bind[i];
                 id<MTLTexture> tex = fallback;
                 if (mt != UINT32_MAX && d->tex_pool && i < SH_MAXTEX) {
                     const ShTex* st = &cs->si.tex[i];
@@ -174,7 +177,7 @@ void mtl_compute_dispatch(const DispatchState* d) {
         }
 
         for (int i = 0; i < cs->si.nimg && i < 8; i++) {
-            const u32 mi = cs->img_bind[i];
+            const u32 mi = cs->binds.img_bind[i];
             if (mi == UINT32_MAX || !d->tex_pool) continue;
             const u32 bank = cs->si.img[i].bindless ? cs->si.img[i].bl_cbuf : d->tex_bank;
             id<MTLTexture> tex = mtl_tex_image(d->tex_pool, d->tex_max, cs_read_cbuf_word(d, bank, cs->si.img[i].cbuf_off * 4u));
@@ -183,7 +186,7 @@ void mtl_compute_dispatch(const DispatchState* d) {
 
         /* Bind compute storage buffers (SSBOs) from constant buffer descriptors using persistent GPU buffers */
         for (int i = 0; i < cs->si.ngbuf && i < 16; i++) {
-            u32 mb = cs->ssbo_bind[i];
+            u32 mb = cs->binds.ssbo_bind[i];
             if (mb == UINT32_MAX) continue;
             u32 raw = cs->si.gbuf_cbuf_off[i];
             if (raw & 0xC0000000u) {
@@ -210,13 +213,13 @@ void mtl_compute_dispatch(const DispatchState* d) {
             }
             if (sbuf) [enc setBuffer:sbuf offset:boff atIndex:mb];
         }
-        if (cs->smap_bind != UINT32_MAX && cs->smap_bind < 31) {
+        if (cs->binds.smap_bind != UINT32_MAX && cs->binds.smap_bind < 31) {
             static id<MTLBuffer> g_cs_smap_dummy = nil;
             if (!g_cs_smap_dummy && g_mtl.device) {
                 g_cs_smap_dummy = [g_mtl.device newBufferWithLength:16u * 1024u * 1024u
                                                             options:MTLResourceStorageModePrivate];
             }
-            if (g_cs_smap_dummy) [enc setBuffer:g_cs_smap_dummy offset:0 atIndex:cs->smap_bind];
+            if (g_cs_smap_dummy) [enc setBuffer:g_cs_smap_dummy offset:0 atIndex:cs->binds.smap_bind];
         }
 
         if (d->shared) {

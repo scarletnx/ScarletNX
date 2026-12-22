@@ -378,10 +378,16 @@ set(components core kernel hle video gpu platform shader vk)
 if(APPLE)
     snx_component(mtl gpu/mtl/mtl_renderer.m gpu/mtl/mtl_memory.m gpu/mtl/mtl_present.m
                       gpu/mtl/mtl_shader.m gpu/mtl/mtl_texture.m gpu/mtl/mtl_render.m gpu/mtl/mtl_compute.m
-                      gpu/mtl/mtl_texconv.m)
+                      gpu/mtl/mtl_texconv.m gpu/mtl/mtl_shader_file.m)
+    # the text that mtl_shader_file.m keeps is of the converter and of the passes over its output: their hash
+    set(mtl_text_sources "${CMAKE_CURRENT_SOURCE_DIR}/gpu/mtl/mtl_shader.m" "${PROJECT_SOURCE_DIR}/cmake/dependencies.cmake"
+                         "${PROJECT_SOURCE_DIR}/cpmfile.json")
+    snx_ship_walk_hash(mtl_text ${mtl_text_sources})
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${mtl_text_sources})
+    set_property(SOURCE gpu/mtl/mtl_shader_file.m APPEND PROPERTY COMPILE_DEFINITIONS "SNX_MTL_TEXT=\"${mtl_text}\"")
     target_compile_options(snx_mtl PRIVATE -fobjc-arc)
     target_compile_definitions(snx_mtl PUBLIC SNX_WITH_MTL)
-    target_link_libraries(snx_mtl PUBLIC snx_spirv_cross "-framework Metal" "-framework QuartzCore" "-framework Foundation")
+    target_link_libraries(snx_mtl PUBLIC snx_spirv_cross snx_prepared "-framework Metal" "-framework QuartzCore" "-framework Foundation")
     target_compile_definitions(snx_gpu PUBLIC SNX_WITH_MTL)
     target_compile_definitions(snx_platform PUBLIC SNX_WITH_MTL)
     target_compile_definitions(snx_vk PUBLIC SNX_WITH_MTL)

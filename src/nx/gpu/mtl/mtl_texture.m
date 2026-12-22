@@ -1341,6 +1341,7 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
         return g_fallback_tex;
     }
 
+    const u64 t0 = plat_ns();
     u32 bpp = 4, bw = 1, bh = 1;
     const u32 ctype = (f.format >> 7) & 7u;
     u32 tc_bytes = 0;
@@ -1544,6 +1545,7 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
         }
         free(tmp);
         free(src);
+        mtl_slow(MTL_SLOW_TEXTURE, t0);
         if (is_3d || is_cube || is_arr) {
             LOG_LIMIT(16, "mtl: tex-3d/cube type=%u fmt=%#x(pfmt=%lu) hdr=%u %ux%ux%u layers=%u bl=(%u,%u) base=%u\n",
                       f.type, fmt7, (unsigned long)pfmt, f.header, f.width, f.height, d3, layers,

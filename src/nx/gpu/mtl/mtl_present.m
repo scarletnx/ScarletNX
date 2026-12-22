@@ -206,6 +206,28 @@ int mtl_present_init(void) {
     }
 }
 
+static _Atomic u64 g_slow_ns[MTL_SLOW_KINDS], g_slow_n[MTL_SLOW_KINDS];
+void mtl_slow(int kind, u64 since_ns) {
+    atomic_fetch_add_explicit(&g_slow_ns[kind], plat_ns() - since_ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_slow_n[kind], 1, memory_order_relaxed);
+}
+/* a frame that came 25 ms or more after the one before, and what took the time */
+static void slow_frame(u64 now) {
+    static u64 last;
+    double ms[MTL_SLOW_KINDS];
+    unsigned n[MTL_SLOW_KINDS];
+    for (int k = 0; k < MTL_SLOW_KINDS; k++) {
+        ms[k] = (double)atomic_exchange_explicit(&g_slow_ns[k], 0, memory_order_relaxed) / 1e6;
+        n[k] = (unsigned)atomic_exchange_explicit(&g_slow_n[k], 0, memory_order_relaxed);
+    }
+    if (last && now - last > 25000000ull)
+        LOG("mtl: late frame %.1f ms: translate %.1f (%u) cross %.1f text %.1f compile %.1f (%u) pipeline %.1f (%u) texture %.1f (%u) wait %.1f (%u)\n",
+            (double)(now - last) / 1e6, ms[MTL_SLOW_TRANSLATE], n[MTL_SLOW_TRANSLATE],
+            ms[MTL_SLOW_CROSS], ms[MTL_SLOW_TEXT], ms[MTL_SLOW_COMPILE], n[MTL_SLOW_COMPILE], ms[MTL_SLOW_PIPELINE],
+            n[MTL_SLOW_PIPELINE], ms[MTL_SLOW_TEXTURE], n[MTL_SLOW_TEXTURE], ms[MTL_SLOW_WAIT], n[MTL_SLOW_WAIT]);
+    last = now;
+}
+
 void mtl_present_shutdown(void) {
     g_mtl.last_display_tex = nil;
     g_mtl.present_tex = nil;
@@ -434,6 +456,7 @@ static u32 g_pt_skipped;
         g_pt_skipped += (u32)skipped;
         u64 _nd1 = plat_ns();
         atomic_store_explicit(&g_mtl.last_present_ns, _nd1, memory_order_relaxed);
+        slow_frame(_nd1);
         g_pt_nd_ns += (_nd1 - _nd0);
         g_pt_n++;
         if (g_pt_n == 60u) {

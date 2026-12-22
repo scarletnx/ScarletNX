@@ -60,10 +60,12 @@ int mtl_shader_init(void) {
     g_host_next_id = 1;
     configure_caps_for_metal();
     pthread_mutex_unlock(&g_sh_lock);
+    mtl_text_open();
     return 1;
 }
 
 void mtl_shader_shutdown(void) {
+    mtl_text_close();
     pthread_mutex_lock(&g_sh_lock);
     for (u32 i = 0; i < MTL_SHADER_BUCKETS; i++) {
         MtlShader* s = g_sh_buckets[i];
@@ -89,39 +91,39 @@ void mtl_shader_shutdown(void) {
 }
 
 static void init_bindings(MtlShader* sh) {
-    for (int i = 0; i < 18; i++) sh->cb_bind[i] = UINT32_MAX;
-    for (int i = 0; i < 16; i++) sh->ssbo_bind[i] = UINT32_MAX;
+    for (int i = 0; i < 18; i++) sh->binds.cb_bind[i] = UINT32_MAX;
+    for (int i = 0; i < 16; i++) sh->binds.ssbo_bind[i] = UINT32_MAX;
     for (int i = 0; i < MTL_MAX_TEX_SLOTS; i++) {
-        sh->tex_bind[i] = UINT32_MAX;
-        sh->smp_bind[i] = UINT32_MAX;
+        sh->binds.tex_bind[i] = UINT32_MAX;
+        sh->binds.smp_bind[i] = UINT32_MAX;
     }
-    for (int i = 0; i < 8; i++) sh->img_bind[i] = UINT32_MAX;
-    sh->rs_bind = UINT32_MAX;
-    sh->smap_bind = UINT32_MAX;
-    sh->pc_bind = UINT32_MAX;
-    sh->ncb_active = 0;
-    sh->nssbo_active = 0;
-    sh->ntex_active = 0;
+    for (int i = 0; i < 8; i++) sh->binds.img_bind[i] = UINT32_MAX;
+    sh->binds.rs_bind = UINT32_MAX;
+    sh->binds.smap_bind = UINT32_MAX;
+    sh->binds.pc_bind = UINT32_MAX;
+    sh->binds.ncb_active = 0;
+    sh->binds.nssbo_active = 0;
+    sh->binds.ntex_active = 0;
 }
 
 static void finalize_active_bindings(MtlShader* sh) {
     u8 n = 0;
     for (u32 i = 0; i < 18; i++) {
-        if (sh->cb_bind[i] != UINT32_MAX) sh->cb_slots[n++] = (u8)i;
+        if (sh->binds.cb_bind[i] != UINT32_MAX) sh->binds.cb_slots[n++] = (u8)i;
     }
-    sh->ncb_active = n;
+    sh->binds.ncb_active = n;
     n = 0;
     for (u32 i = 0; i < 16; i++) {
-        if (sh->ssbo_bind[i] != UINT32_MAX) sh->ssbo_slots[n++] = (u8)i;
+        if (sh->binds.ssbo_bind[i] != UINT32_MAX) sh->binds.ssbo_slots[n++] = (u8)i;
     }
-    sh->nssbo_active = n;
+    sh->binds.nssbo_active = n;
     n = 0;
     for (u32 i = 0; i < MTL_MAX_TEX_SLOTS; i++) {
-        if (sh->tex_bind[i] != UINT32_MAX || sh->smp_bind[i] != UINT32_MAX) {
-            sh->tex_slots[n++] = (u8)i;
+        if (sh->binds.tex_bind[i] != UINT32_MAX || sh->binds.smp_bind[i] != UINT32_MAX) {
+            sh->binds.tex_slots[n++] = (u8)i;
         }
     }
-    sh->ntex_active = n;
+    sh->binds.ntex_active = n;
 }
 
 static void reflect_resource_bindings(spvc_compiler compiler, spvc_resources resources,
@@ -134,21 +136,21 @@ static void reflect_resource_bindings(spvc_compiler compiler, spvc_resources res
         unsigned msl_b = spvc_compiler_msl_get_automatic_resource_binding(compiler, list[i].id);
         unsigned msl_s = spvc_compiler_msl_get_automatic_resource_binding_secondary(compiler, list[i].id);
         if (type == SPVC_RESOURCE_TYPE_UNIFORM_BUFFER) {
-            if (bind >= SNX_VKB_CB && bind < SNX_VKB_CB + 18) sh->cb_bind[bind - SNX_VKB_CB] = msl_b;
-            else if (bind == SNX_VKB_RS) sh->rs_bind = msl_b;
+            if (bind >= SNX_VKB_CB && bind < SNX_VKB_CB + 18) sh->binds.cb_bind[bind - SNX_VKB_CB] = msl_b;
+            else if (bind == SNX_VKB_RS) sh->binds.rs_bind = msl_b;
         } else if (type == SPVC_RESOURCE_TYPE_PUSH_CONSTANT) {
-            sh->pc_bind = msl_b;
+            sh->binds.pc_bind = msl_b;
         } else if (type == SPVC_RESOURCE_TYPE_STORAGE_BUFFER) {
-            if (bind >= SNX_VKB_SSBO && bind < SNX_VKB_SSBO + 16) sh->ssbo_bind[bind - SNX_VKB_SSBO] = msl_b;
-            else if (bind == SNX_VKB_SMAP) sh->smap_bind = msl_b;
+            if (bind >= SNX_VKB_SSBO && bind < SNX_VKB_SSBO + 16) sh->binds.ssbo_bind[bind - SNX_VKB_SSBO] = msl_b;
+            else if (bind == SNX_VKB_SMAP) sh->binds.smap_bind = msl_b;
         } else if (type == SPVC_RESOURCE_TYPE_SAMPLED_IMAGE || type == SPVC_RESOURCE_TYPE_SEPARATE_IMAGE) {
             if (bind >= SNX_VKB_TEX && bind < SNX_VKB_TEX + MTL_MAX_TEX_SLOTS) {
                 u32 slot = bind - SNX_VKB_TEX;
-                sh->tex_bind[slot] = msl_b;
-                if (msl_s != UINT32_MAX) sh->smp_bind[slot] = msl_s;
+                sh->binds.tex_bind[slot] = msl_b;
+                if (msl_s != UINT32_MAX) sh->binds.smp_bind[slot] = msl_s;
             }
         } else if (type == SPVC_RESOURCE_TYPE_STORAGE_IMAGE) {
-            if (bind >= SNX_VKB_IMG && bind < SNX_VKB_IMG + 8) sh->img_bind[bind - SNX_VKB_IMG] = msl_b;
+            if (bind >= SNX_VKB_IMG && bind < SNX_VKB_IMG + 8) sh->binds.img_bind[bind - SNX_VKB_IMG] = msl_b;
         }
     }
 }
@@ -269,29 +271,28 @@ static NSString* pack_samplers(MtlShader* sh, NSString* src) {
         [out replaceOccurrencesOfString:name withString:first options:0 range:NSMakeRange(0, out.length)];
     }
     for (u32 i = 0; i < MTL_MAX_TEX_SLOTS; i++)
-        if (sh->smp_bind[i] != UINT32_MAX) sh->smp_bind[i] = sh->smp_bind[i] < MTL_MAX_TEX_SLOTS ? to[sh->smp_bind[i]] : UINT32_MAX;
+        if (sh->binds.smp_bind[i] != UINT32_MAX) sh->binds.smp_bind[i] = sh->binds.smp_bind[i] < MTL_MAX_TEX_SLOTS ? to[sh->binds.smp_bind[i]] : UINT32_MAX;
     return out;
 }
 
-static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64 code_gva) {
+/* the Metal text of a shader and its bindings (sh->binds), or nil */
+static NSString* convert_spirv(MtlShader* sh, const u32* spv, size_t words) {
+    const u64 cross_t0 = plat_ns();
     @autoreleasepool {
-        init_bindings(sh);
-        if (!spv || !words || !g_mtl.device) return 0;
-
         spvc_context ctx = NULL;
-        if (spvc_context_create(&ctx) != SPVC_SUCCESS) return 0;
+        if (spvc_context_create(&ctx) != SPVC_SUCCESS) return nil;
 
         spvc_parsed_ir ir = NULL;
         if (spvc_context_parse_spirv(ctx, spv, words, &ir) != SPVC_SUCCESS) {
             spvc_context_destroy(ctx);
-            return 0;
+            return nil;
         }
 
         spvc_compiler compiler = NULL;
         if (spvc_context_create_compiler(ctx, SPVC_BACKEND_MSL, ir,
                                          SPVC_CAPTURE_MODE_TAKE_OWNERSHIP, &compiler) != SPVC_SUCCESS) {
             spvc_context_destroy(ctx);
-            return 0;
+            return nil;
         }
 
         /* Metal 3.2 is the first with coherent buffers and a fence without a control barrier */
@@ -329,7 +330,7 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
             WARN_LIMIT(16, "mtl: SPIRV-Cross MSL compile failed (stage=%d, key=%llx): %s\n",
                        sh->stage, (unsigned long long)sh->key, spvc_context_get_last_error_string(ctx));
             spvc_context_destroy(ctx);
-            return 0;
+            return nil;
         }
 
         spvc_resources resources = NULL;
@@ -343,7 +344,7 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
             for (int dir = 0; dir < 2; dir++) {
                 const spvc_reflected_resource* ls = NULL;
                 size_t nl = 0;
-                u32* m = dir ? &sh->out_loc_mask : &sh->in_loc_mask;
+                u32* m = dir ? &sh->binds.out_loc_mask : &sh->binds.in_loc_mask;
                 *m = 0;
                 if (spvc_resources_get_resource_list_for_type(resources, dir ? SPVC_RESOURCE_TYPE_STAGE_OUTPUT : SPVC_RESOURCE_TYPE_STAGE_INPUT, &ls, &nl) != SPVC_SUCCESS) continue;
                 for (size_t k = 0; k < nl; k++) {
@@ -357,6 +358,8 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
 
         /* Apple Silicon perf fix: SPIRV-Cross emits [[clang::optnone]] on spvFMul/spvFAdd/spvFSub
            for SPIR-V NoContraction, causing 10-30x GPU slowdown (87ms M4 / 870ms A16 on 438KB shaders). */
+        mtl_slow(MTL_SLOW_CROSS, cross_t0);
+        const u64 text_t0 = plat_ns();
         NSString* src = break_self_traps(msl_src);
         if (src) {
             src = [src stringByReplacingOccurrencesOfString:@"[[clang::optnone]] " withString:@""];
@@ -388,24 +391,28 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
             }
         }
         spvc_context_destroy(ctx);
-        if (!src) return 0;
+        mtl_slow(MTL_SLOW_TEXT, text_t0);
+        return src;
+    }
+}
 
-        const u64 t0 = plat_ns();
+static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64 code_gva) {
+    @autoreleasepool {
+        init_bindings(sh);
+        if (!spv || !words || !g_mtl.device) return 0;
+        u64 t0 = plat_ns();
         NSError* err = nil;
-        MTLCompileOptions* mopts = [[MTLCompileOptions alloc] init];
-        /* Maxwell shaders use infinities and NaNs (MUFU.LG2 of zero is -inf). Fast math lets the compiler assume that they
-           never occur, which made black blocks and white edges. Relaxed keeps them and lets it fuse and reorder. A
-           vertex shader stays Safe: a depth pass and the pass that tests for equal depths must give the same position */
-        if (@available(macOS 15.0, iOS 18.0, *)) {
-            if (sh->stage == ST_CS) mopts.languageVersion = MTLLanguageVersion3_2;
-            const int vertex = sh->stage != ST_FS && sh->stage != ST_CS;
-            mopts.mathMode = vertex ? MTLMathModeSafe : MTLMathModeRelaxed;
-            mopts.mathFloatingPointFunctions =
-                vertex ? MTLMathFloatingPointFunctionsPrecise : MTLMathFloatingPointFunctionsFast;
-        } else {
-            mopts.fastMathEnabled = NO;
+        const u64 key = mtl_text_key(spv, words, sh->stage);
+        id<MTLLibrary> lib = mtl_text_find(key, sh->stage, &sh->binds);
+        NSString* src = nil;
+        if (!lib) {
+            src = convert_spirv(sh, spv, words);
+            if (!src) return 0;
+            t0 = plat_ns();
+            lib = mtl_text_compile(src, sh->stage, &err);
+            if (lib) mtl_text_keep(key, sh->stage, &sh->binds, src);
         }
-        id<MTLLibrary> lib = [g_mtl.device newLibraryWithSource:src options:mopts error:&err];
+        mtl_slow(MTL_SLOW_COMPILE, t0);
         const u64 ms = (plat_ns() - t0) / 1000000;
         if (ms > 200)
             LOGV("mtl: shader %llx took %llu ms to compile (%lu characters)\n", (unsigned long long)sh->key,
@@ -610,6 +617,7 @@ static MtlShader* shader_lookup_or_create(u64 code_gva, int stage, u32 max_bytes
     sh->key = key;
     sh->stage = stage;
 
+    const u64 t0 = plat_ns();
     size_t words = 0;
     u32* spv = NULL;
     const u32 xlate_bytes = read_bytes;
@@ -685,6 +693,7 @@ static MtlShader* shader_lookup_or_create(u64 code_gva, int stage, u32 max_bytes
                               SH_FTZ_NATIVE, 0, 0, is_compute ? 1 : 0);
     }
     free(code_buf);
+    mtl_slow(MTL_SLOW_TRANSLATE, t0);
 
     int ok = 0;
     if (spv && words) {

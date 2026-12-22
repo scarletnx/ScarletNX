@@ -37,13 +37,8 @@ typedef struct MtlReleaseEntry {
     struct MtlReleaseEntry* next;
 } MtlReleaseEntry;
 
-typedef struct MtlShader {
-    u64 key;
-    int stage;
-    int failed;
-    ShaderInfo si;
-    id<MTLLibrary> lib;
-    id<MTLFunction> fn;
+/* what the conversion to Metal text gives beside the text. mtl_shader_file.m keeps both */
+typedef struct MtlBinds {
     /* Reflected MSL binding indices for SNX_VKB_* slots (UINT32_MAX = unused) */
     u32 cb_bind[18];
     u32 ssbo_bind[16];
@@ -61,6 +56,15 @@ typedef struct MtlShader {
     u8 nssbo_active;
     u8 tex_slots[MTL_MAX_TEX_SLOTS];
     u8 ntex_active;
+} MtlBinds;
+typedef struct MtlShader {
+    u64 key;
+    int stage;
+    int failed;
+    ShaderInfo si;
+    id<MTLLibrary> lib;
+    id<MTLFunction> fn;
+    MtlBinds binds;
     struct MtlShader* next;
 } MtlShader;
 
@@ -92,6 +96,10 @@ typedef struct MtlTex {
     u32 version, crop_version; /* counts what wrote the target. In a crop: the target's when it was copied */
     struct MtlTex* next;
 } MtlTex;
+
+/* what the GPU thread did in a frame that a draw had to wait for, for the line that a late frame logs (mtl_present.m) */
+enum { MTL_SLOW_TRANSLATE, MTL_SLOW_CROSS, MTL_SLOW_TEXT, MTL_SLOW_COMPILE, MTL_SLOW_PIPELINE, MTL_SLOW_TEXTURE, MTL_SLOW_WAIT, MTL_SLOW_KINDS };
+void mtl_slow(int kind, u64 since_ns);
 
 typedef struct MtlState {
     id<MTLDevice> device;
@@ -187,6 +195,14 @@ int mtl_present_blit_tex(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLText
 /* mtl_shader.m */
 int mtl_shader_init(void);
 void mtl_shader_shutdown(void);
+/* mtl_shader_file.m: the text of earlier runs. find gives the library, and the bindings with it */
+void mtl_text_open(void);
+void mtl_text_close(void);
+id<MTLLibrary> mtl_text_compile(NSString* src, int stage, NSError** err);
+u64 mtl_text_key(const u32* spv, size_t words, int stage);
+id<MTLLibrary> mtl_text_find(u64 key, int stage, MtlBinds* binds);
+void mtl_text_keep(u64 key, int stage, const MtlBinds* binds, NSString* src);
+void mtl_prepare(RendererPrepare* p);
 MtlShader* mtl_shader_get_graphics(u64 code_gva, int stage, u32 max_bytes);
 /* A fragment program's variant for integer render targets and integer textures (bit n of each mask: color target n,
    texture slot n), as the translator's key words give them. All zero is the plain program. */

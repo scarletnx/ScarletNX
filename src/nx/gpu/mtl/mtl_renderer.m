@@ -220,7 +220,9 @@ void mtl_cmd_wait_idle(void) {
     const u64 target = atomic_load_explicit(&g_mtl.next_event_val, memory_order_acquire);
     if (!target) return;
     if (g_mtl.event && g_mtl.event.signaledValue < target) {
+        const u64 t0 = plat_ns();
         [g_mtl.event waitUntilSignaledValue:target timeoutMS:5000];
+        mtl_slow(MTL_SLOW_WAIT, t0);
     }
     mtl_release_drain_done(target);
 }
@@ -692,6 +694,7 @@ const Renderer mtl_renderer = {
     .name = "Metal",
     .start = mtl_start,
     .start_failure = mtl_start_failure,
+    .prepare = mtl_prepare,
     .device_name = mtl_device_name,
     .mem_may_have_changed = mtl_mem_may_have_changed,
     .clear = mtl_render_clear,
