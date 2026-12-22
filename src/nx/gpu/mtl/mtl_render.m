@@ -416,6 +416,7 @@ static id<MTLRenderCommandEncoder> open_render_pass(const DsTargets* t, const Mt
             MtlTex* mt = mtl_tex_get_rt(&t->color[i]);
             if (!mt || !mt->tex) continue;
             rp.colorAttachments[i].texture = mt->tex;
+            if (mt->tex.textureType == MTLTextureType3D) rp.renderTargetArrayLength = mt->tex.depth;
             if (pc && ((pc->color_mask >> i) & 1u)) {
                 rp.colorAttachments[i].loadAction = MTLLoadActionClear;
                 const int ic = mtl_pixel_format_int_class(mt->mtl_fmt);

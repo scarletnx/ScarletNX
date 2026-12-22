@@ -216,28 +216,8 @@ int mtl_tex_init(void) {
         fd3.usage = MTLTextureUsageShaderRead;
         g_fallback_tex_3d = [g_mtl.device newTextureWithDescriptor:fd3];
         if (g_fallback_tex_3d) {
-            u8* lut = (u8*)malloc(32u * 32u * 32u * 4u);
+            u8* lut = (u8*)calloc(32u * 32u * 32u, 4u); /* as memory that nothing wrote */
             if (lut) {
-                /* Inverse ACEScct/log2 tone curve matching Z-A's tonemap LUT domain (4326bd630)
-                   + Narkowicz ACES filmic rolloff so shadows aren't lifted to flat gray. */
-                for (u32 z = 0; z < 32u; z++) {
-                    for (u32 y = 0; y < 32u; y++) {
-                        for (u32 x = 0; x < 32u; x++) {
-                            size_t idx = ((size_t)z * 32u * 32u + (size_t)y * 32u + x) * 4u;
-                            u32 cs[3] = { x, y, z };
-                            for (int ch = 0; ch < 3; ch++) {
-                                float t = (float)cs[ch] / 31.0f;
-                                float lin = (powf(2.0f, (t - 0.386036f) / 0.072905534f) - 0.047996f) / 5.555556f;
-                                if (lin < 0.0f) lin = 0.0f;
-                                float tm = (lin * (2.51f * lin + 0.03f)) / (lin * (2.43f * lin + 0.59f) + 0.14f);
-                                if (tm < 0.0f) tm = 0.0f;
-                                if (tm > 1.0f) tm = 1.0f;
-                                lut[idx + ch] = (u8)(tm * 255.0f + 0.5f);
-                            }
-                            lut[idx + 3] = 255u;
-                        }
-                    }
-                }
                 [g_fallback_tex_3d replaceRegion:MTLRegionMake3D(0, 0, 0, 32, 32, 32)
                                      mipmapLevel:0
                                            slice:0
@@ -476,12 +456,16 @@ MtlTex* mtl_tex_get_rt(const DsSurf* s) {
 
     int is_depth = 0;
     MTLPixelFormat fmt = mtl_rt_pixel_format(s->format, &is_depth);
+    /* a volume's slices are the layers that a draw picks */
+    const u32 slices = (s->mem >> 16 & 1u) && s->layers > 1u ? MIN(s->layers, 2048u) : 0u;
+    if (slices) w = orig_w, h = orig_h;
     u64 key = s->gva ^ ((u64)w << 20) ^ ((u64)h << 8) ^ (u64)s->format;
     u32 bucket = (u32)((s->gva >> 12) & (MTL_TEX_BUCKETS - 1));
 
     pthread_mutex_lock(&g_tex_lock);
     for (MtlTex* t = g_tex_buckets[bucket]; t; t = t->next) {
-        if (t->gva == s->gva && t->w == w && t->h == h && t->nvn_fmt == s->format) {
+        if (t->gva == s->gva && t->w == w && t->h == h && t->nvn_fmt == s->format &&
+            (t->tex.textureType == MTLTextureType3D ? (u32)t->tex.depth : 0u) == slices) {
             t->last_used_frame = g_mtl.frame_idx;
             pthread_mutex_unlock(&g_tex_lock);
             return t;
@@ -496,6 +480,10 @@ MtlTex* mtl_tex_get_rt(const DsSurf* s) {
         td.storageMode = MTLStorageModePrivate;
         /* no ShaderWrite: the GPU keeps a target with it uncompressed. mtl_tex_image adds it to one that needs it */
         td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        if (slices) {
+            td.textureType = MTLTextureType3D;
+            td.depth = slices;
+        }
 
         id<MTLTexture> tex = [g_mtl.device newTextureWithDescriptor:td];
         if (!tex) {
@@ -977,6 +965,8 @@ static MtlTex* tex_find_for_tic(const TicFields* f) {
                 continue;
         } else if (g_guest_only || block || (bytes && mtl_fmt_bytes(t->mtl_fmt) && mtl_fmt_bytes(t->mtl_fmt) != bytes))
             continue; /* a target that the game freed: its memory holds another texture now */
+        else if ((f->type == 2) != (t->tex.textureType == MTLTextureType3D) || (f->type == 2 && f->depth != t->tex.depth))
+            continue;
         else if (!same_size) {
             if (!other_size) other_size = t;
             continue;
