@@ -380,7 +380,7 @@ static inline SgXIns* sgx_append(SgX* x, int kind) {
     sgx_own(x);
     if (x->n == SGX_MAXI) sg_fail("a block of too many x86 instructions", x->n, SGX_MAXI);
     i = &x->ins[x->n++];
-    if (!SGX_STORES(x) && sgx_kind_short(kind)) {
+    if (sgx_kind_short(kind)) {
         memset(i, 0, SGX_INS_SHORT);
 #ifdef SGX_CHECK_RECORDS
         memset((unsigned char*)i + SGX_INS_SHORT, 0xA5, sizeof *i - SGX_INS_SHORT);
@@ -3375,23 +3375,25 @@ static inline void sgx_pk_room(SgX* x, size_t need) {
     if (sizeof x->pack.p - x->pack.n < need)
         sg_fail("a region's stored form past its room", (long long)(x->pack.n + need), (long long)sizeof x->pack.p);
 }
-static inline void sgx_pk_u(SgX* x, SnxU64 v) {
-    sgx_pk_room(x, 10);
-    do {
-        const unsigned char low = (unsigned char)(v & 0x7F);
-        v >>= 7;
-        x->pack.p[x->pack.n++] = (unsigned char)(low | (v ? 0x80 : 0));
-    } while (v);
+/* a number by sevens of bits, a signed one with its sign last, and bytes as they are, written at *p: the room was
+   asked for before (sgx_pack: once an instruction) */
+static inline void sgx_pkp_u(unsigned char** p, SnxU64 v) {
+    unsigned char* q = *p;
+    for (; v >= 0x80; v >>= 7) *q++ = (unsigned char)(v | 0x80);
+    *q++ = (unsigned char)v;
+    *p = q;
 }
-static inline void sgx_pk_s(SgX* x, long long v) { sgx_pk_u(x, ((SnxU64)v << 1) ^ (v < 0 ? ~(SnxU64)0 : 0)); }
-static inline void sgx_pk_raw(SgX* x, const void* data, size_t size) {
-    sgx_pk_room(x, size);
-    memcpy(x->pack.p + x->pack.n, data, size);
-    x->pack.n += size;
+static inline void sgx_pkp_s(unsigned char** p, long long v) {
+    sgx_pkp_u(p, ((SnxU64)v << 1) ^ (v < 0 ? ~(SnxU64)0 : 0));
+}
+static inline void sgx_pkp_raw(unsigned char** p, const void* data, size_t size) {
+    memcpy(*p, data, size);
+    *p += size;
 }
 static inline SnxU64 sgx_un_u(const unsigned char** c) {
     SnxU64 v = 0;
     unsigned shift = 0;
+    if (!(**c & 0x80)) return *(*c)++; /* most are one byte */
     for (;; shift += 7) {
         const unsigned char byte = *(*c)++;
         v |= (SnxU64)(byte & 0x7F) << shift;
@@ -3446,33 +3448,44 @@ static inline size_t sgx_pack(SgX* x) {
     const size_t at = x->pack.n;
     unsigned char* used = x->flive; /* the booleans the kept instructions name; flive's room, sgx_optimize being done */
     int i, k, last = -1, value = 0, src = 0, nused = 0;
+    unsigned char* p;
     memset(used, 0, (size_t)x->nb + 1);
-    for (i = 0; i < x->n; ++i)
-        for (k = 0; !x->ins[i].dead && k < 8; ++k) {
+    for (i = 0; i < x->n; ++i) {
+        if (x->ins[i].dead || sgx_kind_short(x->ins[i].kind)) continue;
+        for (k = 0; k < 8; ++k) {
             const int id = x->ins[i].fb[k / 2][k % 2];
             if (!id || used[id]) continue;
             used[id] = 1;
             ++nused;
         }
-    sgx_pk_u(x, (SnxU64)x->n);
-    sgx_pk_u(x, (SnxU64)x->nv);
-    sgx_pk_u(x, (SnxU64)x->nb);
-    sgx_pk_u(x, (SnxU64)nused);
+    }
+    /* room once for the counts and the booleans (16 bytes each at most), then once an instruction (280) */
+    sgx_pk_room(x, 64 + (size_t)x->nb * 16);
+    p = x->pack.p + x->pack.n;
+    sgx_pkp_u(&p, (SnxU64)x->n);
+    sgx_pkp_u(&p, (SnxU64)x->nv);
+    sgx_pkp_u(&p, (SnxU64)x->nb);
+    sgx_pkp_u(&p, (SnxU64)nused);
     for (i = 1; i < x->nb; ++i) {
         if (!used[i]) continue;
-        sgx_pk_u(x, (SnxU64)i);
-        sgx_pk_raw(x, &x->b[i].kind, 1);
-        sgx_pk_raw(x, &x->b[i].cc, 1);
-        sgx_pk_s(x, x->b[i].v);
+        sgx_pkp_u(&p, (SnxU64)i);
+        sgx_pkp_raw(&p, &x->b[i].kind, 1);
+        sgx_pkp_raw(&p, &x->b[i].cc, 1);
+        sgx_pkp_s(&p, x->b[i].v);
     }
     for (i = 0; i < x->n; ++i) {
         const SgXIns* s = &x->ins[i];
         SnxU64 map = 0;
         unsigned ins = 0, fbs = 0;
         const int ref = s->def ? s->def : value;
+        /* a kind that is its first part alone: nothing past it is read, and none of those fields is stored */
+        const int brief = sgx_kind_short(s->kind), whole = !brief;
         if (s->dead) continue;
-        for (k = 0; k < SGX_INS_IN; ++k) ins |= (unsigned)(s->in[k] != 0) << k;
-        for (k = 0; k < 8; ++k) fbs |= (unsigned)(s->fb[k / 2][k % 2] != 0) << k;
+        x->pack.n = (size_t)(p - x->pack.p);
+        sgx_pk_room(x, 280);
+        for (unsigned left = s->inset; left; left &= left - 1) /* the inputs it may have are its inset's */
+            ins |= (unsigned)(s->in[__builtin_ctz(left)] != 0) << __builtin_ctz(left);
+        for (k = 0; whole && k < 8; ++k) fbs |= (unsigned)(s->fb[k / 2][k % 2] != 0) << k;
         map |= (SnxU64)(s->sel != NULL) << SGX_PK_SEL | (SnxU64)(s->def != 0) << SGX_PK_DEF |
                (SnxU64)(ins != 0) << SGX_PK_IN;
         map |= (SnxU64)(s->imm != 0) << SGX_PK_IMM | (SnxU64)(s->disp != 0) << SGX_PK_DISP;
@@ -3481,88 +3494,98 @@ static inline size_t sgx_pack(SgX* x) {
         map |= (SnxU64)(s->cc != 0) << SGX_PK_CC | (SnxU64)(s->def && x->v[s->def].cls) << SGX_PK_DEF_VECTOR;
         map |= (SnxU64)(s->src != src) << SGX_PK_SRC | (SnxU64)(s->mplace != -1 || s->mdisp) << SGX_PK_MEMORY;
         map |= (SnxU64)(s->alt != NULL) << SGX_PK_ALT | (SnxU64)(s->fsel && s->fsel != s->sel) << SGX_PK_FSEL;
-        map |= (SnxU64)(s->side || s->calls || s->cadd || s->jdead) << SGX_PK_CALLS | (SnxU64)(s->vf != NULL)
-                                                                                          << SGX_PK_VF;
-        map |= (SnxU64)(s->vout || s->vtied || s->vzero || s->mstate || s->mrip || s->vflags || s->vfold) << SGX_PK_VEC;
-        map |= (SnxU64)(s->kv[0] != 0) << SGX_PK_KV0 | (SnxU64)(s->kv[1] != 0) << SGX_PK_KV1;
-        map |= (SnxU64)(s->sym != NULL) << SGX_PK_SYM | (SnxU64)(memcmp(s->fixed, none.fixed, sizeof s->fixed) != 0)
-                                                            << SGX_PK_FIXED;
-        map |= (SnxU64)(s->mclobber != 0) << SGX_PK_MCLOBBER | (SnxU64)(s->op != 0) << SGX_PK_OP;
+        map |= (SnxU64)(s->side || s->calls || s->cadd || (whole && s->jdead)) << SGX_PK_CALLS;
+        map |= (SnxU64)(s->sym != NULL) << SGX_PK_SYM | (SnxU64)(s->op != 0) << SGX_PK_OP;
         map |= (SnxU64)(s->def2 != 0) << SGX_PK_DEF2 | (SnxU64)(s->cadd_k != 0) << SGX_PK_CADD_K;
-        map |= (SnxU64)(s->cstate || s->cfpcr || s->ckat || s->cw32 || s->zacc || s->ntests) << SGX_PK_COLD;
-        map |= (SnxU64)(fbs != 0) << SGX_PK_FB | (SnxU64)(sgx_pk_width(s->w) == 7) << SGX_PK_WIDTH;
-        map |= (SnxU64)(s->mpins != 0) << SGX_PK_PINS;
-        sgx_pk_u(x, (SnxU64)(i - last - 1));
+        map |= (SnxU64)(sgx_pk_width(s->w) == 7) << SGX_PK_WIDTH;
+        if (brief)
+            map |= (SnxU64)(s->mstate != 0) << SGX_PK_VEC;
+        else {
+            map |= (SnxU64)(s->vf != NULL) << SGX_PK_VF;
+            map |= (SnxU64)(s->vout || s->vtied || s->vzero || s->mstate || s->mrip || s->vflags || s->vfold)
+                   << SGX_PK_VEC;
+            map |= (SnxU64)(s->kv[0] != 0) << SGX_PK_KV0 | (SnxU64)(s->kv[1] != 0) << SGX_PK_KV1;
+            map |= (SnxU64)(memcmp(s->fixed, none.fixed, sizeof s->fixed) != 0) << SGX_PK_FIXED;
+            map |= (SnxU64)(s->mclobber != 0) << SGX_PK_MCLOBBER;
+            map |= (SnxU64)(s->cstate || s->cfpcr || s->ckat || s->cw32 || s->zacc || s->ntests) << SGX_PK_COLD;
+            map |= (SnxU64)(fbs != 0) << SGX_PK_FB | (SnxU64)(s->mpins != 0) << SGX_PK_PINS;
+        }
+        sgx_pkp_u(&p, (SnxU64)(i - last - 1));
         last = i;
         {
             const unsigned char head = (unsigned char)(s->kind | sgx_pk_width(s->w) << 5);
-            sgx_pk_raw(x, &head, 1);
+            sgx_pkp_raw(&p, &head, 1);
         }
-        sgx_pk_u(x, map);
-        if (s->sel) sgx_pk_raw(x, &s->sel, sizeof s->sel);
-        if (s->def) sgx_pk_s(x, (long long)s->def - value);
+        sgx_pkp_u(&p, map);
+        if (s->sel) sgx_pkp_raw(&p, &s->sel, sizeof s->sel);
+        if (s->def) sgx_pkp_s(&p, (long long)s->def - value);
         if (ins) {
             const unsigned char which = (unsigned char)ins;
-            sgx_pk_raw(x, &which, 1);
-            for (k = 0; k < SGX_INS_IN; ++k)
-                if (s->in[k]) sgx_pk_s(x, (long long)ref - s->in[k]);
+            sgx_pkp_raw(&p, &which, 1);
+            for (unsigned left = ins; left; left &= left - 1)
+                sgx_pkp_s(&p, (long long)ref - s->in[__builtin_ctz(left)]);
         }
-        if (s->imm) sgx_pk_s(x, s->imm);
-        if (s->disp) sgx_pk_s(x, s->disp);
-        if (s->flags_from >= 0) sgx_pk_s(x, (long long)i - s->flags_from);
-        if (s->cc) sgx_pk_raw(x, &s->cc, 1);
-        if (s->src != src) sgx_pk_s(x, (long long)s->src - src);
+        if (s->imm) sgx_pkp_s(&p, s->imm);
+        if (s->disp) sgx_pkp_s(&p, s->disp);
+        if (s->flags_from >= 0) sgx_pkp_s(&p, (long long)i - s->flags_from);
+        if (s->cc) sgx_pkp_raw(&p, &s->cc, 1);
+        if (s->src != src) sgx_pkp_s(&p, (long long)s->src - src);
         if (s->mplace != -1 || s->mdisp) {
-            sgx_pk_raw(x, &s->mplace, 1);
-            sgx_pk_s(x, s->mdisp);
+            sgx_pkp_raw(&p, &s->mplace, 1);
+            sgx_pkp_s(&p, s->mdisp);
         }
-        if (s->alt) sgx_pk_raw(x, &s->alt, sizeof s->alt);
-        if (s->fsel && s->fsel != s->sel) sgx_pk_raw(x, &s->fsel, sizeof s->fsel);
+        if (s->alt) sgx_pkp_raw(&p, &s->alt, sizeof s->alt);
+        if (s->fsel && s->fsel != s->sel) sgx_pkp_raw(&p, &s->fsel, sizeof s->fsel);
         if (map >> SGX_PK_CALLS & 1) {
-            const unsigned char four[4] = {s->side, s->calls, s->cadd, s->jdead};
-            sgx_pk_raw(x, four, sizeof four);
+            const unsigned char four[4] = {s->side, s->calls, s->cadd, whole ? s->jdead : 0};
+            sgx_pkp_raw(&p, four, sizeof four);
         }
-        if (s->vf) sgx_pk_raw(x, &s->vf, sizeof s->vf);
+        if (map >> SGX_PK_VF & 1) sgx_pkp_raw(&p, &s->vf, sizeof s->vf);
         if (map >> SGX_PK_VEC & 1) {
-            const unsigned char seven[7] = {
-                (unsigned char)s->vout, s->vtied, s->vzero, s->mstate, s->mrip, s->vflags, s->vfold};
-            sgx_pk_raw(x, seven, sizeof seven);
+            unsigned char seven[7] = {0, 0, 0, s->mstate, 0, 0, 0};
+            if (whole)
+                seven[0] = (unsigned char)s->vout, seven[1] = s->vtied, seven[2] = s->vzero, seven[4] = s->mrip,
+                seven[5] = s->vflags, seven[6] = s->vfold;
+            sgx_pkp_raw(&p, seven, sizeof seven);
         }
-        if (s->kv[0]) sgx_pk_raw(x, &s->kv[0], sizeof s->kv[0]);
-        if (s->kv[1]) sgx_pk_raw(x, &s->kv[1], sizeof s->kv[1]);
-        if (s->mpins) {
+        if (map >> SGX_PK_KV0 & 1) sgx_pkp_raw(&p, &s->kv[0], sizeof s->kv[0]);
+        if (map >> SGX_PK_KV1 & 1) sgx_pkp_raw(&p, &s->kv[1], sizeof s->kv[1]);
+        if (map >> SGX_PK_PINS & 1) {
             /* which of the three are not what they mostly are (every pin selected, no vector one dirty), then those;
                the dirty general ones went with kv[1] */
             const unsigned char which =
                 (unsigned char)((s->psel != ~(SnxU64)0) | (s->pvdirty != 0) << 1 | (s->pvsel != ~(SnxU32)0) << 2);
-            sgx_pk_raw(x, &which, 1);
-            if (which & 1) sgx_pk_u(x, s->psel);
-            if (which & 2) sgx_pk_u(x, s->pvdirty);
-            if (which & 4) sgx_pk_u(x, s->pvsel);
+            sgx_pkp_raw(&p, &which, 1);
+            if (which & 1) sgx_pkp_u(&p, s->psel);
+            if (which & 2) sgx_pkp_u(&p, s->pvdirty);
+            if (which & 4) sgx_pkp_u(&p, s->pvsel);
         }
-        if (s->sym) sgx_pk_raw(x, &s->sym, sizeof s->sym);
-        if (map >> SGX_PK_FIXED & 1) sgx_pk_raw(x, s->fixed, sizeof s->fixed);
-        if (s->mclobber) sgx_pk_u(x, s->mclobber);
-        if (s->op) sgx_pk_raw(x, &s->op, 1);
-        if (s->def2) sgx_pk_s(x, (long long)s->def2 - ref);
-        if (s->cadd_k) sgx_pk_s(x, s->cadd_k);
+        if (s->sym) sgx_pkp_raw(&p, &s->sym, sizeof s->sym);
+        if (map >> SGX_PK_FIXED & 1) sgx_pkp_raw(&p, s->fixed, sizeof s->fixed);
+        if (map >> SGX_PK_MCLOBBER & 1) sgx_pkp_u(&p, s->mclobber);
+        if (s->op) sgx_pkp_raw(&p, &s->op, 1);
+        if (s->def2) sgx_pkp_s(&p, (long long)s->def2 - ref);
+        if (s->cadd_k) sgx_pkp_s(&p, s->cadd_k);
         if (map >> SGX_PK_COLD & 1) {
             const unsigned char seven[7] = {s->cstate, s->cfpcr, s->ckat, s->cw32, (unsigned char)s->zacc,
                                             (unsigned char)(s->zacc >> 8), s->ntests};
-            sgx_pk_raw(x, seven, sizeof seven);
-            sgx_pk_raw(x, s->test, sizeof s->test);
+            sgx_pkp_raw(&p, seven, sizeof seven);
+            sgx_pkp_raw(&p, s->test, sizeof s->test);
         }
         if (fbs) {
             const unsigned char which = (unsigned char)fbs;
-            sgx_pk_raw(x, &which, 1);
+            sgx_pkp_raw(&p, &which, 1);
             for (k = 0; k < 8; ++k)
-                if (s->fb[k / 2][k % 2]) sgx_pk_u(x, (SnxU64)s->fb[k / 2][k % 2]);
+                if (s->fb[k / 2][k % 2]) sgx_pkp_u(&p, (SnxU64)s->fb[k / 2][k % 2]);
         }
-        if (map >> SGX_PK_WIDTH & 1) sgx_pk_raw(x, &s->w, 1);
+        if (map >> SGX_PK_WIDTH & 1) sgx_pkp_raw(&p, &s->w, 1);
         if (s->def) value = s->def;
         src = s->src;
     }
-    sgx_pk_u(x, (SnxU64)(x->n - last - 1)); /* the gap to the region's end */
+    x->pack.n = (size_t)(p - x->pack.p);
+    sgx_pk_room(x, 16);
+    sgx_pkp_u(&p, (SnxU64)(x->n - last - 1)); /* the gap to the region's end */
+    x->pack.n = (size_t)(p - x->pack.p);
     return x->pack.n - at;
 }
 static inline void sgx_unpack(SgX* x, const unsigned char* c) {
@@ -3573,7 +3596,8 @@ static inline void sgx_unpack(SgX* x, const unsigned char* c) {
     x->n = (int)sgx_un_u(&c);
     x->nv = (int)sgx_un_u(&c);
     x->nb = (int)sgx_un_u(&c);
-    for (i = 0; i < x->n; ++i) x->ins[i] = none;
+    /* every instruction dropped until its fields come: of a dropped one nothing else is read */
+    for (i = 0; i < x->n; ++i) x->ins[i].dead = 1;
     for (i = 0; i < x->nv; ++i)
         x->v[i] = (SgXV){.zab = 64, .op = SGX_C_NONE, .def = -1, .last = -1, .reg = -1, .slot = -1, .xmm = -1};
     for (i = 0; i < x->nb; ++i) x->b[i] = (SgXBool){0};
@@ -3590,6 +3614,11 @@ static inline void sgx_unpack(SgX* x, const unsigned char* c) {
         int ref;
         sgx_un_raw(&c, &head, 1);
         map = sgx_un_u(&c);
+        /* written anew: the first part alone of a kind that is no more (its other fields are never stored) */
+        if (sgx_kind_short(head & 0x1F))
+            memcpy(s, &none, SGX_INS_SHORT);
+        else
+            *s = none;
         s->dead = 0;
         s->kind = head & 0x1F;
         s->w = widths[head >> 5];
@@ -3598,8 +3627,7 @@ static inline void sgx_unpack(SgX* x, const unsigned char* c) {
         ref = s->def ? s->def : value;
         if (map >> SGX_PK_IN & 1) {
             sgx_un_raw(&c, &which, 1);
-            for (k = 0; k < SGX_INS_IN; ++k)
-                if (which >> k & 1) sgx_in(s, k, ref - (int)sgx_un_s(&c));
+            for (unsigned left = which; left; left &= left - 1) sgx_in(s, __builtin_ctz(left), ref - (int)sgx_un_s(&c));
         }
         if (map >> SGX_PK_IMM & 1) s->imm = sgx_un_s(&c);
         if (map >> SGX_PK_DISP & 1) s->disp = (int)sgx_un_s(&c);
@@ -3616,14 +3644,17 @@ static inline void sgx_unpack(SgX* x, const unsigned char* c) {
         if (map >> SGX_PK_CALLS & 1) {
             unsigned char four[4];
             sgx_un_raw(&c, four, sizeof four);
-            s->side = four[0], s->calls = four[1], s->cadd = four[2], s->jdead = four[3];
+            s->side = four[0], s->calls = four[1], s->cadd = four[2];
+            if (!sgx_kind_short(s->kind)) s->jdead = four[3];
         }
         if (map >> SGX_PK_VF & 1) sgx_un_raw(&c, &s->vf, sizeof s->vf);
         if (map >> SGX_PK_VEC & 1) {
             unsigned char seven[7];
             sgx_un_raw(&c, seven, sizeof seven);
-            s->vout = (signed char)seven[0], s->vtied = seven[1], s->vzero = seven[2], s->mstate = seven[3];
-            s->mrip = seven[4], s->vflags = seven[5], s->vfold = seven[6];
+            s->mstate = seven[3];
+            if (!sgx_kind_short(s->kind))
+                s->vout = (signed char)seven[0], s->vtied = seven[1], s->vzero = seven[2], s->mrip = seven[4],
+                s->vflags = seven[5], s->vfold = seven[6];
         }
         if (map >> SGX_PK_KV0 & 1) sgx_un_raw(&c, &s->kv[0], sizeof s->kv[0]);
         if (map >> SGX_PK_KV1 & 1) sgx_un_raw(&c, &s->kv[1], sizeof s->kv[1]);
@@ -3661,8 +3692,7 @@ static inline void sgx_unpack(SgX* x, const unsigned char* c) {
         }
         if (s->def2) x->v[s->def2].def = i;
         src = s->src;
-        for (k = 0; k < SGX_INS_IN; ++k)
-            if (s->in[k]) x->v[s->in[k]].last = i;
+        for (unsigned left = s->inset; left; left &= left - 1) x->v[s->in[__builtin_ctz(left)]].last = i;
     }
 }
 
@@ -3680,8 +3710,7 @@ static inline void sgx_region_close(SgX* x) {
 /* with count set, what a closed region is, counted where it is assembled (so that one never assembled, its function
    not made, is in no count) */
 static inline void sgx_region_count(SgX* x) {
-    int i;
-    for (i = 0; x->count && i < x->n; ++i) {
+    for (int i = 0; x->count && i < x->n; ++i) {
         const SgXIns* s = &x->ins[i];
         unsigned kind = s->kind;
         if (s->dead) continue;
@@ -3764,7 +3793,6 @@ static inline void sgx_held_free(SgXHeld* h) {
 }
 /* the closed region x holds, held after h's others with the machine's extra bytes, and x empty for the next one */
 static inline void sgx_region_hold(SgX* x, SgXHeld* h, const void* extra, size_t extra_size) {
-    size_t bytes;
     SnxU32 size;
     const unsigned char extra_n = (unsigned char)extra_size;
     if (extra_size > 255) sg_fail("a held region's extra bytes past 255", (long long)extra_size, 255);
@@ -3785,8 +3813,8 @@ static inline void sgx_region_hold(SgX* x, SgXHeld* h, const void* extra, size_t
         h->ins_n += (size_t)x->n, h->v_n += (size_t)x->nv, h->b_n += (size_t)x->nb, h->call_n += (size_t)x->n + 1;
     }
     ++h->regions;
-    bytes = h->n + h->ins_n * sizeof *h->ins + h->v_n * sizeof *h->v + h->b_n * sizeof *h->b +
-            h->call_n * sizeof *h->next_call;
+    const size_t bytes = h->n + h->ins_n * sizeof *h->ins + h->v_n * sizeof *h->v + h->b_n * sizeof *h->b +
+                         h->call_n * sizeof *h->next_call;
     if (bytes > h->most) h->most = bytes;
     x->n = 0;
     x->nv = 1;
