@@ -49,6 +49,7 @@ static void configure_caps_for_metal(void) {
     g_spirv_translate.cb_address = 0;
     g_spirv_translate.cb_windows = 0;
     g_spirv_translate.xfb_stores = 1;
+    g_spirv_translate.unscaled = g_settings.resolution_scale == 1.0f;
 }
 
 int mtl_shader_init(void) {
@@ -360,11 +361,14 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
         const u64 t0 = plat_ns();
         NSError* err = nil;
         MTLCompileOptions* mopts = [[MTLCompileOptions alloc] init];
-        /* Maxwell shaders use infinities and NaNs (MUFU.LG2 of zero is -inf): fast math lets the compiler assume
-           they never occur, which made black blocks and white edges. Safe keeps them */
+        /* Maxwell shaders use infinities and NaNs (MUFU.LG2 of zero is -inf). Fast math lets the compiler assume that they
+           never occur, which made black blocks and white edges. Relaxed keeps them and lets it fuse and reorder. A
+           vertex shader stays Safe: a depth pass and the pass that tests for equal depths must give the same position */
         if (@available(macOS 15.0, iOS 18.0, *)) {
-            mopts.mathMode = MTLMathModeSafe;
-            mopts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+            const int vertex = sh->stage != ST_FS && sh->stage != ST_CS;
+            mopts.mathMode = vertex ? MTLMathModeSafe : MTLMathModeRelaxed;
+            mopts.mathFloatingPointFunctions =
+                vertex ? MTLMathFloatingPointFunctionsPrecise : MTLMathFloatingPointFunctionsFast;
         } else {
             mopts.fastMathEnabled = NO;
         }

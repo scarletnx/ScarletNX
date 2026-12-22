@@ -1245,6 +1245,10 @@ void mtl_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
     MtlShader* vs = mtl_shader_get_graphics_ds(vs_addr, ST_VS, 0, ds);
     MtlShader* fs = fs_addr ? mtl_shader_get_graphics_ds(fs_addr, ST_FS, 0, ds) : NULL;
     if (fs && !(fs_addr & DS_HOST_PROGRAM)) {
+        for (int i = 0; i < fs->si.nimg && i < 8 && ds->bind.tex_pool; i++) {
+            const u32 bank = fs->si.img[i].bindless ? fs->si.img[i].bl_cbuf : ds->bind.tex_bank;
+            (void)mtl_tex_image(ds->bind.tex_pool, ds->bind.tex_max, read_cbuf_word(ds, ST_FS, bank, fs->si.img[i].cbuf_off * 4u));
+        }
         MtlFsVar fv = {0};
         for (u32 ci = 0; ci < ds->tgt.count && ci < 8; ci++) {
             if (!ds->tgt.color[ci].gva) continue;

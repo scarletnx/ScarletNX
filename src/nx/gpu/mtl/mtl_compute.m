@@ -111,6 +111,8 @@ void mtl_compute_dispatch(const DispatchState* d) {
             const ShTex* st = &cs->si.tex[cs->tex_slots[ti]];
             mtl_tex_crop(d->tex_pool, d->tex_max, cs_read_cbuf_word(d, st->bindless ? st->bl_cbuf : d->tex_bank, st->cbuf_off * 4u));
         }
+    for (int i = 0; i < cs->si.nimg && i < 8 && d->tex_pool; i++)
+        (void)mtl_tex_image(d->tex_pool, d->tex_max, cs_read_cbuf_word(d, cs->si.img[i].bindless ? cs->si.img[i].bl_cbuf : d->tex_bank, cs->si.img[i].cbuf_off * 4u));
     atomic_fetch_add_explicit(&g_mtl.stat_dispatches, 1, memory_order_relaxed);
 
     @autoreleasepool {

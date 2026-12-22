@@ -465,10 +465,9 @@ MtlTex* mtl_tex_get_rt(const DsSurf* s) {
     @autoreleasepool {
         MTLTextureDescriptor* td =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
-        const int is_srgb_fmt = (fmt == MTLPixelFormatRGBA8Unorm_sRGB || fmt == MTLPixelFormatBGRA8Unorm_sRGB);
         td.storageMode = MTLStorageModePrivate;
-        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
-                   ((is_depth || is_srgb_fmt) ? 0 : MTLTextureUsageShaderWrite);
+        /* no ShaderWrite: the GPU keeps a target with it uncompressed. mtl_tex_image adds it to one that needs it */
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
 
         id<MTLTexture> tex = [g_mtl.device newTextureWithDescriptor:td];
         if (!tex) {
@@ -855,7 +854,7 @@ static id<MTLTexture> mtl_tex_rt_array(MtlTex* base, u32 layers, u32 block_log2)
         td.textureType = MTLTextureType2DArray;
         td.arrayLength = layers;
         td.storageMode = MTLStorageModePrivate;
-        td.usage = bt.usage | MTLTextureUsagePixelFormatView;
+        td.usage = bt.usage | (base->is_depth ? 0 : MTLTextureUsageShaderWrite);
         id<MTLTexture> arr = [g_mtl.device newTextureWithDescriptor:td];
         if (!arr) return nil;
         arr.label = [NSString stringWithFormat:@"snx_rt_array_%llx_x%u", (unsigned long long)base->gva, layers];
@@ -1591,6 +1590,26 @@ id<MTLTexture> mtl_tex_for_handle(u64 tex_pool, u32 tex_max, u32 handle) {
     return mtl_tex_for_handle_ex(tex_pool, tex_max, handle, NULL);
 }
 
+/* A render target that a program writes: the same pixels in a texture with ShaderWrite, which takes its place. A
+   draw and a dispatch ask for their images before they open an encoder, so the open pass here is an earlier one's */
+static void made_writable(MtlTex* t) {
+    mtl_render_end();
+    MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t->tex.pixelFormat
+                                                                                   width:t->tex.width
+                                                                                  height:t->tex.height
+                                                                               mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = t->tex.usage | MTLTextureUsageShaderWrite;
+    id<MTLTexture> to = [g_mtl.device newTextureWithDescriptor:td];
+    if (!to) return;
+    id<MTLBlitCommandEncoder> blit = [mtl_cmd_get() blitCommandEncoder];
+    [blit copyFromTexture:t->tex toTexture:to];
+    [blit endEncoding];
+    for (u32 i = 0; i < MTL_HANDLE_CACHE_N; i++)
+        if (g_handle_cache[i].tex == t->tex) g_handle_cache[i].tex = nil;
+    t->tex = to;
+}
+
 /* The texture that a program writes as a storage image: one for the address, size and format of the TIC, which later
    samples of the same address find (tex_find_for_tic). It starts at zero: guest memory's bytes are not read into it.
    nil for a kind that Metal has no writable texture for. */
@@ -1614,15 +1633,21 @@ id<MTLTexture> mtl_tex_image(u64 tex_pool, u32 tex_max, u32 handle) {
     const MTLTextureType type = is_3d ? MTLTextureType3D : is_arr ? MTLTextureType2DArray : MTLTextureType2D;
     const u32 bucket = (u32)((f.address >> 12) & (MTL_TEX_BUCKETS - 1));
     id<MTLTexture> found = nil;
+    MtlTex* target = NULL;
     pthread_mutex_lock(&g_tex_lock);
     for (MtlTex* t = g_tex_buckets[bucket]; t && !found; t = t->next)
         if (t->gva == f.address && !t->uploaded && t->w == f.width && t->h == f.height && t->mtl_fmt == fmt && t->tex &&
-            t->tex.textureType == type && (t->tex.usage & MTLTextureUsageShaderWrite) &&
+            t->tex.textureType == type &&
             (is_3d ? t->tex.depth : t->tex.arrayLength) >= (is_3d || is_arr ? f.depth : 1u)) {
             t->last_used_frame = g_mtl.frame_idx;
             found = t->tex;
+            target = t;
         }
     pthread_mutex_unlock(&g_tex_lock);
+    if (found && !(found.usage & MTLTextureUsageShaderWrite)) {
+        made_writable(target);
+        found = target->tex;
+    }
     if (found) return found;
     @autoreleasepool {
         MTLTextureDescriptor* td = [[MTLTextureDescriptor alloc] init];
