@@ -1819,6 +1819,93 @@ int main(void) {
     sum_terms();
     implications();
     few_values();
+
+    /* A compare and select of its operands is a min or a max: x < y ? x : y is UMin(x, y), and so on for the eight
+       compares and both orders of the select's operands, with the compare just before the select and read by it
+       alone; the module stores what it stored */
+    {
+        static const uint32_t compares[8] = {U_GREATER_THAN, S_GREATER_THAN, U_GREATER_THAN_EQUAL, S_GREATER_THAN_EQUAL,
+                                             U_LESS_THAN,    S_LESS_THAN,    U_LESS_THAN_EQUAL,    S_LESS_THAN_EQUAL};
+        uint32_t seed = 11;
+        Module d;
+        for (int c = 0; c < 8; c++)
+            for (int form = 0; form < 5; form++) {
+                /* 0: cmp(x, y) ? x : y; 1: cmp(x, y) ? y : x; 2: the compare read once more; 3: an instruction
+                   between the two; 4: a select of another value */
+                const int less = c >= 4, is_signed = c & 1, straight = form != 1, min = less == straight;
+                const uint32_t want =
+                    min ? (is_signed ? GLSL_S_MIN : GLSL_U_MIN) : (is_signed ? GLSL_S_MAX : GLSL_U_MAX);
+                begin(&m, 5, 0, 0);
+                put(&m, compares[c], 4, (uint32_t)BOOL, (uint32_t)P, (uint32_t)X, (uint32_t)Y);
+                if (form == 3) put(&m, BITWISE_AND, 4, (uint32_t)U, (uint32_t)Q, (uint32_t)X, (uint32_t)Y);
+                put(&m, SELECT, 5, (uint32_t)U, (uint32_t)R, (uint32_t)P, (uint32_t)(form == 1 ? Y : X),
+                    (uint32_t)(form == 1   ? X
+                               : form == 4 ? KA
+                                           : Y));
+                put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)R);
+                if (form == 2) put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)P);
+                if (form == 3) put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)Q);
+                end(&m);
+                with_glsl(&d, &m);
+                o = d;
+                left = spv_opt_values(o.words, o.count);
+                const uint32_t* r = result(&o, left, R);
+                if (form < 2)
+                    check((r[0] & 0xffff) == EXT_INST && r[3] == G && r[4] == want && r[5] == X && r[6] == Y &&
+                              !result(&o, left, P)[0] && left <= d.count,
+                          "a compare and select of its two operands is their min or max");
+                else
+                    check((r[0] & 0xffff) == SELECT,
+                          form == 2   ? "a compare something else reads keeps its select"
+                          : form == 3 ? "a select not just after its compare stays"
+                                      : "a select of another value than the compare's operands stays");
+                check(same_on_samples(&d, NULL, 0, &seed), "the module stores the same values after the min's rule");
+                if (form == 0) { /* without GLSL.std.450 in the module there is no min to write */
+                    o = m;
+                    left = spv_opt_values(o.words, o.count);
+                    check((result(&o, left, R)[0] & 0xffff) == SELECT,
+                          "a module without GLSL.std.450 keeps the select");
+                }
+            }
+    }
+
+    /* A field put into a word is one bitfield insert: (x & 0xffff) | ((y & 0xffff) << 16), with the shift just before
+       the OR and read by it alone, is OpBitFieldInsert of y into x at bit 16, 16 bits, and stores what it stored */
+    {
+        static const uint32_t k[2] = {0xffff, 16};
+        uint32_t seed = 7;
+        for (int form = 0; form < 5; form++) {
+            /* 0: the form; 1: the OR's operands the other way; 2: the shift read once more; 3: an instruction
+               between the shift and the OR; 4: a mask of 15 bits, not the 16 below the shift */
+            begin(&m, form == 4 ? 0x7fff : 0xffff, 16, 0);
+            put(&m, BITWISE_AND, 4, (uint32_t)U, (uint32_t)P, (uint32_t)X, (uint32_t)KA);
+            put(&m, BITWISE_AND, 4, (uint32_t)U, (uint32_t)Q, (uint32_t)Y, (uint32_t)KA);
+            put(&m, SHIFT_LEFT_LOGICAL, 4, (uint32_t)U, (uint32_t)P + 3, (uint32_t)Q, (uint32_t)KB);
+            if (form == 3) put(&m, BITWISE_AND, 4, (uint32_t)U, (uint32_t)P + 4, (uint32_t)X, (uint32_t)Y);
+            if (form == 1)
+                put(&m, BITWISE_OR, 4, (uint32_t)U, (uint32_t)R, (uint32_t)P + 3, (uint32_t)P);
+            else
+                put(&m, BITWISE_OR, 4, (uint32_t)U, (uint32_t)R, (uint32_t)P, (uint32_t)P + 3);
+            put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)R);
+            if (form == 2) put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)P + 3);
+            if (form == 3) put(&m, STORE, 2, (uint32_t)OUT, (uint32_t)P + 4);
+            end(&m);
+            o = m;
+            left = spv_opt_values(o.words, o.count);
+            const uint32_t* r = result(&o, left, R);
+            if (form < 2)
+                check((r[0] & 0xffff) == BIT_FIELD_INSERT && r[3] == X && r[4] == Y && r[5] == KB && r[6] == KB &&
+                          !result(&o, left, P + 3)[0] && left <= m.count,
+                      form ? "an OR of a shifted field and a masked word, either way round, is one bitfield insert"
+                           : "a masked word OR a field shifted above the mask is one bitfield insert");
+            else
+                check((r[0] & 0xffff) == BITWISE_OR, form == 2 ? "a shift something else reads keeps its OR"
+                                                     : form == 3
+                                                         ? "an OR not just after its shift stays"
+                                                         : "a mask that is not the bits below the shift keeps the OR");
+            check(same_on_samples(&m, k, 2, &seed), "the module stores the same values after the insert's rule");
+        }
+    }
     printf("spirv opt fold: %d checks failed\n", g_failures);
     return g_failures != 0;
 }
