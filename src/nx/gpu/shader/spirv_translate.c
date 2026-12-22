@@ -1913,7 +1913,10 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     if (!has_exit) return snx_reject(si, "missing exit");
     if (has_pexit && has_conditional_exit) return snx_reject(si, "conditional EXIT with PEXIT token");
     if (needs_subgroup && !can_subgroup) return snx_reject(si, "subgroup ballot/shuffle unavailable");
-    if (needs_f64 && !can_preserve_f64) return snx_reject(si, "FP64 float controls unavailable");
+    /* a device without doubles (Metal has none) computes them as floats, from and to the registers' F64 pairs: 24 bits
+       of each significand in place of 53, where the rejected program lost its whole draw */
+    int soft_f64 = needs_f64 && !can_preserve_f64;
+    if (soft_f64) needs_f64 = 0, needs_glsl = 1;
     /* The flow loop runs one block per iteration, so lanes that took the two sides of a branch reach the join on
        different iterations, and VOTE, SHFL and BAR would see part of the warp. Each iteration runs only the lanes
        at the subgroup's lowest pc, as the hardware reconverges: lanes ahead wait for the others to reach them. */
@@ -2417,6 +2420,7 @@ static u32* translate(const u8* code, const u64* insn, u32 max_bytes, int stage,
     c->f32_type = spv_emit_type_f32(&c->emit);
     if (needs_f16) c->f16_type = spv_emit_type_f16(&c->emit);
     if (needs_f64) c->f64_type = spv_emit_type_f64(&c->emit);
+    if (soft_f64) c->f64_type = c->f32_type;
     u32 i64_type = needs_i64 ? spv_emit_type_int64(&c->emit, 1) : 0,
         u64_type = needs_i64 ? spv_emit_type_int64(&c->emit, 0) : 0;
     c->bool_type = spv_emit_type_bool(&c->emit);
