@@ -14,7 +14,9 @@
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
 
-#define MTL_TEX_BUCKETS 256u
+#define MTL_TEX_BUCKETS 4096u
+/* textures lie on 64 KB steps, and more: the low bits of the page alone put them all in a few lists */
+static u32 tex_bucket(u64 gva) { return (u32)((gva >> 8) * 0x9e3779b97f4a7c15ull >> 52); }
 
 static MtlTex* g_tex_buckets[MTL_TEX_BUCKETS];
 static id<MTLSamplerState> g_default_sampler;
@@ -27,6 +29,7 @@ typedef struct MtlHandleCache {
     u32 handle;
     u32 frame;
     u8 is_scaled;
+    u8 plain; /* no crop and no parts: mtl_tex_crop has nothing to do for it in this frame */
     id<MTLTexture> tex;
 } MtlHandleCache;
 static _Atomic u64 g_tex_restale; /* textures made again as guest memory changed */
@@ -40,6 +43,7 @@ static void hc_put(u32 idx, u64 pool, u32 handle, u32 frame, u8 scaled, id<MTLTe
     e->handle = handle;
     e->frame = frame;
     e->is_scaled = scaled;
+    e->plain = 0;
     e->tex = tex;
 }
 
@@ -460,7 +464,7 @@ MtlTex* mtl_tex_get_rt(const DsSurf* s) {
     const u32 slices = (s->mem >> 16 & 1u) && s->layers > 1u ? MIN(s->layers, 2048u) : 0u;
     if (slices) w = orig_w, h = orig_h;
     u64 key = s->gva ^ ((u64)w << 20) ^ ((u64)h << 8) ^ (u64)s->format;
-    u32 bucket = (u32)((s->gva >> 12) & (MTL_TEX_BUCKETS - 1));
+    u32 bucket = tex_bucket(s->gva);
 
     pthread_mutex_lock(&g_tex_lock);
     for (MtlTex* t = g_tex_buckets[bucket]; t; t = t->next) {
@@ -518,7 +522,7 @@ MtlTex* mtl_tex_get_rt(const DsSurf* s) {
 
 MtlTex* mtl_tex_find_by_gva(u64 gva, u32 w, u32 h) {
     if (!gva) return NULL;
-    u32 bucket = (u32)((gva >> 12) & (MTL_TEX_BUCKETS - 1));
+    u32 bucket = tex_bucket(gva);
     pthread_mutex_lock(&g_tex_lock);
     for (MtlTex* t = g_tex_buckets[bucket]; t; t = t->next) {
         if (t->gva == gva && (!w || t->w == w || t->orig_w == w) && (!h || t->h == h || t->orig_h == h)) {
@@ -550,7 +554,7 @@ MtlTex* mtl_tex_for_cpu(u64 cpu_addr, u32 w, u32 h) {
     MtlTex* best = NULL;
     int best_exact = 0;
     for (u32 i = 0; i < q.n; i++) {
-        u32 bucket = (u32)((q.gva[i] >> 12) & (MTL_TEX_BUCKETS - 1));
+        u32 bucket = tex_bucket(q.gva[i]);
         for (MtlTex* t = g_tex_buckets[bucket]; t; t = t->next) {
             if (t->is_depth || t->gva != q.gva[i]) continue;
             if (gmmu_translate(t->gva) != cpu_addr) continue;
@@ -899,7 +903,7 @@ static id<MTLTexture> mtl_tex_rt_array(MtlTex* base, u32 layers, u32 block_log2)
             n->stencil_view = nil;
             n->stencil_f32_tex = nil;
             n->has_draws = 0;
-            u32 bucket = (u32)((gva >> 12) & (MTL_TEX_BUCKETS - 1));
+            u32 bucket = tex_bucket(gva);
             pthread_mutex_lock(&g_tex_lock);
             n->next = g_tex_buckets[bucket];
             g_tex_buckets[bucket] = n;
@@ -950,7 +954,7 @@ static TexParts* tex_parts_slot(const u32 tic[8]) { /* the entry of a descriptor
 }
 
 static MtlTex* tex_find_for_tic(const TicFields* f) {
-    const u32 fmt7 = f->format & 0x7Fu, bucket = (u32)((f->address >> 12) & (MTL_TEX_BUCKETS - 1));
+    const u32 fmt7 = f->format & 0x7Fu, bucket = tex_bucket(f->address);
     const int block = tic_is_block_format(fmt7);
     u32 bytes = 0;
     if (tic_fmt_to_mtl(f->format, 0, &bytes, NULL, NULL) == MTLPixelFormatInvalid) bytes = 0;
@@ -1024,7 +1028,7 @@ static MtlTex* tex_crop_of(MtlTex* t, const TicFields* f) {
 static MtlTex* tex_part_target(u64 gva, u32 w, u32 h, u32 bpp, MTLPixelFormat fmt) {
     MtlTex* hit = NULL;
     pthread_mutex_lock(&g_tex_lock);
-    for (MtlTex* t = g_tex_buckets[(u32)((gva >> 12) & (MTL_TEX_BUCKETS - 1))]; t && !hit; t = t->next)
+    for (MtlTex* t = g_tex_buckets[tex_bucket(gva)]; t && !hit; t = t->next)
         if (t->gva == gva && !t->uploaded && t->tex && t->w == t->orig_w && t->tex.pixelFormat == fmt &&
             t->tex.textureType == MTLTextureType2D && t->h == h && (t->w == w || t->w == align_up32(w * bpp, 64) / bpp))
             hit = t;
@@ -1106,6 +1110,8 @@ static void tex_parts_update(const u32 tic[8], const TicFields* f, u64 pool, u32
 void mtl_tex_crop(u64 tex_pool, u32 tex_max, u32 handle) {
     const u32 idx = handle & 0xFFFFFu;
     u32 tic[8];
+    const MtlHandleCache* hc = &g_handle_cache[(u32)(((tex_pool >> 8) ^ (handle * 0x9e3779b9u)) & (MTL_HANDLE_CACHE_N - 1u))];
+    if (hc->plain && hc->tex && hc->frame == g_mtl.frame_idx && hc->pool == tex_pool && hc->handle == handle) return;
     if (!handle || !tex_pool || idx > tex_max || gmem_read(tex_pool + (u64)idx * 32u, tic, sizeof tic) != 0) return;
     TicFields f;
     tic_decode(tic, &f);
@@ -1134,7 +1140,7 @@ void mtl_tex_crop(u64 tex_pool, u32 tex_max, u32 handle) {
 
 static void tex_drop(MtlTex* t) {
     pthread_mutex_lock(&g_tex_lock);
-    MtlTex** pp = &g_tex_buckets[(u32)((t->gva >> 12) & (MTL_TEX_BUCKETS - 1))];
+    MtlTex** pp = &g_tex_buckets[tex_bucket(t->gva)];
     while (*pp && *pp != t) pp = &(*pp)->next;
     if (*pp) *pp = t->next;
     pthread_mutex_unlock(&g_tex_lock);
@@ -1303,6 +1309,7 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
         }
         if (out_scaled) *out_scaled = sc;
         hc_put(hidx, tex_pool, handle, cur_f, sc, existing->tex);
+        g_handle_cache[hidx].plain = !crop;
         return existing->tex;
     }
 
@@ -1577,6 +1584,7 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
         atomic_fetch_add_explicit(&g_tex_upload_bytes, upload_bytes, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_tex_cache_misses, 1, memory_order_relaxed);
         hc_put(hidx, tex_pool, handle, cur_f, 0, tex);
+        g_handle_cache[hidx].plain = 1;
 
         MtlTex* entry = skip_bucket_cache ? NULL : (MtlTex*)calloc(1, sizeof *entry);
         if (entry) {
@@ -1597,7 +1605,7 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
             entry->up_gen = up_gen;
             entry->up_size = src_bytes;
             entry->up_host = up_host;
-            u32 bucket = (u32)((f.address >> 12) & (MTL_TEX_BUCKETS - 1));
+            u32 bucket = tex_bucket(f.address);
             pthread_mutex_lock(&g_tex_lock);
             entry->next = g_tex_buckets[bucket];
             g_tex_buckets[bucket] = entry;
@@ -1652,7 +1660,7 @@ id<MTLTexture> mtl_tex_image(u64 tex_pool, u32 tex_max, u32 handle) {
         return nil;
     }
     const MTLTextureType type = is_3d ? MTLTextureType3D : is_arr ? MTLTextureType2DArray : MTLTextureType2D;
-    const u32 bucket = (u32)((f.address >> 12) & (MTL_TEX_BUCKETS - 1));
+    const u32 bucket = tex_bucket(f.address);
     id<MTLTexture> found = nil;
     MtlTex* target = NULL;
     pthread_mutex_lock(&g_tex_lock);

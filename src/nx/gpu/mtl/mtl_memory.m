@@ -91,6 +91,7 @@ static int copied_over(u64 gva, u64 size) {
 }
 /* the runtime is about to write guest memory, in the stream's order (g_gpu_before_write): what the GPU was given before
    reads the old bytes, so it finishes first */
+_Thread_local int mtl_mem_releasing;
 void mtl_mem_before_write(u64 gva, u64 size, int whole) {
     (void)whole;
     if (!size || !g_used || !g_page) return;
@@ -116,7 +117,9 @@ void mtl_mem_before_write(u64 gva, u64 size, int whole) {
     /* the copies made of these bytes in this frame are old now */
     g_stage_gen[g_mtl.frame_idx % MTL_FRAMES_IN_FLIGHT] = ++g_stage_last;
     pthread_mutex_unlock(&g_mtl.lock);
-    if (last) mtl_cmd_wait_idle();
+    /* a release comes before the work recorded after it. A wait for that work, in the handler of a command buffer's end,
+       held back the releases behind it, and the game with them */
+    if (last && !mtl_mem_releasing) mtl_cmd_wait_idle();
 }
 
 /* the ranges that the GPU writes in place, the last ones: what a copy of guest memory made now would miss */

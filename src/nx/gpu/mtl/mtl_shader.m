@@ -3,6 +3,7 @@
 /* Native Metal shader pipeline: Maxwell/NVN -> SPIR-V (shader_to_spirv / shader_compute_to_spirv) -> MSL via
    SPIRV-Cross C API -> cached MTLLibrary / MTLFunction with fastMathEnabled. */
 #import "nx/gpu/mtl/mtl_internal.h"
+#include "nx/gpu/vk/vk.h"
 #include "common/utilities/ascii.h"
 #include "nx/runtime/platform/plat.h"
 #include "nx/gpu/shader/sm86.h"
@@ -27,6 +28,8 @@ typedef struct MtlShGvaCache {
     MtlFsVar fv;
     u64 head; /* hash of the code's first bytes when it was cached: the guest reuses code addresses */
     MtlShader* sh;
+    u32 epoch; /* that hash was of the bytes in this epoch of the CPU's writes and this generation of the GPU's */
+    u64 gen;
 } MtlShGvaCache;
 
 static MtlShader* g_sh_buckets[MTL_SHADER_BUCKETS];
@@ -524,9 +527,15 @@ static MtlShader* shader_lookup_or_create(u64 code_gva, int stage, u32 max_bytes
     if (gsh && gc->gva == code_gva && gc->stage == stage && gc->is_compute == is_compute &&
         gc->xfb == xfb && gc->ints == attr_ints && gc->sints == attr_sints && gc->clip_en == clip_en &&
         !memcmp(&gc->fv, fv, sizeof *fv)) {
+        const u32 epoch = vk_ww_epoch();
+        const u64 gen = gpu_mem_generation();
+        if (gc->epoch == epoch && gc->gen == gen) return gsh->failed ? NULL : gsh;
         u8 head[MTL_SH_HEAD_BYTES];
-        if (gmem_read(code_gva, head, sizeof head) == 0 && snx_fnv1a(SNX_FNV_BASIS, head, sizeof head) == gc->head)
+        if (gmem_read(code_gva, head, sizeof head) == 0 && snx_fnv1a(SNX_FNV_BASIS, head, sizeof head) == gc->head) {
+            gc->epoch = epoch;
+            gc->gen = gen;
             return gsh->failed ? NULL : gsh;
+        }
     }
     pthread_mutex_lock(&g_sh_lock);
     for (u32 i = 0; i < g_bad_n && i < 256; i++) {

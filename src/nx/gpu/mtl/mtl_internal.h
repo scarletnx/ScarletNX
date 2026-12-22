@@ -100,6 +100,7 @@ typedef struct MtlTex {
 /* what the GPU thread did in a frame that a draw had to wait for, for the line that a late frame logs (mtl_present.m) */
 enum { MTL_SLOW_TRANSLATE, MTL_SLOW_CROSS, MTL_SLOW_TEXT, MTL_SLOW_COMPILE, MTL_SLOW_PIPELINE, MTL_SLOW_TEXTURE, MTL_SLOW_WAIT, MTL_SLOW_KINDS };
 void mtl_slow(int kind, u64 since_ns);
+extern _Thread_local int mtl_mem_releasing; /* a write of the GPU's own release: mtl_mem_before_write */
 /* mtl_ui.m: the controls, the stats and the menu over the picture */
 void mtl_ui_frame(u64 now);
 void mtl_ui_draw(id<MTLRenderCommandEncoder> enc, MTLPixelFormat target, int sw, int sh);
@@ -142,6 +143,7 @@ typedef struct MtlState {
     id<MTLCommandBuffer> active_cb;
     _Atomic u64 next_event_val;
     _Atomic u64 done_event_val;
+    pthread_mutex_t rel_lock; /* the list below: the end of a command buffer does not wait for a draw */
     MtlReleaseEntry* rel_head;
     MtlReleaseEntry* rel_tail;
     _Atomic u32 syncpt_queued[64];

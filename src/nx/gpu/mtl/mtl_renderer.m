@@ -67,6 +67,7 @@ static int mtl_start(void) {
         pthread_mutexattr_init(&mattr);
         pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
         pthread_mutex_init(&g_mtl.lock, &mattr);
+        pthread_mutex_init(&g_mtl.rel_lock, NULL);
         pthread_mutexattr_destroy(&mattr);
 
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -143,14 +144,14 @@ id<MTLCommandBuffer> mtl_cmd_get(void) {
 }
 
 void mtl_release_drain_done(u64 completed_val) {
-    pthread_mutex_lock(&g_mtl.lock);
+    pthread_mutex_lock(&g_mtl.rel_lock);
     u64 prev = atomic_load_explicit(&g_mtl.done_event_val, memory_order_relaxed);
     if (completed_val > prev) atomic_store_explicit(&g_mtl.done_event_val, completed_val, memory_order_release);
     while (g_mtl.rel_head && g_mtl.rel_head->event_val <= completed_val) {
         MtlReleaseEntry* e = g_mtl.rel_head;
         g_mtl.rel_head = e->next;
         if (!g_mtl.rel_head) g_mtl.rel_tail = NULL;
-        pthread_mutex_unlock(&g_mtl.lock);
+        pthread_mutex_unlock(&g_mtl.rel_lock);
 
         if (e->is_syncpt) {
             if (e->syncpt_id < 64) atomic_fetch_add_explicit(&g_mtl.syncpt_done[e->syncpt_id], 1, memory_order_release);
@@ -162,13 +163,15 @@ void mtl_release_drain_done(u64 completed_val) {
                 if (e->len > 4) snx_st_le32(e->data + 4, (u32)(sum >> 32));
                 free(e->slots);
             }
+            mtl_mem_releasing++;
             gmem_write(e->gva, e->data, e->len);
+            mtl_mem_releasing--;
         }
         free(e);
 
-        pthread_mutex_lock(&g_mtl.lock);
+        pthread_mutex_lock(&g_mtl.rel_lock);
     }
-    pthread_mutex_unlock(&g_mtl.lock);
+    pthread_mutex_unlock(&g_mtl.rel_lock);
 }
 
 void mtl_cmd_commit(void) {
@@ -521,6 +524,7 @@ static int mtl_mem_pending(u64 a, u64 n) { (void)a; (void)n; return 0; }
 static void mtl_gfx_mem_need(u64 a, u64 n) { (void)a; (void)n; }
 static void mtl_before_syncwait(void) { mtl_cmd_commit(); }
 
+static void mtl_release_queue(MtlReleaseEntry* e);
 static void mtl_stream_incr(u32 id) {
     if (id < 64) atomic_fetch_add_explicit(&g_mtl.syncpt_queued[id], 1, memory_order_release);
     MtlReleaseEntry* e = (MtlReleaseEntry*)calloc(1, sizeof *e);
@@ -528,24 +532,20 @@ static void mtl_stream_incr(u32 id) {
     e->is_syncpt = 1;
     e->syncpt_id = id;
     pthread_mutex_lock(&g_mtl.lock);
-    e->event_val = atomic_load_explicit(&g_mtl.next_event_val, memory_order_relaxed) + (g_mtl.active_cb ? 1 : 0);
-    if (g_mtl.rel_tail) g_mtl.rel_tail->next = e;
-    else g_mtl.rel_head = e;
-    g_mtl.rel_tail = e;
-    const u64 done = atomic_load_explicit(&g_mtl.done_event_val, memory_order_acquire);
-    const int immediate = (!g_mtl.active_cb && e->event_val <= done);
-    pthread_mutex_unlock(&g_mtl.lock);
-    if (immediate) mtl_release_drain_done(done);
+    mtl_release_queue(e);
 }
 
 /* Queues e behind the work recorded so far. The caller holds g_mtl.lock, which this releases. */
 static void mtl_release_queue(MtlReleaseEntry* e) {
     e->event_val = atomic_load_explicit(&g_mtl.next_event_val, memory_order_relaxed) + (g_mtl.active_cb ? 1 : 0);
+    const u64 val = e->event_val; /* e is the other thread's from the unlock on */
+    pthread_mutex_lock(&g_mtl.rel_lock);
     if (g_mtl.rel_tail) g_mtl.rel_tail->next = e;
     else g_mtl.rel_head = e;
     g_mtl.rel_tail = e;
     const u64 done = atomic_load_explicit(&g_mtl.done_event_val, memory_order_acquire);
-    const int immediate = (!g_mtl.active_cb && e->event_val <= done);
+    pthread_mutex_unlock(&g_mtl.rel_lock);
+    const int immediate = (!g_mtl.active_cb && val <= done);
     pthread_mutex_unlock(&g_mtl.lock);
     if (immediate) mtl_release_drain_done(done);
 }
@@ -582,10 +582,10 @@ static int mtl_render_predicate(u64 a, int equal, u32* pred) {
     (void)equal;
     (void)pred;
     int pending = 0;
-    pthread_mutex_lock(&g_mtl.lock);
+    pthread_mutex_lock(&g_mtl.rel_lock);
     for (const MtlReleaseEntry* e = g_mtl.rel_head; e && !pending; e = e->next)
         pending = e->slots && (e->gva == a || e->gva == a + 16);
-    pthread_mutex_unlock(&g_mtl.lock);
+    pthread_mutex_unlock(&g_mtl.rel_lock);
     return pending ? 1 : -1;
 }
 static void mtl_render_predicate_drop(u32 pred) { (void)pred; }
