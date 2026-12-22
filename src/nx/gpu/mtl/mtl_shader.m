@@ -195,6 +195,29 @@ static NSString* break_self_traps(const char* msl) {
     return s;
 }
 
+/* A loop whose end depends on data that is not there yet can run for ever, and Metal then ends the game's work after
+   some seconds. Each loop gets 2048 turns, and all the loops of an invocation together 65536: a nest of three had
+   2048 to the third */
+static NSString* bound_loops(NSString* src) {
+    const NSRange entry = [src rangeOfString:@" main0("];
+    if (entry.location == NSNotFound || ![src containsString:@"for (;;)"]) return src;
+    const NSRange body = [src rangeOfString:@"\n{" options:0 range:NSMakeRange(entry.location, src.length - entry.location)];
+    if (body.location == NSNotFound) return src;
+    NSMutableString* out = [src mutableCopy];
+    const NSUInteger at = NSMaxRange(body);
+    [out replaceOccurrencesOfString:@"for (;;)"
+                         withString:@"for (uint _snx_g = 0u; _snx_g < 2048u && _snx_n++ < 65536u; _snx_g++)"
+                            options:0
+                              range:NSMakeRange(at, out.length - at)];
+    [out replaceOccurrencesOfString:@"for (;;)"
+                         withString:@"for (uint _snx_g = 0u; _snx_g < 2048u; _snx_g++)"
+                            options:0
+                              range:NSMakeRange(0, at)];
+    const NSRange now = [out rangeOfString:@"\n{" options:0 range:NSMakeRange([out rangeOfString:@" main0("].location, 65536 < out.length - entry.location ? 65536 : out.length - entry.location)];
+    if (now.location != NSNotFound) [out insertString:@"\n    uint _snx_n = 0u;" atIndex:NSMaxRange(now)];
+    return out;
+}
+
 /* A Metal function has 16 sampler slots, and SPIRV-Cross gives one to each texture, also to those that the shader
    only reads with texel coordinates. This drops the samplers that nothing uses and numbers the others again. */
 static NSString* pack_samplers(MtlShader* sh, NSString* src) {
@@ -271,10 +294,13 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
             return 0;
         }
 
+        /* Metal 3.2 is the first with coherent buffers and a fence without a control barrier */
+        int coherent = 0;
+        if (@available(macOS 15.0, iOS 18.0, *)) coherent = sh->stage == ST_CS;
         spvc_compiler_options opts = NULL;
         if (spvc_compiler_create_compiler_options(compiler, &opts) == SPVC_SUCCESS) {
             spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_MSL_VERSION,
-                                           SPVC_MAKE_MSL_VERSION(2, 4, 0));
+                                           coherent ? SPVC_MAKE_MSL_VERSION(3, 2, 0) : SPVC_MAKE_MSL_VERSION(2, 4, 0));
 #if TARGET_OS_IPHONE
             spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_MSL_PLATFORM, SPVC_MSL_PLATFORM_IOS);
             spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_MSL_IOS_SUPPORT_BASE_VERTEX_INSTANCE, SPVC_TRUE);
@@ -286,6 +312,16 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
             spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_MSL_PAD_FRAGMENT_OUTPUT_COMPONENTS, SPVC_TRUE);
             spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_MSL_TEXTURE_BUFFER_NATIVE, SPVC_TRUE);
             spvc_compiler_install_compiler_options(compiler, opts);
+        }
+        if (coherent) {
+            /* an invocation sees what another stored, as in global memory on the console: a culling program hands its
+               nodes from one invocation to the next, and one that read an old node wrote over the indirect draws */
+            spvc_resources res = NULL;
+            const spvc_reflected_resource* ls = NULL;
+            size_t n = 0;
+            if (spvc_compiler_create_shader_resources(compiler, &res) == SPVC_SUCCESS &&
+                spvc_resources_get_resource_list_for_type(res, SPVC_RESOURCE_TYPE_STORAGE_BUFFER, &ls, &n) == SPVC_SUCCESS)
+                for (size_t k = 0; k < n; k++) spvc_compiler_set_decoration(compiler, ls[k].id, SpvDecorationCoherent, 1);
         }
 
         const char* msl_src = NULL;
@@ -336,11 +372,7 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
                                                    withTemplate:@"(1024u < $1)"];
                 }
             }
-            /* Safety guard on any remaining Metal GPU infinite for(;;) loops on A16 */
-            if ([src containsString:@"for (;;)"]) {
-                src = [src stringByReplacingOccurrencesOfString:@"for (;;)"
-                                                     withString:@"for (uint _snx_g = 0u; _snx_g < 2048u; _snx_g++)"];
-            }
+            src = bound_loops(src);
             src = pack_samplers(sh, src);
             if ([src containsString:@"simd_min("]) {
                 NSRegularExpression* re =
@@ -365,6 +397,7 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
            never occur, which made black blocks and white edges. Relaxed keeps them and lets it fuse and reorder. A
            vertex shader stays Safe: a depth pass and the pass that tests for equal depths must give the same position */
         if (@available(macOS 15.0, iOS 18.0, *)) {
+            if (sh->stage == ST_CS) mopts.languageVersion = MTLLanguageVersion3_2;
             const int vertex = sh->stage != ST_FS && sh->stage != ST_CS;
             mopts.mathMode = vertex ? MTLMathModeSafe : MTLMathModeRelaxed;
             mopts.mathFloatingPointFunctions =

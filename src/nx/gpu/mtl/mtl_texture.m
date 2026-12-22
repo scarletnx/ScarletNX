@@ -59,6 +59,34 @@ static void hc_begin_frame(u32 frame) {
 }
 static pthread_mutex_t g_tex_lock = PTHREAD_MUTEX_INITIALIZER;
 
+static u32 mtl_fmt_bytes(MTLPixelFormat f);
+/* A new private texture holds what the memory held before. A program that reads a target before the game writes it must
+   not see that: one walks a list of texels in it, and garbage made a loop with no end. The command buffer is its own,
+   and goes before the frame's, which is not committed yet */
+static void tex_zero(id<MTLTexture> tex) {
+    const u32 bpp = mtl_fmt_bytes(tex.pixelFormat);
+    if (!bpp) return;
+    const NSUInteger row = tex.width * bpp, size = row * tex.height;
+    id<MTLBuffer> zero = [g_mtl.device newBufferWithLength:size options:MTLResourceStorageModePrivate];
+    id<MTLCommandBuffer> cb = zero ? [g_mtl.queue commandBuffer] : nil;
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return;
+    [blit fillBuffer:zero range:NSMakeRange(0, size) value:0];
+    for (NSUInteger s = 0; s < tex.arrayLength; s++)
+        for (NSUInteger z = 0; z < tex.depth; z++)
+            [blit copyFromBuffer:zero
+                       sourceOffset:0
+                  sourceBytesPerRow:row
+                sourceBytesPerImage:size
+                         sourceSize:MTLSizeMake(tex.width, tex.height, 1)
+                          toTexture:tex
+                   destinationSlice:s
+                   destinationLevel:0
+                  destinationOrigin:MTLOriginMake(0, 0, z)];
+    [blit endEncoding];
+    [cb commit];
+}
+
 int mtl_pixel_format_int_class(MTLPixelFormat f) {
     switch (f) {
     case MTLPixelFormatR8Uint: case MTLPixelFormatRG8Uint: case MTLPixelFormatRGBA8Uint:
@@ -475,6 +503,7 @@ MtlTex* mtl_tex_get_rt(const DsSurf* s) {
             return NULL;
         }
         tex.label = [NSString stringWithFormat:@"snx_rt_%llx_%ux%u", (unsigned long long)s->gva, w, h];
+        if (!is_depth) tex_zero(tex);
 
         MtlTex* entry = (MtlTex*)calloc(1, sizeof *entry);
         if (!entry) return NULL;
@@ -1661,6 +1690,7 @@ id<MTLTexture> mtl_tex_image(u64 tex_pool, u32 tex_max, u32 handle) {
         td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
         if (!is_3d && !is_arr) td.usage |= MTLTextureUsageRenderTarget;
         id<MTLTexture> tex = [g_mtl.device newTextureWithDescriptor:td];
+        if (tex) tex_zero(tex);
         MtlTex* e = tex ? (MtlTex*)calloc(1, sizeof *e) : NULL;
         if (!e) return nil;
         LOG_LIMIT(16, "mtl: storage image %llx %ux%ux%u type=%u fmt=%#x\n", (unsigned long long)f.address, f.width, f.height,
