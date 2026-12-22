@@ -194,7 +194,7 @@ int nvideo_submit_way(const NativeVideoCodec* c, const NativeVideoBacklog* b, u3
     int again = nvideo_backlog_again(b, size, timestamp, eos);
     if (eos && !size && !again && nvideo_end_pending(c, b)) return NVIDEO_TAKE_SAME_END;
     if (again) return b->count ? NVIDEO_REFUSE_AGAIN : NVIDEO_TAKE_AGAIN;
-    u32 need = (size != 0) + (eos != 0);
+    u32 need = size || eos ? 1 : 0;
     return b->count || c->input_count + need > NVIDEO_INPUTS ? NVIDEO_REFUSE_KEEP : NVIDEO_TAKE;
 }
 void nvideo_backlog_free(NativeVideoBacklog* b, void (*drop)(void* user, void* payload), void* user) {
