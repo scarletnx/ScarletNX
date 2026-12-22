@@ -4,7 +4,6 @@
    render targets with ShaderRead|ShaderWrite|RenderTarget usage, and lookup by guest VA. */
 #import "nx/gpu/mtl/mtl_internal.h"
 #include "nx/gpu/vk/vk.h"
-#include "nx/gpu/mtl/mtl_bcn.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -646,6 +645,7 @@ static size_t mtl_bl_layer_bytes(u32 w, u32 h, u32 d, u32 bw, u32 bh_blk, u32 bp
 }
 
 static int mtl_supports_bc(void) {
+    if (!g_settings.native_bc) return 0;
 #if !TARGET_OS_IPHONE
     return 1;
 #else
@@ -1314,21 +1314,16 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
     }
 
     u32 bpp = 4, bw = 1, bh = 1;
-    int ios_bcn = 0;
-#if TARGET_OS_IPHONE
-    if (!mtl_supports_bc() &&
-        (fmt7 == 0x24 || fmt7 == 0x25 || fmt7 == 0x26 || fmt7 == 0x27 || fmt7 == 0x28 || fmt7 == 0x17)) {
-        ios_bcn = 1;
-        bw = 4;
-        bh = 4;
-        bpp = (fmt7 == 0x24 || fmt7 == 0x27) ? 8 : 16;
+    const u32 ctype = (f.format >> 7) & 7u;
+    u32 tc_bytes = 0;
+    MTLPixelFormat pfmt = mtl_supports_bc() ? MTLPixelFormatInvalid : mtl_tc_format(fmt7, ctype, f.srgb, &tc_bytes);
+    const int tc = pfmt != MTLPixelFormatInvalid;
+    if (tc) {
+        bw = bh = 4;
+        bpp = tc_bytes;
+    } else {
+        pfmt = tic_fmt_to_mtl(f.format, f.srgb, &bpp, &bw, &bh);
     }
-#endif
-    MTLPixelFormat pfmt = ios_bcn
-        ? ((fmt7 == 0x27) ? MTLPixelFormatR8Unorm
-           : (fmt7 == 0x28) ? MTLPixelFormatRG8Unorm
-           : (f.srgb ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm))
-        : tic_fmt_to_mtl(f.format, f.srgb, &bpp, &bw, &bh);
     if (pfmt == MTLPixelFormatInvalid) {
         LOG_LIMIT(4, "mtl: tex-skip unsupported fmt=%#x srgb=%u w0=%08x %ux%u hdr=%u\n",
                   fmt7, f.srgb, f.format, f.width, f.height, f.header);
@@ -1351,7 +1346,7 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
     u32 upload_levels = 1u;
     size_t mip_offs[16] = {0};
     const int unpacked = fmt7 == 0x0Eu || fmt7 == 0x29u || fmt7 == 0x2Au || fmt7 == 0x2Bu; /* below, level 0 alone */
-    if (f.type != 7 && f.header == 3 && !is_3d && !ios_bcn && !unpacked && f.levels > 1u) {
+    if (f.type != 7 && f.header == 3 && !is_3d && !unpacked && f.levels > 1u) {
         u32 md = (f.width > f.height) ? f.width : f.height;
         u32 mm = 1u;
         while ((1u << mm) <= md && mm < 16u) mm++;
@@ -1387,7 +1382,6 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
     const size_t lin_slice_bytes = (size_t)row_bytes * blocks_h * d3;
     u8* linear = src;
     u8* tmp = NULL;
-    u8* dec = NULL;
     u32 upload_pitch = f.pitch ? f.pitch : row_bytes;
     u64 upload_bytes = (u64)lin_slice_bytes * layers;
     if (f.header == 3 || layers > 1u) {
@@ -1424,34 +1418,6 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
             fdst[i] = (float)z24 / 16777215.0f;
         }
     }
-#if TARGET_OS_IPHONE
-    if (ios_bcn) {
-        const u32 out_bpp = (fmt7 == 0x27) ? 1u : (fmt7 == 0x28) ? 2u : 4u;
-        const size_t dec_slice = (size_t)f.width * f.height * out_bpp;
-        const size_t dec_bytes = dec_slice * layers * d3;
-        dec = (u8*)malloc(dec_bytes);
-        if (!dec) {
-            free(tmp);
-            free(src);
-            return g_fallback_tex;
-        }
-        for (u32 l = 0; l < layers * d3; l++) {
-            const u8* lsrc = linear + (size_t)l * row_bytes * blocks_h;
-            u8* ldst = dec + (size_t)l * dec_slice;
-            switch (fmt7) {
-            case 0x24: bcn_decode_bc1_to_rgba8(ldst, lsrc, f.width, f.height); break;
-            case 0x25: bcn_decode_bc2_to_rgba8(ldst, lsrc, f.width, f.height); break;
-            case 0x26: bcn_decode_bc3_to_rgba8(ldst, lsrc, f.width, f.height); break;
-            case 0x27: bcn_decode_bc4_to_r8(ldst, lsrc, f.width, f.height); break;
-            case 0x28: bcn_decode_bc5_to_rg8(ldst, lsrc, f.width, f.height); break;
-            case 0x17: bcn_decode_bc7_to_rgba8(ldst, lsrc, f.width, f.height); break;
-            }
-        }
-        linear = dec;
-        upload_pitch = f.width * out_bpp;
-        upload_bytes = dec_bytes;
-    }
-#endif
 
     @autoreleasepool {
         MTLTextureType texType = is_3d ? MTLTextureType3D
@@ -1467,16 +1433,40 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
         td.depth = d3;
         td.arrayLength = is_arr ? layers : is_cubes ? f.depth : 1u;
         td.mipmapLevelCount = upload_levels;
-        td.storageMode = MTLStorageModeShared;
+        td.storageMode = tc ? MTLStorageModePrivate : MTLStorageModeShared;
         td.usage = MTLTextureUsageShaderRead;
         id<MTLTexture> tex = [g_mtl.device newTextureWithDescriptor:td];
         if (!tex) {
-            free(dec);
             free(tmp);
             free(src);
             return g_fallback_tex;
         }
-        if (is_3d) {
+        if (tc) {
+            const u32 n = is_3d ? d3 : layers * upload_levels;
+            size_t total = 0;
+            MtlTcLevel* lv = calloc(n, sizeof *lv);
+            for (u32 i = 0; lv && i < n; i++) {
+                const u32 m = is_3d ? 0 : i % upload_levels;
+                lv[i] = (MtlTcLevel){.at = total, .w = MAX(f.width >> m, 1u), .h = MAX(f.height >> m, 1u),
+                                     .slice = is_3d ? 0 : i / upload_levels, .level = m, .z = is_3d ? i : 0};
+                total += ((size_t)((lv[i].w + 3u) / 4u) * ((lv[i].h + 3u) / 4u) * bpp + 255u) & ~(size_t)255u;
+            }
+            id<MTLBuffer> in = lv ? [g_mtl.device newBufferWithLength:total options:MTLResourceStorageModeShared] : nil;
+            for (u32 i = 0; in && i < n; i++) {
+                const u32 rb = (lv[i].w + 3u) / 4u * bpp, rows = (lv[i].h + 3u) / 4u;
+                u8* to = (u8*)in.contents + lv[i].at;
+                if (upload_levels > 1u) {
+                    unswizzle_tex_bl_3d(to, src + (size_t)lv[i].slice * layer_stride + mip_offs[lv[i].level], rb, rows, 1u,
+                                        f.block_h, 0u);
+                } else {
+                    const u8* from = linear + (size_t)i * upload_pitch * blocks_h;
+                    for (u32 y = 0; y < rows; y++) memcpy(to + (size_t)y * rb, from + (size_t)y * upload_pitch, rb);
+                }
+            }
+            if (!in || !mtl_tc_upload(tex, fmt7, ctype, in, lv, n))
+                LOG_LIMIT(4, "mtl: a texture of format %#x was not converted\n", fmt7);
+            free(lv);
+        } else if (is_3d) {
             [tex replaceRegion:MTLRegionMake3D(0, 0, 0, f.width, f.height, d3)
                    mipmapLevel:0
                          slice:0
@@ -1502,7 +1492,7 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
                 }
             }
         } else {
-            const size_t slice_lin = (size_t)upload_pitch * (ios_bcn ? f.height : blocks_h);
+            const size_t slice_lin = (size_t)upload_pitch * blocks_h;
             for (u32 l = 0; l < layers; l++) {
                 [tex replaceRegion:MTLRegionMake2D(0, 0, f.width, f.height)
                        mipmapLevel:0
@@ -1524,7 +1514,6 @@ id<MTLTexture> mtl_tex_for_handle_ex(u64 tex_pool, u32 tex_max, u32 handle, int*
                 if (!any_nz) skip_bucket_cache = 1;
             }
         }
-        free(dec);
         free(tmp);
         free(src);
         if (is_3d || is_cube || is_arr) {

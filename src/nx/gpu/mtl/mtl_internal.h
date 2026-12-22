@@ -224,6 +224,14 @@ id<MTLTexture> mtl_tex_fallback(void);
 id<MTLTexture> mtl_tex_fallback_3d(void);
 id<MTLTexture> mtl_tex_fallback_cube(void);
 id<MTLSamplerState> mtl_tex_default_sampler(void);
+/* BCn for a GPU that does not sample it (mtl_texconv.m). A level's blocks are rows with no padding at the byte at of the
+   input buffer. mtl_tc_upload takes 0 when it could not */
+typedef struct MtlTcLevel {
+    size_t at;
+    u32 w, h, slice, level, z;
+} MtlTcLevel;
+MTLPixelFormat mtl_tc_format(u32 fmt7, u32 ctype, u32 srgb, u32* block_bytes);
+int mtl_tc_upload(id<MTLTexture> tex, u32 fmt7, u32 ctype, id<MTLBuffer> in, const MtlTcLevel* lv, u32 n);
 id<MTLSamplerState> mtl_sampler_for_tsc(u64 pool, u32 max, u32 idx, int shadow);
 void mtl_tex_sync_stencil(MtlTex* mt);
 void mtl_tex_crop(u64 tex_pool, u32 tex_max, u32 handle);

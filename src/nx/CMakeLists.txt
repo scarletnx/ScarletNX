@@ -377,7 +377,8 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/clear.frag NAME snx_clear_fs_sint_spv HEADER
 set(components core kernel hle video gpu platform shader vk)
 if(APPLE)
     snx_component(mtl gpu/mtl/mtl_renderer.m gpu/mtl/mtl_memory.m gpu/mtl/mtl_present.m
-                      gpu/mtl/mtl_shader.m gpu/mtl/mtl_texture.m gpu/mtl/mtl_render.m gpu/mtl/mtl_compute.m)
+                      gpu/mtl/mtl_shader.m gpu/mtl/mtl_texture.m gpu/mtl/mtl_render.m gpu/mtl/mtl_compute.m
+                      gpu/mtl/mtl_texconv.m)
     target_compile_options(snx_mtl PRIVATE -fobjc-arc)
     target_compile_definitions(snx_mtl PUBLIC SNX_WITH_MTL)
     target_link_libraries(snx_mtl PUBLIC snx_spirv_cross "-framework Metal" "-framework QuartzCore" "-framework Foundation")
