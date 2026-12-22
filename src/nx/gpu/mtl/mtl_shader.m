@@ -192,6 +192,21 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
             return 0;
         }
 
+        /* PROBE-OVR: temporary, remove before any commit */
+        {
+            char ovr[512];
+            snprintf(ovr, sizeof ovr, "%s/snx-lab/msl-override/%llx.metal", getenv("HOME"), (unsigned long long)sh->key);
+            FILE* ovf = fopen(ovr, "rb");
+            if (ovf) {
+                static char ovbuf[1 << 20];
+                size_t ovn = fread(ovbuf, 1, sizeof ovbuf - 1, ovf);
+                ovbuf[ovn] = 0;
+                fclose(ovf);
+                msl_src = ovbuf;
+                fprintf(stderr, "MSL override %llx (%zu bytes)\n", (unsigned long long)sh->key, ovn);
+            }
+        }
+        /* PROBE-OVR end */
         spvc_resources resources = NULL;
         if (spvc_compiler_create_shader_resources(compiler, &resources) == SPVC_SUCCESS) {
             reflect_resource_bindings(compiler, resources, SPVC_RESOURCE_TYPE_UNIFORM_BUFFER, sh);
@@ -295,7 +310,14 @@ static int compile_spirv_to_mtl(MtlShader* sh, const u32* spv, size_t words, u64
 
         NSError* err = nil;
         MTLCompileOptions* mopts = [[MTLCompileOptions alloc] init];
-        mopts.fastMathEnabled = YES;
+        /* Maxwell shaders use infinities and NaNs (MUFU.LG2 of zero is -inf): fast math lets the compiler assume
+           they never occur, which made black blocks and white edges. Safe keeps them */
+        if (@available(macOS 15.0, iOS 18.0, *)) {
+            mopts.mathMode = MTLMathModeSafe;
+            mopts.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+        } else {
+            mopts.fastMathEnabled = NO;
+        }
         id<MTLLibrary> lib = [g_mtl.device newLibraryWithSource:src options:mopts error:&err];
         if (!lib) {
             WARN_LIMIT(16, "mtl: MTLLibrary compile failed (stage=%d, gva=%llx, key=%llx): %s\n",

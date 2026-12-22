@@ -8,6 +8,7 @@
 #include <string.h>
 #include <spirv_cross_c.h>
 #include "nx/hle/services/nvdrv.h"
+#include "common/utilities/common.h"
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
 
@@ -280,6 +281,42 @@ static int mtl_blit(const Surf2D* s, const Surf2D* d, int dx, int dy, int dw, in
             pthread_mutex_unlock(&g_mtl.lock);
         }
     }
+    // depth->color blit: depth source to color destination with matching formats
+    if (mt_d && mt_d->tex && mt_s->is_depth && !mt_d->is_depth) {
+        pthread_mutex_lock(&g_mtl.lock);
+        mtl_render_end();
+        id<MTLCommandBuffer> cb = mtl_cmd_get();
+        int ok = 0;
+        /* a copy of the same format, 1:1; any other (a depth surface to its R32F pyramid level, scaled) is sampled */
+        if (cb && mt_s->mtl_fmt == mt_d->mtl_fmt && sdx == 1.0 && sdy == 1.0) {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+            if (blit) {
+                [blit copyFromTexture:mt_s->tex
+                          sourceSlice:0
+                          sourceLevel:0
+                         sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(mt_s->w, mt_s->h, 1)
+                            toTexture:mt_d->tex
+                      destinationSlice:0
+                      destinationLevel:0
+                             destinationOrigin:MTLOriginMake(dx, dy, 0)];
+                [blit endEncoding];
+                ok = 1;
+            }
+        }
+        if (ok) {
+            pthread_mutex_unlock(&g_mtl.lock);
+            return 1;
+        }
+        /* present blit failed, try direct blit as fallback */
+        ok = mtl_present_blit_tex(cb, mt_s->tex, mt_d->tex, dx, dy, dw, dh, sx, sy, sdx, sdy);
+        if (ok) {
+            mt_d->has_draws = mt_s->has_draws;
+            pthread_mutex_unlock(&g_mtl.lock);
+            return 1;
+        }
+        pthread_mutex_unlock(&g_mtl.lock);
+    }
     if (mt_d && mt_d->tex && !mt_s->is_depth && !mt_d->is_depth) {
         if (mt_s->mtl_fmt == mt_d->mtl_fmt && sdx == 1.0 && sdy == 1.0) {
             int ix = (int)sx, iy = (int)sy;
@@ -332,22 +369,58 @@ static int mtl_blit_filter(const Surf2D* s, const Surf2D* d, int dx, int dy, int
 static int mtl_vic_compose(const VicJob* j) { (void)j; return 0; }
 static int mtl_nvdec_write(const NvdecPic* p) { (void)p; return 0; }
 static int mtl_dma_copy(const GpuDmaOp* o) {
-    if (o) {
-        LOG_LIMIT(8, "mtl: dma-copy s=%llx d=%llx w=%u lines=%u tex=%llx\n",
-                  (unsigned long long)o->src.addr, (unsigned long long)o->dst.addr,
-                  o->width, o->lines, (unsigned long long)o->tex);
-        if (o->tex) mtl_tex_invalidate(o->tex);
-        if (o->dst.addr && o->dst.addr != o->tex) mtl_tex_invalidate(o->dst.addr);
+    if (!o) return 0;
+    /* addr is a GPU virtual address: only gmem_read and gmem_write reach it. Pitch linear to pitch linear, line by
+       line. The rest is not done here, and the caller logs that nothing was copied */
+    if (o->src.bl || o->dst.bl || o->remap || o->fill || o->shuffle || !o->lines || !o->line_in ||
+        o->line_in != o->line_out || !o->src.addr || !o->dst.addr)
+        return 0;
+    mtl_cmd_wait_idle(); /* GPU results over the source land first */
+    u8* line = malloc(o->line_in);
+    if (!line) return 0;
+    for (u32 k = 0; k < o->lines; k++) {
+        gmem_read(o->src.addr + (u64)((i64)k * (i32)o->src.pitch), line, o->line_in);
+        gmem_write(o->dst.addr + (u64)((i64)k * (i32)o->dst.pitch), line, o->line_in);
     }
-    return 0;
+    free(line);
+    mtl_tex_invalidate(o->dst.addr);
+    return 1;
 }
+/* a 2D blit from memory, in guest memory through gmem_read and gmem_write (addr is a GPU virtual address). A byte
+   copy (fmt 0): a row whose columns are consecutive and whose sides are pitch linear goes as one run, any other pixel
+   one at a time, up to a cap. Converting formats is not done here, and the caller logs that nothing was copied */
 static int mtl_blit_mem(const GpuBlit* b) {
-    if (b) {
-        LOG_LIMIT(8, "mtl: blit-mem s=%llx d=%llx %u..%u x %u..%u fmt=%#x\n",
-                  (unsigned long long)b->src.addr, (unsigned long long)b->dst.addr,
-                  b->x0, b->x1, b->y0, b->y1, b->fmt);
+    if (!b || b->fmt || !b->bpp || b->bpp > 16 || b->x1 <= b->x0 || b->y1 <= b->y0 || !b->src.addr || !b->dst.addr)
+        return 0;
+    const u32 n = b->x1 - b->x0, bpp = b->bpp;
+    LOG_LIMIT(8, "mtl: blit-mem %ux%u bpp=%u src bl=%d dst bl=%d\n", n, b->y1 - b->y0, bpp, b->src.bl, b->dst.bl);
+    mtl_cmd_wait_idle(); /* GPU results over the source land first */
+    int run = !b->src.bl && !b->dst.bl;
+    for (u32 i = 1; run && i < n; i++) run = b->scol[i] == b->scol[i - 1] + 1;
+    if (!run && (u64)n * (b->y1 - b->y0) > (1u << 20)) return 0;
+    u8* row = malloc((size_t)n * bpp);
+    if (!row) return 0;
+    for (u32 y = b->y0; y < b->y1; y++) {
+        const u32 sy = b->srow[y - b->y0];
+        if (run) {
+            gmem_read(b->src.addr + (u64)sy * b->src.pitch + (u64)b->scol[0] * bpp, row, (u64)n * bpp);
+            gmem_write(b->dst.addr + (u64)y * b->dst.pitch + (u64)b->x0 * bpp, row, (u64)n * bpp);
+            continue;
+        }
+        for (u32 x = b->x0; x < b->x1; x++) {
+            const u32 sx = b->scol[x - b->x0];
+            const u64 from = b->src.bl ? bl_offset(sx * bpp, sy, b->src.z, b->src.wb, b->src.h, b->src.bh, b->src.bd)
+                                       : (u64)sy * b->src.pitch + (u64)sx * bpp;
+            const u64 to = b->dst.bl ? bl_offset(x * bpp, y, b->dst.z, b->dst.wb, b->dst.h, b->dst.bh, b->dst.bd)
+                                     : (u64)y * b->dst.pitch + (u64)x * bpp;
+            u8 px[16];
+            gmem_read(b->src.addr + from, px, bpp);
+            gmem_write(b->dst.addr + to, px, bpp);
+        }
     }
-    return 0;
+    free(row);
+    mtl_tex_invalidate(b->dst.addr);
+    return 1;
 }
 static void mtl_rt_flush(u64 gva) { (void)gva; }
 static void mtl_rt_reload(u64 gva) { (void)gva; }
@@ -432,7 +505,76 @@ static void mtl_memory_release(const char* why) { (void)why; }
 static void mtl_present_image(u64 image, u32 fmt, u32 w, u32 h, const i32 crop[4]) {
     (void)image; (void)fmt; (void)w; (void)h; (void)crop;
 }
-static u64 mtl_screenshot(const char* path) { (void)path; return 0; }
+static u64 mtl_screenshot(const char* path) {
+    u64 hash = 1469598103934665603ull;
+    pthread_mutex_lock(&g_mtl.lock);
+    id<MTLTexture> tex = g_mtl.last_display_tex ? g_mtl.last_display_tex : g_mtl.present_tex;
+    pthread_mutex_unlock(&g_mtl.lock);
+    if (!tex || !g_mtl.device || !g_mtl.queue) return hash;
+    mtl_cmd_wait_idle();
+    const u32 w = (u32)tex.width, h = (u32)tex.height;
+    const int fp16 = (tex.pixelFormat == MTLPixelFormatRGBA16Float);
+    const u32 bpp = fp16 ? 8u : 4u;
+    const u32 row_bytes = w * bpp;
+    const u32 stride = (row_bytes + 255u) & ~255u;
+    id<MTLBuffer> buf = [g_mtl.device newBufferWithLength:(NSUInteger)stride * h options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = [g_mtl.queue commandBuffer];
+    if (!buf || !cb) return hash;
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return hash;
+    [blit copyFromTexture:tex sourceSlice:0 sourceLevel:0
+            sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
+                toBuffer:buf destinationOffset:0 destinationBytesPerRow:stride destinationBytesPerImage:stride * h];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    const u8* src = (const u8*)buf.contents;
+    if (!src) return hash;
+    u8* rgba = (u8*)malloc((size_t)w * h * 4u);
+    if (!rgba) return hash;
+    for (u32 y = 0; y < h; y++) {
+        const u8* srow = src + (size_t)y * stride;
+        u8* drow = rgba + (size_t)y * w * 4u;
+        for (u32 x = 0; x < w; x++) {
+            if (fp16) {
+                const u16* p16 = (const u16*)(srow + (size_t)x * 8u);
+                for (int c = 0; c < 4; c++) {
+                    u32 hb = p16[c];
+                    int exp = (hb >> 10) & 0x1F, mant = hb & 0x3FF;
+                    float v = 0.0f;
+                    if (exp == 0) v = (float)mant / 1024.0f * (1.0f / 16384.0f);
+                    else if (exp == 31) v = 1.0f;
+                    else v = (1.0f + (float)mant / 1024.0f) * (float)(1u << (exp - 15));
+                    if (v < 0.0f) v = 0.0f;
+                    if (v > 1.0f) v = 1.0f;
+                    drow[x * 4u + c] = (u8)(v * 255.0f + 0.5f);
+                }
+            } else {
+                const u8* p = srow + (size_t)x * 4u;
+                if (tex.pixelFormat == MTLPixelFormatBGRA8Unorm || tex.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB) {
+                    drow[x * 4u + 0] = p[2]; drow[x * 4u + 1] = p[1];
+                    drow[x * 4u + 2] = p[0]; drow[x * 4u + 3] = p[3];
+                } else {
+                    drow[x * 4u + 0] = p[0]; drow[x * 4u + 1] = p[1];
+                    drow[x * 4u + 2] = p[2]; drow[x * 4u + 3] = p[3];
+                }
+            }
+        }
+    }
+    for (u64 i = 0; i < (u64)w * h; i++) hash = snx_fnv_step(hash, snx_ld_le32(rgba + i * 4u));
+    if (path) {
+        char fn[1100];
+        snprintf(fn, sizeof fn, "%s.ppm", path);
+        FILE* f = fopen(fn, "wb");
+        if (f) {
+            snx_ppm_write(f, w, h, rgba, 4, (ptrdiff_t)w * 4, SNX_PPM_RGBA);
+            fclose(f);
+            LOG("mtl: screenshot %s %ux%u hash=%llx\n", fn, w, h, (unsigned long long)hash);
+        }
+    }
+    free(rgba);
+    return hash;
+}
 static int mtl_capture(int ask) { (void)ask; return 0; }
 static int mtl_thumbnail(u8* rgba, u32 w, u32 h) { (void)rgba; (void)w; (void)h; return -1; }
 

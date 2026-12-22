@@ -461,6 +461,17 @@ void mtl_present_buffer(u64 cpu_addr, u32 w, u32 h, u32 pitch, u32 layout, u32 b
         }];
         mtl_cmd_commit();
         pthread_mutex_unlock(&g_mtl.lock);
+#if TARGET_OS_IPHONE
+        u64 pf = atomic_load_explicit(&g_mtl.frames_presented, memory_order_relaxed);
+        if (pf && (pf % 60u) == 0u && pf <= 300u) {
+            char sp[512];
+            const char* home = getenv("HOME");
+            if (home) {
+                snprintf(sp, sizeof sp, "%s/Documents/mtl-f%03llu", home, (unsigned long long)pf);
+                gpu_renderer_now()->screenshot(sp);
+            }
+        }
+#endif
     }
 }
 
@@ -474,7 +485,10 @@ int mtl_present_blit_tex(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLText
         if (!s_lib) {
             NSError* err = nil;
             s_lib = [g_mtl.device newLibraryWithSource:kPresentMSL options:nil error:&err];
-            if (!s_lib) return 0;
+            if (!s_lib) {
+                WARN_LIMIT(4, "mtl: blit library failed: %s\n", err ? err.localizedDescription.UTF8String : "unknown");
+                return 0;
+            }
             s_psos = [NSMutableDictionary dictionary];
         }
         if (!s_linear) {
@@ -497,7 +511,11 @@ int mtl_present_blit_tex(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLText
             d.colorAttachments[0].pixelFormat = dst.pixelFormat;
             NSError* err = nil;
             pso = [g_mtl.device newRenderPipelineStateWithDescriptor:d error:&err];
-            if (!pso) return 0;
+            if (!pso) {
+                WARN_LIMIT(8, "mtl: blit PSO for dst format %lu depth=%d failed: %s\n", (unsigned long)dst.pixelFormat,
+                           is_depth, err ? err.localizedDescription.UTF8String : "unknown");
+                return 0;
+            }
             s_psos[key] = pso;
         }
         static id<MTLSamplerState> s_nearest = nil;
