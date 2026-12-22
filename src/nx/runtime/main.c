@@ -646,6 +646,10 @@ static void npdm_layout(void) {
         mem_layout36();
         LOG("npdm: a 36-bit address space: 64 GiB, the code region at a fixed 128 MiB\n");
     }
+    if (meta && snx_ld_le32(d + 0x14)) {
+        mem_layout_vamm();
+        LOG("npdm: system resource size %u: vamm alias region\n", snx_ld_le32(d + 0x14));
+    }
     free(d);
 }
 

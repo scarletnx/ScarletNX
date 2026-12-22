@@ -113,7 +113,7 @@ void gl_loader_init(void) {
         int first, k;
         if (addr - driver->base >= driver->size || !is_gl_export(name)) continue;
         g_gl_loader.exports[g_gl_loader.count].addr = addr;
-        g_gl_loader.exports[g_gl_loader.count].name = (u64)((const u8*)name - g_mem);
+        g_gl_loader.exports[g_gl_loader.count].name = GA(name);
         g_gl_loader.count++;
         if (name[0] == 'g') {
             snprintf(sym, sizeof sym, "_%s", name);

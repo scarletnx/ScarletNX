@@ -14,8 +14,9 @@ typedef struct {
     size_t start, size; /* in the arena */
     size_t used;        /* bytes from start that loads hold */
     /* where the loader writes the region's bytes: its read-write view (code, read-only data) or the region itself
-       (data) */
+       (data), and its runtime address base (loader->base + start, or separate when split on iOS) */
     unsigned char* write;
+    unsigned char* base;
 } SnxCodeRegion;
 
 struct SnxCodeLoader {
@@ -23,6 +24,8 @@ struct SnxCodeLoader {
     size_t reserved, page;
     unsigned machine; /* the objects' machine: an ELF e_machine, SNX_CODE_COFF_X64 or SNX_CODE_COFF_ARM64 */
     SnxCodeRegion region[SNX_CODE_REGIONS];
+    SnxCodeRegion code_chunks[16];
+    int ncode;
     size_t committed;     /* bytes from the data region's start that are read-write */
     SnxLinkNames symbols; /* name -> address: the globals of earlier loads and the defined names */
     /* PowerPC64: the arena's one TOC (its middle, so TOC-relative code reaches all of it), which every load's code
