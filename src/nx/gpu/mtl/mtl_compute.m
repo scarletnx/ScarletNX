@@ -152,7 +152,7 @@ void mtl_compute_dispatch(const DispatchState* d) {
                     u32 h = cs_read_cbuf_word(d, bank, st->cbuf_off * 4u);
                     if (h) {
                         tex = mtl_tex_for_handle(d->tex_pool, d->tex_max, h);
-                        smp = mtl_sampler_for_tsc(d->smp_pool, d->smp_max, (h >> 20) & 0xFFFu);
+                        smp = mtl_sampler_for_tsc(d->smp_pool, d->smp_max, (h >> 20) & 0xFFFu, st->shadow != 0);
                     }
                     if (tex == fallback) {
                         if (st->type == 2) tex = mtl_tex_fallback_3d();

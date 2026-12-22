@@ -307,7 +307,7 @@ static MtlSmpSlot g_smp_tab[MTL_SMP_TAB];
 static pthread_mutex_t g_smp_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* The sampler state of the TSC entry idx of the pool at the GPU VA pool, kept for good by its 32 bytes */
-id<MTLSamplerState> mtl_sampler_for_tsc(u64 pool, u32 max, u32 idx) {
+id<MTLSamplerState> mtl_sampler_for_tsc(u64 pool, u32 max, u32 idx, int shadow) {
     u32 tsc[8];
     if (!pool || idx > max || gmem_read(pool + (u64)idx * 32u, tsc, sizeof tsc) != 0) return g_default_sampler;
     u32 j = (u32)snx_fnv1a(SNX_FNV_BASIS, tsc, sizeof tsc) & (MTL_SMP_TAB - 1);
@@ -335,6 +335,12 @@ id<MTLSamplerState> mtl_sampler_for_tsc(u64 pool, u32 max, u32 idx) {
         sd.rAddressMode = mtl_wrap(sf.wrap_p);
         float minl = (float)sf.min_lod / 256.f, maxl = (float)sf.max_lod / 256.f;
         sd.lodMinClamp = minl;
+    /* the compare mode is what the shader declares (vk_tex_bind_sampler): a shadow sampler compares with LEQUAL when
+       its TSC names no function, any other sampler does not compare */
+    if (shadow) {
+        if (!((tsc[0] >> 9) & 1)) tsc[0] = (tsc[0] & ~(7u << 10)) | 1u << 9 | 3u << 10;
+    } else
+        tsc[0] &= ~(1u << 9);
         sd.lodMaxClamp = sf.mip <= 1 ? minl + 0.25f : (maxl < minl ? minl : maxl);
         if (sf.mip >= 2 && sf.anisotropy && !sf.compare) sd.maxAnisotropy = (NSUInteger)aniso_lut[sf.anisotropy];
         if (sf.compare) sd.compareFunction = k_tsc_cmp[sf.compare_op & 7];

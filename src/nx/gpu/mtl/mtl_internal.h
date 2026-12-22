@@ -202,7 +202,7 @@ id<MTLTexture> mtl_tex_fallback(void);
 id<MTLTexture> mtl_tex_fallback_3d(void);
 id<MTLTexture> mtl_tex_fallback_cube(void);
 id<MTLSamplerState> mtl_tex_default_sampler(void);
-id<MTLSamplerState> mtl_sampler_for_tsc(u64 pool, u32 max, u32 idx);
+id<MTLSamplerState> mtl_sampler_for_tsc(u64 pool, u32 max, u32 idx, int shadow);
 void mtl_tex_sync_stencil(MtlTex* mt);
 
 /* mtl_render.m */

@@ -820,7 +820,7 @@ static void bind_stage_cbufs(id<MTLRenderCommandEncoder> enc, const MtlShader* s
                         if (h) {
                             int sc = 0;
                             tex = mtl_tex_for_handle_ex(bind->tex_pool, bind->tex_max, h, &sc);
-                            smp = mtl_sampler_for_tsc(bind->smp_pool, bind->smp_max, (h >> 20) & 0xFFFu);
+                            smp = mtl_sampler_for_tsc(bind->smp_pool, bind->smp_max, (h >> 20) & 0xFFFu, st->shadow != 0);
                             if (sc && i < 32) rs_mask |= (1u << i);
                         }
                     if (tex == fallback || (st->type == 3 && tex.textureType != MTLTextureTypeCube) ||
