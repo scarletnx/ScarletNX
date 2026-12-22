@@ -69,10 +69,23 @@ cat >"$stub/Stub.xcodeproj/project.pbxproj" <<'EOF'
 		C1 = {isa = XCConfigurationList; buildConfigurations = (D1); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
 		C4 = {isa = XCConfigurationList; buildConfigurations = (D5); defaultConfigurationIsVisible = 0; defaultConfigurationName = Debug; };
 		D1 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 16.0; }; };
-		D5 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = "@BUNDLE@"; SWIFT_VERSION = 5.0; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_UILaunchScreen_Generation = YES; CODE_SIGN_STYLE = Automatic; DEVELOPMENT_TEAM = @TEAM@; TARGETED_DEVICE_FAMILY = 1; }; };
+		D5 = {isa = XCBuildConfiguration; name = Debug; buildSettings = {PRODUCT_NAME = "$(TARGET_NAME)"; PRODUCT_BUNDLE_IDENTIFIER = "@BUNDLE@"; SWIFT_VERSION = 5.0; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_UILaunchScreen_Generation = YES; CODE_SIGN_STYLE = Automatic; CODE_SIGN_ENTITLEMENTS = Stub/Stub.entitlements; DEVELOPMENT_TEAM = @TEAM@; TARGETED_DEVICE_FAMILY = 1; }; };
 	};
 	rootObject = B2;
 }
+EOF
+# the entitlements the stub asks for, so that Xcode turns their capabilities on for the App ID and the profile has
+# them. A profile made again without it (2026-11-25, after the free profile ended) lost increased-memory-limit, and the
+# app's address space then ended at 0x7180000000, with 4 GiB for the guest in place of 64
+cat >"$stub/Stub/Stub.entitlements" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+</dict>
+</plist>
 EOF
 sed -i '' -e "s/@BUNDLE@/$bundle/" -e "s/@TEAM@/$team/" "$stub/Stub.xcodeproj/project.pbxproj"
 echo "making the provisioning profile for $bundle (team $team)"
