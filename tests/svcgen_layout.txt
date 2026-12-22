@@ -73,7 +73,7 @@
 4d > SleepSystem (stub)
 4e 1:2+3 2:0 3:1>0:0 1:1 ReadWriteRegister (stub)
 4f 0:0 1:1>0:0 SetProcessActivity (stub)
-50 1:1 2:2 3:3>0:0 1:1 CreateSharedMemory (stub)
+50 1:1 2:2 3:3>0:0 1:1 CreateSharedMemory
 51 0:0 1:1 2:2 3:3>0:0 MapTransferMemory (stub)
 52 0:0 1:1 2:2>0:0 UnmapTransferMemory (stub)
 53 1:1 2:2>0:0 1:1 CreateInterruptEvent (stub)

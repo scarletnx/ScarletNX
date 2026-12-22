@@ -126,6 +126,7 @@ u32 svc_map_process_code_memory(u32 process, u64 dst, u64 src, u64 size);
 u32 svc_unmap_process_code_memory(u32 process, u64 dst, u64 src, u64 size);
 u32 svc_unmap_memory(u64 dst, u64 src, u64 size);
 u32 svc_map_shm(u32 h, u64 addr, u64 size, u32 perm);
+u32 svc_shm_new(u64 size, u32 owner_perm, u32 remote_perm, KShmem** out);
 u32 svc_unmap_shm(u32 h, u64 addr, u64 size);
 void tmem_destroy(KObj* o);
 u64 mem_total(void);
@@ -260,9 +261,11 @@ typedef struct {
     /* kernel_core_watch's, on the frontend's thread: the flag time it last told of per core, and its lines so far */
     u64 preempt_said[NCORES];
     u32 preempt_lines;
-    /* a save state's load (thread.c): the guest threads' host threads running, retire asking them to end, and the
-       service wait each is in (kthread_wait), where it is woken to */
-    _Atomic int nhost, retire;
+    /* a save state's load (thread.c): the guest threads' host threads running, the game's generation, which a load raises
+       so that the host threads of the game it replaces end, and the service wait each is in (kthread_wait), where it is
+       woken to */
+    _Atomic int nhost;
+    _Atomic u32 gen;
     struct {
         PCond* c;
         PMutex* m;
