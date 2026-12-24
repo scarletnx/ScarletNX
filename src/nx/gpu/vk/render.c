@@ -1449,15 +1449,16 @@ static int trace_target(const Surf* s) {
 }
 
 /* the clear c of the targets ds names, under the owner's render predicate */
+/* a scissor edge in host pixels, rounded as vk_sc sizes the targets: clears and draws must agree on it */
+static i32 sc_edge(u32 v) { return (i32)(vk_scf((float)v) + 0.5f); }
 /* the rectangle of a render area ext that clear c writes: all of it, or viewport 0's scissor in it. 0 for none */
 static int clear_rect(const DsState* ds, const DrawClear* c, VkExtent2D ext, VkRect2D* r) {
     *r = (VkRect2D){{0, 0}, ext};
     if (!c->scissored) return ext.width && ext.height;
     u32 xs = ds->vp.scissor_x[0], ys = ds->vp.scissor_y[0];
-    i32 x0 = (i32)vk_scf(xs & 0xFFFF), x1 = (i32)vk_scf(xs >> 16), y0 = (i32)vk_scf(ys & 0xFFFF),
-        y1 = (i32)vk_scf(ys >> 16);
+    i32 x0 = sc_edge(xs & 0xFFFF), x1 = sc_edge(xs >> 16), y0 = sc_edge(ys & 0xFFFF), y1 = sc_edge(ys >> 16);
     if (ds->dyn.window_origin & DS_ORIGIN_LOWER_LEFT) {
-        i32 clip_height = (i32)vk_scf((float)ds->dyn.clip_height);
+        i32 clip_height = sc_edge(ds->dyn.clip_height);
         i32 old_y0 = y0;
         y0 = clip_height - y1;
         y1 = clip_height - old_y0;
@@ -12645,10 +12646,10 @@ static void draw_dynamic(VkCommandBuffer cb, const DsState* ds, const DrawCall* 
         VkRect2D sc = {{0, 0}, area ? g_rp[t_rc].ext : (VkExtent2D){0, 0}};
         if (area && (ds->vp.scissor_on >> i & 1)) {
             u32 xs = ds->vp.scissor_x[i], ys = ds->vp.scissor_y[i];
-            i32 x0 = (i32)vk_scf(xs & 0xFFFF), x1 = (i32)vk_scf(xs >> 16);
-            i32 y0 = (i32)vk_scf(ys & 0xFFFF), y1 = (i32)vk_scf(ys >> 16);
+            i32 x0 = sc_edge(xs & 0xFFFF), x1 = sc_edge(xs >> 16);
+            i32 y0 = sc_edge(ys & 0xFFFF), y1 = sc_edge(ys >> 16);
             if (ds->dyn.window_origin & DS_ORIGIN_LOWER_LEFT) {
-                i32 clip_height = (i32)vk_scf((float)ds->dyn.clip_height);
+                i32 clip_height = sc_edge(ds->dyn.clip_height);
                 i32 old_y0 = y0;
                 y0 = clip_height - y1;
                 y1 = clip_height - old_y0;
