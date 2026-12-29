@@ -104,10 +104,13 @@ u64 mem_total(void) {
     u64 total = pool();
     return g_hle.svcmem.fit && g_hle.svcmem.fit < total ? g_hle.svcmem.fit : total;
 }
-/* the most memory a process may have: Mesosphere's m_max_process_memory, the heap region's size. A 32-bit process
-   gets 2 GiB without an alias region and 1 GiB with one, however large the application pool is; a game that asks
-   GetInfo for the total and sets its heap to nearly all of it would otherwise ask for more than its heap region */
-static u64 reach(u64 total) { return total < HEAP_SIZE ? total : HEAP_SIZE; }
+/* A conventional process sizes its heap from GetInfo. Compact VAMM instead maps physical pages in
+   the alias region. Count its backing once, regardless of how much virtual space the segments span. */
+static int compact_vamm(void) { return g_layout.alias_virtual && AS_END > AS_SIZE; }
+static u64 reach(u64 total) {
+    u64 limit = compact_vamm() ? ALIAS_SIZE : HEAP_SIZE;
+    return total < limit ? total : limit;
+}
 /* The most memory a process may have, never below what it already holds: no console reports a process that used more
    than its total, and a game that subtracts the two (the SDK does, at its start, for the heap's size) would take the
    difference as an unsigned size. The Auto fit can measure less than the process's own system resource, which made
@@ -203,6 +206,7 @@ u64 used_memory(void) {
 /* what the heap and physical memory may use between them */
 static u64 heap_budget(void) {
     u64 fixed = g_code_memory + g_main_stack_size + g_hle.kernel.sysres_size, total = mem_total();
+    if (compact_vamm()) total = reach(total);
     return fixed < total ? total - fixed : 0;
 }
 static u32 mem_result(int r) {
