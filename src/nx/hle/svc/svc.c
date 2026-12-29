@@ -695,7 +695,10 @@ static u32 svc_QueryMemory(u64 out_memory_info, u32* out_page_info, u64 address)
     *out_page_info = 0; /* no flags */
     return svc_query(out_memory_info, address);
 }
-static void svc_ExitProcess(void) { process_exit(0); }
+static void svc_ExitProcess(void) {
+    kernel_log_exit(kthread_cur());
+    process_exit(0);
+}
 static u32 svc_CreateThread(u32* out_handle, u64 func, u64 arg, u64 stack_bottom, i32 priority, i32 core_id) {
     return create_thread(func, arg, stack_bottom, priority, core_id, out_handle);
 }
