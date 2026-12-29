@@ -2898,6 +2898,11 @@ add_executable(snx-test-config-file config_file.c)
 snx_test_target(snx-test-config-file c23)
 target_link_libraries(snx-test-config-file PRIVATE snx_test_common)
 add_test(NAME config_file COMMAND snx-test-config-file)
+# an iOS app's kept paths after an update moved its data container (snx_rebase_container)
+add_executable(snx-test-rebase-container rebase_container.c)
+snx_test_target(snx-test-rebase-container c23)
+target_link_libraries(snx-test-rebase-container PRIVATE scarletnx-common)
+add_test(NAME gui_rebase_container COMMAND snx-test-rebase-container)
 # tests/config_files.h's situations: common/utilities' settings files (config_files_common.c), setup.ini where the
 # setup is built
 add_executable(snx-test-config-files-common config_files_common.c

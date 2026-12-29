@@ -26127,6 +26127,14 @@ static bool initialize(App* app, const char* self) {
     SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS, "0");
 #ifdef SDL_PLATFORM_IOS
     gui_apple_start();
+    { /* before any of them is read: the paths an update of the app left naming its old container */
+        const char* home = getenv("HOME");
+        char* kept[] = {snx_user_data_dir(), snx_user_dir(SNX_USER_CONFIG), snx_user_dir(SNX_USER_STATE)};
+        for (int i = 0; i < 3; ++i) {
+            snx_rebase_container(kept[i], home);
+            free(kept[i]);
+        }
+    }
     app->pick_button = true;
     app->jit_on = gui_apple_jit_on;
     gui_apple_jit_url(app->jit_url, sizeof app->jit_url);

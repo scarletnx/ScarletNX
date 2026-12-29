@@ -368,6 +368,8 @@ its SHA-256 (`.github/workflows/build.yml`).
 
 iOS, then the IPA:
 
+The iOS app needs `SNX_MOLTENVK`: without it the build compiles, and `cpack` fails.
+
 ```sh
 cmake --preset ios -DSNX_MOLTENVK=$HOME/moltenvk-ios
 cmake --build --preset ios

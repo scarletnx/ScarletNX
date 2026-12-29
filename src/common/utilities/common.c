@@ -1330,6 +1330,72 @@ char* snx_data_dir(const char* program_dir) {
     free(copy);
     return snx_user_data_dir();
 }
+#define CONTAINER_MARK "/Containers/Data/Application/"
+#define CONTAINER_ID   36
+/* every container's <UUID> in the size bytes at text made id: 1 when one was not already */
+static int container_ids(char* text, size_t size, const char* id) {
+    const size_t mark = sizeof CONTAINER_MARK - 1;
+    int changed = 0;
+    for (size_t i = 0; i + mark + CONTAINER_ID <= size; ++i) {
+        if (memcmp(text + i, CONTAINER_MARK, mark) != 0) continue;
+        char* at = text + i + mark;
+        size_t n = 0;
+        while (n < CONTAINER_ID && at[n] && strchr("0123456789ABCDEFabcdef-", at[n])) ++n;
+        if (n < CONTAINER_ID || !memcmp(at, id, CONTAINER_ID)) continue;
+        memcpy(at, id, CONTAINER_ID); /* as long as what it takes the place of */
+        changed = 1;
+    }
+    return changed;
+}
+static int rebase_link(const char* path, const char* id) {
+    char* target = snx_link_target(path);
+    int changed = target && container_ids(target, strlen(target), id);
+    if (changed) changed = !remove(path) && !snx_symlink(target, path);
+    free(target);
+    return changed;
+}
+static int rebase_file(const char* path, const char* id) {
+    static const char* const kinds[] = {".ini", ".txt", ".folders", ".source"};
+    size_t i = 0, size = 0;
+    while (i < sizeof kinds / sizeof *kinds && !snx_ends_with_nocase(path, kinds[i])) ++i;
+    if (i == sizeof kinds / sizeof *kinds || snx_file_size(path) > (1u << 20)) return 0;
+    unsigned char* text = snx_read_file(path, &size);
+    int changed = text && container_ids((char*)text, size, id);
+    if (changed) { /* whole or not at all */
+        char* part = snx_format("%s.rebase", path);
+        changed = !snx_write_file(part, text, size) && !rename(part, path);
+        if (!changed) remove(part);
+        free(part);
+    }
+    free(text);
+    return changed;
+}
+static int rebase_folder(const char* folder, const char* id, int depth) {
+    static const char* const skip[] = {"romfs", "exefs", "sdmc", "save", "dumps", "cache", "logs"};
+    char** names = NULL;
+    size_t count = 0;
+    int changed = 0;
+    if (depth > 8 || snx_list_dir(folder, &names, &count)) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        char* path = snx_path_join(folder, names[i]);
+        if (snx_is_link(path))
+            changed += rebase_link(path, id); /* never followed */
+        else if (snx_is_dir(path)) {
+            size_t k = 0;
+            while (k < sizeof skip / sizeof *skip && strcmp(names[i], skip[k]) != 0) ++k;
+            if (k == sizeof skip / sizeof *skip) changed += rebase_folder(path, id, depth + 1);
+        } else
+            changed += rebase_file(path, id);
+        free(path);
+    }
+    snx_free_strings(names, count);
+    return changed;
+}
+int snx_rebase_container(const char* folder, const char* home) {
+    const char* at = home ? strstr(home, CONTAINER_MARK) : NULL;
+    if (!folder || !at || strlen(at + sizeof CONTAINER_MARK - 1) < CONTAINER_ID) return 0;
+    return rebase_folder(folder, at + sizeof CONTAINER_MARK - 1, 0);
+}
 char* snx_checkout(const char* checkout, const char* build, const char* program_dir) {
     char* path = checkout ? snx_path_join(checkout, "CMakeLists.txt") : NULL;
     /* a copy installed from that build (cmake --install) has none, even where the checkout still is */
