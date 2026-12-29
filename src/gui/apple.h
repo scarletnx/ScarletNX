@@ -17,6 +17,10 @@ void gui_apple_state_watch(void);
 /* iOS: one line of what the app uses now (memory it is charged for and may still take, CPU time, thermal state, power
    mode), for the log every few seconds of a run */
 void gui_apple_stats(char* out, size_t size);
+/* iOS: whether a debugger is attached now, which is what gives the app JIT; true elsewhere */
+bool gui_apple_jit_on(void);
+/* iOS: StikDebug's link that turns JIT on for this app, into url; "" elsewhere */
+void gui_apple_jit_url(char* url, size_t size);
 /* iOS: the working folder is the app's Documents (the data folder, which the Files app shows), with its games/ */
 void gui_apple_start(void);
 /* iOS: the system's document picker, as SDL has none there: a file, or a folder when folder is set. done gets its path
