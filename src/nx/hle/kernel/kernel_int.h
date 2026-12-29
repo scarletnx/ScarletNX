@@ -88,6 +88,7 @@ void kthread_set_own_handle(KThread* t, u32 h);
 /* 0, or InvalidState for a thread that has started already: only one call starts it */
 u32 kthread_start(KThread* t);
 void svc_exit_thread(KThread* t);
+void kernel_log_exit(const KThread* t);
 void process_exit(int code);
 /* gives the core to a waiting thread of higher priority, then waits for it again */
 void core_preempt(KThread* t);

@@ -204,11 +204,47 @@ static void test_svc_ring(void) {
                              "  last IPC requests:\n"));
 }
 
+static void test_exit(void) {
+    static KThread t;
+    const SnxArmModule* saved_arm = g_arm_mod;
+    int saved_level = g_settings.log_level;
+    g_arm_mod = NULL;
+    t.cpu.pc = 0x8001000;
+    t.cpu.x[30] = 0x8002000;
+    t.cpu.x[29] = GUEST_LO + 0x3000;
+    put64(t.cpu.x[29], GUEST_LO + GUEST_SIZE);
+    put64(t.cpu.x[29] + 8, 0x8004000);
+    g_settings.log_level = 1;
+    log_clear();
+    kernel_log_exit(&t);
+    CHECK(!g_test.len);
+    g_settings.log_level = 2;
+    kernel_log_exit(&t);
+    CHECK(strstr(g_test.log, "svcExitProcess: pc=8001000") && strstr(g_test.log, "lr=8002000"));
+    CHECK(strstr(g_test.log, "#0 8002000") && strstr(g_test.log, "#1 8004000") && !strstr(g_test.log, "#2 "));
+    CHECK(!strstr(g_test.log, "last SVCs:"));
+    static const SnxArmModule arm = {0};
+    g_arm_mod = &arm;
+    t.arm.cpsr = SNX_ARM_T;
+    t.arm.r[15] = 0x8005000;
+    t.arm.r[14] = 0x8006000;
+    t.arm.r[7] = GUEST_LO + 0x4000;
+    put32(t.arm.r[7], 0);
+    put32(t.arm.r[7] + 4, 0x8007000);
+    log_clear();
+    kernel_log_exit(&t);
+    CHECK(strstr(g_test.log, "pc=8005000") && strstr(g_test.log, "#0 8006000") && strstr(g_test.log, "#1 8007000"));
+    g_arm_mod = saved_arm;
+    g_settings.log_level = saved_level;
+    log_clear();
+}
+
 int main(void) {
     g_mem = (u8*)((uintptr_t)g_test.guest - GUEST_LO); /* guest address a is g_test.guest[a - GUEST_LO] */
     test_copy();
     test_fill_and_others();
     test_svc_ring();
+    test_exit();
     printf("kernel_dump: every check passed\n");
     return 0;
 }

@@ -163,6 +163,18 @@ static void backtrace(int lvl, u64 lr, u64 fp, int wide) {
         logf_(lvl, "   #%d %llx %s\n", i + 1, (unsigned long long)f[i], s);
     }
 }
+/* A voluntary exit needs the caller, without a crash dump of registers and memory. */
+void kernel_log_exit(const KThread* t) {
+    if (g_settings.log_level < 2) return;
+    const SnxArmCPU* a = &t->arm;
+    u64 pc = g_arm_mod ? a->r[15] : t->cpu.pc;
+    u64 lr = g_arm_mod ? a->r[14] : t->cpu.x[30];
+    u64 fp = g_arm_mod ? a->r[a->cpsr & SNX_ARM_T ? 7 : 11] : t->cpu.x[29];
+    char name[200];
+    sym_name(pc, name, sizeof name);
+    logf_(2, "svcExitProcess: pc=%llx %s lr=%llx\n", (unsigned long long)pc, name, (unsigned long long)lr);
+    backtrace(2, lr, fp, !g_arm_mod);
+}
 /* the code from lo to hi, 16 words (0x40 bytes) a line, each line only when it is mapped; the word at mark in
    brackets */
 static void dump_code(int lvl, const char* what, u64 lo, u64 hi, u64 mark) {
