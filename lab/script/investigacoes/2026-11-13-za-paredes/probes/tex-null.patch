@@ -1,0 +1,45 @@
+diff --git a/src/nx/gpu/vk/texture.c b/src/nx/gpu/vk/texture.c
+index 19f1b1116..c6b3071ae 100644
+--- a/src/nx/gpu/vk/texture.c
++++ b/src/nx/gpu/vk/texture.c
+@@ -13,6 +13,7 @@
+ #include "nx/gpu/gpu.h"
+ #include "nx/gpu/renderer.h"
+ #include "nx/runtime/platform/log.h"
++#include "nx/runtime/platform/plat.h"
+ #include "nx/gpu/vk/vk.h"
+ #include "nx/hle/services/nvdrv.h"
+ #include "nx/memory/mem.h"
+@@ -2256,8 +2257,32 @@ static void tex_take_drawn(Surf* t) {
+         t->take_wgen = t->wgen;
+     }
+ }
++/* probe tex-null (lab only): the sampled textures that come back NULL, by cause, each second */
++static void probe_tex_null(const u32* tic, Surf* t) {
++    static u64 at, calls, nul, zero, noaddr, fmt0, other;
++    calls++;
++    if (!t) {
++        TicFields tf;
++        tic_decode(tic, &tf);
++        nul++;
++        if (!tic[0] && !tic[1] && !tic[2] && !tic[3]) zero++;
++        else if (!tf.address) noaddr++;
++        else if (!vk_tic_format(tic[0], 0).bpp) fmt0++;
++        else other++;
++    }
++    u64 now = plat_ns();
++    if (!at) at = now;
++    if (now - at >= 1000000000u) {
++        LOG("probe: tex-null %llu lookups, %llu null (%llu zero header, %llu no address, %llu unsupported format, "
++            "%llu other)\n", (unsigned long long)calls, (unsigned long long)nul, (unsigned long long)zero,
++            (unsigned long long)noaddr, (unsigned long long)fmt0, (unsigned long long)other);
++        at = now;
++        calls = nul = zero = noaddr = fmt0 = other = 0;
++    }
++}
+ Surf* vk_tex_from_tic(const u32* tic) {
+     Surf* t = tex_from_tic(tic, 0, 0);
++    probe_tex_null(tic, t);
+     tex_take_drawn(t);
+     return t;
+ }

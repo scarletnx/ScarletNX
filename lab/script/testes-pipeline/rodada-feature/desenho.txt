@@ -1,0 +1,13 @@
+A synthetic design of the self-test (testa-pipeline.sh, the feature mode).
+
+STEP 1: the ring takes its own size
+file: src/nx/ring.c
+where: ring_size
+change: return n, not n * 2.
+check: compile
+
+STEP 2: a total
+file: src/nx/ring_total.c
+where: new file
+change: a function ring_total that returns 8.
+check: ctest ring_total

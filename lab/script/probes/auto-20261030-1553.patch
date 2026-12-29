@@ -1,0 +1,35 @@
+diff --git a/src/nx/runtime/crash.c b/src/nx/runtime/crash.c
+index e2152665..e984cef8 100644
+--- a/src/nx/runtime/crash.c
++++ b/src/nx/runtime/crash.c
+@@ -214,2 +214,30 @@ void crash_report(void* host_pc, void* fault, int sig) {
+         kernel_dump_regs(&t->cpu);
++        /* LAB PROBE (not a fix, never commit): for GUEST_HEAP_INIT_FAILED, the values the investigation of the
++           crash still needs, from the game's registers at the crash:
++           w9, the byte the game loaded from x0 (read again at x0, after mem_query says it is mapped and readable,
++           in case the game changed w9 since the load);
++           x8, the base address (the value the game took from x1); and x2, the size.
++           This probe cannot read the return values of CentralHeap::Init at e2b61a8, IsVirtualAddressMemoryEnabled
++           at e2b61b4, CentralHeap::Init at e2b61cc and SdkAllocateTlsSlot at e2b61ec: a return value exists only
++           from its call's return to the next write of it, and the crash report holds only the registers at the
++           crash, not at those addresses. The recompiled game code calls no runtime function at the entry of a game
++           function either, so no line in this file can read an argument at a function's entry or a return value
++           from a site like these four */
++        LOG("probe: w9 (byte at x0)=%02x\n", (unsigned)(t->cpu.x[9] & 0xff));
++        LOG("probe: x8 (x1 base address)=%llx\n", (unsigned long long)t->cpu.x[8]);
++        LOG("probe: x2 (size)=%llx\n", (unsigned long long)t->cpu.x[2]);
++        LOG("probe: the four return values (e2b61a8, e2b61b4, e2b61cc, e2b61ec) are not readable by this probe\n");
++        {
++            u64 a = t->cpu.x[0];
++            MemBlock b;
++            if (a < 0x1000 || a >= AS_SIZE)
++                LOG("probe: byte at x0 not read: x0=%llx is not a game address\n", (unsigned long long)a);
++            else {
++                mem_query(a, &b);
++                if (b.state == MS_FREE || !(b.perm & PERM_R))
++                    LOG("probe: byte at x0 not read: x0=%llx is not mapped readable\n", (unsigned long long)a);
++                else
++                    LOG("probe: byte at x0=%02x (x0=%llx)\n", *(const unsigned char*)GP(a), (unsigned long long)a);
++            }
++        }
+     } else {

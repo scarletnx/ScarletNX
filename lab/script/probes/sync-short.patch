@@ -1,0 +1,84 @@
+diff --git a/src/nx/hle/kernel/kernel.c b/src/nx/hle/kernel/kernel.c
+index d59ffd665..67cb94337 100644
+--- a/src/nx/hle/kernel/kernel.c
++++ b/src/nx/hle/kernel/kernel.c
+@@ -264,3 +264,47 @@
+    holding g_klock */
++/* LAB PROBE (not a fix, never commit): the kernel waits of sleep_nl by their host time, without svcSleepThread's (the
++   oversleep probe has those). Counts in __atomic adds under g_klock, and the main loop logs them each second
++   (probe_sync_short_tick), the first 900 lines. Buckets: below 1 ms, 1 to 16 ms, above 16 ms. For each of the two
++   short buckets, the waits that a wake ended and the ones that timed out, and the host time in them */
++#ifndef _WIN32
++enum { PROBE_SYNC_FAST, PROBE_SYNC_FRAME, PROBE_SYNC_LONG, PROBE_SYNC_BUCKETS };
++static u64 probe_sync_n[PROBE_SYNC_BUCKETS], probe_sync_timeouts[PROBE_SYNC_BUCKETS], probe_sync_ns[PROBE_SYNC_BUCKETS];
++static u64 probe_sync_kind[6]; /* the short waits (below 16 ms) by WAIT_SVC_* */
++static void probe_sync_count(const KThread* t, u64 took, int woken) {
++    int b = took < 1000000u ? PROBE_SYNC_FAST : took < 16000000u ? PROBE_SYNC_FRAME : PROBE_SYNC_LONG;
++    __atomic_add_fetch(&probe_sync_n[b], 1, __ATOMIC_RELAXED);
++    if (!woken) __atomic_add_fetch(&probe_sync_timeouts[b], 1, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&probe_sync_ns[b], took, __ATOMIC_RELAXED);
++    if (b != PROBE_SYNC_LONG && t->wait_svc >= 0 && t->wait_svc < 6)
++        __atomic_add_fetch(&probe_sync_kind[t->wait_svc], 1, __ATOMIC_RELAXED);
++}
++void probe_sync_short_tick(u64 now);
++void probe_sync_short_tick(u64 now) {
++    static u64 next;
++    static u32 lines;
++    if (now < next || lines >= 900) return;
++    int first = !next;
++    next = now + 1000000000ull;
++    u64 n[PROBE_SYNC_BUCKETS], to[PROBE_SYNC_BUCKETS], ns[PROBE_SYNC_BUCKETS], kind[6];
++    for (int b = 0; b < PROBE_SYNC_BUCKETS; b++) {
++        n[b] = __atomic_exchange_n(&probe_sync_n[b], 0, __ATOMIC_RELAXED);
++        to[b] = __atomic_exchange_n(&probe_sync_timeouts[b], 0, __ATOMIC_RELAXED);
++        ns[b] = __atomic_exchange_n(&probe_sync_ns[b], 0, __ATOMIC_RELAXED);
++    }
++    for (int k = 0; k < 6; k++) kind[k] = __atomic_exchange_n(&probe_sync_kind[k], 0, __ATOMIC_RELAXED);
++    if (first) return; /* the counts from the start, not from one second */
++    lines++;
++    LOG("probe: sync-short in 1 s: %llu waits below 1 ms (%llu timed out, %llu us in all), %llu from 1 to 16 ms (%llu "
++        "timed out, %llu ms in all), %llu above 16 ms (%llu timed out). The short ones by kind: sync %llu, lock %llu, "
++        "condition %llu, address %llu, other %llu\n",
++        (unsigned long long)n[PROBE_SYNC_FAST], (unsigned long long)to[PROBE_SYNC_FAST],
++        (unsigned long long)(ns[PROBE_SYNC_FAST] / 1000), (unsigned long long)n[PROBE_SYNC_FRAME],
++        (unsigned long long)to[PROBE_SYNC_FRAME], (unsigned long long)(ns[PROBE_SYNC_FRAME] / 1000000),
++        (unsigned long long)n[PROBE_SYNC_LONG], (unsigned long long)to[PROBE_SYNC_LONG],
++        (unsigned long long)kind[WAIT_SVC_SYNC], (unsigned long long)kind[WAIT_SVC_LOCK],
++        (unsigned long long)kind[WAIT_SVC_CV], (unsigned long long)kind[WAIT_SVC_ADDR],
++        (unsigned long long)(kind[WAIT_SVC_SLEEP] + kind[WAIT_SVC_SETTLE]));
++}
++#endif
+ int sleep_nl(KThread* t, i64 timeout) { return sleep_held(t, &g_host.kernel.klock, timeout); }
+ int sleep_held(KThread* t, PMutex* held, i64 timeout) {
+@@ -229,6 +273,9 @@ int sleep_nl(KThread* t, i64 timeout) {
+     if (timeout > 0) end = guest_ns() + (u64)timeout;
+     t->wait_end = end;
+     if (t->woken || !timeout) return t->woken;
++#ifndef _WIN32
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit) */
++#endif
+     core_leave(t);
+     t->park = PARK_WAIT;
+     atomic_store_explicit(&t->stopped, 1, memory_order_seq_cst);
+@@ -307,5 +354,8 @@ int sleep_held(KThread* t, PMutex* held, i64 timeout) {
+         kt_wait(t, seq, held, -1);
+     }
+     atomic_store_explicit(&t->stopped, 0, memory_order_seq_cst);
++#ifndef _WIN32
++    if (t->wait_svc != WAIT_SVC_SLEEP) probe_sync_count(t, probe_ns() - probe_t0, r); /* LAB PROBE (not a fix) */
++#endif
+ #if defined(SNX_TRACY)
+     {
+diff --git a/src/nx/runtime/main.c b/src/nx/runtime/main.c
+--- a/src/nx/runtime/main.c
++++ b/src/nx/runtime/main.c
+@@ -969,3 +969,9 @@ static void frontend_loop(void) {
+         paused = game_paused();
++#ifndef _WIN32
++        { /* LAB PROBE (not a fix, never commit): sync-short, the counts of kernel.c each second */
++            void probe_sync_short_tick(u64 now);
++            probe_sync_short_tick(probe_ns());
++        }
++#endif
+         if (!paused) {
+             SNX_ZONE(z_hid, "hle: hid update");

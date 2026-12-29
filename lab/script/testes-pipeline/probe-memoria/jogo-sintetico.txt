@@ -1,0 +1,13 @@
+[   0.00] memory: a synthetic log of testa-pipeline.sh: the probe vma-heaps of iOS (footprint and free memory), and a death by the system
+[  60.00] probe: heap 0 usage 800 MiB of 4096, VMA blocks 700 MiB, allocations 100, descriptor pools 5, footprint 2300 MiB, free 1800 MiB
+[  61.00] probe: heap 0 usage 802 MiB of 4096, VMA blocks 700 MiB, allocations 100, descriptor pools 5, footprint 2320 MiB, free 1780 MiB
+[  62.00] probe: heap 0 usage 804 MiB of 4096, VMA blocks 700 MiB, allocations 100, descriptor pools 5, footprint 2340 MiB, free 1760 MiB
+[  63.00] probe: heap 0 usage 806 MiB of 4096, VMA blocks 700 MiB, allocations 100, descriptor pools 5, footprint 2360 MiB, free 1740 MiB
+[  64.00] probe: heap 0 usage 808 MiB of 4096, VMA blocks 700 MiB, allocations 100, descriptor pools 5, footprint 2380 MiB, free 1720 MiB
+[  65.00] probe: heap 0 usage 810 MiB of 4096, VMA blocks 700 MiB, allocations 100, descriptor pools 5, footprint 2400 MiB, free 1700 MiB
+[  66.00] probe: heap 0 usage 812 MiB of 4096, VMA blocks 700 MiB, allocations 100, descriptor pools 5, footprint 2420 MiB, free 1680 MiB
+[  67.00] probe: heap 0 usage 814 MiB of 4096, VMA blocks 700 MiB, allocations 100, descriptor pools 5, footprint 2440 MiB, free 1660 MiB
+[  68.00] probe: heap 0 usage 816 MiB of 4096, VMA blocks 700 MiB, allocations 100, descriptor pools 5, footprint 2460 MiB, free 1640 MiB
+[  69.00] probe: heap 0 usage 818 MiB of 4096, VMA blocks 700 MiB, allocations 100, descriptor pools 5, footprint 2480 MiB, free 1620 MiB
+[  69.50] resources: footprint 2490 MiB, may still take 1610 MiB, Metal 806 of 4096 MiB, cpu 32.5 s user 10.8 s system, thermal 0, low power 0
+[  69.90] probe: heap 0 usage 820 MiB of 4096, VMA blocks 700 MiB, allocations 100, descriptor pools 5, footprint 2499 MiB, free 1601 MiB

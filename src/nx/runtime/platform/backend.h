@@ -97,5 +97,12 @@ void backend_vk_check(void);
 int backend_vk_no_device(char* out, size_t size);
 const char* const* backend_vk_extensions(u32* n); /* the instance extensions the window needs */
 int backend_vk_surface(VkInstance instance, VkSurfaceKHR* surface);
+#ifdef SNX_WITH_MTL
+/* Metal view / CAMetalLayer owned by SDL3 for the native Metal renderer (src/nx/gpu/mtl/) */
+void* backend_metal_view_create(void);
+void* backend_metal_view_layer(void* view);
+void backend_metal_view_destroy(void* view);
+void backend_metal_drawable_size(int* w, int* h);
+#endif
 
 #endif

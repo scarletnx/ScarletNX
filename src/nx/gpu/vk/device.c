@@ -313,6 +313,22 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBi
                                                const VkDebugUtilsMessengerCallbackDataEXT* d, void* user) {
     (void)type;
     (void)user;
+    /* info comes only from MoltenVK's debug mode (driver_debug), which also logs each shader's code there. Keep the
+       encoders of a failed command buffer that did not complete or wait, with the signposts of each kept one */
+    if (sev == VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT) {
+        static int keep_signposts;
+        const char* m = d->pMessage ? d->pMessage : "";
+        if (!strncmp(m, "Encoders for", 12)) {
+            keep_signposts = 0;
+            LOG("vulkan: MoltenVK: %s\n", m);
+        } else if (!strncmp(m, " - ", 3)) {
+            keep_signposts = !strstr(m, ": completed") && !strstr(m, ": pending");
+            if (keep_signposts) LOG("vulkan: MoltenVK: encoder%s\n", m + 2);
+        } else if (keep_signposts && !strncmp(m, "    - ", 6)) {
+            LOG("vulkan: MoltenVK:   signpost %s\n", m + 6);
+        }
+        return VK_FALSE;
+    }
     /* an image whose binds wait in a batch for the next submission (memory.c): the layers check its memory as each
        command is recorded, and the batch goes to the queue after that, ahead of the submission that runs the command */
     if (d->pMessage && strstr(d->pMessage, "vkQueueBindSparse") && validation_unissued(d)) {
@@ -437,11 +453,14 @@ static int create_instance(void) {
                               .debug = debug_cb};
     SnxVkInstance made;
     if (!VK_OK(snx_vk_instance_create(&info, &made))) return 0;
-    if (info.validation && !made.validation)
+    if (made.driver_debug)
+        LOG("vulkan: no validation layer: MoltenVK's debug mode is on, and a lost device logs its Metal encoders\n");
+    else if (info.validation && !made.validation)
         WARN("vulkan: validation was asked for (vk_validation), but "
              "VK_LAYER_KHRONOS_validation is not installed\n");
     g_vk.instance = made.instance;
     g_vk.debug = made.messenger;
+    g_vk.driver_debug = made.driver_debug && made.messenger;
     return 1;
 }
 
@@ -1575,6 +1594,7 @@ static bool choose_device(SnxVkChoice* c, void* user) {
        off lines on vkCreateGraphicsPipelines. Elsewhere the lock would make each fast link wait behind a part's
        compile or a background optimized link, 1.2 to 1.7 ms a link where 0.02 ms is the link's own */
     snx_vk_compile_serial(vk_ban("vkCreateGraphicsPipelines", 1, ban_say) != 0);
+    g_vk.no_pipeline_cache = vk_ban("vkCreatePipelineCache", 1, ban_say) != 0;
     /* the drivers whose own interpolation of a clipped primitive's inputs is the console's take no varying pass
        (render.c's draw_varying): the extension bans' prefer lines on Location */
     g_vk.host_varying = vk_prefer("Location", 1, ban_say) != 0;
@@ -2069,6 +2089,10 @@ static bool choose_device(SnxVkChoice* c, void* user) {
         if (!linked || (have.shaderFloat64 && p12.shaderRoundingModeRTEFloat64 && p12.shaderDenormPreserveFloat64 &&
                         p12.shaderSignedZeroInfNanPreserveFloat64))
             g_spirv_translate.half_rounding = linked ? 3 : 1;
+    }
+    if (!g_spirv_translate.half_rounding && p12.driverID == VK_DRIVER_ID_MOLTENVK && q12.shaderFloat16) {
+        /* Apple Silicon Metal hardware f32->f16 conversion (half / packHalf2x16) is native RTE */
+        g_spirv_translate.half_rounding = 1;
     }
     g_spirv_translate.output_layer =
         q12.shaderOutputLayer != 0; /* ShaderLayer: a vertex or tessellation program's layer */
@@ -2798,6 +2822,12 @@ static int create_device(void) {
         g_vk.driver_id = (u32)dp.driverID;
         snprintf(g_vk.driver_name, sizeof g_vk.driver_name, "%s", dp.driverName);
         LOG("vulkan: the driver that runs: %s, %s (driver ID %d)\n", dp.driverName, dp.driverInfo, (int)dp.driverID);
+#if defined(__APPLE__)
+        if (!g_vk.has_unified_layouts && g_vk.driver_id == VK_DRIVER_ID_MOLTENVK) {
+            g_vk.has_unified_layouts = 1;
+            LOG("vulkan: MoltenVK: using unified GENERAL image layout (Metal textures have no hardware layouts)\n");
+        }
+#endif
     }
     gpu_pstate_hold(pstate, d.has_drm, d.boost_lacks);
     if (g_vk.api_cap == VK_API_VERSION_1_1)

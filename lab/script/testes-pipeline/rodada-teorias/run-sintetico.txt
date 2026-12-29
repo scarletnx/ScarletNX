@@ -1,0 +1,7 @@
+[   5.00] perf: 10.0 frames a second over 5.0 s (50 shown in all)
+[  25.00] perf: 20.0 frames a second over 5.0 s (150 shown in all)
+[  31.00] perf: 40.0 frames a second over 5.0 s (350 shown in all)
+[  36.00] perf: 44.0 frames a second over 5.0 s (570 shown in all)
+[  32.00] resources: footprint 2100 MiB, may still take 2000 MiB
+[  40.00] resources: footprint 2600 MiB, may still take 1500 MiB
+[  41.50] FATAL: a synthetic failure

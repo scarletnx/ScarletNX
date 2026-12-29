@@ -1,0 +1,1 @@
+Applied to each lab build (the _ prefix): probe_ns(), a monotonic clock in plat.h for the probes. Tests compile some runtime files alone (ipc.c, sync.c, nvdrv.c and others), with no link to plat_ns, so the probes call probe_ns instead.

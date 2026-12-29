@@ -1,0 +1,15 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [
+    "@zenobius/opencode-skillful@latest"
+  ],
+  "skillful": {
+    "description": "Lazy-load skills on demand to keep initial turn context lean.",
+    "basePaths": [
+      "~/.config/opencode/skills",
+      ".opencode/skills",
+      "~/.claude/skills"
+    ],
+    "promptRenderer": "xml"
+  }
+}

@@ -35,6 +35,7 @@ u32 svc_arbitrate_unlock(u64 addr) { (void)addr, unreached("svc_arbitrate_unlock
 u32 svc_arbitrate_unlock_to(u64 addr, u32 tag, int* handed) {
     (void)addr, (void)tag, (void)handed, unreached("svc_arbitrate_unlock_to");
 }
+void arb_note(u64 addr, u32 op, u32 word, u32 res) { (void)addr, (void)op, (void)word, (void)res; }
 u32 svc_signal_addr(u64 addr, u32 type, i32 value, i32 count) {
     (void)addr, (void)type, (void)value, (void)count, unreached("svc_signal_addr");
 }

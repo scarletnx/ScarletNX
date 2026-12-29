@@ -1,0 +1,24 @@
+diff --git a/src/nx/runtime/present.c b/src/nx/runtime/present.c
+--- a/src/nx/runtime/present.c
++++ b/src/nx/runtime/present.c
+@@ -46,7 +46,20 @@ void vi_show_buffer(u32 nvmap_id, u32 offset, u32 w, u32 h, u32 pitch, u32 layou
+     /* the flips are the display's: the guest's buffer is never turned */
+     int known = slot >= 0 && slot < VI_SLOTS;
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit) */
+     g_renderer->present_buffer(a + offset, w, h, pitch, layout, bhl, fmt, crop, transform,
+                                known ? atomic_load_explicit(&g_pace.released_ns[slot], memory_order_relaxed) : 0,
+                                known ? atomic_load_explicit(&g_pace.period_ns[slot], memory_order_relaxed) : 0, 0);
+     frame_shown();
++    { /* LAB PROBE: a frame time above 100 ms (from the present before), with the present count and the time in the
++         present call */
++        static u64 probe_last;
++        int probe_frames = atomic_load_explicit(&g_frames, memory_order_relaxed);
++        u64 now = probe_ns(), before = atomic_exchange_explicit(&probe_last, now, memory_order_relaxed);
++        if (before && now - before > 100000000ull)
++            LOG_LIMIT(300,
++                      "probe: present %d came %llu ms after the one before (%llu ms in the present call), %ux%u slot "
++                      "%d\n",
++                      probe_frames, (unsigned long long)((now - before) / 1000000),
++                      (unsigned long long)((now - probe_t0) / 1000000), w, h, slot);
++    }
+ }

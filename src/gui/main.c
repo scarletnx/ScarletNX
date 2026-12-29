@@ -980,6 +980,11 @@ typedef struct App {
     char theme_names[GUI_THEME_PICKS][64];
     char theme_was[64], theme_was_name[64];
     bool (*open_url)(const char* url); /* SDL_OpenURL, which a test takes the place of (show_folder) */
+    bool pick_button;    /* a touch screen's (iOS): the pick screen draws a button for a game */
+    bool (*jit_on)(void); /* iOS: whether a debugger gives the app JIT now; NULL where none is needed */
+    char jit_url[320];   /* StikDebug's link that turns it on for this app */
+    bool jit_ok;         /* the step passed for the launch under way */
+    bool jit_failed;     /* that link did not open */
     char* dest_file; /* the run asked about, as room_file, and its load */
     int dest_item;
     bool dest_prepared, dest_recompile;
@@ -1124,11 +1129,20 @@ static const char* entry_text(int item) { return ui_menu_texts + ui_menu_items[G
 #endif
 #define SAY_KEYS_CONSOLES SAY_KEYS_HOW /* a finger taps a console's row */
 #define SAY_KEYS_WAIT SNX_TR_NOOP("Pick a keys file")
+#ifdef SDL_PLATFORM_ANDROID
+#define SAY_FILE_HOW SAY_KEYS_HOW
+#else
+#define SAY_FILE_HOW SNX_TR_KEYS("Pick a game.")
+#endif
 #define SAY_PICK_BOX  SNX_TR_NOOP("tap the box to open the file picker")
 #define SAY_FILE_WAIT SNX_TR_NOOP("Pick a file")
 #define SAY_DONE      SNX_TR_NOOP("Tap to return to menu")
 #define SAY_ABORT     SNX_TR_NOOP("Tap here to abort and return to menu")
+#ifdef SDL_PLATFORM_IOS /* Dumps off (ios): a dump is prepared from the Menu */
+#define SAY_NO_GAMES SNX_TR_NOOP("No games yet. In the Menu, Load Switch NSP/XCI/NRO and pick a game to prepare it.")
+#else
 #define SAY_NO_GAMES  SNX_TR_NOOP("No games in recompiled/ or dumps/: put a game's .nro, .xci or .nsp in dumps/.")
+#endif
 #ifdef SDL_PLATFORM_ANDROID
 #define SAY_EDITOR SNX_TR_KEYS("Tap: change. Back.")
 #else
@@ -1213,6 +1227,7 @@ static const char* entry_text(int item) { return ui_menu_texts + ui_menu_items[G
 #define SAY_KEYS_HOW     SNX_TR_KEYS("Ctrl+V: paste. ESC: back.")
 #define SAY_KEYS_CONSOLES SNX_TR_KEYS("Up/Down: console. Ctrl+V: paste. ESC: back.")
 #define SAY_KEYS_WAIT    SNX_TR_NOOP("Pick or drop a keys file")
+#define SAY_FILE_HOW     SAY_KEYS_HOW
 #define SAY_FILE_WAIT    SNX_TR_NOOP("Pick or drop a file")
 #define SAY_DONE         SNX_TR_NOOP("Press [ESC] to return to menu")
 #define SAY_ABORT        SNX_TR_NOOP("Press [ESC] to abort and return to menu")
@@ -3143,6 +3158,11 @@ static const char* ask_question(App* app) {
         case GUI_ASK_EXIT: return jobs_live(app) ? job_leaving(app) : snx_tr("Exit ScarletNX?");
         case GUI_ASK_OUTSIDE: return snx_tr("Outside the app, Android checks every file access: games may run slower.");
         case GUI_ASK_ROOM: return app->room_line;
+        case GUI_ASK_JIT:
+            if (app->jit_on && app->jit_on()) return snx_tr("JIT is on. Press Continue.");
+            return app->jit_failed
+                       ? snx_tr("StikDebug did not open. Open it yourself and enable JIT for ScarletNX.")
+                       : snx_tr("JIT is off and the game needs it. Enable it in StikDebug, then Continue.");
         case GUI_ASK_CLEAN:
         case GUI_ASK_CLEAN_OWN:
         case GUI_ASK_RESET:
@@ -3595,6 +3615,7 @@ static const char* const ask_choices[][3] = {{SNX_TR_NOOP("Continue"), SNX_TR_NO
                                              {SNX_TR_NOOP("Only This Folder"), SNX_TR_NOOP("With Subfolders")},
                                              {SNX_TR_NOOP("Cancel"), SNX_TR_NOOP("Use Anyway")},
                                              {SNX_TR_NOOP("Cancel"), SNX_TR_NOOP("Run Anyway")},
+                                             {SNX_TR_NOOP("Open StikDebug"), SNX_TR_NOOP("Continue")},
                                              {SNX_TR_NOOP("Cancel"), SNX_TR_NOOP("Clean")},
                                              {SNX_TR_NOOP("Keep the Games' Own"), SNX_TR_NOOP("With the Games' Own")},
                                              {SNX_TR_NOOP("Cancel"), SNX_TR_NOOP("Reset")},
@@ -3628,6 +3649,7 @@ static const unsigned ask_tones[] = {UI_ATTR_CAUTION, /* Abort: the run ends */
                                      0,               /* With Subfolders */
                                      UI_ATTR_CAUTION, /* Use Anyway: a folder Android slows */
                                      UI_ATTR_CAUTION, /* Run Anyway: an extraction that may not fit */
+                                     0,               /* Continue: without JIT the game says so itself */
                                      UI_ATTR_CAUTION, /* Clean: the old keys taken out */
                                      UI_ATTR_CAUTION, /* With the Games' Own: their old keys too */
                                      UI_ATTR_CAUTION, /* Reset: every setting */
@@ -4069,7 +4091,7 @@ static int screen_parts(const App* app, bool pad, const char** parts) {
         else if (app->menu.view == GUI_LOAD_KEYS)
             keys = SAY_KEYS_CONSOLES;
         else if (pick_screen(app))
-            keys = SAY_KEYS_HOW;
+            keys = SAY_FILE_HOW;
         if (app->editing && app->form == GUI_FORM_FOLDERS) folders_said(app, false, parts, &n);
         if (!app->editing && app->menu.view == GUI_LOAD_GAMES) games_said(app, false, parts, &n);
         said_add(parts, &n, keys);
@@ -8666,7 +8688,14 @@ static void draw_pick(App* app) {
         y += wrap_in(app, r, r.x, y, line, 1, rgb(app->theme.soft)) * cell_h(app);
     }
     free(in_use);
-    if (!keys || !app->keys_done || !app->keys_ok)
+    if (!keys && app->pick_button) { /* a touch screen: a button that does not blink; the whole box takes the tap */
+        const char* label = snx_tr("Choose a game");
+        GuiRect b = gui_rect(0, SDL_max(y, k.prompt - cell_h(app)), gui_text_cols(label) * cell_w(app) + 4 * cell_w(app),
+                             2 * cell_h(app));
+        b.x = r.x + (r.w - b.w) / 2;
+        fill_rect(app, b, app->theme.ink);
+        text_in(app, b, b.x + 2 * cell_w(app), b.y + cell_h(app) / 2, label, rgb(app->theme.page));
+    } else if (!keys || !app->keys_done || !app->keys_ok)
         prompt_in(app, r, SDL_max(y, k.prompt), GUI_PROMPT_KEYS, snx_tr(keys ? SAY_KEYS_WAIT : SAY_FILE_WAIT),
                   rgb(app->theme.focus));
     snprintf(line, sizeof line, "%s: %s", snx_tr(entry_text(keys ? GUI_KEYS : app->menu.active)), snx_tr(SAY_PICK_BOX));
@@ -10554,6 +10583,14 @@ static bool room_fits(App* app, const char* file) {
         free(temp);
         return true;
     }
+    bool copied = false; /* iOS: into dumps/, as a second copy of its bytes where it cannot be cloned */
+#ifdef SDL_PLATFORM_IOS
+    if (nx) {
+        char* dumps = app->data_dir ? snx_path_join(app->data_dir, "dumps") : NULL;
+        copied = dumps && !snx_path_within(file, dumps) && !snx_same_disk(file, games);
+        free(dumps);
+    }
+#endif
     out = dump_out(app, file, nx ? NULL : app->menu.selected == GUI_VITA ? "vita" : "3ds");
     if (kept ? !snx_is_dir(out) : !made_from(app, file)) { /* else extracted already, and its game made with it */
         uint64_t queued = queued_extractions(app, file);
@@ -10562,7 +10599,7 @@ static bool room_fits(App* app, const char* file) {
         bool shared = snx_same_disk(work, games);
         work_free = work_free > queued ? work_free - queued : 0;
         if (shared) games_free = games_free > queued ? games_free - queued : 0;
-        fits = gui_room(snx_file_size(file), nx && kept, work_free, games_free, shared, &need, &left);
+        fits = gui_room(snx_file_size(file), (nx && kept) || copied, work_free, games_free, shared, &need, &left);
     }
     free(temp);
     if (!fits) {
@@ -16391,6 +16428,14 @@ static void scale_keep(App* app) {
 static void setup_start(App* app) {
     char why[512], *file = snx_setup_file(app->home_dir ? app->home_dir : app->data_dir);
     int i;
+#ifdef SNX_IOS
+    { /* LAB: a scripted run (autorun.txt) skips the setup, whose pages wait for a finger (a notice of a new version
+         held the autorun on 2026-11-02). Here, not in snx_gui_main, so the patch applies to an older and a newer main */
+        char* lab_autorun = app->data_dir ? snx_path_join(app->data_dir, "autorun.txt") : NULL;
+        if (lab_autorun && snx_is_file(lab_autorun)) snx_setup_skip = 1;
+        free(lab_autorun);
+    }
+#endif
     app->setup_on = false;
     app->setup_count = app->setup_page = 0;
     app->clean_inis_found = app->clean_keys_found = -1;
@@ -21653,6 +21698,21 @@ static void launch(App* app, char* absolute, bool prepared) {
             return;
         }
     }
+    /* iOS: a game with no JIT stops after its preparation, so the step to turn it on comes first */
+    if (app->menu.selected == GUI_SWITCH && !app->recompile && !app->aot_pack && !app->jit_ok && app->jit_on &&
+        !app->jit_on()) {
+        free(app->made_file);
+        free(app->room_file);
+        app->room_file = absolute;
+        app->room_item = app->menu.selected;
+        app->room_prepared = prepared;
+        app->room_recompile = app->recompile;
+        app->jit_failed = false;
+        gui_confirm_open(&app->confirm, GUI_ASK_JIT, false);
+        free(driver);
+        free(game_option);
+        return;
+    }
     /* a dump not extracted yet may need more room than its disks have: asked first, Run Anyway pressed twice */
     if (folders && !app->room_ok && !room_fits(app, absolute)) {
         free(app->made_file);
@@ -22037,11 +22097,39 @@ static void room_answer(App* app, bool taken) {
         return;
     }
     app->room_ok = true;
+    app->jit_ok = true; /* asked before the room was */
     app->recompile = app->room_recompile;
     app->menu.selected = app->room_item;
     launch(app, file, app->room_prepared);
     app->menu.selected = item;
     app->room_ok = false;
+    app->jit_ok = false;
+    app->recompile = false;
+}
+/* the answer to a run with no JIT: Open StikDebug opens its link and keeps asking; Continue runs it as it was asked
+   (a preparation needs no JIT, the game after it does); Back runs nothing */
+static void jit_answer(App* app, bool selected, bool second) {
+    char* file = app->room_file;
+    int item = app->menu.selected;
+    if (selected && !second) {
+        app->jit_failed = !(app->open_url ? app->open_url : SDL_OpenURL)(app->jit_url);
+        gui_confirm_open(&app->confirm, GUI_ASK_JIT, false);
+        return;
+    }
+    app->room_file = NULL;
+    if (!second) {
+        free(file);
+        free(app->dest_out);
+        app->dest_out = NULL;
+        addons_forget(app);
+        return;
+    }
+    app->jit_ok = true;
+    app->recompile = app->room_recompile;
+    app->menu.selected = app->room_item;
+    launch(app, file, app->room_prepared);
+    app->menu.selected = item;
+    app->jit_ok = false;
     app->recompile = false;
 }
 /* ---- the queue's runner: a recompile started when none runs, read each frame, the next one started as it ends ---- */
@@ -23746,6 +23834,12 @@ static void games_scan(App* app, GuiGames* games, char* message, size_t size) {
     if (dumps_on(app) && games == &app->games) app->titles_unknown = unknown;
     made_free(&made.made);
     made_free(&made.addons);
+#ifdef SDL_PLATFORM_IOS
+    fprintf(stderr, "games: %zu listed from %s\n", games->count, app->games_dir ? app->games_dir : "(no folder)");
+    for (size_t k = 0; k < games->count; ++k) /* a phone shows no log: what the list holds, in the console log */
+        fprintf(stderr, "  game %zu: %s (%s)\n", k, games->shown[k] ? games->shown[k] : "-",
+                games->paths[k] ? games->paths[k] : "-");
+#endif
 }
 /* gui_browser_key_skip's skip on Games: a group's heading */
 static bool games_heading_at(size_t item, const void* games) { return gui_games_heading((const GuiGames*)games, item); }
@@ -24268,6 +24362,8 @@ static void ask_key(App* app, GuiKey key) {
         outside_answer(app, second);
     else if (ask == GUI_ASK_ROOM)
         room_answer(app, second);
+    else if (ask == GUI_ASK_JIT)
+        jit_answer(app, key == GUI_SELECT, second);
     else if (ask == GUI_ASK_MADE)
         made_answer(app, key == GUI_SELECT, second);
     else if (ask == GUI_ASK_ADDONS)
@@ -26031,6 +26127,9 @@ static bool initialize(App* app, const char* self) {
     SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS, "0");
 #ifdef SDL_PLATFORM_IOS
     gui_apple_start();
+    app->pick_button = true;
+    app->jit_on = gui_apple_jit_on;
+    gui_apple_jit_url(app->jit_url, sizeof app->jit_url);
     { /* the log in Documents' logs/, which gui_apple_start made and the Files app shows */
         char* logs = log_folder(app);
         gui_log_folder(logs);
@@ -26202,6 +26301,9 @@ static void forget(App* app) {
     snx_ui_rects_free(&app->box_rects);
     SDL_DestroyRenderer(app->renderer);
     gui_drawn_free();
+#ifdef SNX_IOS
+    gui_apple_window_closing(app->window);
+#endif
     SDL_DestroyWindow(app->window);
 }
 static void cleanup(App* app) {
@@ -26359,6 +26461,56 @@ static void open_asked(App* app) {
     }
     g_gui_open[0] = 0;
 }
+#ifdef SNX_IOS
+/* A game named in autorun.txt of the data folder (its title ID, or any part of its path), played once the games are
+   listed: how a script plays a game on a phone without touching the screen. The file is removed first, so a game that
+   stops the app is not started again, and a prepared game is preferred to its dump. "dump:" before the name opens
+   the dump, which prepares it */
+static void autorun_tick(App* app) {
+    static bool done;
+    char *file, *text = NULL, *want;
+    unsigned char* data;
+    size_t size = 0, i, pick = (size_t)-1;
+    bool dump_wanted = false;
+    static bool opened;
+    /* the list is made when Games opens: with no finger to open it (the simulator), the autorun opens it once */
+    if (!opened && !done && !app->menu.running && !app->setup_on && app->data_dir) {
+        char* wanted = snx_path_join(app->data_dir, "autorun.txt");
+        opened = true;
+        if (snx_is_file(wanted) && app->menu.view != GUI_LOAD_GAMES) go_tab(app, GUI_TAB_GAMES);
+        free(wanted);
+    }
+    if (done || app->menu.running || app->setup_on || app->games_fresh || !app->games.count || !app->data_dir) return;
+    done = true;
+    file = snx_path_join(app->data_dir, "autorun.txt");
+    data = snx_is_file(file) ? snx_read_file(file, &size) : NULL;
+    if (data) snx_remove_tree(file);
+    free(file);
+    if (!data) return;
+    text = snx_alloc(size + 1);
+    memcpy(text, data, size);
+    text[size] = 0;
+    free(data);
+    while (size && (text[size - 1] == '\n' || text[size - 1] == '\r' || text[size - 1] == ' ')) text[--size] = 0;
+    want = text;
+    if (!strncmp(want, "dump:", 5)) {
+        dump_wanted = true;
+        want += 5;
+    }
+    for (i = 0; i < app->games.count; ++i) {
+        if (gui_games_heading(&app->games, i) || !strstr(app->games.paths[i], want)) continue;
+        if (gui_is_dump(app->games.names[i]) == dump_wanted) {
+            pick = i;
+            break;
+        }
+    }
+    if (pick == (size_t)-1)
+        snprintf(app->message, sizeof app->message, "autorun: no %s matching %s", dump_wanted ? "dump" : "game", want);
+    else
+        open_game(app, pick, true);
+    free(text);
+}
+#endif
 int snx_gui_main(const char* self) {
     App* app = app_new();
     if (!app) return 1;
@@ -26417,6 +26569,9 @@ int snx_gui_main(const char* self) {
         while (SDL_PollEvent(&e)) event(app, &e);
         pads_repeat(app);
         pump(app);
+#ifdef SNX_IOS
+        autorun_tick(app);
+#endif
         updates_begin(app);
 #ifdef SDL_PLATFORM_ANDROID
         if (app->play_due && !app->hidden) play_take(app); /* after pump, which reads how the game before ended */

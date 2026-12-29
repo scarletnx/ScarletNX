@@ -24,8 +24,7 @@ u32 shader_float_mod(DirectCtx* c, u32 value, int absolute, int negative) {
 u32 shader_double_read(DirectCtx* c, u32 vec2_u32, u32 index) {
     u32 low = reg_read(c, index);
     u32 high = reg_read(c, index < 254 ? index + 1 : 255);
-    u32 bits = spv_emit_vec2_construct(&c->emit, vec2_u32, low, high);
-    return spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->f64_type, bits);
+    return shader_double_of(c, vec2_u32, low, high);
 }
 
 u32 shader_double_mod(DirectCtx* c, u32 value, int absolute, int negative) {
@@ -35,9 +34,10 @@ u32 shader_double_mod(DirectCtx* c, u32 value, int absolute, int negative) {
 }
 
 void shader_double_write(DirectCtx* c, u32 vec2_u32, u32 index, u32 value) {
-    u32 bits = spv_emit_unary(&c->emit, SPV_OP_BITCAST, vec2_u32, value);
-    reg_write(c, index, spv_emit_vec4_extract(&c->emit, c->u32_type, bits, 0));
-    if (index < 254) reg_write(c, index + 1, spv_emit_vec4_extract(&c->emit, c->u32_type, bits, 1));
+    u32 low, high;
+    shader_double_words(c, vec2_u32, value, &low, &high);
+    reg_write(c, index, low);
+    if (index < 254) reg_write(c, index + 1, high);
 }
 
 u32 shader_half_pair(DirectCtx* c, u32 vec2, u32 raw, u32 swizzle) {
@@ -152,8 +152,7 @@ u32 shader_double_source(DirectCtx* c, u32 vec2_u32, u64 w, int kind) {
         high = shader_cbuf_read_dynamic(c, bank, shader_u32(c, offset | 4u));
     } else
         high = shader_u32(c, (B(w, 20, 19) << 12) | (B(w, 56, 1) << 31));
-    return spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->f64_type,
-                          spv_emit_vec2_construct(&c->emit, vec2_u32, low, high));
+    return shader_double_of(c, vec2_u32, low, high);
 }
 
 static u32 conversion_constant(DirectCtx* c, u32 value) { return shader_u32(c, value); }
@@ -286,6 +285,51 @@ static u32 conversion_narrow(DirectCtx* c, u32 low, u32 high, u32 source_format,
                              nonfinite, result);
 }
 
+/* a double from its two words, and its words: a device without doubles holds it as the nearest float (f64_type is the
+   float type), whose own words are exact */
+static int double_soft(const DirectCtx* c) { return c->f64_type == c->f32_type; }
+u32 shader_double_of(DirectCtx* c, u32 vec2_u32, u32 low, u32 high) {
+    if (!double_soft(c))
+        return spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->f64_type,
+                              spv_emit_vec2_construct(&c->emit, vec2_u32, low, high));
+    u32 fraction = conversion_or(c, low, conversion_and(c, high, conversion_constant(c, 0xfffff)));
+    u32 nonfinite = conversion_or(c, conversion_and(c, high, conversion_constant(c, 0x80000000u)),
+                                  conversion_select(c, conversion_nonzero(c, fraction), conversion_constant(c, 0x7fc00000),
+                                                    conversion_constant(c, 0x7f800000)));
+    return spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->f32_type, conversion_narrow(c, low, high, 3, 2, 0, nonfinite));
+}
+void shader_double_words(DirectCtx* c, u32 vec2_u32, u32 value, u32* low, u32* high) {
+    if (!double_soft(c)) {
+        u32 bits = spv_emit_unary(&c->emit, SPV_OP_BITCAST, vec2_u32, value);
+        *low = spv_emit_vec4_extract(&c->emit, c->u32_type, bits, 0);
+        *high = spv_emit_vec4_extract(&c->emit, c->u32_type, bits, 1);
+        return;
+    }
+    u32 bits = spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type, value);
+    u32 sign = conversion_and(c, bits, conversion_constant(c, 0x80000000u));
+    u32 magnitude = conversion_and(c, bits, conversion_constant(c, 0x7fffffff));
+    /* the exponent's bias is 896 more, and all ones stays all ones. A subnormal float is a zero */
+    u32 normal = SPV(&c->emit, SPV_OP_U_GREATER_THAN_EQUAL, c->bool_type, magnitude, conversion_constant(c, 0x00800000));
+    u32 special = SPV(&c->emit, SPV_OP_U_GREATER_THAN_EQUAL, c->bool_type, magnitude, conversion_constant(c, 0x7f800000));
+    u32 bias = conversion_select(c, special, conversion_constant(c, 1792u << 20), conversion_constant(c, 896u << 20));
+    u32 top = spv_emit_iadd_u32(&c->emit, c->u32_type,
+                                spv_emit_binary(&c->emit, SPV_OP_SHIFT_RIGHT_LOGICAL, c->u32_type, magnitude,
+                                                conversion_constant(c, 3)),
+                                bias);
+    *high = conversion_or(c, sign, conversion_select(c, normal, top, c->zero));
+    *low = conversion_select(c, normal,
+                             spv_emit_binary(&c->emit, SPV_OP_SHIFT_LEFT_LOGICAL, c->u32_type, bits,
+                                             conversion_constant(c, 29)),
+                             c->zero);
+}
+/* the double constant of these bits */
+u32 shader_double_constant(DirectCtx* c, u64 bits) {
+    if (!double_soft(c)) return spv_emit_constant64(&c->emit, c->f64_type, bits);
+    double value;
+    memcpy(&value, &bits, sizeof value);
+    return spv_emit_constant_f32(&c->emit, c->f32_type, (float)value);
+}
+
 /* Native float16 is used only with the declared RTE and denormal controls. PackHalf2x16 alone can round toward
    zero on a conformant host, so the32-bit fallback rounds each finite lane's original significand exactly once. */
 u32 shader_pack_half_rte(DirectCtx* c, u32 pair) {
@@ -330,7 +374,7 @@ void shader_f2f(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
         }
         if (dst_format == 3) {
             if (src_format != 3)
-                value = spv_emit_unary(&c->emit, SPV_OP_F_CONVERT, c->f64_type, value);
+                value = double_soft(c) ? value : spv_emit_unary(&c->emit, SPV_OP_F_CONVERT, c->f64_type, value);
             else if (B(w, 42, 1))
                 value = spv_emit_glsl_unary(&c->emit, c->f64_type, c->glsl, conversion_rounds[B(w, 39, 2)], value);
             shader_double_write(c, vec2_u32, d, value);
@@ -338,9 +382,8 @@ void shader_f2f(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
             u32 result = conversion_native_half(c, value);
             /* Some native double-to-half implementations turn large finite values into NaNs. RNE half
                overflow starts at65520; select its exact signed infinity from the original double bits. */
-            u32 bits = spv_emit_unary(&c->emit, SPV_OP_BITCAST, vec2_u32, value);
-            u32 low = spv_emit_vec4_extract(&c->emit, c->u32_type, bits, 0);
-            u32 high = spv_emit_vec4_extract(&c->emit, c->u32_type, bits, 1);
+            u32 low, high;
+            shader_double_words(c, vec2_u32, value, &low, &high);
             u32 magnitude = conversion_and(c, high, conversion_constant(c, 0x7fffffffu));
             u32 overflow = SPV(&c->emit, SPV_OP_U_GREATER_THAN_EQUAL, c->bool_type, magnitude,
                                conversion_constant(c, 0x40effe00u));
@@ -361,15 +404,14 @@ void shader_f2f(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
                       spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, overflow, overflow_result, result));
         } else {
             u32 original = value;
-            value = spv_emit_unary(&c->emit, SPV_OP_F_CONVERT, c->f32_type, value);
+            if (!double_soft(c)) value = spv_emit_unary(&c->emit, SPV_OP_F_CONVERT, c->f32_type, value);
             u32 result = dst_format == 1
                              ? spv_emit_glsl_unary(&c->emit, c->u32_type, c->glsl, SPV_GLSL_PACK_HALF2X16,
                                                    spv_emit_vec2_construct(&c->emit, vec2, value, zero_f))
                              : spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->u32_type, value);
-            u32 bits = spv_emit_unary(&c->emit, SPV_OP_BITCAST, vec2_u32, original);
-            result = conversion_narrow(c, spv_emit_vec4_extract(&c->emit, c->u32_type, bits, 0),
-                                       spv_emit_vec4_extract(&c->emit, c->u32_type, bits, 1), 3, dst_format,
-                                       B(w, 39, 2), result);
+            u32 low, high;
+            shader_double_words(c, vec2_u32, original, &low, &high);
+            result = conversion_narrow(c, low, high, 3, dst_format, B(w, 39, 2), result);
             reg_write(c, d, result);
         }
     } else {
@@ -427,11 +469,11 @@ void shader_f2i(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
                                   : (wide ? 0x43efffffffffffffull : 0x5f7fffffull);
         u64 limit_bits = is_signed ? (wide ? 0x43e0000000000000ull : 0x5f000000ull)
                                    : (wide ? 0x43f0000000000000ull : 0x5f800000ull);
-        u32 low = wide ? spv_emit_constant64(&c->emit, ftype, low_bits)
+        u32 low = wide ? shader_double_constant(c, low_bits)
                        : spv_emit_constant_u32(&c->emit, ftype, (u32)low_bits);
-        u32 high = wide ? spv_emit_constant64(&c->emit, ftype, high_bits)
+        u32 high = wide ? shader_double_constant(c, high_bits)
                         : spv_emit_constant_u32(&c->emit, ftype, (u32)high_bits);
-        u32 limit = wide ? spv_emit_constant64(&c->emit, ftype, limit_bits)
+        u32 limit = wide ? shader_double_constant(c, limit_bits)
                          : spv_emit_constant_u32(&c->emit, ftype, (u32)limit_bits);
         u32 itype = is_signed ? i64_type : u64_type;
         u32 bounded = spv_emit_glsl_ternary(&c->emit, ftype, c->glsl, SPV_GLSL_F_CLAMP, src, low, high);
@@ -447,13 +489,13 @@ void shader_f2i(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
         reg_write(c, d, spv_emit_vec4_extract(&c->emit, c->u32_type, pair, 0));
         if (d < 254) reg_write(c, d + 1, spv_emit_vec4_extract(&c->emit, c->u32_type, pair, 1));
     } else if (!is_signed) {
-        u32 low = wide ? spv_emit_constant64(&c->emit, ftype, 0) : spv_emit_constant_f32(&c->emit, ftype, 0.0f);
-        u32 high = wide ? spv_emit_constant64(&c->emit, ftype, 0x41efffffffe00000ull) /* 2^32 - 1 */
+        u32 low = wide ? shader_double_constant(c, 0) : spv_emit_constant_f32(&c->emit, ftype, 0.0f);
+        u32 high = wide ? shader_double_constant(c, 0x41efffffffe00000ull) /* 2^32 - 1 */
                         : spv_emit_constant_f32(&c->emit, ftype, 4294967040.0f);
         u32 bounded = spv_emit_glsl_ternary(&c->emit, ftype, c->glsl, SPV_GLSL_F_CLAMP, src, low, high);
         u32 result = spv_emit_unary(&c->emit, SPV_OP_CONVERT_F_TO_U, c->u32_type, bounded);
         u32 overflow = spv_emit_fcompare(&c->emit, c->bool_type, 6, src,
-                                         wide ? spv_emit_constant64(&c->emit, ftype, 0x41f0000000000000ull)
+                                         wide ? shader_double_constant(c, 0x41f0000000000000ull)
                                               : spv_emit_constant_f32(&c->emit, ftype, 4294967296.0f));
         result =
             spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->u32_type, overflow, shader_u32(c, 0xffffffffu), result);
@@ -471,14 +513,14 @@ void shader_f2i(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
         }
         reg_write(c, d, result);
     } else {
-        u32 low = wide ? spv_emit_constant64(&c->emit, ftype, 0xc1e0000000000000ull) /* -2^31 */
+        u32 low = wide ? shader_double_constant(c, 0xc1e0000000000000ull) /* -2^31 */
                        : spv_emit_constant_f32(&c->emit, ftype, -2147483648.0f);
-        u32 high = wide ? spv_emit_constant64(&c->emit, ftype, 0x41dfffffffc00000ull) /* 2^31 - 1 */
+        u32 high = wide ? shader_double_constant(c, 0x41dfffffffc00000ull) /* 2^31 - 1 */
                         : spv_emit_constant_f32(&c->emit, ftype, 2147483520.0f);
         u32 bounded = spv_emit_glsl_ternary(&c->emit, ftype, c->glsl, SPV_GLSL_F_CLAMP, src, low, high);
         u32 result = spv_emit_unary(&c->emit, SPV_OP_CONVERT_F_TO_S, i32_type, bounded);
         u32 overflow = spv_emit_fcompare(&c->emit, c->bool_type, 6, src,
-                                         wide ? spv_emit_constant64(&c->emit, ftype, 0x41e0000000000000ull)
+                                         wide ? shader_double_constant(c, 0x41e0000000000000ull)
                                               : spv_emit_constant_f32(&c->emit, ftype, 2147483648.0f));
         result = spv_emit_ternary(&c->emit, SPV_OP_SELECT, i32_type, overflow,
                                   spv_emit_constant_u32(&c->emit, i32_type, 0x7fffffff), result);

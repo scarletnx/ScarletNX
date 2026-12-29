@@ -1,0 +1,41 @@
+diff --git a/src/nx/hle/kernel/thread.c b/src/nx/hle/kernel/thread.c
+index 833b3c764..338145ff7 100644
+--- a/src/nx/hle/kernel/thread.c
++++ b/src/nx/hle/kernel/thread.c
+@@ -845,5 +845,17 @@ void kthread_start(KThread* t) {
+     {
+         size_t stack = (size_t)g_settings.thread_stack_mb << 20;
++        { /* LAB PROBE (not a fix, never commit): each host thread start, with the live count and the address space */
++            static unsigned probe_starts;
++            u64 pmapped = 0, phole = 0;
++            if (probe_starts++ < 400 && !plat_address_space(&pmapped, &phole))
++                pmapped = phole = 0;
++            if (probe_starts <= 400)
++                LOG("probe: host thread start for guest thread %llu, stack %llu MiB, live host threads %llu, mapped "
++                    "%llu MiB, largest free run %llu MiB\n",
++                    (unsigned long long)t->id, (unsigned long long)(stack >> 20),
++                    (unsigned long long)atomic_load_explicit(&g_host.thread.nhost, memory_order_acquire),
++                    (unsigned long long)(pmapped >> 20), (unsigned long long)(phole >> 20));
++        }
+         if (plat_thread(thread_main, t, stack)) {
+             int reason = errno; /* plat_thread's */
+             u64 mapped = 0, hole = 0;
+@@ -867,10 +879,16 @@ void svc_exit_thread(KThread* t) {
+     klock_unlock();
+     LOGV("ExitThread %llu\n", (unsigned long long)t->id);
++    unsigned long long probe_id = (unsigned long long)t->id; /* LAB PROBE: before the unref */
+     core_leave(t);
+     guest_stats_thread_end(kt_ix(t));
+     kobj_unref(&t->o);
+-    gvk_scratch_free();
+-    atomic_fetch_sub_explicit(&g_host.thread.nhost, 1, memory_order_acq_rel);
++    gvk_scratch_free();
++    {
++        static unsigned probe_exits;
++        u64 live = atomic_fetch_sub_explicit(&g_host.thread.nhost, 1, memory_order_acq_rel) - 1;
++        if (probe_exits++ < 400) LOG("probe: host thread exit of guest thread %llu, live host threads %llu\n", probe_id,
++                                     (unsigned long long)live);
++    }
+     plat_thread_exit();
+ }
+ 

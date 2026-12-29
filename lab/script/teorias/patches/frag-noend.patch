@@ -1,0 +1,13 @@
+diff --git a/src/nx/gpu/vk/renderer.c b/src/nx/gpu/vk/renderer.c
+index 4dd69f6c0..eed80ed15 100644
+--- a/src/nx/gpu/vk/renderer.c
++++ b/src/nx/gpu/vk/renderer.c
+@@ -198,6 +198,8 @@ static void vkr_method_barrier(int kind)
+ 	 */
+ 	if (kind == 1 || kind == 3 || (kind == 0 && g_settings.descriptor_buffers))
+ 		return;
++	/* LAB PROBE (not a fix, never commit): SNX_LAB_FRAG_NOEND=1 skips kind 0 as descriptor buffers do */
++	{ static int on = -1; if (on < 0) on = getenv("SNX_LAB_FRAG_NOEND") && *getenv("SNX_LAB_FRAG_NOEND") == '1'; if (on && kind == 0) return; }
+ 
+ 	vk_lock();
+ 	if ((kind == 6 || kind == 7) && g_settings.nvn_storage_ordering == 2) {

@@ -1,0 +1,12 @@
+# NCE hibrido (2026-11-06): o XNU zera o x18, e o Z-A usa o x18 em cerca de 4% do codigo. O hibrido recompila so o
+# codigo que toca o x18 e roda o resto nativo. Ele so e seguro se o recompile acha TODO codigo com x18. Esta ideia conta
+# as palavras com x18 que ficam fora das funcoes AOT do jogo. O resultado e a linha "nce-x18: N of M" do game.log da
+# variante 1. A base so serve de controle (a conta dela fica em 0).
+# A lista de x18 (llvm-objdump do texto do main e do sdk) fica fora do git: ~/snx-lab/lab/nce-x18/<title ID>.txt.
+# Detalhes: accra .context/egm/ e a memoria project_nce_ios_test_todo.
+titulo: NCE hibrido no iOS: o x18 fora das funcoes AOT do Z-A (so Mac)
+tipo: runtime
+variantes: base | patch:nce-x18-fora env:SNX_LAB_X18=$HOME/snx-lab/lab/nce-x18/0100F43008C44000.txt
+corridas: 3
+segundos: 20
+sinal: nce-x18: outside

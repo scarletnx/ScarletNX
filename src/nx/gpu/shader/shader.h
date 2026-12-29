@@ -815,6 +815,11 @@ typedef struct {
     /* VK_KHR_shader_maximal_reconvergence: a structured program's lanes reconverge where its constructs merge, so one
        whose lanes must reconverge (subgroup operations, barriers, derivatives) takes structured control flow too */
     unsigned maximal_reconvergence : 1;
+    /* no render target is scaled (resolution=1) for the whole run: a fragment program's fetches and size queries take
+       the guest's texels with no test of the draw's scaled textures, which costs a buffer read and some twenty
+       operations in each fetch of a loop. The Metal renderer's: Vulkan keeps its translations between runs, where the
+       resolution can change */
+    unsigned unscaled : 1;
 } ShCaps;
 extern ShCaps g_spirv_translate;
 /* NVN's draw parameters: its driver writes each draw's base vertex and base instance into constant buffer 0 at these

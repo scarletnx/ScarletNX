@@ -1,0 +1,12 @@
+# O que ocupa a memoria no comeco da primeira cutscene do Z-A no iPhone, com o #1267 e o #1268 na main (2026-11-06)
+# No teste de singapore (worcester/.context/za60/RESULTADO-singapore-iphone.md), o iOS fecha o app aos ~50 s em todas as
+# variantes. Na base antiga a probe vk-allocs mostrou os rings de staging dobrando ali. O #1267 tirou os rings, e a
+# probe antiga nao aplica mais. A variante 1 leva a probe portada para a main (patches/vk-allocs-main.patch): as linhas
+# "probe: vk chunk" e "probe: vk alloc" dizem o que o renderer aloca nesse segundo. A base, sem a probe, e o controle
+titulo: iPhone: o que ocupa a memoria na primeira cutscene do Z-A (probe vk-allocs na main com #1267 e #1268)
+tipo: runtime
+base: 3468cf241
+variantes: base | patch:vk-allocs-main
+segundos: 150
+corridas: 3
+sinal: probe: vk (chunk|alloc)

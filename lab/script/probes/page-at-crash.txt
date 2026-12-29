@@ -1,0 +1,2 @@
+Logs, at a crash on a game address, the state, permission and block of that page (mem_query) and the GPU-owned ranges on it (own.c).
+Use it for a crash on an invalid memory access (GUEST_CRASH).

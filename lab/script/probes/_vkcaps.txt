@@ -1,0 +1,1 @@
+Logs one line at Vulkan device creation: the subgroup size, stages and operations, the stages that the translator takes, shaderFloat64, and the float controls. Applied to each lab build (the _ prefix). The facts of a warning goal read it: a translator reject such as "derivative convergence unavailable" or "FP64 float controls unavailable" depends on these values.

@@ -1,0 +1,198 @@
+diff --git a/src/nx/gpu/vk/texture.c b/src/nx/gpu/vk/texture.c
+index 3ef609480..034132b43 100644
+--- a/src/nx/gpu/vk/texture.c
++++ b/src/nx/gpu/vk/texture.c
+@@ -771,46 +771,22 @@ static u64 mem_hash(u64 gva, u64 size) {
+     }
+     return h;
+ }
+-/* a sparse texture's runs of mapped guest memory, from gmmu_pieces */
++/* the hash of t's memory: of all of it, or for a sparse one or one with holes in its mapping loaded a piece at a time,
++   of each run the GPU's page table maps of it with where it lies, as its holes read as zeros (a 2D sparse texture can
++   be hundreds of megabytes of them) and a run mapped or unmapped changes the runs */
+ typedef struct {
+-    struct {
+-        u64 gva, n;
+-    }* r;
+-    u32 n, cap;
+-    int failed;
+-} MappedRuns;
+-static void run_add(void* ctx, u64 gva, u64 cpu, u64 n) {
+-    MappedRuns* m = ctx;
++    u64 gva, h;
++} RunsHash;
++static void runs_hash(void* ctx, u64 gva, u64 cpu, u64 n) {
++    RunsHash* r = ctx;
+     (void)cpu;
+-    if (m->n == m->cap && !m->failed) {
+-        u32 cap = m->cap ? m->cap * 2 : 64;
+-        void* grown = realloc(m->r, cap * sizeof *m->r);
+-        if (grown) {
+-            m->r = grown;
+-            m->cap = cap;
+-        } else
+-            m->failed = 1;
+-    }
+-    if (m->failed) return;
+-    m->r[m->n].gva = gva;
+-    m->r[m->n++].n = n;
++    r->h = snx_fnv_step(snx_fnv_step(r->h, gva - r->gva), mem_hash(gva, n));
+ }
+-/* the texture's memory hashed: a sparse one only where guest memory maps it, each run with its place (the rest reads as
+-   zero, and can be hundreds of megabytes of it) */
+ static u64 tex_hash(const Surf* t) {
+-    if (!t->sparse) return mem_hash(t->gva, t->size);
+-    MappedRuns m = {0};
+-    gmmu_pieces(t->gva, t->size, run_add, &m);
+-    u64 h = 1469598103934665603ull;
+-    if (m.failed)
+-        h = mem_hash(t->gva, t->size);
+-    else
+-        for (u32 i = 0; i < m.n; i++) {
+-            h = snx_fnv_step(h, m.r[i].gva - t->gva);
+-            h = snx_fnv_step(h, mem_hash(m.r[i].gva, m.r[i].n));
+-        }
+-    free(m.r);
+-    return h;
++    RunsHash r = {t->gva, 1469598103934665603ull};
++    if (!t->sparse && !t->piecewise) return mem_hash(t->gva, t->size);
++    gmmu_pieces(t->gva, t->size, runs_hash, &r);
++    return r.h;
+ }
+ /* the texture's memory hashed again, and loaded again when that changed: 1 if it did */
+ static int tex_rehash(Surf* t) {
+diff --git a/src/nx/memory/own.c b/src/nx/memory/own.c
+index de2d8efaf..86a7ae707 100644
+--- a/src/nx/memory/own.c
++++ b/src/nx/memory/own.c
+@@ -212,11 +212,11 @@ static void producer_unlock(void) {
+     if (g_hooks.unlock) g_hooks.unlock();
+ }
+ 
+-/* every entry on the host pages [lo, hi) landed and let go, the pages with them. The producer's lock is taken only
+-   when entries are there (a fault with none, the trap thread's, never waits for it), before any is marked, then the
+-   entries are looked for again: they may have landed or changed while it waited. No owner can come while it is held
+-   (own_begin's callers hold it), so every page lands and is let go; an owner that publishes over them after the lock
+-   is let go lands on the next pass */
++/* every entry on the host pages [lo, hi) landed and let go, the pages with them, once. The producer's lock is taken
++   only when entries are there (a fault with none, the trap thread's, never waits for it), before any is marked, then
++   the entries are looked for again: they may have landed or changed while it waited. No owner can come while it is
++   held (own_begin's callers hold it), so every page lands and is let go; an owner that publishes over them after the
++   lock is let go stays until something touches its bytes, as any other */
+ static void land_pages(u64 lo, u64 hi) {
+     int waited = 0;
+     for (;;) {
+@@ -298,6 +298,7 @@ static void land_pages(u64 lo, u64 hi) {
+         let_go(elo & ~(g_page - 1), (ehi + g_page - 1) & ~(g_page - 1));
+         res_release(&rel);
+         producer_unlock();
++        return; /* once: the loop only comes back after the wait for the GPU above */
+     }
+ }
+ 
+@@ -357,8 +358,9 @@ static void own_fault(u8* p, int write, u32 tid) {
+                   tid, (unsigned long long)a);
+         }
+     }
+-    /* never under g_trap_lk: the landing takes the producer's lock. A page owned again by the time it is done (a
+-       republish) lands again */
++    /* never under g_trap_lk: the landing takes the producer's lock. Its let_go wakes the faulting thread, which may
++       publish over the page again before this returns: that owner lands when an access faults on it, not here (a VIC
++       job's picture, written over the one just read, stays on the GPU for the display) */
+     land_pages(page, page + g_page);
+ }
+ 
+diff --git a/src/nx/gpu/vk/pipeline_parts.c b/src/nx/gpu/vk/pipeline_parts.c
+index 13b48e456..baee6658a 100644
+--- a/src/nx/gpu/vk/pipeline_parts.c
++++ b/src/nx/gpu/vk/pipeline_parts.c
+@@ -95,6 +95,7 @@ void vk_pipe_part_src(u32 part, const void* key, PipeKey* out) {
+         out->sample_shading = fo->sample_shading;
+         out->feedback = fo->feedback;
+         out->coverage = fo->coverage;
++        out->advanced = fo->advanced;
+         /* the masks hold already whether there is a fragment program: any one passes them through */
+         out->fs = (VkShaderModule)(uintptr_t)1;
+     }
+@@ -213,5 +214,6 @@ void vk_pipe_split(const PipeKey* k, VkShaderModule fs, const PipeSplitDevice* d
+     fo->sample_shading = k->sample_shading;
+     if (!d->feedback_dynamic) fo->feedback = k->feedback;
+     fo->coverage = k->coverage;
++    fo->advanced = k->advanced;
+ }
+ 
+diff --git a/src/nx/gpu/vk/pipeline_parts.h b/src/nx/gpu/vk/pipeline_parts.h
+index 836f4a9a2..97161fe3e 100644
+--- a/src/nx/gpu/vk/pipeline_parts.h
++++ b/src/nx/gpu/vk/pipeline_parts.h
+@@ -82,6 +82,7 @@ typedef struct {
+     } blend[8]; /* the write masks 0 without a fragment program, as its outputs are undefined */
+     u32 logic_op, samples, sample_off, alpha_to_coverage, alpha_to_one, sample_shading, feedback;
+     VkCoverage coverage;
++    VkAdvancedBlend advanced; /* a native advanced equation is in the output part's blend state */
+ } PipeFoKey;
+ /* the device state the split reads, g_vk.dyn_pr and has_feedback_dynamic, as arguments so a test gives its own */
+ typedef struct {
+diff --git a/src/nx/gpu/vk/texture.c b/src/nx/gpu/vk/texture.c
+index 034132b43..71a9e0081 100644
+--- a/src/nx/gpu/vk/texture.c
++++ b/src/nx/gpu/vk/texture.c
+@@ -95,7 +95,7 @@ typedef struct {
+     const VkSparseShape* sh;
+     const VkFmt* f;
+     u8* bits;
+-    u64 at, base;            /* the level's guest address, and its first sparse block */
++    u64 at, end, base;       /* the level's guest addresses, and its first sparse block */
+     u32 level, lw, lh, ld;   /* its texels */
+     u32 gobs_x, rows_blocks; /* its block-linear blocks across, and down */
+     u32 lbh, lbd;
+@@ -103,7 +103,10 @@ typedef struct {
+ static void mark_pages(void* ctx, u64 gva, u64 cpu, u64 n) {
+     const PageMark* m = ctx;
+     const VkSparseShape* sh = m->sh;
+-    u64 block = 512ull << (m->lbh + m->lbd), first = (gva - m->at) / block, last = (gva - m->at + n - 1) / block;
++    /* gmmu_pieces gives whole pages: a level that starts or ends inside one (the small ones) takes its own part */
++    u64 lo = gva > m->at ? gva : m->at, hi = gva + n < m->end ? gva + n : m->end;
++    if (lo >= hi) return;
++    u64 block = 512ull << (m->lbh + m->lbd), first = (lo - m->at) / block, last = (hi - 1 - m->at) / block;
+     u32 l = m->level, rows = 8u << m->lbh, slices = 1u << m->lbd;
+     (void)cpu;
+     for (u64 b = first; b <= last; b++) {
+@@ -146,6 +149,7 @@ static int tex_bind(Surf* t) {
+                               f,
+                               bits,
+                               at,
++                              at + lsz,
+                               (u64)layer * sh->per_layer + sh->first[l],
+                               l,
+                               lw,
+diff --git a/src/nx/gpu/vk/pipeline.c b/src/nx/gpu/vk/pipeline.c
+index 6bd715545..66d73209b 100644
+--- a/src/nx/gpu/vk/pipeline.c
++++ b/src/nx/gpu/vk/pipeline.c
+@@ -1008,6 +1008,7 @@ typedef struct {
+     VkPipelineMultisampleStateCreateInfo ms;
+     VkPipelineDepthStencilStateCreateInfo ds;
+     VkPipelineColorBlendAttachmentState cba[8];
++    VkPipelineColorBlendAdvancedStateCreateInfoEXT advanced; /* with a native advanced equation (k->advanced) */
+     VkPipelineColorBlendStateCreateInfo cb;
+     VkFormat cf[8];
+     VkSampleCountFlagBits color_samples[8];
+@@ -1148,7 +1149,7 @@ static void pipe_info(const PipeKey* k, VkShaderModule fs, PipeInfo* o) {
+         LOG_LIMIT(
+             1, "vulkan: blending that needs dual-source or independent blend, which this GPU lacks, is simplified\n");
+     }
+-    VkPipelineColorBlendAdvancedStateCreateInfoEXT advanced = {
++    o->advanced = (VkPipelineColorBlendAdvancedStateCreateInfoEXT){
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_ADVANCED_STATE_CREATE_INFO_EXT,
+         .srcPremultiplied = k->advanced.src_premultiplied,
+         .dstPremultiplied = VK_TRUE,
+@@ -1162,7 +1163,7 @@ static void pipe_info(const PipeKey* k, VkShaderModule fs, PipeInfo* o) {
+     /* a logic operation takes the place of blending on integer and normalized targets; float and sRGB ones pass
+        their color through, as the 3D engine's LOGIC_OP does */
+     o->cb = (VkPipelineColorBlendStateCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+-                                                  .pNext = k->advanced.operation ? &advanced : NULL,
++                                                  .pNext = k->advanced.operation ? &o->advanced : NULL,
+                                                   .logicOpEnable = k->logic_op != 0,
+                                                   .logicOp = k->logic_op ? (VkLogicOp)(k->logic_op - 1)
+                                                                          : VK_LOGIC_OP_COPY,

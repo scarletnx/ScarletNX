@@ -1,0 +1,13 @@
+TITLE: Make ring_count follow ring_size, with one slot count
+
+STEP 1: one slot count for the ring
+file: src/nx/ring.c
+where: ring_size(
+change: add a static const int ring_slots = 2; above ring_size, and return n * ring_slots.
+check: compile
+
+STEP 2: ring_count from ring_size
+file: src/nx/ring.c
+where: ring_count
+change: return ring_size(2) in place of 4. No caller depends on the old value 4.
+check: compile

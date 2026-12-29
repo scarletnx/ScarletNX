@@ -1,0 +1,57 @@
+--- a/src/nx/runtime/main.c
++++ b/src/nx/runtime/main.c
+@@ -238,6 +238,12 @@
+ }
+ #endif
+ 
++/* lab (nce-x18-fora): the module whose functions lab_x18_cmp orders by fn_lo */
++static const SnxModule* g_lab_x18_mod;
++static int lab_x18_cmp(const void* a, const void* b) {
++    u64 x = g_lab_x18_mod->fn_lo[*(const u32*)a], y = g_lab_x18_mod->fn_lo[*(const u32*)b];
++    return (x > y) - (x < y);
++}
+ static const SnxModule* load_module(const char* path) {
+     void *lib, *sym;
+     ModuleFn get;
+@@ -938,6 +944,41 @@
+               "game with this one",
+               (unsigned)mod->abi, (unsigned)SNX_ABI);
+     }
++    /* lab (nce-x18-fora): count the guest words that touch x18 outside the AOT functions. SNX_LAB_X18 is a file of
++       "module text-offset" lines (llvm-objdump of the text). A hybrid NCE must recompile every word that touches x18 */
++    if (getenv("SNX_LAB_X18")) {
++        FILE* f = fopen(getenv("SNX_LAB_X18"), "r");
++        u32 n = mod->nfns, *ord = (u32*)calloc(n ? n : 1, sizeof *ord), in = 0, out = 0, bad = 0;
++        char name[64];
++        unsigned long long off;
++        for (u32 i = 0; i < n; i++) ord[i] = i;
++        g_lab_x18_mod = mod;
++        qsort(ord, n, sizeof *ord, lab_x18_cmp);
++        LOG("nce-x18: %u AOT functions, list %s\n", (unsigned)n, getenv("SNX_LAB_X18"));
++        while (f && fscanf(f, "%63s %llx", name, &off) == 2) {
++            const SnxModInfo* m = NULL;
++            for (u32 k = 0; k < mod->nmods; k++)
++                if (mod->mods[k].name && strstr(mod->mods[k].name, name)) m = &mod->mods[k];
++            if (!m) { bad++; continue; }
++            u64 a = m->base + m->text_off + off;
++            u32 lo = 0, hi = n, hit = 0;
++            while (lo < hi) { /* the last function that starts at or below a */
++                u32 mid = (lo + hi) / 2;
++                if (mod->fn_lo[ord[mid]] <= a) lo = mid + 1; else hi = mid;
++            }
++            for (u32 b = lo; b-- > 0 && !hit && lo - b <= 64;) /* functions can nest or overlap: look back a little */
++                hit = a - mod->fn_lo[ord[b]] < mod->fn_len[ord[b]];
++            if (hit) in++;
++            else {
++                out++;
++                if (out <= 20000) LOG("nce-x18: outside %llx (%s+%llx)\n", (unsigned long long)a, name, off);
++            }
++        }
++        LOG("nce-x18: %u of %u x18 words outside the AOT functions, %u lines with no module\n", (unsigned)out,
++            (unsigned)(in + out), (unsigned)bad);
++        if (f) fclose(f);
++        free(ord);
++    }
+     game_dirs();
+     if (g_arm_mod) mem_layout32(g_arm_mod->aspace); /* before anything sizes or reads guest memory */
+     if (mod->title_id) g_hle.kernel.title_id = mod->title_id;

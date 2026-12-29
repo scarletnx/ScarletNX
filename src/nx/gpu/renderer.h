@@ -263,8 +263,9 @@ typedef struct Renderer {
        has shown nothing for a while: the frontend's loop calls it while either shows. NULL when there is no window */
     void (*refresh)(void);
     /* writes what should outlive the process (the pipeline cache): asked every 5 s from the frontend loop, where it may
-       wait for a quiet moment, and before an exit (at_exit), which writes it now. Any thread, while the others still
-       run. NULL when the renderer keeps nothing */
+       wait for a quiet moment, and before an exit (at_exit 1), which writes it now. at_exit 2: the app goes to the
+       background, where iOS and Android can end it with no exit, so it writes the same now, packed fast. Any thread,
+       while the others still run. NULL when the renderer keeps nothing */
     void (*save)(int at_exit);
     /* how far save(1) has gone, from another thread while it runs, for the screen the game closes on: the bytes of the
        shaders and pipelines this session made that it packs, those packed so far, and those it wrote once it is done;
@@ -285,8 +286,14 @@ typedef struct Renderer {
 } Renderer;
 
 extern const Renderer vk_renderer;
-/* the Vulkan renderer, windowed or headless */
+#ifdef SNX_WITH_MTL
+extern const Renderer mtl_renderer;
+#endif
+/* the active renderer (Vulkan by default, or Metal on Apple when the setting metal_renderer is on) */
 extern const Renderer* g_renderer;
+/* selects g_renderer from the setting metal_renderer before start(); returns 1 when Metal is selected */
+int gpu_renderer_select(void);
+int gpu_renderer_is_metal(void);
 
 /* shared state (gpu/renderer.c) */
 extern int g_renderer_up; /* the renderer started */

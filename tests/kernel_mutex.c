@@ -5,6 +5,7 @@
    is handed over. The rest of the kernel is stubbed: a wait returns at once with the thread still queued, so each
    step's priorities can be read */
 #include "nx/hle/kernel/sync.c"
+KThread* kthread_cur(void) { return NULL; } /* sync.c's trace names no thread here */
 #include "nx/hle/hle.c"
 #include <stdarg.h>
 #include <stdio.h>

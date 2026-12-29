@@ -1,0 +1,45 @@
+diff --git a/src/nx/gpu/vk/cmd.c b/src/nx/gpu/vk/cmd.c
+index 14c34edcf..f4946e4e2 100644
+--- a/src/nx/gpu/vk/cmd.c
++++ b/src/nx/gpu/vk/cmd.c
+@@ -1474,6 +1474,40 @@ void vk_finishes_log(void) {
+    landing stays before the switch: after it, a vk_cmd in the landing would recycle the next slot, whose own results
+    its land_through can't land inside this landing (g_landing), and whose rings they are in would be reused */
+ void vk_frame_next(void) {
++    { /* LAB PROBE (not a fix, never commit): uploads. Each second, the bytes that the rings gave out by ring and by
++         where their memory is, the frames and the submissions, the first 900 lines */
++        static u64 probe_next, probe_t, probe_was[XRING_N][XFER_N], probe_frames, probe_sub;
++        static u32 probe_lines;
++        static const char* const probe_ring[XRING_N] = {"staging", "output", "back", "device", "readback"};
++        u64 now = probe_ns();
++        probe_frames++;
++        if (!probe_next) {
++            probe_next = now + 1000000000u;
++            probe_t = now;
++            probe_sub = g_gval;
++            memcpy(probe_was, g_xfer, sizeof probe_was);
++        } else if (now >= probe_next && probe_lines < 900) {
++            char line[384];
++            int at = 0;
++            probe_lines++;
++            for (u32 r = 0; r < XRING_N && at >= 0 && (size_t)at < sizeof line; r++) {
++                u64 d[XFER_N];
++                for (u32 w = 0; w < XFER_N; w++) /* vk_stage_report sets g_xfer to 0 each 600 presents */
++                    d[w] = g_xfer[r][w] >= probe_was[r][w] ? g_xfer[r][w] - probe_was[r][w] : g_xfer[r][w];
++                at += snprintf(line + at, sizeof line - (size_t)at, " %s %.1f/%.1f/%.1f", probe_ring[r],
++                               (double)d[XFER_HOST] / 1048576.0, (double)d[XFER_MAPPED] / 1048576.0,
++                               (double)d[XFER_DEVICE] / 1048576.0);
++            }
++            LOG("probe: uploads in %.0f ms, %llu frame advances, %llu submissions, MiB (host/mapped device/device):%s\n",
++                (double)(now - probe_t) / 1e6, (unsigned long long)probe_frames,
++                (unsigned long long)(g_gval - probe_sub), line);
++            probe_next = now + 1000000000u;
++            probe_t = now;
++            probe_sub = g_gval;
++            probe_frames = 0;
++            memcpy(probe_was, g_xfer, sizeof probe_was);
++        }
++    }
+     if (g_fr[g_cur].recording) submit_why(VK_NULL_HANDLE, 0, VK_NULL_HANDLE, VK_SUB_FRAME);
+     if (g_fr[g_cur].recording) submit(NULL, NULL, 0, VK_SUB_FRAME);
+     g_cur = (g_cur + 1) % VK_FRAMES;

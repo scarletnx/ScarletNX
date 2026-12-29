@@ -9,6 +9,7 @@
 
 /* the device and the setting allow the cache (decided at the first call, with the device made) */
 int vk_pages_on(void);
+u64 vk_pages_fill_gen(void);
 /* and draws write guest memory there (vk_buffer_pages=2) */
 int vk_pages_keep(void);
 /* GPU range [gva, gva + len) from the cache: 1 with the buffer and the offset to bind, its pages brought up to date

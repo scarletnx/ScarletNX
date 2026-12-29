@@ -42,6 +42,9 @@
 #endif
 
 static SnxJitService* g_jit;
+/* iOS: a code loader whose arena was prepared while the debugger was attached (during load_pack), so the JIT service
+   can use it without calling ios_jit_prepare again (which would crash if the debugger is suspended) */
+void* g_ios_jit_loader = NULL;
 static char g_jit_error[512];      /* why there is no JIT, for the fatal error of the first miss */
 static char g_jit_cache[1400];     /* <Game>.jitcache in the user's cache folder: the units of earlier runs */
 static SnxCodeImage* g_jit_images; /* the modules' text in guest memory, for the variant hash and the JIT */

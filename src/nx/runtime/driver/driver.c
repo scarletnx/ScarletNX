@@ -19,6 +19,9 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef SNX_IOS
+#include <sys/clonefile.h>
+#endif
 #ifndef SNX_SOURCE_DIR
 #define SNX_SOURCE_DIR "."
 #endif
@@ -1467,7 +1470,8 @@ done:
 }
 #ifdef SNX_IOS
 /* a dump picked from elsewhere (the Files app's folders, Downloads) goes into dumps/ first: the game is made from, and
-   listed with, the copy there. A copy already in dumps/ of the same size is kept. NULL when the input needs none (it is
+   listed with, the copy there. The copy is a clone where the file system can (APFS on the same disk: no bytes taken
+   twice, the picked file left as it is). A copy already in dumps/ of the same size is kept. NULL when the input needs none (it is
    there, or no dump), else the copy's path, owned; *failed set when it could not be made */
 static char* dump_into_dumps(const char* input, const SnxPaths* paths, int* failed) {
     char *dumps = snx_path_join(paths->repo, "dumps"), *from = snx_absolute(input), *to = NULL, *part = NULL;
@@ -1485,7 +1489,18 @@ static char* dump_into_dumps(const char* input, const SnxPaths* paths, int* fail
         printf("Copying %s into dumps/ (%llu MB)\n", leaf, (unsigned long long)(snx_file_size(from) >> 20));
         fflush(stdout);
         part = snx_format("%s.part", to);
-        if (!part || snx_copy_file(from, part) || plat_replace_file(part, to)) {
+        if (part) remove(part); /* clonefile takes a name that is free */
+        if (part && !clonefile(from, part, 0))
+            printf("Cloned: the copy shares the original's storage\n");
+        else if (snx_free_space(dumps) < snx_file_size(from)) {
+            snx_error("not enough space to copy %s: it needs %llu MB, %llu MB are free", leaf,
+                      (unsigned long long)(snx_file_size(from) >> 20),
+                      (unsigned long long)(snx_free_space(dumps) >> 20));
+            *failed = 1;
+            goto done;
+        } else if (snx_copy_file(from, part))
+            remove(part);
+        if (!part || !snx_is_file(part) || plat_replace_file(part, to)) {
             snx_error("cannot copy %s into %s", leaf, dumps);
             if (part) snx_remove_tree(part);
             *failed = 1;

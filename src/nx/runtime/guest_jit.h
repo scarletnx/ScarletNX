@@ -7,6 +7,10 @@
 #define SNX_RUNTIME_GUEST_JIT_H
 #include "common/cpu/aarch64/cpu.h"
 
+/* iOS: a code loader whose arena was prepared while the debugger was attached (during load_pack), so the JIT service
+   can use it without calling ios_jit_prepare again (which would crash if the debugger is suspended) */
+extern void* g_ios_jit_loader;
+
 /* once the game's executables are loaded, the dispatch table built and the variant table stored, before any guest
    thread runs: builds the images the hash reads, the dense variant leader index, starts the JIT and registers the
    invalidation. A module without a table is normal: the JIT handles every miss and writes its cache */

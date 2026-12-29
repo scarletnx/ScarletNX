@@ -1,0 +1,9 @@
+# experimentos/GPU_OOM.txt: the ini experiments for a GPU out-of-memory. One a line: key=value | reason.
+# In the first round of a failure, the base game runs one time with each key that its diary does not show as done
+# (experimentos_da_falha in snx-etapas.sh), before the generators. The results go to the diary and to the plan.
+moltenvk_config=MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS=0 | MoltenVK backs each descriptor pool with Metal memory that VMA does not count. Without argument buffers, the pools may take less of it.
+vk_descriptors=1 | descriptor buffers in place of descriptor sets and pools: the pools that grew before the failure go away.
+vk_budget_mb=1024 | the caches of the renderer keep within 1024 MiB of the GPU heap.
+resolution=0.5 | half the scale of the 3D rendering: the render targets take less device memory.
+async_pipelines=1 | issue #800: with this key the first cutscene ended in 2 runs on the iPhone. A draw skips a new pipeline while it is made, so the frame of the cutscene start does not make and hold 77 pipelines at once.
+vk_max_allocation_mb=64 | issues #712 and #713: the cap is also the largest stage ring, so each ring stays at 64 MiB and no slot keeps rings of 128 MiB as dead objects. In #712 one load hung at 51 s with this key.

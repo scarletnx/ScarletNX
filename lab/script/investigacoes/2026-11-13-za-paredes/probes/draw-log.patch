@@ -1,0 +1,77 @@
+diff --git a/src/nx/gpu/vk/renderer.c b/src/nx/gpu/vk/renderer.c
+index 264b71f40..19ada7702 100644
+--- a/src/nx/gpu/vk/renderer.c
++++ b/src/nx/gpu/vk/renderer.c
+@@ -137,8 +137,56 @@ static void vkr_discard(const DsState* ds, u32 targets) {
+     vk_render_discard(ds, targets);
+     vk_unlock();
+ }
++/* probe draw-log (lab only, never committed): each clear and draw of one frame, SNX_PROBE_DRAWLOG=<present> */
++static unsigned long long probe_dl_at[8];
++static int probe_dl_on, probe_dl_n_at = -1;
++static u32 probe_dl_n;
++static void probe_dl_present(void) {
++    if (probe_dl_n_at < 0) {
++        const char* e = getenv("SNX_PROBE_DRAWLOG");
++        probe_dl_n_at = 0;
++        while (e && *e && probe_dl_n_at < 8) {
++            char* end;
++            probe_dl_at[probe_dl_n_at++] = strtoull(e, &end, 10);
++            e = *end == ',' ? end + 1 : NULL;
++        }
++    }
++    if (probe_dl_on) {
++        LOG("probe: dl end at present %llu, %u calls\n", (unsigned long long)g_vk_present, probe_dl_n);
++        probe_dl_on = 0;
++    }
++    for (int i = 0; i < probe_dl_n_at; i++)
++        if ((unsigned long long)g_vk_present + 1 == probe_dl_at[i]) {
++            probe_dl_on = 1;
++            probe_dl_n = 0;
++            LOG("probe: dl start after present %llu\n", (unsigned long long)g_vk_present);
++        }
++}
++static void probe_dl_clear(const DsState* ds, const DrawClear* c, const DrawOwner* o) {
++    if (!probe_dl_on) return;
++    const DsSurf* rt = &ds->tgt.color[c->slot < DS_TARGETS_MAX ? c->slot : 0];
++    LOG("probe: dl %u clear o%x pred%u asp%u cm%x slot%u rt %llx %ux%u f%x | z %llx %ux%u f%x depth %.4f col %08x %08x "
++        "%08x %08x sc%u\n",
++        probe_dl_n++, ds->owner, o ? o->pred : 0, c->aspects, c->color_mask, c->slot, (unsigned long long)rt->gva,
++        rt->width, rt->height, rt->format, (unsigned long long)ds->tgt.depth.gva, ds->tgt.depth.width,
++        ds->tgt.depth.height, ds->tgt.depth.format, (double)c->depth, c->color[0], c->color[1], c->color[2],
++        c->color[3], c->scissored);
++}
++static void probe_dl_draw(const DsState* ds, const DrawCall* dc, const DrawOwner* o) {
++    if (!probe_dl_on) return;
++    const DsSurf* rt = &ds->tgt.color[0];
++    LOG("probe: dl %u draw o%x pred%u on%x vs %llx fs %llx top%u ix%u n%u inst%u ind%d | rts%u rt0 %llx %ux%u f%x "
++        "wm%x | z %llx f%x dt%u dw%u cmp%u | cull%u at%u ez%u dm%u | vp0 sz %.4f tz %.4f zn %.3f zf %.3f\n",
++        probe_dl_n++, ds->owner, o ? o->pred : 0, ds->prog.on, (unsigned long long)ds->prog.code[1],
++        (unsigned long long)ds->prog.code[5], dc->topology, dc->indexed, dc->count, dc->instances, dc->indirect != 0,
++        ds->tgt.count, (unsigned long long)rt->gva, rt->width, rt->height, rt->format, ds->blend.mask[0],
++        (unsigned long long)ds->tgt.depth.gva, ds->tgt.depth.format, ds->dyn.depth_test, ds->dyn.depth_write,
++        ds->dyn.depth_cmp, ds->dyn.cull, ds->dyn.alpha_test, ds->prog.early_z, ds->dyn.depth_mode,
++        (double)ds->vp.scale[0][2], (double)ds->vp.translate[0][2], (double)ds->vp.z_near[0], (double)ds->vp.z_far[0]);
++}
+ static void vkr_clear(const DsState* ds, const DrawClear* c, const DrawOwner* o) {
+     vk_lock();
++    probe_dl_clear(ds, c, o);
+     vk_render_clear(ds, c, o);
+     vk_unlock();
+ }
+@@ -148,6 +196,7 @@ static void vkr_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
+        stand in for what the console counts, growing with the work given */
+     g_draws++;
+     vk_lock();
++    probe_dl_draw(ds, dc, o);
+     vk_render_draw(ds, dc, o);
+     vk_unlock();
+ }
+@@ -560,6 +609,7 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
+         memcpy(was, is, sizeof was);
+         last_present_ns = now_ns;
+         g_vk_present++;
++        probe_dl_present();
+         {
+             SnxStatsGpu gpu = {0};
+             if (__atomic_load_n(&g_settings.stats, __ATOMIC_RELAXED)) { /* read only while the box shows */

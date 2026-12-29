@@ -1,0 +1,12 @@
+arquivada: 2026-11-14, M1059. A teoria testava uma causa do loading parado do Pokopia, que o fix do hwopus resolveu em 2026-11-09 (o jogo chega ao menu de idioma). A base sw2 nao existe mais.
+# Switch 2 lead (survey 2026-11-06, cancun): Eden-NS2 f3f422e34 ("Pokopia boots") and Eglantine 20df0fa add
+# IAudioDevice 15 to 18, the device notifications. Our IAudioDevice has 0 to 14, 19 and 20, and the renderer manager
+# gets only command 4, so the next calls of the game go to this IAudioDevice. The patch gives the input and output
+# events of the device and never fires them.
+titulo: Switch 2: IAudioDevice 15 a 18, eventos de notificacao do dispositivo (Eden-NS2 f3f422e34)
+tipo: runtime
+variantes: base log=2 | patch:sw2-audiodevice-notify log=2
+segundos: 120
+corridas: 3
+sinal: IAudioDevice|nvn: the first texture of format|shaders found|\[undeclared\]
+base: sw2

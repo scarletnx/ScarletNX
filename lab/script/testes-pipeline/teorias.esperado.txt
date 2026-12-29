@@ -1,0 +1,45 @@
+== lista
+teorias: chave-ruim.txt: variante 'nada=1': a chave nada nao esta no settings.txt
+teorias: tipo-ruim.txt: tipo 'x': so ini, recompile, app ou runtime
+teorias: uma-corrida.txt: corridas '1': pelo menos 3
+boa	Nivel de otimizacao
+saida: 0
+== le boa
+TEO_TITULO='Nivel de otimizacao' TEO_TIPO=recompile TEO_DESEMPENHO=1 TEO_CORRIDAS=3 TEO_SEGUNDOS= TEO_SINAL=''
+TEO_ROTEIRO='' TEO_SAVE='' TEO_BASE=''
+TEO_VARIANTES=(opt=2 'opt=s resolution=0.5' opt=z)
+TEO_PASTAS=(v0-opt_2 v1-opt_s_resolution_0.5 v2-opt_z)
+saida: 0
+== le chave-ruim
+teorias: variante 'nada=1': a chave nada nao esta no settings.txt
+saida: 1
+== teste (o tipo app)
+saida: 0
+== medidas, desempenho 1 (sem os 30 s do comeco)
+saida: 0
+{
+ "fps": 42.0,
+ "footprint_pico_mib": 2600,
+ "falha": {
+  "outcome": "fatal",
+  "signature": "fatal: synthetic",
+  "t": 41
+ },
+ "sem_log": false
+}
+== medidas, desempenho 0
+saida: 0
+28.5
+== relatorio
+res/RELATORIO.md
+saida: 0
+# Teoria: Nivel de otimizacao
+
+- tipo: recompile, desempenho: 1, corridas por variante: 3
+- a base e a primeira variante. Uma celula so ganha marca com 3 corridas boas nos dois lados, faixas que nao se cruzam e uma diferenca de 5% no fps ou 100 MiB no footprint
+
+| variante | corridas | fps | vs base | footprint pico (MiB) | vs base | falhas | recompile (s) | codigo (MiB) | carga |
+|---|---|---|---|---|---|---|---|---|---|
+| `opt=2` | 3 (fps em 3) | 41.0 (40.0-42.0) | base | 2010.0 (2000.0-2020.0) | base | 0/3 | - | - | - |
+| `opt=s resolution=0.5` | 4 (fps em 3) | 51.0 (50.0-52.0) | **MAIS ALTO +10.0** | 2023.3 (2015.0-2030.0) | dentro do ruido | 1/4 (fatal, aos 41 s) | 600 | 210.5 | - |
+| `opt=z` | 3 (fps em 2) | 60.5 (60.0-61.0) | poucas corridas | 2505.0 (2500.0-2510.0) | poucas corridas | 0/3 | - | - | - |

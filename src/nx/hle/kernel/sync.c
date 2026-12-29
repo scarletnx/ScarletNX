@@ -12,6 +12,8 @@
 #include "nx/runtime/arm.h"
 #include "nx/runtime/clock.h"
 #include "nx/runtime/platform/tracy.h"
+#include "nx/runtime/platform/log.h"
+#include "common/platform/time.h"
 #include <stdatomic.h>
 #include <string.h>
 
@@ -25,6 +27,30 @@
    holds a reference to its lock_owner while it names it, so the owner can't be freed under it if it exits holding the
    mutex */
 static unsigned bucket(u64 word) { return (unsigned)(((word >> 2) * 0x9E3779B97F4A7C15ull) >> 56); }
+
+/* lab trace of a lost wake: a ring of the last address waits and signals. A slot is written by the one thread that
+   took its number, and read only by the hang dump, after the game stopped */
+typedef struct {
+    u64 addr, ns, tid;
+    u32 op, word, res;
+} ArbNote;
+static ArbNote arb_ring[4096];
+static _Atomic u32 arb_ring_n;
+void arb_note(u64 addr, u32 op, u32 word, u32 res) {
+    KThread* t = kthread_cur();
+    u32 i = atomic_fetch_add_explicit(&arb_ring_n, 1, memory_order_relaxed) % 4096u;
+    arb_ring[i] = (ArbNote){addr, plat_ns(), t ? t->id : 0, op, word, res};
+}
+void arb_notes_dump(u64 addr) {
+    u32 n = atomic_load_explicit(&arb_ring_n, memory_order_relaxed);
+    u64 now = plat_ns();
+    for (u32 k = n > 4096u ? n - 4096u : 0; k < n; k++) {
+        const ArbNote* e = &arb_ring[k % 4096u];
+        if (e->addr != addr) continue;
+        LOG("    arb %llu us ago: thread %llu op %u word %x res %x\n", (unsigned long long)((now - e->ns) / 1000u),
+            (unsigned long long)e->tid, e->op, e->word, e->res);
+    }
+}
 /* the list a thread waiting in that kind on that word is in (its wait_key for a condition variable, else wait_addr) */
 static u32* wait_list_for(int kind, u64 word) {
     switch (kind) {
@@ -480,6 +506,7 @@ u32 svc_wait_addr(KThread* t, u64 addr, u32 type, i64 value, i64 timeout) {
             while ((i32)cur < (i32)value && !word_cas(p, &cur, cur - 1u, 1)) {}
         unmet = type == 2 ? (i32)cur != (i32)value : (i32)cur >= (i32)value;
     }
+    arb_note(addr, 1, type == 3 ? 0 : cur, (u32)unmet);
     if (unmet) {
         arb_unlock(m);
         R_THROW(SNX_RC_SVC_INVALID_STATE);
@@ -497,6 +524,7 @@ u32 svc_wait_addr(KThread* t, u64 addr, u32 type, i64 value, i64 timeout) {
     list_add(&g_hle.sync.arbwait[bucket(addr)], t);
     atomic_store_explicit(&t->arb_in, (int)bucket(addr) + 1, memory_order_release);
     r = addr_finish_held(t, sleep_held(t, m, timeout));
+    arb_note(addr, 2, word_load(p), r);
     arb_unlock(m);
     return r;
 }
@@ -533,6 +561,7 @@ u32 svc_signal_addr(u64 addr, u32 type, i32 value, i32 count) {
         else
             cur = word_load(p);
         if (cur != (u32)value) {
+            arb_note(addr, 3, cur, type << 24 | 0xffffffu);
             arb_unlock(m);
             R_THROW(SNX_RC_SVC_INVALID_STATE);
         }
@@ -543,6 +572,7 @@ u32 svc_signal_addr(u64 addr, u32 type, i32 value, i32 count) {
         wake(w, 0);
         n++;
     }
+    arb_note(addr, 3, word_load(p), type << 24 | (u32)n);
     arb_unlock(m);
     R_SUCCEED();
 }

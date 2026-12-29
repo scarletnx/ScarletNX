@@ -1,0 +1,6 @@
+# a theory for the test
+titulo: Nivel de otimizacao
+tipo: recompile
+variantes: opt=2 | opt=s resolution=0.5 | opt=z
+desempenho: 1
+corridas: 3

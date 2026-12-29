@@ -1,0 +1,34 @@
+ios/1 RODADAS=./rodadas-ios-switch2
+ios/1 TESTE=~/Documents/ScarletNX/lab/wt-test-ios-switch2
+ios/1 ACUM=~/Documents/ScarletNX/lab/wt-acum-ios-switch2
+ios/1 SRC=~/Documents/ScarletNX/lab/main
+ios/1 MEU_LOCK=./testes/.lock-ios
+ios/1 ACEITOS_BRANCH=main
+ios/1 ACEITOS_WT=~/Documents/ScarletNX/lab/main
+ios/1 PROBES_BASE=./probes/switch2-ios
+ios/1 SNX_GENCHECK=~/Documents/ScarletNX/lab/wt-gencheck-ios-switch2
+ios/1 LAB_HOME=~/Documents/ScarletNX/lab/home-sw2
+ios/1 secs=240 alvo=iPhone (Switch 2)
+ios/0 RODADAS=./rodadas-ios
+ios/0 TESTE=~/Documents/ScarletNX/lab/wt-test-ios
+ios/0 ACUM=~/Documents/ScarletNX/lab/wt-acum-ios
+ios/0 SRC=~/Documents/ScarletNX/lab/main
+ios/0 MEU_LOCK=./testes/.lock-ios
+ios/0 ACEITOS_BRANCH=main
+ios/0 ACEITOS_WT=~/Documents/ScarletNX/lab/main
+ios/0 PROBES_BASE=./probes/ios
+ios/0 SNX_GENCHECK=~/Documents/ScarletNX/lab/wt-gencheck-ios
+ios/0 LAB_HOME=~/Documents/ScarletNX/lab/home
+ios/0 secs=60 alvo=iPhone
+macos/1 RODADAS=./rodadas-switch2
+macos/1 TESTE=~/Documents/ScarletNX/lab/wt-test-switch2
+macos/1 ACUM=~/Documents/ScarletNX/lab/wt-acum-switch2
+macos/1 SRC=~/Documents/ScarletNX/lab/main
+macos/1 MEU_LOCK=./testes/.lock-sw2
+macos/1 ACEITOS_BRANCH=main
+macos/1 ACEITOS_WT=~/Documents/ScarletNX/lab/main
+macos/1 PROBES_BASE=./probes/switch2
+macos/1 SNX_GENCHECK=~/Documents/ScarletNX/lab/wt-gencheck-switch2
+macos/1 LAB_HOME=~/Documents/ScarletNX/lab/home-sw2
+macos/1 secs=60 alvo=Mac (Switch 2)
+phone_put limite para 434 MB: 897 s (1 no common.sh)

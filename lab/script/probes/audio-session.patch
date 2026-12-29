@@ -1,0 +1,105 @@
+diff --git a/src/nx/runtime/platform/backend/sdl3.c b/src/nx/runtime/platform/backend/sdl3.c
+index e0196ea4..b6fa8946 100644
+--- a/src/nx/runtime/platform/backend/sdl3.c
++++ b/src/nx/runtime/platform/backend/sdl3.c
+@@ -164,6 +164,67 @@ static void set_fullscreen(int on);
+ } g_sdl3;
+ static void set_fullscreen(int on);
+ 
++/* LAB PROBE (not a fix, never commit): on iOS, each notification of the audio session (an interruption, a route
++   change, a loss or a reset of the media services, a hint to silence secondary audio), with its user info, the first
++   300. An observer class that the ObjC runtime makes takes them from NSNotificationCenter. The names come from
++   AVFAudio's symbols when the app has them, and else from their text */
++#ifdef SNX_IOS
++#include <dlfcn.h>
++#include <objc/message.h>
++#include <objc/runtime.h>
++extern void* objc_autoreleasePoolPush(void);
++extern void objc_autoreleasePoolPop(void* pool);
++static void probe_audio_session_note(id self, SEL cmd, id note) {
++    static u32 said;
++    (void)self;
++    (void)cmd;
++    if (__atomic_add_fetch(&said, 1, __ATOMIC_RELAXED) > 300) return;
++    void* pool = objc_autoreleasePoolPush();
++    SEL utf8 = sel_registerName("UTF8String");
++    id name = ((id (*)(id, SEL))objc_msgSend)(note, sel_registerName("name"));
++    id info = ((id (*)(id, SEL))objc_msgSend)(note, sel_registerName("userInfo"));
++    id text = info ? ((id (*)(id, SEL))objc_msgSend)(info, sel_registerName("description")) : NULL;
++    const char* n = name ? ((const char* (*)(id, SEL))objc_msgSend)(name, utf8) : NULL;
++    const char* t = text ? ((const char* (*)(id, SEL))objc_msgSend)(text, utf8) : NULL;
++    char line[384];
++    snprintf(line, sizeof line, "%s", t ? t : "no user info");
++    for (char* c = line; *c; c++)
++        if (*c == '\n' || *c == '\r') *c = ' ';
++    LOG("probe: audio session %s at %llu ms, on the %s thread: %s\n", n ? n : "?",
++        (unsigned long long)(probe_ns() / 1000000), SDL_IsMainThread() ? "main" : "another", line);
++    objc_autoreleasePoolPop(pool);
++}
++static void probe_audio_session_watch(void) {
++    static const char* const names[] = {"AVAudioSessionInterruptionNotification",
++                                        "AVAudioSessionRouteChangeNotification",
++                                        "AVAudioSessionMediaServicesWereLostNotification",
++                                        "AVAudioSessionMediaServicesWereResetNotification",
++                                        "AVAudioSessionSilenceSecondaryAudioHintNotification"};
++    Class cls = objc_allocateClassPair(objc_getClass("NSObject"), "SnxProbeAudioSession", 0);
++    if (!cls) return;
++    SEL sel = sel_registerName("snxProbeNote:");
++    class_addMethod(cls, sel, (IMP)probe_audio_session_note, "v@:@");
++    objc_registerClassPair(cls);
++    void* pool = objc_autoreleasePoolPush();
++    id observer = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("new"));
++    id center =
++        ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSNotificationCenter"), sel_registerName("defaultCenter"));
++    u32 watched = 0;
++    for (u32 i = 0; observer && center && i < sizeof names / sizeof names[0]; i++) {
++        id* sym = (id*)dlsym(RTLD_DEFAULT, names[i]);
++        id name = sym && *sym ? *sym
++                              : ((id (*)(id, SEL, const char*))objc_msgSend)((id)objc_getClass("NSString"),
++                                                                             sel_registerName("stringWithUTF8String:"),
++                                                                             names[i]);
++        if (!name) continue;
++        ((void (*)(id, SEL, id, SEL, id, id))objc_msgSend)(center, sel_registerName("addObserver:selector:name:object:"),
++                                                          observer, sel, name, NULL);
++        watched++;
++    }
++    objc_autoreleasePoolPop(pool);
++    LOG("probe: audio session: %u notifications watched\n", watched);
++}
++#endif
+ struct PAudio {
+     SDL_AudioStream* stream;
+     int logged_data, logged_nonzero;
+@@ -236,7 +297,20 @@
+ 
+ int plat_audio_queue(PAudio* a, const void* samples, u32 bytes) {
+     if (!a || !bytes) return 0;
++    if (a->logged_data) { /* LAB PROBE (not a fix, never commit): the host queue ran dry since the last buffer */
++        static u64 probe_last_ns;
++        static u32 probe_underruns;
++        u64 probe_now = probe_ns(), probe_gap = probe_last_ns ? probe_now - probe_last_ns : 0;
++        probe_last_ns = probe_now;
++        if (SDL_GetAudioStreamQueued(a->stream) == 0) {
++            u32 probe_n = ++probe_underruns;
++            if (probe_n <= 300 || probe_n % 100 == 0)
++                LOG_LIMIT(600, "probe: audio underrun %u: the host queue was empty at a buffer of %u bytes, %llu ms "
++                               "after the buffer before\n",
++                          probe_n, bytes, (unsigned long long)(probe_gap / 1000000));
++        }
++    }
+     audio_volume(a); /* a change since the last buffer, heard from what SDL has queued on */
+     /* SDL's length is signed. Split only at whole stereo frames, without truncating a large guest buffer. */
+     const u8* p = samples;
+     u32 left = bytes;
+@@ -618,8 +692,11 @@ void video_init(const char* title, const char* addons) {
+     SDL_AddEventWatch(lifecycle, NULL);
+ #ifdef SDL_PLATFORM_APPLE
+     pressure_watch();
++#ifdef SNX_IOS
++    probe_audio_session_watch(); /* LAB PROBE (not a fix, never commit) */
++#endif
+ #else
+     plat_memory_watch(memory_line); /* Linux, Windows; its log line says why where it cannot */
+ #endif
+     /* a game runs for minutes with nobody touching the screen: a phone that locks it takes the GPU from the app */
+     SDL_DisableScreenSaver();

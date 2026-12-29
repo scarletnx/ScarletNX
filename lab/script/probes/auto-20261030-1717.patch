@@ -1,0 +1,15 @@
+diff --git a/src/nx/runtime/crash.c b/src/nx/runtime/crash.c
+index e2152665..02eb85ff 100644
+--- a/src/nx/runtime/crash.c
++++ b/src/nx/runtime/crash.c
+@@ -236,3 +236,10 @@ void crash_report(void* host_pc, void* fault, int sig) {
+             WARN("  the guest's addresses hold what is not the game's: %s\n", foreign);
+     }
++    /* LAB PROBE (not a fix, never commit): x9 at e2b618c, for ~/snx-lab/logcls.
++       The probe auto-20261030-1553 already logs w9 at e2b6164, x8 at e2b6190, x2 at e2b618c and w0 at
++       e2b61a8, e2b61b4, e2b61cc and e2b61ec, so the one value left is x9 at e2b618c. That address is
++       not the entry of a game function, so the value can be read here: x9 keeps it at the crash while
++       the code after e2b618c leaves the register unchanged */
++    if (t)
++        LOG("probe: x9 at e2b618c: %llx\n", (unsigned long long)t->cpu.x[9]);
+     fatal_as(SNX_ERROR_CRASH, "The game crashed (%s). See the .log for details.", kind);

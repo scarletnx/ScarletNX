@@ -6,6 +6,8 @@
 #define _GNU_SOURCE 1 /* sched_getaffinity: the CPUs this process may run on */
 #endif
 #include "common/cpu/recompiler/jit/jit_service.h"
+/* iOS: pre-prepared loader from load_pack (guest_jit.c) */
+extern void* g_ios_jit_loader;
 #include "common/cpu/recompiler/mach/native.h"
 #include "common/cpu/recompiler/x64/x64_codegen.h"
 #include "common/cpu/recompiler/compile_thread.h"
@@ -1895,6 +1897,13 @@ SnxJitService* snx_jit_service_new(const SnxJitConfig* config, char* error, size
     if (s->regions[0].pending && s->config.aot_count)
         s->loader = snx_code_loader_new_toc(0, aot_toc(&s->config), error, error_size);
     else
+#endif
+#if defined(IOS_JIT)
+    if (s->regions[0].pending && g_ios_jit_loader) {
+        /* use the arena prepared while the debugger was still attached (load_pack) */
+        s->loader = (SnxCodeLoader*)g_ios_jit_loader;
+        g_ios_jit_loader = NULL;
+    } else
 #endif
         s->loader = s->regions[0].pending ? snx_code_loader_new(0, error, error_size) : NULL;
     if (!s->loader) {

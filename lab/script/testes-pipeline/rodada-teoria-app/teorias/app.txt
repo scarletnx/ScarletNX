@@ -1,0 +1,5 @@
+titulo: os tres jeitos de rodar no iPhone
+tipo: app
+variantes: modo=jit | modo=estatico | modo=livecontainer
+desempenho: 1
+corridas: 4
