@@ -711,6 +711,12 @@ msgstr ""
 msgid "Pick a keys file"
 msgstr ""
 
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Pick a game."
+msgstr ""
+
 #: src/gui/main.c
 msgid "tap the box to open the file picker"
 msgstr ""
@@ -1776,6 +1782,18 @@ msgid "Outside the app, Android checks every file access: games may run slower."
 msgstr ""
 
 #: src/gui/main.c
+msgid "JIT is on. Press Continue."
+msgstr ""
+
+#: src/gui/main.c
+msgid "StikDebug did not open. Open it yourself and enable JIT for ScarletNX."
+msgstr ""
+
+#: src/gui/main.c
+msgid "JIT is off and the game needs it. Enable it in StikDebug, then Continue."
+msgstr ""
+
+#: src/gui/main.c
 msgid "Overwrite users.ini? It is kept as users.ini.old"
 msgstr ""
 
@@ -1883,6 +1901,10 @@ msgstr ""
 
 #: src/gui/main.c
 msgid "Run Anyway"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Open StikDebug"
 msgstr ""
 
 #: src/gui/main.c
@@ -2866,6 +2888,10 @@ msgstr ""
 #: src/gui/main.c
 #, c-format
 msgid "Keys in use: %s. Keys dropped here are read before them"
+msgstr ""
+
+#: src/gui/main.c
+msgid "Choose a game"
 msgstr ""
 
 #: src/gui/main.c

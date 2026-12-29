@@ -714,6 +714,12 @@ msgstr "选取密钥文件."
 msgid "Pick a keys file"
 msgstr "选取密钥文件"
 
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Pick a game."
+msgstr ""
+
 #: src/gui/main.c
 msgid "tap the box to open the file picker"
 msgstr "轻触此框打开文件选择器"
@@ -1779,6 +1785,18 @@ msgid "Outside the app, Android checks every file access: games may run slower."
 msgstr "在应用之外，Android 会检查每次文件访问：游戏可能运行得更慢。"
 
 #: src/gui/main.c
+msgid "JIT is on. Press Continue."
+msgstr ""
+
+#: src/gui/main.c
+msgid "StikDebug did not open. Open it yourself and enable JIT for ScarletNX."
+msgstr ""
+
+#: src/gui/main.c
+msgid "JIT is off and the game needs it. Enable it in StikDebug, then Continue."
+msgstr ""
+
+#: src/gui/main.c
 msgid "Overwrite users.ini? It is kept as users.ini.old"
 msgstr ""
 
@@ -1887,6 +1905,10 @@ msgstr "仍然使用"
 #: src/gui/main.c
 msgid "Run Anyway"
 msgstr "仍然运行"
+
+#: src/gui/main.c
+msgid "Open StikDebug"
+msgstr ""
 
 #: src/gui/main.c
 msgid "Clean"
@@ -2870,6 +2892,10 @@ msgstr "密钥已安装在此：再次安装会替换它们"
 #, c-format
 msgid "Keys in use: %s. Keys dropped here are read before them"
 msgstr "使用中的密钥：%s。拖到这里的密钥会先于它们读取"
+
+#: src/gui/main.c
+msgid "Choose a game"
+msgstr ""
 
 #: src/gui/main.c
 msgid "Output"

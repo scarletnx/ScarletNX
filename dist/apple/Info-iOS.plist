@@ -35,6 +35,11 @@
 			</array>
 		</dict>
 	</dict>
+	<!-- StikDebug, which turns JIT on: SDL_OpenURL asks whether its link can open -->
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>stikjit</string>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>

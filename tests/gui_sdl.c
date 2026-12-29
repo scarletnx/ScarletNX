@@ -171,6 +171,7 @@ static bool record_url(const char* url) {
     return true;
 }
 /* a system whose file manager does not open */
+static bool jit_off(void) { return false; }
 static bool refuse_url(const char* url) {
     (void)url;
     return SDL_SetError("no file manager here");
@@ -12429,6 +12430,29 @@ int main(int argc, char** argv) {
                !has_arg(argv_got, "--out", NULL) && !has_arg(argv_got, "--outdir", NULL) &&
                !snx_path_within(app.data_dir, dump_folder) && !snx_path_within(dump_folder, app.data_dir));
         free(argv_got);
+        /* no JIT: asked before anything is prepared. Open StikDebug opens its link and stays, Back starts nothing,
+           Continue starts it */
+        bool (*url_was)(const char*) = app.open_url;
+        app.jit_on = jit_off;
+        app.open_url = record_url;
+        snprintf(app.jit_url, sizeof app.jit_url, "stikjit://enable-jit?bundle-id=test");
+        g_opened[0] = 0;
+        launch(&app, snx_strdup(dump), false);
+        assert(!launched(&app) && app.confirm.shown && app.confirm.ask == GUI_ASK_JIT && app.room_file);
+        render(&app);
+        shows(&app, "- Open StikDebug", yellow);
+        key(&app, SDLK_RETURN);
+        assert(!strcmp(g_opened, app.jit_url) && app.confirm.shown && app.confirm.ask == GUI_ASK_JIT && !launched(&app));
+        key(&app, SDLK_ESCAPE);
+        assert(!app.confirm.shown && !app.room_file && !launched(&app));
+        launch(&app, snx_strdup(dump), false);
+        key(&app, SDLK_DOWN);
+        key(&app, SDLK_RETURN);
+        assert(!app.confirm.shown && !app.room_file && launched(&app));
+        free(ran(&app, 0));
+        app.jit_on = NULL;
+        app.jit_ok = app.jit_failed = false;
+        app.open_url = url_was;
         assert(gui_settings_set(&app.settings, "extract", "on"));
         launch(&app, snx_strdup(dump), false);
         assert(!launched(&app) && app.confirm.shown && app.confirm.ask == GUI_ASK_ROOM && app.room_file);

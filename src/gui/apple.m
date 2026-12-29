@@ -195,6 +195,26 @@ static void metrics_start(NSURL* logs) {
 }
 #endif
 
+bool gui_apple_jit_on(void) {
+#if TARGET_OS_IPHONE
+    /* P_TRACED, as the code loader checks before it asks the debugger for memory (code_loader.c) */
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid()};
+    struct kinfo_proc info = {0};
+    size_t n = sizeof info;
+    return sysctl(mib, 4, &info, &n, NULL, 0) == 0 && (info.kp_proc.p_flag & P_TRACED);
+#else
+    return true;
+#endif
+}
+void gui_apple_jit_url(char* url, size_t size) {
+#if TARGET_OS_IPHONE
+    @autoreleasepool {
+        snprintf(url, size, "stikjit://enable-jit?bundle-id=%s", NSBundle.mainBundle.bundleIdentifier.UTF8String);
+    }
+#else
+    if (size) url[0] = 0;
+#endif
+}
 void gui_apple_stats(char* out, size_t size) {
 #if TARGET_OS_IPHONE
     @autoreleasepool { /* the main loop calls this each second, and the memory pressure queue too */
