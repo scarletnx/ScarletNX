@@ -84,7 +84,7 @@ static void* extent_alloc(ExtentHooks* h, void* new_addr, size_t size, size_t al
     (void)h, (void)arena;
     if (align < ALLOC_PAGE) align = ALLOC_PAGE;
     for (int tries = 0; tries < 8; tries++) {
-        u64 a = new_addr ? (u64)((u8*)new_addr - g_mem) : mem_find_free(g_alloc.lo, g_alloc.hi, size, align);
+        u64 a = new_addr ? GA(new_addr) : mem_find_free(g_alloc.lo, g_alloc.hi, size, align);
         if (!a || a < g_alloc.lo || a + size > g_alloc.hi) return NULL;
         int r = mem_map(a, size, MS_NORMAL, PERM_RW);
         if (!r) {
@@ -99,7 +99,7 @@ static void* extent_alloc(ExtentHooks* h, void* new_addr, size_t size, size_t al
 }
 static bool extent_dalloc(ExtentHooks* h, void* addr, size_t size, bool committed, unsigned arena) {
     (void)h, (void)committed, (void)arena;
-    if (mem_unmap((u64)((u8*)addr - g_mem), size)) return true; /* kept: jemalloc retains it */
+    if (mem_unmap(GA(addr), size)) return true; /* kept: jemalloc retains it */
     atomic_fetch_sub_explicit(&g_alloc.mapped, size, memory_order_relaxed);
     return false;
 }
@@ -286,7 +286,7 @@ static void* own_block(u64 a, const char* by) {
             (unsigned long long)a);
     return NULL;
 }
-static u64 guest(const void* p) { return p ? (u64)((const u8*)p - g_mem) : 0; }
+static u64 guest(const void* p) { return p ? GA(p) : 0; }
 /* the power of two that is align or the next above it, 63 at most: operator new's alignment is whatever the game
    passes, and above 2^63 there is no power of two to reach */
 static int lg(u64 align) {

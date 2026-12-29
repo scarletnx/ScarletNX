@@ -31,6 +31,7 @@ typedef struct {
     u64 alias, alias_size;
     u64 stack, stack_size;
     u64 kern, kern_end; /* the kernel's own pages (TLS) */
+    u64 alias_virtual;  /* the alias region's size GetInfo reports when it is larger than the host backs: 0, alias_size */
 } MemLayout;
 #define AS_BASE    (g_layout.base)
 #define AS_END     (g_layout.end)
@@ -45,10 +46,38 @@ typedef struct {
 /* where a 32-bit process's first module goes */
 #define AS32_CODE_BASE 0x200000ull
 
-/* the host address of guest address a. In integers: under NCE g_mem is 0, and a pointer made by adding to a null one
-   is undefined, which lets the compiler take any pointer GP makes for non-null exactly when g_mem is, and drop the
-   checks of it (one game's every program bind went empty that way) */
-#define GP(a) ((u8*)(uintptr_t)((uintptr_t)g_mem + (u64)(a)))
+/* the host address of guest address a, and its inverse GA(p). In integers: under NCE g_mem is 0, and a pointer made by
+   adding to a null one is undefined, which lets the compiler take any pointer GP makes for non-null exactly when g_mem
+   is, and drop the checks of it (one game's every program bind went empty that way) */
+#define MEM_SEG_SHIFT 28u
+#define MEM_SEG_SIZE  (1ull << MEM_SEG_SHIFT)
+#define MEM_SEG_MASK  (MEM_SEG_SIZE - 1)
+#define MEM_SEG_COUNT 512u
+#define MEM_REV_COUNT 64u
+#ifdef __APPLE__
+#include <TargetConditionals.h>
+#endif
+extern u8* g_mem;
+#if defined(__APPLE__) && TARGET_OS_IOS
+extern u8* g_mem_seg[MEM_SEG_COUNT];
+extern u64 g_mem_rev[MEM_REV_COUNT];
+extern int g_mem_seg_on;
+static inline u8* mem_gp(u64 a) {
+    return g_mem_seg_on ? (u8*)(uintptr_t)((uintptr_t)g_mem_seg[(a >> MEM_SEG_SHIFT) & (MEM_SEG_COUNT - 1)] + a)
+                        : (u8*)(uintptr_t)((uintptr_t)g_mem + a);
+}
+static inline u64 mem_ga(const void* p) {
+    u64 off = (u64)((const u8*)p - g_mem);
+    return g_mem_seg_on ? (g_mem_rev[off >> MEM_SEG_SHIFT] | (off & MEM_SEG_MASK)) : off;
+}
+static inline u8* mem_cpu_base(void) { return (u8*)g_mem_seg; }
+#else
+static inline u8* mem_gp(u64 a) { return (u8*)(uintptr_t)((uintptr_t)g_mem + a); }
+static inline u64 mem_ga(const void* p) { return (u64)((const u8*)p - g_mem); }
+static inline u8* mem_cpu_base(void) { return g_mem; }
+#endif
+#define GP(a) mem_gp((u64)(a))
+#define GA(p) mem_ga(p)
 
 /* a run of pages with one state, permission and attribute (QueryMemory's MemoryInfo, less the address width) */
 typedef struct {
@@ -108,6 +137,8 @@ void mem_layout36(void);
 void mem_layout_large_heap(void);
 /* An Ounce program's larger alias region (EXPERIMENT), after mem_layout_large_heap */
 void mem_layout_ounce_alias(void);
+/* the layout of a game with a system resource size (VAMM), once the program's metadata says so: before mem_init */
+void mem_layout_vamm(void);
 /* The guest's address space reserved now, the largest tier the system gives from the console's 128 GiB down to 5 GiB,
    each refused one said: before the game's code takes a share of a small one. mem_init finds it kept, and sets its
    written-page tracking up once the settings are read (plat_vm_track) */

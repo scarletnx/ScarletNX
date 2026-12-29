@@ -104,10 +104,13 @@ u64 mem_total(void) {
     u64 total = pool();
     return g_hle.svcmem.fit && g_hle.svcmem.fit < total ? g_hle.svcmem.fit : total;
 }
-/* the most memory a process may have: Mesosphere's m_max_process_memory, the heap region's size. A 32-bit process
-   gets 2 GiB without an alias region and 1 GiB with one, however large the application pool is; a game that asks
-   GetInfo for the total and sets its heap to nearly all of it would otherwise ask for more than its heap region */
-static u64 reach(u64 total) { return total < HEAP_SIZE ? total : HEAP_SIZE; }
+/* A conventional process sizes its heap from GetInfo. Compact VAMM instead maps physical pages in
+   the alias region. Count its backing once, regardless of how much virtual space the segments span. */
+static int compact_vamm(void) { return g_layout.alias_virtual && AS_END > AS_SIZE; }
+static u64 reach(u64 total) {
+    u64 limit = compact_vamm() ? ALIAS_SIZE : HEAP_SIZE;
+    return total < limit ? total : limit;
+}
 /* The most memory a process may have, never below what it already holds: no console reports a process that used more
    than its total, and a game that subtracts the two (the SDK does, at its start, for the heap's size) would take the
    difference as an unsigned size. The Auto fit can measure less than the process's own system resource, which made
@@ -203,6 +206,7 @@ u64 used_memory(void) {
 /* what the heap and physical memory may use between them */
 static u64 heap_budget(void) {
     u64 fixed = g_code_memory + g_main_stack_size + g_hle.kernel.sysres_size, total = mem_total();
+    if (compact_vamm()) total = reach(total);
     return fixed < total ? total - fixed : 0;
 }
 static u32 mem_result(int r) {
@@ -247,7 +251,8 @@ static u32 check_physical(u64 addr, u64 size) {
     R_UNLESS(size && !(size & 0xFFF), SNX_RC_SVC_INVALID_SIZE);
     R_UNLESS(addr + size > addr, SNX_RC_SVC_INVALID_MEMORY_REGION);
     R_UNLESS(g_hle.kernel.sysres_size, SNX_RC_SVC_INVALID_STATE);
-    R_UNLESS(in_region(addr, size, ALIAS_BASE, ALIAS_SIZE), SNX_RC_SVC_INVALID_MEMORY_REGION);
+    R_UNLESS(in_region(addr, size, ALIAS_BASE, g_layout.alias_virtual ? g_layout.alias_virtual : ALIAS_SIZE),
+             SNX_RC_SVC_INVALID_MEMORY_REGION);
     R_SUCCEED();
 }
 u32 svc_map_physical(u64 addr, u64 size) {
@@ -310,7 +315,8 @@ static int code_view_ok(u64 a, u64 size, u32 attr_mask) {
    or as a code view (svcMapProcessCodeMemory's) */
 static u32 view_state(u64 dst, u64 size) {
     if (can_contain(dst, size, MS_STACK)) return MS_STACK;
-    if (ALIAS_SIZE && in_region(dst, size, ALIAS_BASE, ALIAS_SIZE)) return MS_NORMAL;
+    if (ALIAS_SIZE && in_region(dst, size, ALIAS_BASE, g_layout.alias_virtual ? g_layout.alias_virtual : ALIAS_SIZE))
+        return MS_NORMAL;
     return 0;
 }
 /* whether a view's dst is still mapped as it was: a view whose dst is gone is stale, and its source's lock has no
@@ -557,7 +563,8 @@ static u32 check_map_memory(u64 dst, u64 src, u64 size, u32* state) {
     R_UNLESS(in_region(src, size, 0, AS_END), SNX_RC_SVC_INVALID_CURRENT_MEMORY);
     if (can_contain(dst, size, MS_STACK))
         *state = MS_STACK;
-    else if (ALIAS_SIZE && in_region(dst, size, ALIAS_BASE, ALIAS_SIZE))
+    else if (ALIAS_SIZE &&
+             in_region(dst, size, ALIAS_BASE, g_layout.alias_virtual ? g_layout.alias_virtual : ALIAS_SIZE))
         *state = MS_NORMAL;
     else
         R_THROW(SNX_RC_SVC_INVALID_MEMORY_REGION);

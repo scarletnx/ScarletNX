@@ -740,7 +740,7 @@ u32 kthread_create(u64 entry, u64 arg, u64 stack_top, int prio, int core, KThrea
     t->tls = tls_alloc_nl();
     klock_unlock();
 
-    t->cpu.mem = g_mem;
+    t->cpu.mem = mem_cpu_base();
     t->cpu.disp = g_disp;
     t->cpu.code_lo = g_code_lo;
     t->cpu.code_hi = g_code_hi;
@@ -1035,7 +1035,7 @@ static void thread_resume_main(void* p) {
     thread_run(t, g_arm_mod ? t->arm.r[15] : t->cpu.pc);
 }
 void kthread_resume(KThread* t) {
-    t->cpu.mem = g_mem;
+    t->cpu.mem = mem_cpu_base();
     t->cpu.disp = g_disp;
     t->cpu.code_lo = g_code_lo;
     t->cpu.code_hi = g_code_hi;

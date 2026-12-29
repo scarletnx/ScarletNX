@@ -213,12 +213,99 @@ static int debugger_attached(void) {
     return sysctl(mib, 4, &kp, &n, NULL, 0) == 0 && (kp.kp_proc.p_flag & P_TRACED);
 }
 
+/* Where an iOS app's code can run: below the address space of an app without the jumbo one (arm64's
+   MACH_VM_MAX_ADDRESS without it). */
+#define IOS_EXEC_TOP 0xfc0000000ull
+
+/* the free runs below IOS_EXEC_TOP, for the log: how many there are, the largest and where it starts */
+static void ios_low_runs(size_t* runs, size_t* largest, size_t* largest_at) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    size_t end = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS
+                     ? (size_t)info.min_address
+                     : 0;
+    vm_address_t at = (vm_address_t)end;
+    *runs = *largest = *largest_at = 0;
+    while (end < IOS_EXEC_TOP) {
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t region;
+        mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object;
+        int found = vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_COUNT_64, (vm_region_info_t)&region,
+                                 &n, &object) == KERN_SUCCESS;
+        size_t stop = found && (size_t)at < IOS_EXEC_TOP ? (size_t)at : IOS_EXEC_TOP;
+        if (stop > end) {
+            ++*runs;
+            if (stop - end > *largest) *largest = stop - end, *largest_at = end;
+        }
+        if (!found) break;
+        end = (size_t)at + size;
+        at += size;
+    }
+}
+
+static struct {
+    vm_address_t at;
+    vm_size_t size;
+} g_ios_hold;
+[[gnu::constructor]] static void ios_hold_low(void) {
+    for (vm_size_t size = 1024ull << 20; size >= 512ull << 20; size -= 128ull << 20) {
+        vm_address_t at = 0;
+        if (vm_allocate(mach_task_self(), &at, size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) continue;
+        if ((size_t)at + size <= IOS_EXEC_TOP) {
+            g_ios_hold.at = at, g_ios_hold.size = size;
+            return;
+        }
+        vm_deallocate(mach_task_self(), at, size);
+        return;
+    }
+}
+
 /* The arena on iOS. The debugger prepares the whole arena as one region (read-execute), and code and read-only data
    are written through a read-write alias of their part of it (vm_remap, then vm_protect), which every load goes
    through. The data region is the region's tail, given back and mapped again as ordinary memory at the same place:
    the pages after a debugger's region are not always free (an arena of a device's app found them taken), and this way
    the three regions stay one arena's reach apart whatever is around it. The debugger can be let go after this: the
    prepared pages stay executable, and what is written into them later runs. 0, or -1 with the reason in error */
+/* find and map a free run below IOS_EXEC_TOP within ADRP reach (+-2 GiB) of near, for RODATA+DATA when split */
+static vm_address_t ios_alloc_near(size_t need, const void* near) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    size_t end = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS
+                     ? (size_t)info.min_address
+                     : 0;
+    vm_address_t at = (vm_address_t)end;
+    size_t ref = (size_t)near;
+    while (end < IOS_EXEC_TOP) {
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t region;
+        mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object;
+        int found = vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&region,
+                                 &n, &object) == KERN_SUCCESS;
+        size_t stop = found && (size_t)at < IOS_EXEC_TOP ? (size_t)at : IOS_EXEC_TOP;
+        if (stop > end && stop - end >= need) {
+            size_t lo = end, hi = stop - need;
+            size_t dist_lo = lo > ref ? lo - ref : ref - lo;
+            if (dist_lo <= (3584ull << 20)) {
+                vm_address_t addr = (vm_address_t)lo;
+                if (vm_allocate(mach_task_self(), &addr, need, VM_FLAGS_FIXED) == KERN_SUCCESS) return addr;
+            }
+            if (hi > lo) {
+                size_t dist_hi = hi > ref ? hi - ref : ref - hi;
+                if (dist_hi <= (3584ull << 20)) {
+                    vm_address_t addr = (vm_address_t)hi;
+                    if (vm_allocate(mach_task_self(), &addr, need, VM_FLAGS_FIXED) == KERN_SUCCESS) return addr;
+                }
+            }
+        }
+        if (!found) break;
+        end = (size_t)at + size;
+        at += size;
+    }
+    return 0;
+}
+
 static int ios_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
     size_t code = loader->region[DATA].start; /* CODE and RODATA */
     vm_address_t alias = 0;
@@ -232,14 +319,162 @@ static int ios_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
     fprintf(stderr, "jit arena: debugger attached, asking it for %lu MiB (CODE %lu, RODATA %lu, DATA %lu MiB)\n",
             (unsigned long)(loader->reserved >> 20), (unsigned long)(loader->region[CODE].size >> 20),
             (unsigned long)(loader->region[RODATA].size >> 20), (unsigned long)(loader->region[DATA].size >> 20));
-    unsigned char* base = (unsigned char*)ios_jit_prepare(NULL, loader->reserved);
+    if (g_ios_hold.size) {
+        fprintf(stderr, "jit arena: gives back the %lu MiB held at %#lx since the start\n",
+                (unsigned long)(g_ios_hold.size >> 20), (unsigned long)g_ios_hold.at);
+        vm_deallocate(mach_task_self(), g_ios_hold.at, g_ios_hold.size);
+        g_ios_hold.size = 0;
+    } else {
+        fprintf(stderr, "jit arena: no low address space was held at the start\n");
+    }
+    size_t runs, largest, largest_at;
+    ios_low_runs(&runs, &largest, &largest_at);
+    fprintf(stderr, "jit arena: below %#llx, %lu free runs, the largest %lu MiB at %#lx\n", IOS_EXEC_TOP,
+            (unsigned long)runs, (unsigned long)(largest >> 20), (unsigned long)largest_at);
+    int split = loader->reserved > largest;
+    if (split && loader->region[CODE].size > largest) {
+        size_t remaining = loader->region[CODE].size + ((size_t)8 << 20); /* a chunk's tail may stay empty: objects don't straddle */
+        loader->ncode = 0;
+        /* rodata and data first: the chunks take the large free runs, and nothing small is left for them after */
+        size_t pre_sz = loader->region[RODATA].size + loader->region[DATA].size;
+        vm_address_t pre = ios_alloc_near(pre_sz, (const void*)largest_at);
+        fprintf(stderr, "jit arena: rodata and data (%lu MiB) reserved first at %#lx\n", (unsigned long)(pre_sz >> 20),
+                (unsigned long)pre);
+        while (remaining > 0 && loader->ncode < 16) {
+            ios_low_runs(&runs, &largest, &largest_at);
+            size_t max_chunk = largest & ~(loader->page - 1);
+            size_t ask = remaining <= max_chunk ? remaining : max_chunk;
+            if (!ask) {
+                snprintf(error, error_size, "no free run below %#llx for remaining %lu MiB of code", IOS_EXEC_TOP,
+                         (unsigned long)(remaining >> 20));
+                return -1;
+            }
+            fprintf(stderr, "jit arena: chunk %d asking for %lu MiB (largest %lu MiB at %#lx)\n", loader->ncode,
+                    (unsigned long)(ask >> 20), (unsigned long)(largest >> 20), (unsigned long)largest_at);
+            unsigned char* cbase = (unsigned char*)ios_jit_prepare(NULL, ask);
+            fprintf(stderr, "jit arena: chunk %d debugger answered %p\n", loader->ncode, (void*)cbase);
+            if (!cbase || cbase == (unsigned char*)(size_t)-1 || (size_t)cbase % loader->page) {
+                snprintf(error, error_size, "the debugger did not prepare %lu MiB of code memory",
+                         (unsigned long)(ask >> 20));
+                return -1;
+            }
+            if ((size_t)cbase + ask > IOS_EXEC_TOP) {
+                snprintf(error, error_size,
+                         "the debugger put %lu MiB of code memory at %p, above %#llx (largest free run %lu MiB)",
+                         (unsigned long)(ask >> 20), (void*)cbase, IOS_EXEC_TOP, (unsigned long)(largest >> 20));
+                return -1;
+            }
+            SnxCodeRegion* ch = &loader->code_chunks[loader->ncode++];
+            ch->base = cbase;
+            ch->size = ask;
+            ch->used = 0;
+            remaining -= ask;
+        }
+        if (remaining > 0) {
+            snprintf(error, error_size, "needed more than 16 code chunks (%lu MiB left)",
+                     (unsigned long)(remaining >> 20));
+            return -1;
+        }
+        loader->base = loader->code_chunks[0].base;
+        loader->region[CODE] = loader->code_chunks[0];
+        /* reserve RODATA and DATA near CODE before vm_remap aliases consume low VA space */
+        size_t ro_data_sz = loader->region[RODATA].size + loader->region[DATA].size;
+        vm_address_t ro_data = pre;
+        if (ro_data) {
+            vm_address_t data = ro_data + loader->region[RODATA].size;
+            kern_return_t kr = vm_protect(mach_task_self(), data, loader->region[DATA].size, FALSE, VM_PROT_NONE);
+            if (kr != KERN_SUCCESS) {
+                snprintf(error, error_size, "cannot protect the code arena's data (%d)", (int)kr);
+                return -1;
+            }
+            loader->region[RODATA].base = (unsigned char*)ro_data;
+            loader->region[RODATA].write = (unsigned char*)ro_data;
+            loader->region[DATA].base = (unsigned char*)data;
+            loader->region[DATA].write = (unsigned char*)data;
+        } else {
+            vm_address_t ro = ios_alloc_near(loader->region[RODATA].size, loader->base);
+            vm_address_t data = ro ? ios_alloc_near(loader->region[DATA].size, loader->base) : 0;
+            if (!ro || !data) {
+                snprintf(error, error_size, "cannot reserve %lu MiB for rodata and data near %p",
+                         (unsigned long)(ro_data_sz >> 20), (void*)loader->base);
+                return -1;
+            }
+            kern_return_t kr = vm_protect(mach_task_self(), data, loader->region[DATA].size, FALSE, VM_PROT_NONE);
+            if (kr != KERN_SUCCESS) {
+                snprintf(error, error_size, "cannot protect the code arena's data (%d)", (int)kr);
+                return -1;
+            }
+            loader->region[RODATA].base = (unsigned char*)ro;
+            loader->region[RODATA].write = (unsigned char*)ro;
+            loader->region[DATA].base = (unsigned char*)data;
+            loader->region[DATA].write = (unsigned char*)data;
+        }
+        for (int c = 0; c < loader->ncode; ++c) {
+            SnxCodeRegion* ch = &loader->code_chunks[c];
+            vm_address_t calias = 0;
+            kern_return_t kr = vm_remap(mach_task_self(), &calias, ch->size, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                                        (vm_address_t)ch->base, FALSE, &cur, &max, VM_INHERIT_NONE);
+            if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), calias, ch->size, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+            if (kr != KERN_SUCCESS) {
+                snprintf(error, error_size, "cannot map prepared code chunk writable (%d)", (int)kr);
+                return -1;
+            }
+            ch->write = (unsigned char*)calias;
+        }
+        loader->region[CODE] = loader->code_chunks[0];
+        fprintf(stderr, "jit arena: %d code chunks ready, rodata at %p, data at %p\n", loader->ncode,
+                (void*)loader->region[RODATA].base, (void*)loader->region[DATA].base);
+        return 0;
+    }
+    size_t ask = split ? loader->region[CODE].size : loader->reserved;
+    if (split)
+        fprintf(stderr, "jit arena: splitting CODE (%lu MiB) from RODATA+DATA (%lu MiB)\n",
+                (unsigned long)(ask >> 20),
+                (unsigned long)((loader->region[RODATA].size + loader->region[DATA].size) >> 20));
+    unsigned char* base = (unsigned char*)ios_jit_prepare(NULL, ask);
     fprintf(stderr, "jit arena: the debugger answered %p\n", (void*)base);
     if (!base || base == (unsigned char*)(size_t)-1 || (size_t)base % loader->page) {
-        snprintf(error, error_size, "the debugger did not prepare %lu MiB of code memory",
-                 (unsigned long)(loader->reserved >> 20));
+        snprintf(error, error_size, "the debugger did not prepare %lu MiB of code memory", (unsigned long)(ask >> 20));
+        return -1;
+    }
+    if ((size_t)base + ask > IOS_EXEC_TOP) {
+        snprintf(error, error_size,
+                 "the debugger put the %lu MiB of code memory at %p, above %#llx, where iOS does not run code (the "
+                 "largest free run below it is %lu MiB)",
+                 (unsigned long)(ask >> 20), (void*)base, IOS_EXEC_TOP, (unsigned long)(largest >> 20));
         return -1;
     }
     loader->base = base;
+    if (split) {
+        size_t ro_data_sz = loader->region[RODATA].size + loader->region[DATA].size;
+        kern_return_t kr = vm_remap(mach_task_self(), &alias, ask, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
+                                    (vm_address_t)base, FALSE, &cur, &max, VM_INHERIT_NONE);
+        if (kr == KERN_SUCCESS) kr = vm_protect(mach_task_self(), alias, ask, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+        if (kr != KERN_SUCCESS) {
+            snprintf(error, error_size, "cannot map the prepared code memory writable (%d)", (int)kr);
+            return -1;
+        }
+        vm_address_t ro_data = ios_alloc_near(ro_data_sz, base);
+        if (!ro_data) {
+            snprintf(error, error_size, "cannot reserve %lu MiB for rodata and data near %p",
+                     (unsigned long)(ro_data_sz >> 20), (void*)base);
+            return -1;
+        }
+        vm_address_t data = ro_data + loader->region[RODATA].size;
+        kr = vm_protect(mach_task_self(), data, loader->region[DATA].size, FALSE, VM_PROT_NONE);
+        if (kr != KERN_SUCCESS) {
+            snprintf(error, error_size, "cannot protect the code arena's data (%d)", (int)kr);
+            return -1;
+        }
+        loader->region[CODE].base = base;
+        loader->region[CODE].write = (unsigned char*)alias;
+        loader->region[RODATA].base = (unsigned char*)ro_data;
+        loader->region[RODATA].write = (unsigned char*)ro_data;
+        loader->region[DATA].base = (unsigned char*)data;
+        loader->region[DATA].write = (unsigned char*)data;
+        fprintf(stderr, "jit arena: split write alias at %p, rodata+data at %p\n", (void*)alias, (void*)ro_data);
+        return 0;
+    }
     kern_return_t kr = vm_remap(mach_task_self(), &alias, code, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
                                 (vm_address_t)base, FALSE,
                   &cur, &max, VM_INHERIT_NONE);
@@ -249,7 +484,10 @@ static int ios_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
         return -1;
     }
     fprintf(stderr, "jit arena: write alias at %p (current %d, maximum %d)\n", (void*)alias, (int)cur, (int)max);
-    for (int i = CODE; i <= RODATA; ++i) loader->region[i].write = (unsigned char*)alias + loader->region[i].start;
+    for (int i = CODE; i <= RODATA; ++i) {
+        loader->region[i].base = base + loader->region[i].start;
+        loader->region[i].write = (unsigned char*)alias + loader->region[i].start;
+    }
     vm_address_t data = (vm_address_t)(base + loader->region[DATA].start);
     /* the tail as read-write where it is first (it drops the execute right only), and when the system refuses, given
        back and mapped again as ordinary memory. The pages are zeroed: the debugger touched each one */
@@ -275,6 +513,7 @@ static int ios_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
         return -1;
     }
     fprintf(stderr, "jit arena: data at %p ready\n", (void*)data);
+    loader->region[DATA].base = base + loader->region[DATA].start;
     loader->region[DATA].write = base + loader->region[DATA].start;
     return 0;
 }
@@ -522,6 +761,8 @@ static SnxCodeLoader* new_loader(size_t reserve, const size_t* sizes, unsigned m
     }
     loader->region[DATA].write = loader->base + loader->region[DATA].start;
 #endif
+    for (i = CODE; i < REGIONS; ++i)
+        if (!loader->region[i].base) loader->region[i].base = loader->base + loader->region[i].start;
     /* PowerPC64: every load's code keeps the arena's one TOC in r2, so a call or a jump from one load to another needs
        no r2 of its own. A call out of the arena would (the runtime's functions have their TOC): loaded code reaches
        the runtime through pointers only (RtAPI), called with r2 saved around them. The arena's middle
@@ -548,10 +789,34 @@ void snx_code_loader_free(SnxCodeLoader* loader) {
 #else
     /* the read-write views, where they are mappings of their own (macOS writes the arena itself: apple_arena) */
     {
-        for (int i = CODE; i <= RODATA; ++i)
-            if (loader->region[i].write && loader->region[i].write != loader->base + loader->region[i].start)
-                munmap(loader->region[i].write, loader->region[i].size);
-        if (loader->base) plat_mem_release(loader->base, loader->reserved); /* the arena's views with it */
+        if (loader->ncode > 1) {
+            for (int c = 0; c < loader->ncode; ++c) {
+                if (loader->code_chunks[c].write) munmap(loader->code_chunks[c].write, loader->code_chunks[c].size);
+                if (loader->code_chunks[c].base)
+                    plat_mem_release(loader->code_chunks[c].base, loader->code_chunks[c].size);
+            }
+            if (loader->region[RODATA].base) {
+                if (loader->region[DATA].base == loader->region[RODATA].base + loader->region[RODATA].size)
+                    plat_mem_release(loader->region[RODATA].base,
+                                     loader->region[RODATA].size + loader->region[DATA].size);
+                else {
+                    plat_mem_release(loader->region[RODATA].base, loader->region[RODATA].size);
+                    if (loader->region[DATA].base)
+                        plat_mem_release(loader->region[DATA].base, loader->region[DATA].size);
+                }
+            }
+        } else {
+            for (int i = CODE; i <= RODATA; ++i)
+                if (loader->region[i].write && loader->region[i].write != loader->base + loader->region[i].start &&
+                    loader->region[i].write != loader->region[i].base)
+                    munmap(loader->region[i].write, loader->region[i].size);
+            if (loader->region[RODATA].base &&
+                loader->region[RODATA].base != loader->base + loader->region[RODATA].start) {
+                plat_mem_release(loader->region[RODATA].base, loader->region[RODATA].size + loader->region[DATA].size);
+                if (loader->base) plat_mem_release(loader->base, loader->region[CODE].size);
+            } else if (loader->base)
+                plat_mem_release(loader->base, loader->reserved); /* the arena's views with it */
+        }
     }
 #endif
     snx_link_names_free(&loader->symbols);
@@ -620,20 +885,26 @@ size_t snx_code_used(const SnxCodeLoader* loader) {
 }
 
 unsigned char* snx_code_at(const SnxCodeLoader* loader, uint64_t address) {
-    size_t offset = (size_t)(address - (uint64_t)(size_t)loader->base);
-    const Region* r = &loader->region[offset >= loader->region[DATA].start     ? DATA
-                                      : offset >= loader->region[RODATA].start ? RODATA
-                                                                               : CODE];
-    return r->write + (offset - r->start);
+    for (int c = 0; c < loader->ncode; ++c) {
+        const Region* r = &loader->code_chunks[c];
+        uint64_t base = (uint64_t)(size_t)r->base;
+        if (address >= base && address < base + r->size) return r->write + (size_t)(address - base);
+    }
+    for (int i = CODE; i < REGIONS; ++i) {
+        const Region* r = &loader->region[i];
+        uint64_t base = (uint64_t)(size_t)r->base;
+        if (address >= base && address < base + r->size) return r->write + (size_t)(address - base);
+    }
+    return NULL;
 }
 
 uint64_t snx_code_next_free(const SnxCodeLoader* loader, int region) {
-    return (uint64_t)(size_t)loader->base + loader->region[region].start + loader->region[region].used;
+    return (uint64_t)(size_t)loader->region[region].base + loader->region[region].used;
 }
 
 /* data pages become read-write as loads reach them; pages that are stay so, used or not */
 int snx_code_commit(SnxCodeLoader* loader, uint64_t end, char* error, size_t error_size) {
-    uint64_t start = (uint64_t)(size_t)loader->base + loader->region[DATA].start;
+    uint64_t start = (uint64_t)(size_t)loader->region[DATA].base;
     uint64_t need = snx_align_up(end - start, loader->page);
     if (need <= loader->committed) return 0;
     if (plat_mem_protect(loader->region[DATA].write + loader->committed, need - loader->committed,
@@ -689,8 +960,14 @@ static int sync_threads(char* error, size_t error_size) {
    with the DSBs and the ISB around it; Apple's data caches need no cleaning for instruction fetch (libplatform's
    sys_dcache_flush is a DSB alone) */
 int snx_code_publish(const SnxCodeLoader* loader, uint64_t start, uint64_t end, char* error, size_t error_size) {
-    if (end <= start) return 0;
-    snx_vm_flush_code((void*)(size_t)start, (size_t)(end - start));
+    if (loader->ncode > 1) {
+        for (int c = 0; c < loader->ncode; ++c)
+            if (loader->code_chunks[c].used)
+                snx_vm_flush_code(loader->code_chunks[c].base, loader->code_chunks[c].used);
+    } else {
+        if (end <= start) return 0;
+        snx_vm_flush_code((void*)(size_t)start, (size_t)(end - start));
+    }
     /* and every other core of the process drops what it fetched before (can_publish) */
 #if defined(__linux__) && defined(__aarch64__) && defined(__NR_membarrier)
     if (loader->machine == HOST_MACHINE) syscall(__NR_membarrier, MEMBARRIER_SYNC_CORE, 0u, 0);
@@ -1170,7 +1447,8 @@ static int load(SnxCodeLoader* loader, const SnxLinkInput* inputs, size_t count,
     kind_address[SNX_ELF_BSS] = snx_align_up(start[DATA] + kind_size[SNX_ELF_DATA], kind_align[SNX_ELF_BSS]);
     end[DATA] = kind_address[SNX_ELF_BSS] + kind_size[SNX_ELF_BSS];
     for (size_t i = 0; i < REGIONS; ++i) {
-        uint64_t limit = ld.arena_start + loader->region[i].start + loader->region[i].size;
+        if (i == CODE && loader->ncode > 1) continue;
+        uint64_t limit = (uint64_t)(size_t)loader->region[i].base + loader->region[i].size;
         if (end[i] > limit) {
             snprintf(error, error_size, "the code arena's %s is full (%lu KiB)", region_names[i],
                      (unsigned long)(loader->region[i].size >> 10));
@@ -1183,8 +1461,53 @@ static int load(SnxCodeLoader* loader, const SnxLinkInput* inputs, size_t count,
        went out and nothing runs there. Between functions and in unused stubs, an instruction that traps: int3 on
        x86-64, UDF #0 (all zero bits) on AArch64 */
     snx_code_writable(1);
-    memset(at(loader, next_free(loader, CODE)), ld.machine == EM_AARCH64 || ld.machine == EM_PPC64 ? 0 : 0xCC,
-           (size_t)(end[CODE] - next_free(loader, CODE)));
+    if (loader->ncode > 1) {
+        int c = 0;
+        size_t chunk_start[16];
+        for (int k = 0; k < loader->ncode; ++k) chunk_start[k] = loader->code_chunks[k].used;
+        for (size_t i = 0; i < count; ++i) {
+            SnxElfObject* o = &ld.objs[i];
+            size_t obj_sz = 0, v_sz = o->veneers ? SNX_ELF_VENEER_SIZE * (size_t)o->veneers : 0;
+            for (size_t j = 0; j < o->eh->e_shnum; ++j)
+                if (o->kind[j] == SNX_ELF_TEXT) {
+                    size_t align = o->sh[j].sh_addralign ? o->sh[j].sh_addralign : 1;
+                    obj_sz = (obj_sz + align - 1) & ~(align - 1);
+                    obj_sz += o->sh[j].sh_size;
+                }
+            if (v_sz) obj_sz = ((obj_sz + 3) & ~(size_t)3) + v_sz;
+            size_t off = (loader->code_chunks[c].used + CODE_LINE - 1) & ~(size_t)(CODE_LINE - 1);
+            while (off + obj_sz > loader->code_chunks[c].size) {
+                ++c;
+                if (c >= loader->ncode) {
+                    snprintf(error, error_size, "the split code chunks are full");
+                    snx_code_writable(0);
+                    goto done;
+                }
+                off = (loader->code_chunks[c].used + CODE_LINE - 1) & ~(size_t)(CODE_LINE - 1);
+            }
+            uint64_t rel_base = (uint64_t)(size_t)loader->code_chunks[c].base - start[CODE];
+            for (size_t j = 0; j < o->eh->e_shnum; ++j)
+                if (o->kind[j] == SNX_ELF_TEXT) {
+                    size_t align = o->sh[j].sh_addralign ? o->sh[j].sh_addralign : 1;
+                    off = (off + align - 1) & ~(align - 1);
+                    o->position[j] = rel_base + off;
+                    off += o->sh[j].sh_size;
+                }
+            if (v_sz) {
+                off = (off + 3) & ~(size_t)3;
+                o->island = rel_base + off;
+                off += v_sz;
+            }
+            loader->code_chunks[c].used = off;
+        }
+        for (int k = 0; k < loader->ncode; ++k)
+            if (loader->code_chunks[k].used > chunk_start[k])
+                memset(loader->code_chunks[k].write + chunk_start[k], 0,
+                       loader->code_chunks[k].used - chunk_start[k]);
+    } else {
+        memset(at(loader, next_free(loader, CODE)), ld.machine == EM_AARCH64 || ld.machine == EM_PPC64 ? 0 : 0xCC,
+               (size_t)(end[CODE] - next_free(loader, CODE)));
+    }
     memset(at(loader, next_free(loader, RODATA)), 0, (size_t)(end[RODATA] - next_free(loader, RODATA)));
     memset(at(loader, next_free(loader, DATA)), 0, (size_t)(end[DATA] - next_free(loader, DATA)));
     for (size_t i = 0; i < count; ++i) {
@@ -1222,7 +1545,8 @@ static int load(SnxCodeLoader* loader, const SnxLinkInput* inputs, size_t count,
     loader->abi = abi;
     /* a region the unit put nothing into keeps its next free byte, so an empty load uses nothing */
     for (size_t i = 0; i < REGIONS; ++i)
-        if (end[i] > start[i]) loader->region[i].used = (size_t)(end[i] - ld.arena_start - loader->region[i].start);
+        if (!(i == CODE && loader->ncode > 1) && end[i] > start[i])
+            loader->region[i].used = (size_t)(end[i] - (uint64_t)(size_t)loader->region[i].base);
     /* another machine's objects (a test's) run nowhere here, nor does GDB debug them */
     if (loader->machine == HOST_MACHINE)
         for (size_t i = 0; i < count; ++i) gdb_register(loader, &ld.objs[i]);

@@ -68,8 +68,11 @@ typedef double f64;
   19: the module's route list names the SDK functions the runtime now answers natively (nn::fs, time, pl, ngc,
       nsd, prepo, codec). The contract is as it was: a module made before calls the SDK's own code there, which
       opens services the runtime no longer serves (a fatal at pctl), so the number rises and every game is made
-      again. */
-#define SNX_ABI 19
+      again.
+  20: on iOS the exclusives, the atomics and DC ZVA of a game made before took the guest's address from CPU.mem as if
+      it were the memory's base, where CPU.mem is the segment table; the contract is as it was, and the games are
+      made again. */
+#define SNX_ABI 20
 
 #if defined(_WIN32)
 #define SNX_EXPORT __declspec(dllexport)

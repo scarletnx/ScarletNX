@@ -1003,6 +1003,43 @@ static void test_files_room(void) {
     CHECK(mem_files_room("/tmp", 2ull << 30, out, sizeof out) == 0 &&
           !strcmp(out, "3072 MiB free on the disk of /tmp, 2048 needed"));
 }
+static void test_vamm_budget(void) {
+    MemLayout saved = g_layout;
+    base_process();
+    refuse_above = 5120 * MIB;
+    g_ounce = 1;
+    mapping_begins = mapping_ends = 0;
+    mem_reserve();
+    mem_layout_vamm();
+    mem_init();
+    g_hle.kernel.sysres_size = 64 * MIB;
+    CHECK(AS_SIZE == 5120 * MIB && HEAP_SIZE == 256 * MIB && ALIAS_SIZE == 3328 * MIB);
+    /* The segmented address range is larger than the backing reported by GetInfo. */
+    CHECK(g_layout.alias_virtual > ALIAS_SIZE && info(3) == ALIAS_SIZE);
+    CHECK(info(6) == ALIAS_SIZE && info(21) == ALIAS_SIZE - 64 * MIB);
+    CHECK(info(7) == 120 * MIB && info(22) == 56 * MIB);
+    CHECK(svc_set_heap_size(202 * MIB) == SNX_RC_SVC_OUT_OF_MEMORY);
+    CHECK(svc_set_heap_size(2 * MIB) == 0);
+    /* Leave a single page in the shared budget without committing gigabytes. */
+    g_code_memory = ALIAS_SIZE - g_main_stack_size - g_hle.kernel.sysres_size - 2 * MIB - 0x1000;
+    CHECK(svc_map_physical(ALIAS_BASE, 0x1000) == 0);
+    CHECK(svc_map_physical(ALIAS_BASE, 0x1000) == 0 && info(7) == info(6));
+    CHECK(svc_map_physical(ALIAS_BASE + 0x1000, 0x1000) == SNX_RC_SVC_LIMIT_REACHED);
+    CHECK(svc_unmap_physical(ALIAS_BASE, 0x1000) == 0);
+    g_code_memory = 55 * MIB;
+    CHECK(svc_set_heap_size(0) == 0);
+    g_hle.svcmem.fit = 512 * MIB;
+    CHECK(info(6) == 512 * MIB && info(21) == 448 * MIB);
+    CHECK(svc_map_physical(ALIAS_BASE, 393 * MIB) == SNX_RC_SVC_LIMIT_REACHED);
+    g_hle.svcmem.fit = 0;
+    g_hle.kernel.sysres_size = 0;
+    CHECK(munmap(reservation, reservation_size) == 0);
+    g_mem = NULL;
+    g_ounce = 0;
+    g_layout = saved;
+    refuse_above = 0;
+}
+
 static void test_alias_layouts(void) {
     static const u64 sizes[] = {32, 48}; /* GiB */
     for (unsigned i = 0; i < sizeof sizes / sizeof *sizes; i++) {
@@ -1216,6 +1253,7 @@ int main(void) {
                (unsigned long long)(host_page >> 10), checks);
     }
     test_ladder();
+    test_vamm_budget();
     test_alias_layouts();
     test_files_room();
     /* a system that gives less than 128 GiB: the largest tier it gives, in a smaller layout of that size */

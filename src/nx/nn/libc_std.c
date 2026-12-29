@@ -66,7 +66,7 @@ static size_t lcat(char* d, const char* s, size_t n) {
 }
 
 #define S(a)  ((char*)hook_host(c, a))
-#define G(p)  ((u64)((const u8*)(p) - (const u8*)hook_host(c, 0)))
+#define G(p)  hook_guest(c, p)
 #define GN(p) ((p) ? G(p) : 0)
 
 /* errno: musl numbers like Linux, as the net stack's guest errno values do (common/network/abi/errno.inc). The C

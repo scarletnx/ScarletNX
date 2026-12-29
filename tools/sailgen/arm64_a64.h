@@ -20,7 +20,7 @@
 
 static inline void sg_GuestStoreExclusive(SgCtx* g, SgD address, long long size, SgD value) {
     SgD in[4];
-    in[0] = sgx_val(64, sgx_mem(g));
+    in[0] = sgx_val(64, sgx_base_for(g, &address));
     in[1] = address;
     if (size == 16) {
         static const signed char fix[4] = {2, 3, 4, 5};
@@ -38,7 +38,7 @@ static inline SgD sgx_rmw(SgCtx* g, int op, SgD address, SgD v) {
     static const signed char fix[3] = {2, 3, 4};
     unsigned w = v.w;
     SgD in[3];
-    in[0] = sgx_val(64, sgx_mem(g));
+    in[0] = sgx_val(64, sgx_base_for(g, &address));
     in[1] = address;
     in[2] = sg_d_zext(g, v, 64);
     return sg_d_slice(g, sgx_mach(g, SGX_M_RMW, in, fix, 3, op << 2 | sgx_log2(w / 8), SGA_M_CLOBBER, 1, 64), w - 1, 0);
@@ -55,7 +55,7 @@ static inline SgD sg_GuestAtomicSwap(SgCtx* g, SgD a, SgD v) { return sgx_rmw(g,
 static inline SgD sg_GuestCompareSwap(SgCtx* g, SgD address, SgD expected, SgD desired) {
     unsigned w = expected.w;
     SgD in[6];
-    in[0] = sgx_val(64, sgx_mem(g));
+    in[0] = sgx_val(64, sgx_base_for(g, &address));
     in[1] = address;
     if (w == 128) {
         static const signed char fix[6] = {2, 3, 4, 5, 6, 7};
