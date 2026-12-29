@@ -67,7 +67,7 @@ bool snx_vk_has_instance_extension(const char* name) {
 VkResult snx_vk_instance_create(const SnxVkInstanceInfo* info, SnxVkInstance* out) {
     *out = (SnxVkInstance){0};
     /* the window's, then debug utils and portability enumeration */
-    const char** ext = calloc((size_t)info->extension_count + 3, sizeof *ext);
+    const char** ext = calloc((size_t)info->extension_count + 4, sizeof *ext);
     if (!ext) return VK_ERROR_OUT_OF_HOST_MEMORY;
     uint32_t next = 0;
     bool asked = false; /* the window system may ask for portability enumeration itself (SDL does on Apple systems) */
@@ -87,6 +87,19 @@ VkResult snx_vk_instance_create(const SnxVkInstanceInfo* info, SnxVkInstance* ou
         }
         out->validation = true;
     }
+#if defined(__APPLE__)
+    /* no layer on iOS: MoltenVK's debug mode says which Metal encoder of a lost device faulted */
+    static const VkBool32 mvk_debug = VK_TRUE;
+    VkLayerSettingEXT mvk_setting = {"MoltenVK", "MVK_CONFIG_DEBUG", VK_LAYER_SETTING_TYPE_BOOL32_EXT, 1, &mvk_debug};
+    VkLayerSettingsCreateInfoEXT mvk_settings = {
+        .sType = VK_STRUCTURE_TYPE_LAYER_SETTINGS_CREATE_INFO_EXT, .settingCount = 1, .pSettings = &mvk_setting};
+    if (info->validation && !out->validation && snx_vk_has_instance_extension(VK_EXT_DEBUG_UTILS_EXTENSION_NAME) &&
+        snx_vk_has_instance_extension(VK_EXT_LAYER_SETTINGS_EXTENSION_NAME)) {
+        ext[next++] = VK_EXT_DEBUG_UTILS_EXTENSION_NAME;
+        ext[next++] = VK_EXT_LAYER_SETTINGS_EXTENSION_NAME;
+        out->driver_debug = true;
+    }
+#endif
     out->portability = asked;
     if (info->portability && !asked && snx_vk_has_instance_extension(VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME)) {
         ext[next++] = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
@@ -111,6 +124,11 @@ VkResult snx_vk_instance_create(const SnxVkInstanceInfo* info, SnxVkInstance* ou
                                .ppEnabledLayerNames = nlayers ? layers : NULL,
                                .enabledExtensionCount = next,
                                .ppEnabledExtensionNames = next ? ext : NULL};
+#if defined(__APPLE__)
+    /* Enable Metal fast-math on MoltenVK when not explicitly overridden, avoiding strict IEEE stalls in heavy shaders. */
+    setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 0);
+    if (out->driver_debug) ci.pNext = &mvk_settings;
+#endif
     VkResult r = vkCreateInstance(&ci, NULL, &out->instance);
     free(ext);
     if (r != VK_SUCCESS) {
@@ -118,10 +136,13 @@ VkResult snx_vk_instance_create(const SnxVkInstanceInfo* info, SnxVkInstance* ou
         return r;
     }
     volkLoadInstance(out->instance);
-    if (out->validation && info->debug) {
+    if ((out->validation || out->driver_debug) && info->debug) {
         VkDebugUtilsMessengerCreateInfoEXT di = {.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
                                                  .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
-                                                                    VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+                                                                    VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT |
+                                                                    (out->driver_debug
+                                                                         ? VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT
+                                                                         : 0),
                                                  .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT |
                                                                 VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT |
                                                                 VK_DEBUG_UTILS_MESSAGE_TYPE_PERFORMANCE_BIT_EXT,

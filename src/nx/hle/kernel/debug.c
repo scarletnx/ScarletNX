@@ -374,8 +374,9 @@ static const char* thread_state(const KThread* t, char* s, size_t n) {
                      word_at(t->wait_addr, v2, sizeof v2));
             break;
         case 4:
-            snprintf(s, n, "waiting on the address %llx%s", (unsigned long long)t->wait_addr,
-                     word_at(t->wait_addr, v1, sizeof v1));
+            /* the word before too: a game's lock keeps its owner and waiter count beside the event it sleeps on */
+            snprintf(s, n, "waiting on the address %llx%s, the word before%s", (unsigned long long)t->wait_addr,
+                     word_at(t->wait_addr, v1, sizeof v1), word_at(t->wait_addr - 4, v2, sizeof v2));
             break;
         case 5: snprintf(s, n, "pausing a thread"); break;
         default:
@@ -566,12 +567,13 @@ void kernel_dump_threads(void) {
         LOG("    lr=%llx %s pc=%llx %s sp=%llx\n", (unsigned long long)lr, ls, (unsigned long long)pc, ps,
             (unsigned long long)sp);
         if (wide)
-            LOG("    regs x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x6=%llx x7=%llx x8=%llx\n",
+            LOG("    regs x0=%llx x1=%llx x2=%llx x3=%llx x4=%llx x5=%llx x6=%llx x7=%llx x8=%llx tpidr=%llx\n",
                 (unsigned long long)t->cpu.x[0], (unsigned long long)t->cpu.x[1],
                 (unsigned long long)t->cpu.x[2], (unsigned long long)t->cpu.x[3],
                 (unsigned long long)t->cpu.x[4], (unsigned long long)t->cpu.x[5],
                 (unsigned long long)t->cpu.x[6], (unsigned long long)t->cpu.x[7],
-                (unsigned long long)t->cpu.x[8]);
+                (unsigned long long)t->cpu.x[8], (unsigned long long)t->cpu.tpidr);
+        if (atomic_load_explicit(&t->arb_in, memory_order_relaxed)) arb_notes_dump(t->wait_addr);
         nf = frames(fp, wide, f, 10);
         for (k = 0; k < nf; k++) {
             sym_name(f[k], ls, sizeof ls);

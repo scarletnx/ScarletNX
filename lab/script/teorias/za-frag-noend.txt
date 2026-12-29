@@ -1,0 +1,12 @@
+# Idea 4: the guest's fragment barrier (method_barrier kind 0) without the end of the rendering pass. frag-noend.patch
+# is the lab switch of ~/snx-lab/wt-60 (renderer.c), on with SNX_LAB_FRAG_NOEND=1. A wrong image is possible: compare
+# the captures too.
+titulo: Z-A: barreira de fragmento sem fim de render pass, KosmicKrisp
+tipo: runtime
+variantes: patch:pr1206 vulkan_driver=kosmickrisp | patch:pr1206 patch:frag-noend vulkan_driver=kosmickrisp env:SNX_LAB_FRAG_NOEND=1
+desempenho: 1
+corridas: 5
+segundos: 240
+roteiro: za-cutscene
+save: novo
+base: macos

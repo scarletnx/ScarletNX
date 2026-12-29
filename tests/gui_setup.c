@@ -229,6 +229,40 @@ static void test_first(App* app) {
     path = join(keys, "title.keys");
     put(path, "0100000000000000000000000000000a = 0011aabb\n");
     free(path);
+    { /* a new install: no notice, the Appearance first with Next and Skip, each taken by a finger; kept at once, so
+         that a setup left halfway, its app.ini written, shows none either */
+        char seen[64], *file;
+        GuiSetupBoxes b;
+        config = config_of(app);
+        file = join(config, "setup.ini");
+        snprintf(seen, sizeof seen, "[setup]\nnotices = %d\n", SNX_NOTICES);
+        for (int start = 0; start < 2; ++start) {
+            setup_start(app);
+            assert(app->setup_on && app->setup_count == SNX_SETUP_STEPS && page(app) == SNX_SETUP_LANGUAGE);
+            holds(config, "setup.ini", seen);
+            put(app->app_file, "");
+        }
+        render(app);
+        hides(app, "Notice", rgb(app->theme.page));
+        setup_boxes(app, &b);
+        {
+            GuiRect next = choice_box(app, &b.choices, 0), skip = choice_box(app, &b.choices, 1);
+            tap_px(app, next.x + next.w / 2, next.y + next.h / 2);
+            assert(app->setup_on && app->setup_page == 1);
+            setup_start(app);
+            render(app);
+            assert(page(app) == SNX_SETUP_LANGUAGE);
+            tap_px(app, skip.x + skip.w / 2, skip.y + skip.h / 2);
+            assert(!app->setup_on && !app->setup_failed);
+        }
+        { /* from here on an update from before setup.ini: app.ini there, the users.ini Skip wrote removed */
+            char* made = join(app->users_dir, "users.ini");
+            assert(!remove(file) && !remove(made));
+            free(made);
+        }
+        free(file);
+        free(config);
+    }
     setup_start(app);
     assert(app->setup_on && app->setup_count == 1 + SNX_SETUP_STEPS && page(app) == SETUP_NOTICE);
     render(app);

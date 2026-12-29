@@ -1,0 +1,12 @@
+diff --git a/src/nx/runtime/driver/recompile.c b/src/nx/runtime/driver/recompile.c
+index f7e4f258c..b6f0efd02 100644
+--- a/src/nx/runtime/driver/recompile.c
++++ b/src/nx/runtime/driver/recompile.c
+@@ -850,6 +850,6 @@ static int make_program(const MakeArgs* a, int index) {
+     {
+         job.output = code;
+-        job.triple = ios ? SNX_IOS_TRIPLE : NULL;
++        job.triple = ios ? (getenv("SNX_IOS_TRIPLE") ? getenv("SNX_IOS_TRIPLE") : SNX_IOS_TRIPLE) : NULL; /* LAB: Mach-O */
+         job.opt = compile.opt[0];
+         snx_x64_cache_ceiling((SnxU64)g_settings.unit_cache_ceiling * 1000000ull);
+         old_branch_profile();

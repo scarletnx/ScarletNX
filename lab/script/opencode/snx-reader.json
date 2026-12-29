@@ -1,0 +1,11 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "agent": {
+    "snx-reader": {
+      "description": "ScarletNX lab generator: reads the source in the working folder and answers with one diff. It edits nothing.",
+      "mode": "primary",
+      "tools": {"bash": false, "edit": false, "write": false, "patch": false, "webfetch": false, "todowrite": false, "task": false},
+      "permission": {"edit": "deny", "bash": "deny", "webfetch": "deny", "external_directory": "deny"}
+    }
+  }
+}

@@ -33,4 +33,7 @@ void gui_apple_play(const char* const* argv);
 /* What gui_apple_play kept, NULL when no game was picked; argc gets the count. Owned by apple.m, which keeps it until
    the process ends, as the runtime does with its argv */
 char** gui_apple_played(int* argc);
+/* iOS: the SDL window's view controller no longer watches the keyboard, before SDL_DestroyWindow frees the window that
+   it points to */
+void gui_apple_window_closing(SDL_Window* window);
 #endif

@@ -1,0 +1,7 @@
+# Os niveis de otimizacao do LLVM no codigo do jogo mudam o fps ou a memoria? (2026-11-05)
+# O runtime fica em -O2. Cada variante recompila o jogo uma vez.
+titulo: Nivel de otimizacao do LLVM no codigo do jogo (opt 2, 3, s, z)
+tipo: recompile
+variantes: opt=2 | opt=3 | opt=s | opt=z
+desempenho: 1
+corridas: 5

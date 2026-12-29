@@ -1,0 +1,10 @@
+# The iPhone dies in Z-A's first cutscene in every variant (singapore, 2026-11-06): the Metal memory grows by 400 to
+# 1100 MiB in 1 s at about 50 s, and the footprint goes over the app's limit of about 4096 MiB. #1267, #1268 and #812
+# do not change it. Does a smaller resolution or the renderer's memory budget keep the cutscene alive?
+# The report's falhas column gives each kill and its second. vk_budget_mb=700 and vk_max_allocation_mb=16 are the settings of the #812 iPhone run of 2026-10-27 (14-18 fps there).
+titulo: Z-A no iPhone: memoria da 1a cutscene com resolucao e orcamento menores
+tipo: ini
+variantes: resolution=1 | resolution=0.5 | resolution=0.5 vk_budget_mb=700 vk_max_allocation_mb=16
+desempenho: 0
+corridas: 3
+segundos: 120

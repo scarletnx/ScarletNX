@@ -1,0 +1,9 @@
+# Switch 2 lead (2026-11-06, nukualofa): memory_fit_mode Auto gives the game less memory when the Mac is busy, and one
+# run then behaved differently. Does the mode change the load?
+titulo: Switch 2: memoria do jogo no loading (memory_fit_mode 1, 0)
+tipo: runtime
+variantes: memory_fit_mode=1 | memory_fit_mode=0
+segundos: 120
+corridas: 3
+sinal: nvn: the first texture of format|shaders found|\[undeclared\]
+base: sw2-macos

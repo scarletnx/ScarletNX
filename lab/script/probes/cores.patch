@@ -1,0 +1,48 @@
+diff --git a/src/nx/hle/kernel/thread.c b/src/nx/hle/kernel/thread.c
+index 94df5149..d96aa7df 100644
+--- a/src/nx/hle/kernel/thread.c
++++ b/src/nx/hle/kernel/thread.c
+@@ -109,9 +109,43 @@ static void core_held_nl(int k, KThread* t) {
+     atomic_store_explicit(&g_host.thread.preempt_since[k], 0, memory_order_relaxed);
+ }
+ /* t holds core k from now on. A thread that waited for it in line is woken (its wait is counted for the report), when
+    its waker lets go of the lock */
++/* LAB PROBE (not a fix, never commit): each second, for each core, the time that threads waited in line for it, the
++   time that it was held, and the threads in its line now, with the handoffs. Under core_lk, at the next handoff.
++   now is the plat_ns time of the caller, the clock of core_since */
++static void probe_cores_line(u64 now) {
++    static u64 next, was_wait[NCORES], was_held[NCORES];
++    static u32 lines, gives, was_gives;
++    u64 t = now; /* the clock of the caller: no second clock read at each handoff */
++    char text[512];
++    int at = 0;
++    gives++;
++    if (t < next || lines >= 900) return;
++    if (!next) {
++        next = t + 1000000000ull;
++        return;
++    }
++    next = t + 1000000000ull;
++    lines++;
++    for (int k = 0; k < NCORES && at < (int)sizeof text - 96; k++) {
++        u32 queued = 0;
++        for (KThread* w = kt_at(g_hle.thread.core_wait[k]); w && queued < 1000; w = kt_at(w->core_next)) queued++;
++        u64 held = g_host.thread.core_held_ns[k] +
++                   (g_hle.thread.core_owner[k] && now > g_host.thread.core_since[k] ? now - g_host.thread.core_since[k]
++                                                                                    : 0);
++        at += snprintf(text + at, sizeof text - (size_t)at, " core %d waited %llu ms held %llu ms queue %u%s,", k,
++                       (unsigned long long)((g_host.thread.core_wait_ns[k] - was_wait[k]) / 1000000),
++                       (unsigned long long)((held - was_held[k]) / 1000000), queued,
++                       g_hle.thread.core_owner[k] ? "" : " (free)");
++        was_wait[k] = g_host.thread.core_wait_ns[k];
++        was_held[k] = held;
++    }
++    LOG("probe: cores in 1 s, %u handoffs:%s\n", gives - was_gives, text);
++    was_gives = gives;
++}
+ static void core_give_nl(int k, KThread* t) {
+     u64 now = plat_ns();
++    probe_cores_line(now); /* LAB PROBE (not a fix, never commit) */
+     int waited = atomic_load_explicit(&t->on_core, memory_order_relaxed) == -2;
+     atomic_store_explicit(&g_hle.thread.core_owner[k], kt_ix(t), memory_order_relaxed);
+     g_host.thread.core_since[k] = now;

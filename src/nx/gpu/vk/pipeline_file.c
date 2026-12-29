@@ -234,11 +234,11 @@ void pf_saving(PFile* pf, u64* total, u64* packed, u64* kept) {
 void pf_save_stop(PFile* pf) { atomic_store_explicit(&pf->save_stop, 1, memory_order_relaxed); }
 /* the threads that pack a save's units: the CPUs but two, eight at most, one where there are no more units */
 #define PF_SAVE_THREADS 8
-void pf_save(PFile* pf) {
+void pf_save(PFile* pf, int level) {
     u8* held;
     u64 n, at = 0, wrote = 0, kept = 0;
     const u64 t0 = plat_ns();
-    PfSave v = {.pf = pf, .level = ZSTD_maxCLevel()};
+    PfSave v = {.pf = pf, .level = level ? level : ZSTD_maxCLevel()};
     u32 cap = 0, threads = 1, whole = 0;
     int ok = 1;
     char why[256] = "out of memory";
@@ -255,6 +255,7 @@ void pf_save(PFile* pf) {
     atomic_store_explicit(&pf->save_packed, 0, memory_order_relaxed);
     atomic_store_explicit(&pf->save_total, n, memory_order_relaxed);
     if (!n) {
+        if (level) LOG("vulkan: the shader cache saves nothing new when the app goes to the background (level %d)\n", level);
         free(held);
         return;
     }
@@ -321,6 +322,9 @@ void pf_save(PFile* pf) {
     free(v.unit);
     free(held);
     atomic_store_explicit(&pf->save_kept, ok ? kept : 0, memory_order_relaxed);
+    if (level && !(ok && kept == n))
+        LOG("vulkan: the shader cache's save when the app goes to the background wrote %llu of %llu bytes\n",
+            (unsigned long long)kept, (unsigned long long)n);
     if (ok && kept == n)
         LOG("vulkan: %s: the %.1f MiB of shaders and pipelines this session made saved as %.1f MiB in %.0f ms (zstd "
             "level %d, %u thread(s))\n",

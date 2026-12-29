@@ -1,0 +1,8 @@
+Values in this run: none.
+
+FILE: src/nx/ring.c
+<<<<<<< OLD
+    return n * 3;
+=======
+    return n;
+>>>>>>> NEW

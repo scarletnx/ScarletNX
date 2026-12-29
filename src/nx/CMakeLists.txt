@@ -375,6 +375,24 @@ snx_glsl_spirv(snx_vk SOURCE gpu/vk/clear.frag NAME snx_clear_fs_uint_spv HEADER
 snx_glsl_spirv(snx_vk SOURCE gpu/vk/clear.frag NAME snx_clear_fs_sint_spv HEADER nx/gpu/vk/internal_spv.h
                TARGET vulkan1.2 DEFINES CLEAR_SINT)
 set(components core kernel hle video gpu platform shader vk)
+if(APPLE)
+    snx_component(mtl gpu/mtl/mtl_renderer.m gpu/mtl/mtl_memory.m gpu/mtl/mtl_present.m
+                      gpu/mtl/mtl_shader.m gpu/mtl/mtl_texture.m gpu/mtl/mtl_render.m gpu/mtl/mtl_compute.m
+                      gpu/mtl/mtl_texconv.m gpu/mtl/mtl_shader_file.m gpu/mtl/mtl_ui.m)
+    # the text that mtl_shader_file.m keeps is of the converter and of the passes over its output: their hash
+    set(mtl_text_sources "${CMAKE_CURRENT_SOURCE_DIR}/gpu/mtl/mtl_shader.m" "${PROJECT_SOURCE_DIR}/cmake/dependencies.cmake"
+                         "${PROJECT_SOURCE_DIR}/cpmfile.json")
+    snx_ship_walk_hash(mtl_text ${mtl_text_sources})
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${mtl_text_sources})
+    set_property(SOURCE gpu/mtl/mtl_shader_file.m APPEND PROPERTY COMPILE_DEFINITIONS "SNX_MTL_TEXT=\"${mtl_text}\"")
+    target_compile_options(snx_mtl PRIVATE -fobjc-arc)
+    target_compile_definitions(snx_mtl PUBLIC SNX_WITH_MTL)
+    target_link_libraries(snx_mtl PUBLIC snx_spirv_cross snx_prepared "-framework Metal" "-framework QuartzCore" "-framework Foundation")
+    target_compile_definitions(snx_gpu PUBLIC SNX_WITH_MTL)
+    target_compile_definitions(snx_platform PUBLIC SNX_WITH_MTL)
+    target_compile_definitions(snx_vk PUBLIC SNX_WITH_MTL)
+    list(APPEND components mtl)
+endif()
 # third-party code, cmake/dependencies.cmake
 set_source_files_properties("${volk_SOURCE_DIR}/volk.c" PROPERTIES COMPILE_OPTIONS
                             "${snx_third_party_flags}")
@@ -429,6 +447,12 @@ if(APPLE AND NOT IOS) # plat_posix.c's power source: IOKit's notifications on Co
 endif()
 # the build is part of the key of the shader files, .vkshaders and .vkshipped (gpu/vk/pipeline.c)
 target_link_libraries(snx_vk PRIVATE snx_build_info FFmpeg::avutil) # vk/nvdec.c: FFmpeg's Vulkan device and pictures
+# iOS: renderdoc.c's captures are Metal's (gpu/vk/capture_metal.m), where the top CMakeLists.txt enables OBJC
+if(IOS AND (NOT DEFINED SNX_BUILD_GUI OR SNX_BUILD_GUI))
+    target_sources(snx_vk PRIVATE gpu/vk/capture_metal.m)
+    set_source_files_properties(gpu/vk/capture_metal.m PROPERTIES COMPILE_OPTIONS -fobjc-arc)
+    target_link_libraries(snx_vk PUBLIC "-framework Metal" "-framework Foundation")
+endif()
 # and so are the translator's compile flags, where they aren't a normal build's
 include("${PROJECT_SOURCE_DIR}/cmake/shader_flags.cmake")
 snx_shader_flags_of(gpu/vk/pipeline.c)

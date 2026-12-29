@@ -1,0 +1,12 @@
+ok | aplica_melhoria: M280 feita pelo pipeline, commit 07c7334 (oc.py)
+sistema | aplica_melhoria: M140: desfeito, testa-pipeline: testa-pipeline: 2 de 32 caso(s) com diferenca
+sistema | aplica_melhoria: M275: desfeito, testa-pipeline: mudou o esperado de casos fora de esperados: x.esperado.txt
+entrada | aplica_melhoria: M277: desfeito, revisao: PROBLEM: check_compile.py:13 reads SNX_SRC
+entrada | aplica_melhoria: M279: descartada pelo modelo, Tirar a contagem quebra o memoria.py
+entrada | aplica_melhoria: M281: sem patch, o modelo apontou outro lugar que nao existe aqui: MELHORIAS.md
+entrada | aplica_melhoria: M275: sem patch, o lugar certo (base_main.sh) tem mudancas sem commit
+sistema | aplica_melhoria: M200: sem patch, Command '['claude', '-p']' timed out after 600 seconds
+entrada | aplica_melhoria: M201: desfeito, o patch muda arquivos fora da entrada (a.sh)
+sistema | aplica_melhoria: M202: o commit falhou (index.lock exists), desfeito
+entrada | aplica_melhoria: M203: sem patch, o juiz so muda pelo Claude (o patch veio de opencode/x)
+entrada | aplica_melhoria: M204: desfeito, os casos do commit base falham: a

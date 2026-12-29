@@ -1,0 +1,26 @@
+diff --git a/src/nx/gpu/vk/cmd.c b/src/nx/gpu/vk/cmd.c
+index 1234567..abcdefg 100644
+--- a/src/nx/gpu/vk/cmd.c
++++ b/src/nx/gpu/vk/cmd.c
+@@ -221,7 +221,7 @@ static int bar_heap(void) {
+ /* whether that heap has room for a ring of add more bytes (0: keeping the ones there), back: one coming back from
+    host memory, after it went there for want of room */
+ static int bar_room(const VmaBudget* b, u64 add, int back) {
+-    const VkPhysicalDeviceMemoryProperties* mp;
++    const VkPhysicalDeviceMemoryProperties* mp;
+     int heap = bar_heap();
+     u64 size, use, budget, whole;
+     if (heap < 0) return 0;
+@@ -231,7 +231,10 @@ static int bar_room(const VmaBudget* b, u64 add, int back) {
+     if (add > BAR_RING_MAX) return 0;
+     use = b[heap].usage;
+     budget = b[heap].budget;
+-    if (heap == vk_mem_heap()) return use + add <= (back ? budget / 4 * 3 : budget);
++    if (heap == vk_mem_heap()) {
++        u64 avail = budget - use;
++        if (back) avail = avail / 4 * 3;
++        return avail >= add;
++    }
+     vmaGetMemoryProperties(g_vk.vma, &mp);
+     size = mp->memoryHeaps[heap].size;
+     if (add && b[heap].statistics.blockBytes + add > size / 4) return 0;

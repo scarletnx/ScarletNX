@@ -1,0 +1,1 @@
+LAB: o app manda os bytes novos do log do jogo para o Mac por HTTP (logsink.py), o terceiro canal depois do afcclient e do devicectl.

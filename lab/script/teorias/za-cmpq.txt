@@ -1,0 +1,11 @@
+# #777: two queued samples reports compared on the GPU (compare_queued), on KosmicKrisp. cmpq.patch is the lab switch
+# of ~/snx-lab/wt-60 (release.c), on with SNX_LAB_CMPQ=1.
+titulo: Z-A: comparar dois reports na fila na GPU (#777), KosmicKrisp
+tipo: runtime
+variantes: patch:pr1206 vulkan_driver=kosmickrisp | patch:pr1206 patch:cmpq vulkan_driver=kosmickrisp env:SNX_LAB_CMPQ=1
+desempenho: 1
+corridas: 5
+segundos: 240
+roteiro: za-cutscene
+save: novo
+base: macos

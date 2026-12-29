@@ -239,7 +239,7 @@ static int gp_on(void) {
     if (snx_tracy_attached()) return g_vk.props.limits.timestampComputeAndGraphics;
     return atomic_load_explicit(&g_on, memory_order_relaxed);
 }
-int vk_gpuprof_timed(void) { return g_vk.gfx_timestamp_bits && !g_dead; }
+int vk_gpuprof_timed(void) { return g_vk.gfx_timestamp_bits && !g_vk.has_portability && !g_dead; }
 /* whether the profile is on and its report will log: gates the recorder's command-kind count, which runs on every
    command it drains */
 u64 vk_gpuprof_busy_ns(void) { return atomic_load_explicit(&g_stats_busy.ns, memory_order_relaxed); }

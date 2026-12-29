@@ -1,0 +1,40 @@
+== nenhum
+saida: 3
+fim: sem lugar no codigo
+== decisao
+saida: 5
+fim: PRECISA DE DECISAO: the issue does not say which ring size the game expects
+== ok
+2 passos
+saida: 0
+# Issue #901: Make ring_count follow ring_size, with one slot count
+
+- categoria: ISSUE
+- estado: passos
+- passos feitos: 0
+- falhas do passo: 0
+- jogos sem veredito: 0
+
+## desenho
+
+STEP 1: one slot count for the ring
+file: src/nx/ring.c
+where: ring_size(
+change: add a static const int ring_slots = 2; above ring_size, and return n * ring_slots.
+check: compile
+
+STEP 2: ring_count from ring_size
+file: src/nx/ring.c
+where: ring_count
+change: return ring_size(2) in place of 4. No caller depends on the old value 4.
+check: compile
+
+## historico
+
+- DATA desenho: 2 passos (resposta-pronta), revisto por 3 revisores (i901-revisao.md)
+## implementation_readiness (resposta-pronta)
+## codebase_details (resposta-pronta)
+## design_critic (resposta-pronta)
+== chave
+saida: 6
+fim: texto sensivel: a line in the format of a key file

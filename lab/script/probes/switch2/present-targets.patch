@@ -1,0 +1,98 @@
+diff --git a/src/nx/gpu/vk/render.c b/src/nx/gpu/vk/render.c
+index eb1bc679e..d46cd921a 100644
+--- a/src/nx/gpu/vk/render.c
++++ b/src/nx/gpu/vk/render.c
+@@ -158,6 +158,57 @@ static struct {
+     Surf *rt[8], *zt;
+ } g_targets;
+ u64 g_vk_targets_kept;
++/* LAB PROBE (present-targets, not a fix, never commit): the draws by color target (rt[0]: its address, size and
++   format) for ~/snx-lab/logcls, at most 16 targets. Once in 150 presents renderer.c show logs the 8 with the most */
++static struct {
++    u64 gva, draws;
++    u32 w, h, fkey;
++} g_probe_rt[16];
++static u32 g_probe_nrt;
++static u64 g_probe_rt_other; /* draws to a target past the 16 */
++static void probe_rt_count(const Surf* s) {
++    for (u32 i = 0; i < g_probe_nrt; i++)
++        if (g_probe_rt[i].gva == s->gva && g_probe_rt[i].w == s->w && g_probe_rt[i].h == s->h &&
++            g_probe_rt[i].fkey == s->fkey) {
++            g_probe_rt[i].draws++;
++            return;
++        }
++    if (g_probe_nrt == 16) {
++        g_probe_rt_other++;
++        return;
++    }
++    g_probe_rt[g_probe_nrt].gva = s->gva;
++    g_probe_rt[g_probe_nrt].w = s->w;
++    g_probe_rt[g_probe_nrt].h = s->h;
++    g_probe_rt[g_probe_nrt].fkey = s->fkey;
++    g_probe_rt[g_probe_nrt].draws = 1;
++    g_probe_nrt++;
++}
++void vk_probe_present_targets(const Surf* src);
++/* the 8 targets with the most draws since the last line, and whether src (the present's, NULL none) is one of them */
++void vk_probe_present_targets(const Surf* src) {
++    char line[1024];
++    int len = 0, src_in = 0;
++    u32 taken = 0;
++    for (u32 k = 0; k < 8; k++) {
++        int best = -1;
++        for (u32 i = 0; i < g_probe_nrt; i++)
++            if (!(taken >> i & 1) && (best < 0 || g_probe_rt[i].draws > g_probe_rt[best].draws)) best = (int)i;
++        if (best < 0) break;
++        taken |= 1u << best;
++        if (src && g_probe_rt[best].gva == src->gva && g_probe_rt[best].w == src->w && g_probe_rt[best].h == src->h &&
++            g_probe_rt[best].fkey == src->fkey)
++            src_in = 1;
++        len += snprintf(line + len, sizeof line - (size_t)len, " %llx %ux%u fmt %x: %llu draws;",
++                        (unsigned long long)g_probe_rt[best].gva, g_probe_rt[best].w, g_probe_rt[best].h,
++                        g_probe_rt[best].fkey, (unsigned long long)g_probe_rt[best].draws);
++    }
++    LOG("probe: draw-targets at present %u:%s other %llu draws, src %s\n", g_vk_present, len ? line : " none",
++        (unsigned long long)g_probe_rt_other, !src ? "none" : src_in ? "among them" : "not among them");
++    memset(g_probe_rt, 0, sizeof g_probe_rt);
++    g_probe_nrt = 0;
++    g_probe_rt_other = 0;
++}
+ /* the surfaces of the targets ds names, without opening anything: a multisampled one's pixels are its samples
+    (DsSurf's sizes) by its sample layout's block */
+ static void read_targets(const DsState* ds, Surf** rt, Surf** zt, u32* n) {
+@@ -5870,6 +5921,7 @@ retry:
+     Surf* zt;
+     u32 n;
+     read_targets(ds, rt, &zt, &n);
++    if (n && rt[0]) probe_rt_count(rt[0]); /* LAB PROBE (present-targets) */
+     const DsSurf* requested_depth = &ds->tgt.depth;
+     if (!zt && requested_depth->gva && requested_depth->width && requested_depth->height &&
+         (ds->dyn.depth_test || ds->dyn.depth_write || ds->dyn.stencil_test ||
+diff --git a/src/nx/gpu/vk/renderer.c b/src/nx/gpu/vk/renderer.c
+index 719af0bd8..0a1ae2571 100644
+--- a/src/nx/gpu/vk/renderer.c
++++ b/src/nx/gpu/vk/renderer.c
+@@ -48,6 +48,8 @@ static Surf* g_cpu_img;
+ static Surf* g_last;
+ static u32 g_last_x, g_last_y, g_last_w, g_last_h;
+ static u32 g_last_transform;
++/* LAB PROBE (present-targets, not a fix, never commit): render.c's count of the draws by color target */
++void vk_probe_present_targets(const Surf* src);
+ /* vk_lock once around the hooks: each takes it again only as a depth count. Each took and dropped it on its own, and
+    every drop let the lock go (vk_let_go) on the GPU thread's writes, the constant buffer uploads before most draws */
+ /* Each hook below only lands what the renderer holds over the bytes and hasn't written to guest memory yet: buffer and
+@@ -819,6 +821,14 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
+         resource_was = resource_is;
+         last_present_ns = now_ns;
+         g_vk_present++;
++        if (g_vk_present % 150 == 0) { /* LAB PROBE (present-targets) */
++            if (src)
++                LOG("probe: present-src at present %u: %llx %ux%u fmt %x\n", g_vk_present,
++                    (unsigned long long)src->gva, src->w, src->h, src->fkey);
++            else
++                LOG("probe: present-src at present %u: none\n", g_vk_present);
++            vk_probe_present_targets(src);
++        }
+         atomic_fetch_add_explicit(&g_vk_texture_epoch, 1,
+                                   memory_order_relaxed); /* a frame's snapshots never outlive it */
+         {

@@ -1,0 +1,11 @@
+arquivada: 2026-11-14, M1059. A teoria testava uma causa do loading parado do Pokopia, que o fix do hwopus resolveu em 2026-11-09 (o jogo chega ao menu de idioma). A base sw2 nao existe mais.
+# Switch 2 lead (2026-11-06, nukualofa, iPhone run rodadas-ios-switch2/2026-11-06_235009): MetricKit gave a CPU
+# exception, 90 s of CPU in 94 s, with the stack only as offsets of scarletnx. Which guest thread spins in the
+# loading screen? The threads-cpu probe logs the CPU of each thread.
+titulo: Switch 2: a thread que gasta CPU sem parar no loading
+tipo: runtime
+variantes: base | patch:sw2-threads-cpu
+segundos: 120
+corridas: 3
+sinal: threads:|IHidServer cmd 3112
+base: sw2

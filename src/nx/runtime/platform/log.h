@@ -20,13 +20,15 @@
         if (g_settings.log_level >= 2) logf_(2, __VA_ARGS__);                                                          \
     } while (0)
 
-/* Say something at most n times per call site, for a message a game could otherwise trigger every frame. Each site
-   counts in its own static int (relaxed: only the count matters), and stops adding once past the limit */
+/* Say something at most n times per call site (16 n at log=2, where a run logs the most it can), for a message a game
+   could otherwise trigger every frame. Each site counts in its own static int (relaxed: only the count matters), and
+   stops adding once past the limit. The level is read only once the site is past n */
 #define SNX_LOG_AT_MOST_(said, n, lvl, ...)                                                                            \
     do {                                                                                                               \
         static _Atomic int said;                                                                                       \
-        if (atomic_load_explicit(&said, memory_order_relaxed) < (n) &&                                                 \
-            atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < (n))                                           \
+        int said##_n = atomic_load_explicit(&said, memory_order_relaxed), said##_max = (n);                            \
+        if (said##_n >= said##_max && g_settings.log_level >= 2) said##_max *= 16;                                     \
+        if (said##_n < said##_max && atomic_fetch_add_explicit(&said, 1, memory_order_relaxed) < said##_max)           \
             logf_(lvl, __VA_ARGS__);                                                                                   \
     } while (0)
 #define LOG_LIMIT(n, ...)  SNX_LOG_AT_MOST_(log_limit_said_, n, 1, __VA_ARGS__)

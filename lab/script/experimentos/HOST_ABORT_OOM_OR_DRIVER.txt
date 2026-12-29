@@ -1,0 +1,2 @@
+# experimentos/HOST_ABORT_OOM_OR_DRIVER.txt: the ini experiments for this category. One a line: key=value | reason.
+# No experiment yet. A key line here runs in the first round of a failure, before the generators (snx-etapas.sh).

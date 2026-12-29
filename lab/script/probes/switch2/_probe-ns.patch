@@ -1,0 +1,21 @@
+diff --git a/src/nx/runtime/platform/plat.h b/src/nx/runtime/platform/plat.h
+index e13fd67d5..27f017cb0 100644
+--- a/src/nx/runtime/platform/plat.h
++++ b/src/nx/runtime/platform/plat.h
+@@ -24,6 +24,16 @@
+ #endif
+ #include <windows.h>
+ #endif
++#ifndef _WIN32
++#include <time.h>
++/* LAB PROBE (not a fix, never commit): the clock of the probes, which needs no link to the platform layer. Tests
++   compile some runtime files alone, with no plat_ns */
++static inline u64 probe_ns(void) {
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (u64)t.tv_sec * 1000000000u + (u64)t.tv_nsec;
++}
++#endif
+ 
+ /* ---- threads: plat_thread and plat_cpus are common/platform/thread.h's */
+ /* how many host CPUs the process may run on, for workers that run on any of them: plat_cpus's where it lists them

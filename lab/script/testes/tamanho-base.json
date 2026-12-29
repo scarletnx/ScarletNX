@@ -1,0 +1,2099 @@
+{
+  "agy.py": {
+    "funcoes": {
+      "_json": 11,
+      "ask_agy": 49,
+      "chamadas_hoje": 11,
+      "disponivel": 9,
+      "em_ordem": 15,
+      "ligado": 2,
+      "max_dia": 5
+    },
+    "linhas": 132
+  },
+  "annotate_probe.py": {
+    "funcoes": {
+      "human": 6,
+      "result_name": 5
+    },
+    "linhas": 55
+  },
+  "aplica/parte-01.py": {
+    "funcoes": {
+      "arvore_da_probe": 19,
+      "caso_de": 7,
+      "claim": 25,
+      "confere_caso": 25,
+      "desfaz": 9,
+      "devolve_fora": 6,
+      "do_juiz": 4,
+      "expande_wrappers": 10,
+      "files_of": 3,
+      "fora": 3,
+      "forma_do_caso": 18,
+      "juiz_ok": 10,
+      "limite": 3,
+      "new_probe": 5,
+      "novo": 3,
+      "parse": 12,
+      "prioridade": 7,
+      "sem_claude": 3,
+      "so_do_claude": 5,
+      "so_leitura": 8,
+      "too_big": 3,
+      "valid_files": 13
+    },
+    "linhas": 272
+  },
+  "aplica/parte-02.py": {
+    "funcoes": {
+      "commit_estado": 9,
+      "commit_lista": 5,
+      "git": 2,
+      "integra": 15,
+      "leitura": 5,
+      "mark": 21,
+      "no_main": 34,
+      "ocupadas": 8,
+      "para_decidir": 20,
+      "pick": 26,
+      "round_context": 21,
+      "sem_cota": 5,
+      "sem_modelo_com_cota": 4,
+      "trechos": 27,
+      "write": 7
+    },
+    "linhas": 271
+  },
+  "aplica/parte-03.py": {
+    "funcoes": {
+      "_diff_check": 14,
+      "_diff_claude_ok": 6,
+      "_diff_of_code": 34,
+      "_diff_of_env": 11,
+      "_diff_of_user": 29,
+      "diff_of": 60,
+      "externa_base": 7,
+      "externa_dir": 2,
+      "falha_antes": 4,
+      "tira_cercas": 3
+    },
+    "linhas": 235
+  },
+  "aplica/parte-04.py": {
+    "funcoes": {
+      "_review_diff": 6,
+      "_review_first_ok": 3,
+      "blocks_to_diff": 22,
+      "checks": 49,
+      "diff_dos_casos": 14,
+      "doc_entries": 22,
+      "dupla_revisao": 25,
+      "familia": 3,
+      "first_ok": 2,
+      "fora_revisao": 6,
+      "need_entry": 32,
+      "review": 60,
+      "revisor_do_juiz": 3
+    },
+    "linhas": 290
+  },
+  "aplica/parte-05.py": {
+    "funcoes": {
+      "_sinal": 2,
+      "arquiva": 4,
+      "autor": 3,
+      "de_volta_do_decidir": 17,
+      "divide": 26,
+      "externa_recusa": 10,
+      "parts_of": 15,
+      "save": 17,
+      "save_files": 17,
+      "split_entry": 31,
+      "testes_antigos": 23
+    },
+    "linhas": 193
+  },
+  "aplica/parte-06.py": {
+    "funcoes": {
+      "_aplica_pf": 19,
+      "_aplica_roda": 40,
+      "_main_aplica_patch": 21,
+      "_main_commit": 34,
+      "_main_setup": 46,
+      "_main_valida": 39
+    },
+    "linhas": 201
+  },
+  "aplica/parte-07.py": {
+    "funcoes": {
+      "_main_tenta": 11,
+      "_tenta_diff": 47,
+      "_tenta_trata_a": 33,
+      "_tenta_trata_b": 43
+    },
+    "linhas": 124
+  },
+  "aplica_melhoria.py": {
+    "funcoes": {
+      "_main": 29,
+      "_sinal": 2,
+      "main": 7
+    },
+    "linhas": 109
+  },
+  "arquiva_melhorias.py": {
+    "funcoes": {
+      "arquiva": 31,
+      "caminhos": 4,
+      "escreve": 7,
+      "teste": 20
+    },
+    "linhas": 100
+  },
+  "atualizar_lista.py": {
+    "funcoes": {
+      "main": 46,
+      "modelos_opencode": 5,
+      "provedor": 2
+    },
+    "linhas": 84
+  },
+  "base_main.sh": {
+    "funcoes": {
+      "atualiza_branch": 35,
+      "atualiza_macos": 33,
+      "atualiza_main": 44,
+      "limpa_runs": 35,
+      "porta_probes_de": 16,
+      "rebase_alvo": 63
+    },
+    "linhas": 274
+  },
+  "bench_gen.py": {
+    "funcoes": {
+      "compile_cmd": 11
+    },
+    "linhas": 93
+  },
+  "bench_plan.py": {
+    "funcoes": {},
+    "linhas": 35
+  },
+  "build_names.py": {
+    "funcoes": {
+      "declared": 9,
+      "grep": 3,
+      "look_alike": 14,
+      "struct_def": 17
+    },
+    "linhas": 97
+  },
+  "categoria.py": {
+    "funcoes": {
+      "de": 6,
+      "preenche": 29,
+      "teste": 19
+    },
+    "linhas": 97
+  },
+  "check_compile.py": {
+    "funcoes": {
+      "settings_error": 2,
+      "text": 5
+    },
+    "linhas": 71
+  },
+  "classify.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "classify/parte-01.py": {
+    "funcoes": {
+      "compact": 8,
+      "killed": 36,
+      "killed_text": 10,
+      "log_of": 7,
+      "mark_killed": 16,
+      "rule_gpu_oom": 19,
+      "rule_hang": 5,
+      "rule_image": 5,
+      "rule_killed": 7,
+      "rule_loading": 5,
+      "rule_null_callback": 19,
+      "run_seconds": 25,
+      "strings": 9
+    },
+    "linhas": 274
+  },
+  "classify/parte-02.py": {
+    "funcoes": {
+      "_classifica_um": 46,
+      "_self_test": 15,
+      "ask": 46,
+      "fora": 11,
+      "main": 10,
+      "rule_guest_crash": 10,
+      "rule_no_failure": 5,
+      "unclassified": 3
+    },
+    "linhas": 146
+  },
+  "commit_patch.py": {
+    "funcoes": {
+      "checked_out_in": 10,
+      "clean": 2,
+      "done": 3,
+      "git": 2,
+      "read": 3
+    },
+    "linhas": 147
+  },
+  "commita-pendentes.sh": {
+    "funcoes": {},
+    "linhas": 18
+  },
+  "crash_history.py": {
+    "funcoes": {},
+    "linhas": 26
+  },
+  "critic.py": {
+    "funcoes": {
+      "ask": 28,
+      "ask_opus": 11,
+      "ask_patch": 28,
+      "choose": 18,
+      "critique": 23,
+      "critique_all": 25,
+      "critique_patch": 25,
+      "item_key": 4,
+      "local_falhou": 3,
+      "online": 11,
+      "usados_da_rodada": 9
+    },
+    "linhas": 274
+  },
+  "decidir.py": {
+    "funcoes": {
+      "arquivo": 2,
+      "ask": 4,
+      "auto": 48,
+      "blocos": 12,
+      "campo": 5,
+      "escolhe": 41,
+      "escreve": 7,
+      "falha_de": 7,
+      "junta": 2,
+      "le": 3,
+      "lista": 4,
+      "opcoes": 31,
+      "sugeridas": 3,
+      "teste": 54
+    },
+    "linhas": 291
+  },
+  "decidir_sem_jogo.py": {
+    "funcoes": {
+      "_text": 5,
+      "entry": 36,
+      "entry_goal": 24,
+      "entry_igual": 24,
+      "self_test": 36,
+      "write": 10
+    },
+    "linhas": 172
+  },
+  "entry_bytes.py": {
+    "funcoes": {},
+    "linhas": 23
+  },
+  "etapas/analista-plano.sh": {
+    "funcoes": {
+      "escolhe_modelo": 16,
+      "etapa_analista": 56,
+      "etapa_plano": 81
+    },
+    "linhas": 190
+  },
+  "etapas/auto.sh": {
+    "funcoes": {
+      "etapa_auto": 145
+    },
+    "linhas": 151
+  },
+  "etapas/auto/avalia.sh": {
+    "funcoes": {},
+    "linhas": 163
+  },
+  "etapas/auto/fecha.sh": {
+    "funcoes": {},
+    "linhas": 9
+  },
+  "etapas/auto/prepara.sh": {
+    "funcoes": {},
+    "linhas": 37
+  },
+  "etapas/auto/rodada-01.sh": {
+    "funcoes": {},
+    "linhas": 15
+  },
+  "etapas/auto/rodada-02.sh": {
+    "funcoes": {},
+    "linhas": 10
+  },
+  "etapas/auto/rodada-03.sh": {
+    "funcoes": {},
+    "linhas": 165
+  },
+  "etapas/auto/rodada-04.sh": {
+    "funcoes": {},
+    "linhas": 172
+  },
+  "etapas/auto/rodada-05.sh": {
+    "funcoes": {},
+    "linhas": 100
+  },
+  "etapas/auto/rodada-06.sh": {
+    "funcoes": {},
+    "linhas": 216
+  },
+  "etapas/auto/rodada-07.sh": {
+    "funcoes": {},
+    "linhas": 50
+  },
+  "etapas/auto/rodada-08.sh": {
+    "funcoes": {},
+    "linhas": 250
+  },
+  "etapas/auto/rodada-09.sh": {
+    "funcoes": {},
+    "linhas": 125
+  },
+  "etapas/auto/rodada-10.sh": {
+    "funcoes": {},
+    "linhas": 18
+  },
+  "etapas/auto/rodada-11.sh": {
+    "funcoes": {},
+    "linhas": 108
+  },
+  "etapas/auto/rodada.sh": {
+    "funcoes": {},
+    "linhas": 74
+  },
+  "etapas/auto/sugestao.sh": {
+    "funcoes": {
+      "sugestao": 20
+    },
+    "linhas": 22
+  },
+  "etapas/investigar.sh": {
+    "funcoes": {
+      "etapa_investigar": 30
+    },
+    "linhas": 37
+  },
+  "etapas/issue.sh": {
+    "funcoes": {
+      "etapa_issue": 72,
+      "issue_resultado": 26
+    },
+    "linhas": 116
+  },
+  "etapas/jogo.sh": {
+    "funcoes": {
+      "etapa_avaliar": 9,
+      "etapa_instalar_teste": 43,
+      "etapa_jogar_teste": 132,
+      "etapa_jogo": 19,
+      "trocar_rodada": 8
+    },
+    "linhas": 221
+  },
+  "etapas/log-scan.sh": {
+    "funcoes": {
+      "etapa_log": 45,
+      "etapa_scan": 57
+    },
+    "linhas": 107
+  },
+  "etapas/medir.sh": {
+    "funcoes": {
+      "aplica_lab": 5,
+      "etapa_medir": 214,
+      "probes_hash": 7,
+      "probes_sempre": 8,
+      "tira_lab": 5
+    },
+    "linhas": 254
+  },
+  "etapas/patch-teste.sh": {
+    "funcoes": {
+      "_patch_fila": 25,
+      "etapa_patch": 54,
+      "etapa_teste": 48,
+      "filtro_do_patch": 6,
+      "patch_so_log": 17,
+      "testador_novo": 56
+    },
+    "linhas": 231
+  },
+  "etapas/plataforma-melhorias.sh": {
+    "funcoes": {
+      "_mel_decidir": 23,
+      "_mel_escolhe": 16,
+      "_mel_rodar": 21,
+      "_plataforma_melhorias": 56
+    },
+    "linhas": 122
+  },
+  "etapas/pr.sh": {
+    "funcoes": {
+      "base_run": 26,
+      "etapa_pr": 32,
+      "pr_mini": 52
+    },
+    "linhas": 137
+  },
+  "etapas/teoria-parte2.sh": {
+    "funcoes": {
+      "_teo_corrida": 21,
+      "_teo_lanca": 9,
+      "_teo_lanca_ios": 32,
+      "_teo_lanca_mac": 32,
+      "_teo_pos": 26,
+      "_teo_prepara": 58,
+      "_teo_recompila": 26,
+      "_teo_runtime": 39,
+      "etapa_teoria": 25
+    },
+    "linhas": 286
+  },
+  "etapas/teoria.sh": {
+    "funcoes": {
+      "teo_app_checa": 29,
+      "teo_app_poe": 16,
+      "teo_app_runtime": 14,
+      "teo_build_runtime": 24,
+      "teo_diff_ios": 19,
+      "teo_guarda_base_mac": 9,
+      "teo_ini_ios": 21,
+      "teo_instala": 5,
+      "teo_lc_guest": 9,
+      "teo_lc_liga": 9,
+      "teo_lc_solta": 7,
+      "teo_recompila_pcs": 10,
+      "teo_restaura": 53,
+      "teo_validade": 6
+    },
+    "linhas": 279
+  },
+  "etapas/teste-etapa8.sh": {
+    "funcoes": {
+      "_teste_build": 14,
+      "_teste_checa": 39,
+      "_teste_ctest": 57,
+      "_teste_filtro": 21
+    },
+    "linhas": 136
+  },
+  "eval.py": {
+    "funcoes": {},
+    "linhas": 11
+  },
+  "externa.sh": {
+    "funcoes": {
+      "externa_resposta": 6,
+      "externa_segredo": 3,
+      "externa_varias": 25,
+      "melhoria_externa": 68
+    },
+    "linhas": 119
+  },
+  "feature.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "feature/parte-01.py": {
+    "funcoes": {
+      "ask": 5,
+      "features": 8,
+      "load": 21,
+      "one": 15,
+      "path": 2,
+      "problems": 16,
+      "resposta_pronta": 8,
+      "review": 44,
+      "save": 9,
+      "steps": 17
+    },
+    "linhas": 211
+  },
+  "feature/parte-02.py": {
+    "funcoes": {
+      "_design_arquivos": 17,
+      "_design_contexto": 16,
+      "_design_revisa": 19,
+      "bloco": 2,
+      "design": 29,
+      "fim": 4,
+      "guarda": 7,
+      "mark": 33,
+      "next_step": 29,
+      "pendente": 10,
+      "pergunta": 15,
+      "prompt": 21
+    },
+    "linhas": 221
+  },
+  "feature/parte-03.py": {
+    "funcoes": {
+      "_di_contexto": 13,
+      "_di_cut": 3,
+      "_di_desenho": 24,
+      "_di_revisa": 21,
+      "_files_of": 8,
+      "callers": 30,
+      "codigo": 13,
+      "decisao": 9,
+      "design_issue": 34,
+      "design_ok": 7,
+      "main": 25,
+      "ok": 3,
+      "review_issue": 40,
+      "rewrite_ok": 3
+    },
+    "linhas": 223
+  },
+  "gen_patch.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "gen_patch/parte-01.py": {
+    "funcoes": {
+      "_alarme": 2,
+      "_fim_do_limite": 6,
+      "cut_with_no_diff": 2,
+      "length_messages": 9,
+      "outside_hunks": 14,
+      "truncated_diff": 20
+    },
+    "linhas": 238
+  },
+  "gen_patch/parte-02.py": {
+    "funcoes": {
+      "_no_log": 2,
+      "_read": 3,
+      "missing_values": 7
+    },
+    "linhas": 266
+  },
+  "gen_patch/parte-03.py": {
+    "funcoes": {
+      "_best_hit": 11,
+      "_call_again": 23,
+      "_code_it_asks_for": 28,
+      "_diff_of": 12,
+      "add_headers": 9,
+      "changes": 9,
+      "changes_nothing": 5
+    },
+    "linhas": 216
+  },
+  "hang_scan.py": {
+    "funcoes": {
+      "demangle": 8,
+      "frame": 3,
+      "handlers": 14,
+      "main": 19,
+      "parse": 43,
+      "scan_hang": 43,
+      "self_test": 32
+    },
+    "linhas": 211
+  },
+  "imagem.py": {
+    "funcoes": {
+      "find": 18,
+      "grid": 26,
+      "kind": 17,
+      "main": 18,
+      "ppm": 5,
+      "scene": 9,
+      "self_test": 35,
+      "shots": 22
+    },
+    "linhas": 173
+  },
+  "implementa.py": {
+    "funcoes": {
+      "arquivos": 16,
+      "checa": 7,
+      "check": 2,
+      "main": 34
+    },
+    "linhas": 105
+  },
+  "investigacoes/2026-11-13-za-paredes/run2.sh": {
+    "funcoes": {},
+    "linhas": 43
+  },
+  "investigate.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "investigate/parte-01.py": {
+    "funcoes": {
+      "a64_manual_doc": 27,
+      "abi": 21,
+      "clean": 2,
+      "put": 2,
+      "start_of": 17
+    },
+    "linhas": 275
+  },
+  "investigate/parte-02.py": {
+    "funcoes": {
+      "ask": 26,
+      "ask_any": 18
+    },
+    "linhas": 82
+  },
+  "ios_sem_jit.sh": {
+    "funcoes": {},
+    "linhas": 139
+  },
+  "ios_sem_jit_hints.sh": {
+    "funcoes": {},
+    "linhas": 68
+  },
+  "issue_commit.sh": {
+    "funcoes": {},
+    "linhas": 40
+  },
+  "issues.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "issues_partes/parte-01.py": {
+    "funcoes": {
+      "abertas": 4,
+      "briefing": 14,
+      "cited": 7,
+      "comments": 14,
+      "fora": 17,
+      "gh": 5,
+      "issue_list": 14,
+      "labels": 2,
+      "main": 35,
+      "norm": 3,
+      "query": 34,
+      "ranking": 20,
+      "texto": 13,
+      "usadas_no_plano": 30,
+      "words": 3
+    },
+    "linhas": 285
+  },
+  "issues_partes/parte-02.py": {
+    "funcoes": {
+      "novo": 18,
+      "prs_abertos": 17,
+      "teste": 36
+    },
+    "linhas": 92
+  },
+  "issues_plataforma.py": {
+    "funcoes": {
+      "arquivo": 2,
+      "carrega": 5,
+      "cascata": 8,
+      "classifica": 15,
+      "de": 5,
+      "grava": 4,
+      "lista": 10,
+      "nome": 2,
+      "resposta": 11,
+      "teste": 45
+    },
+    "linhas": 156
+  },
+  "jsonfix.py": {
+    "funcoes": {
+      "loads": 19,
+      "shape": 4
+    },
+    "linhas": 33
+  },
+  "lib/config.sh": {
+    "funcoes": {
+      "apply_base": 6,
+      "base_rt": 10,
+      "jogo_curto": 7,
+      "probe_patch": 6,
+      "titulo": 4,
+      "titulo_janela": 6,
+      "titulo_mais": 5
+    },
+    "linhas": 195
+  },
+  "lib/experimentos-feature.sh": {
+    "funcoes": {
+      "_feat_refaz": 13,
+      "feature_em_andamento": 5,
+      "feature_prepara": 9,
+      "rodada_feature": 257
+    },
+    "linhas": 287
+  },
+  "lib/experimentos.sh": {
+    "funcoes": {
+      "exp_joga_ios": 6,
+      "exp_restaura": 8,
+      "experimentos_da_falha": 150,
+      "memoria_nos_fatos": 24
+    },
+    "linhas": 216
+  },
+  "lib/historico-candidatos.sh": {
+    "funcoes": {
+      "aceitos_diff": 7,
+      "base_confere": 20,
+      "base_estado": 6,
+      "base_suja_no_inicio": 8,
+      "candidato_guarda": 9,
+      "candidatos_da_falha": 13,
+      "diario_junta": 44,
+      "pendentes_na_base": 13,
+      "scan_da_base": 15
+    },
+    "linhas": 160
+  },
+  "lib/historico-diario.sh": {
+    "funcoes": {
+      "ajusta_contexto": 45,
+      "assin_de": 3,
+      "diario_de": 14,
+      "diario_herda": 24,
+      "historico": 182
+    },
+    "linhas": 280
+  },
+  "lib/historico-final.sh": {
+    "funcoes": {
+      "repete_tarde": 31,
+      "secs_do_teste": 7,
+      "t_falha": 12,
+      "ultima_run": 7
+    },
+    "linhas": 70
+  },
+  "lib/historico-ios.sh": {
+    "funcoes": {
+      "codigo_ios_abi": 63,
+      "codigo_ja_no_iphone": 11,
+      "container_ios_pronto": 8,
+      "diagnostico_ios": 5,
+      "envia_codigo_ios": 7,
+      "guarda_simbolos": 12,
+      "instala_app_ios": 20,
+      "instala_base_ios": 78
+    },
+    "linhas": 225
+  },
+  "lib/historico.sh": {
+    "funcoes": {
+      "idx_probe": 9,
+      "lista_probes": 8,
+      "log_novo_diz": 7,
+      "lugar_fora": 3,
+      "painel": 50,
+      "plano_resumo": 3,
+      "registra_patch": 28,
+      "rel": 9,
+      "rodada_nova_sem_log": 5
+    },
+    "linhas": 147
+  },
+  "lib/hora.pl": {
+    "funcoes": {},
+    "linhas": 77
+  },
+  "lib/jogar-dados.sh": {
+    "funcoes": {
+      "_dados_faltam": 13,
+      "ios_garante_dados": 21
+    },
+    "linhas": 44
+  },
+  "lib/jogar-fps.sh": {
+    "funcoes": {
+      "fps_base_build": 11,
+      "fps_jogo": 15,
+      "fps_piso": 5,
+      "fps_quedas": 13,
+      "fps_runs": 19
+    },
+    "linhas": 112
+  },
+  "lib/jogar-ios.sh": {
+    "funcoes": {
+      "confere_iphone": 21,
+      "confere_stikdebug": 26,
+      "espera_menu": 23,
+      "ini_le": 11,
+      "ios_fps": 52,
+      "ios_roteiro": 30,
+      "ios_vpn": 25,
+      "para_apps_ios": 17,
+      "sem_last_run_ios": 6,
+      "sistema_da_run": 20
+    },
+    "linhas": 231
+  },
+  "lib/jogar-mac.sh": {
+    "funcoes": {
+      "_mac_tas_rec": 14,
+      "_mac_tas_tag": 8,
+      "estavel_feito": 4,
+      "fps_feito": 4,
+      "imagem_adia": 10,
+      "imagem_feito": 4,
+      "imagem_numeros": 12,
+      "imagem_sem_juiz": 6,
+      "jogar_mac": 134,
+      "objetivo": 37,
+      "secs_roteiro": 9
+    },
+    "linhas": 234
+  },
+  "lib/jogar-medicao.sh": {
+    "funcoes": {
+      "valores_da_medicao": 41
+    },
+    "linhas": 51
+  },
+  "lib/jogar-sim.sh": {
+    "funcoes": {
+      "jogar_sim": 195
+    },
+    "linhas": 198
+  },
+  "lib/jogar-toques-run.sh": {
+    "funcoes": {
+      "_toques_console": 26,
+      "_toques_espera_morte": 44,
+      "_toques_jetsam": 14,
+      "_toques_leitura_final": 17,
+      "_toques_log_syslog": 23,
+      "_toques_passo_manual": 10,
+      "_toques_resultado": 21,
+      "_toques_roda": 35,
+      "_toques_sem_fatal": 13,
+      "_toques_sem_log": 25,
+      "_toques_syslog_fim": 26
+    },
+    "linhas": 277
+  },
+  "lib/jogar-toques.sh": {
+    "funcoes": {
+      "_toques_abre": 10,
+      "_toques_abre_mao": 10,
+      "_toques_abre_normal": 28,
+      "_toques_abre_sem_senha": 41,
+      "_toques_escolhe": 14,
+      "_toques_localiza_nsp": 7,
+      "_toques_secs": 7,
+      "_toques_vpn": 8,
+      "jogar_com_toques": 58
+    },
+    "linhas": 190
+  },
+  "lib/jogar-vigia.sh": {
+    "funcoes": {
+      "alvo_aviso": 65,
+      "vigia_fps": 20,
+      "vigia_imagem": 14,
+      "vigia_jogo": 18,
+      "vigia_mac": 16
+    },
+    "linhas": 132
+  },
+  "lib/jogar.sh": {
+    "funcoes": {
+      "codigo_carimba": 4,
+      "codigo_velho": 10,
+      "espera_enter": 14,
+      "jogar_local": 6,
+      "sem_save": 17
+    },
+    "linhas": 92
+  },
+  "lib/log.sh": {
+    "funcoes": {},
+    "linhas": 9
+  },
+  "lib/menu.sh": {
+    "funcoes": {
+      "antes_de_pesar": 22,
+      "devolve_runtime": 10,
+      "escolhe_jogo": 20,
+      "estado": 31,
+      "limpa_caminho": 5,
+      "mata_filhos": 7,
+      "menu": 33,
+      "nova_rodada": 4,
+      "passos": 9,
+      "pendencias": 16,
+      "pergunta": 9,
+      "pergunta_jogo": 10,
+      "precisa_ollama": 9,
+      "sair": 22,
+      "sim": 9,
+      "solta_modelos": 6
+    },
+    "linhas": 261
+  },
+  "lib/noite-wt.sh": {
+    "funcoes": {
+      "noite_entra": 11
+    },
+    "linhas": 79
+  },
+  "lib/parar.sh": {
+    "funcoes": {
+      "parar_pedido": 8,
+      "parar_solta": 7,
+      "parar_vigia": 11
+    },
+    "linhas": 37
+  },
+  "lib/passada-jogo.sh": {
+    "funcoes": {
+      "disco_ok": 8,
+      "roda_jogo": 17
+    },
+    "linhas": 33
+  },
+  "lib/trava.sh": {
+    "funcoes": {
+      "toma_trava": 21
+    },
+    "linhas": 25
+  },
+  "lib/worktree.sh": {
+    "funcoes": {
+      "confere_main": 15,
+      "faz_worktree": 17
+    },
+    "linhas": 41
+  },
+  "lint_melhorias.py": {
+    "funcoes": {
+      "aberta": 3,
+      "caminho_existe": 8,
+      "campo": 6,
+      "de_modelo": 2,
+      "detalhe_arquivo": 6,
+      "entradas": 14,
+      "lint": 33,
+      "main": 22,
+      "motivo_falta": 6,
+      "parecida": 2,
+      "teste": 26
+    },
+    "linhas": 171
+  },
+  "log_patch_facts.py": {
+    "funcoes": {
+      "calls": 31,
+      "facts": 12,
+      "fixed_text": 8,
+      "self_test": 12
+    },
+    "linhas": 92
+  },
+  "melhorias-paralelo.sh": {
+    "funcoes": {},
+    "linhas": 95
+  },
+  "melhorias-todas.sh": {
+    "funcoes": {},
+    "linhas": 140
+  },
+  "melhorias.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "melhorias/parte-01.py": {
+    "funcoes": {
+      "entry": 3,
+      "failure_sig": 5,
+      "norm": 6,
+      "patch_files": 10,
+      "plan_files": 7,
+      "plan_first": 3,
+      "platform_of": 5,
+      "read_lines": 5,
+      "rel": 4,
+      "report": 8,
+      "rounds_same_platform": 4,
+      "rule_lab": 15,
+      "rule_patches_off_plan": 13,
+      "rule_reviewer": 10,
+      "rule_same_plan": 18,
+      "same_idea": 10,
+      "words": 2
+    },
+    "linhas": 219
+  },
+  "melhorias/parte-02.py": {
+    "funcoes": {
+      "describe": 2,
+      "files_of": 8,
+      "model_ideas": 35,
+      "parse": 11,
+      "probe_lines": 2,
+      "render": 11,
+      "rule_repeat": 41,
+      "rule_slow": 25,
+      "rule_unclassified": 12,
+      "triagem": 20
+    },
+    "linhas": 219
+  },
+  "melhorias/parte-03.py": {
+    "funcoes": {
+      "_barrada": 5,
+      "_entradas": 2,
+      "_estado": 4,
+      "_grava": 28,
+      "_linhas": 5,
+      "_novas": 17,
+      "_soma_evidencias": 15,
+      "adiciona": 13,
+      "check": 5,
+      "main": 38,
+      "repetidas": 15,
+      "same_change": 22,
+      "soma_evidencia": 18,
+      "vagas": 8
+    },
+    "linhas": 213
+  },
+  "memoria.py": {
+    "funcoes": {
+      "burst_peak": 14,
+      "footprint_at": 4,
+      "growth": 17,
+      "main": 103,
+      "peak_footprint": 11,
+      "say": 4,
+      "scene": 19,
+      "scene_perf": 15
+    },
+    "linhas": 252
+  },
+  "memoria_mac.py": {
+    "funcoes": {
+      "_desistiu": 5,
+      "_get": 3,
+      "_marca_desistiu": 9,
+      "_tty": 7,
+      "cabe": 3,
+      "desligada": 3,
+      "destaque": 16,
+      "espera": 72,
+      "log": 8,
+      "modelo": 12,
+      "na_tela": 8,
+      "tecla": 35,
+      "tecla_i": 6,
+      "usada": 6
+    },
+    "linhas": 272
+  },
+  "migrate_m1310.py": {
+    "funcoes": {
+      "field": 6,
+      "parse": 17
+    },
+    "linhas": 73
+  },
+  "mini-pr.sh": {
+    "funcoes": {},
+    "linhas": 89
+  },
+  "noite.sh": {
+    "funcoes": {
+      "usa_alvo": 14
+    },
+    "linhas": 160
+  },
+  "oc.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "oc/parte-01.py": {
+    "funcoes": {},
+    "linhas": 176
+  },
+  "oc/parte-01b.py": {
+    "funcoes": {
+      "_carrega_opencode_models": 15,
+      "_esgotados": 22,
+      "cota_do_dia": 2,
+      "cota_na_resposta": 2,
+      "orcamento_gerador": 8,
+      "orcamento_opus": 2,
+      "remoto": 3
+    },
+    "linhas": 153
+  },
+  "oc/parte-02.py": {
+    "funcoes": {
+      "_esgota": 11,
+      "_fim_da_marca": 9,
+      "_log_chamada": 15,
+      "_pulado": 3,
+      "_run": 25,
+      "_sai_143": 2,
+      "_soma_por_provedor": 8,
+      "erros_consecutivos_provedor_hoje": 19,
+      "etapa": 2,
+      "nenhum_com_cota": 16,
+      "oc_env": 13,
+      "ordena": 40,
+      "pontos": 2,
+      "registra": 12,
+      "taxa": 6,
+      "taxa_prov": 7,
+      "timeouts_hoje": 11,
+      "timeouts_provedor_hoje": 13
+    },
+    "linhas": 233
+  },
+  "oc/parte-03.py": {
+    "funcoes": {
+      "_ask_erro": 21,
+      "_ask_prompt": 9,
+      "_ask_timeout": 11,
+      "_groq_passa_do_limite": 15,
+      "_vivo": 4,
+      "ask": 37,
+      "ask_claude": 47,
+      "claude_em_ordem": 16,
+      "claude_na_noite": 19,
+      "limite_claude": 5,
+      "tem_texto": 4
+    },
+    "linhas": 217
+  },
+  "oc/parte-03b.py": {
+    "funcoes": {
+      "_agy": 3,
+      "ask_agy": 4,
+      "ask_fora": 18,
+      "copia_leitura": 15,
+      "filtra_jogo": 3,
+      "linhas_do_log": 10,
+      "pede_local_com_memoria": 10,
+      "sem_jogo": 10,
+      "texto_do_env": 10,
+      "texto_para": 3
+    },
+    "linhas": 113
+  },
+  "oc/parte-04.py": {
+    "funcoes": {
+      "_cascata_local": 45,
+      "_cascata_local_ou_menor": 19,
+      "_local_direto": 11,
+      "_online_uma": 16,
+      "_pede": 2,
+      "em_cascata": 52,
+      "local_ou_claude": 29,
+      "online_primeiro": 52,
+      "pede_local": 15,
+      "um_local": 14
+    },
+    "linhas": 243
+  },
+  "oc/parte-05.py": {
+    "funcoes": {
+      "_ask_t": 4,
+      "_fake": 2,
+      "_run": 2,
+      "chat": 22
+    },
+    "linhas": 174
+  },
+  "oc/parte-05b.py": {
+    "funcoes": {
+      "_no": 3,
+      "_open": 6
+    },
+    "linhas": 178
+  },
+  "oc_andamento.py": {
+    "funcoes": {
+      "_escreve": 6,
+      "_minutos": 3,
+      "fim": 17,
+      "inicio": 27
+    },
+    "linhas": 75
+  },
+  "onde_patch.py": {
+    "funcoes": {
+      "function_at": 10,
+      "hunks": 27,
+      "self_test": 14,
+      "where": 8
+    },
+    "linhas": 86
+  },
+  "parar.py": {
+    "funcoes": {
+      "diz": 2,
+      "fim": 8,
+      "grava": 4,
+      "modo_cru": 7,
+      "pedido": 5,
+      "pergunta": 33,
+      "tecla_memoria": 9,
+      "tem_byte": 2
+    },
+    "linhas": 142
+  },
+  "pcs_facts.py": {
+    "funcoes": {},
+    "linhas": 41
+  },
+  "pcs_needed.py": {
+    "funcoes": {},
+    "linhas": 25
+  },
+  "pesado.sh": {
+    "funcoes": {
+      "outra_passada_ativa": 8,
+      "pesado_pega": 20,
+      "pesado_solta": 7
+    },
+    "linhas": 50
+  },
+  "plan.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "plan/parte-01.py": {
+    "funcoes": {
+      "category_places": 25,
+      "fact_places": 4,
+      "fragment": 6,
+      "hang_places": 13,
+      "holds_refuted": 8,
+      "iface_handlers": 13,
+      "igual_files": 9,
+      "inside_any": 7,
+      "parse_sm53_manual": 27,
+      "read_src": 9,
+      "refuted_lines": 12
+    },
+    "linhas": 243
+  },
+  "plan/parte-02.py": {
+    "funcoes": {
+      "_read": 3,
+      "grep": 16,
+      "skip_places": 21
+    },
+    "linhas": 270
+  },
+  "plan/parte-03.py": {
+    "funcoes": {
+      "_fatal_addrs": 7,
+      "_func_entry_of": 9,
+      "_same": 4,
+      "callees": 14
+    },
+    "linhas": 194
+  },
+  "plan/parte-04.py": {
+    "funcoes": {
+      "_game_disasm": 60,
+      "_is_goal": 6,
+      "_refuted": 17,
+      "ask": 7,
+      "ask_once": 21
+    },
+    "linhas": 286
+  },
+  "plan/parte-05.py": {
+    "funcoes": {
+      "_kept": 13,
+      "measure_step": 3
+    },
+    "linhas": 227
+  },
+  "plan/parte-05b.py": {
+    "funcoes": {},
+    "linhas": 79
+  },
+  "plt_names.py": {
+    "funcoes": {
+      "latest_dump": 4,
+      "modules": 7,
+      "names": 35,
+      "stub_target": 5
+    },
+    "linhas": 83
+  },
+  "porta_probes.py": {
+    "funcoes": {
+      "applies": 2,
+      "block": 5,
+      "checa_probes": 13,
+      "check_apply": 5,
+      "entry": 21,
+      "entry_probe_falha": 23,
+      "git": 2,
+      "main": 25,
+      "port": 20,
+      "self_test": 34
+    },
+    "linhas": 192
+  },
+  "pr_relatorio.py": {
+    "funcoes": {
+      "build_en": 25,
+      "cap": 2,
+      "game_en": 20,
+      "issue_report": 50,
+      "js": 6,
+      "pr_report": 54,
+      "result": 2,
+      "scene_en": 7,
+      "txt": 3
+    },
+    "linhas": 213
+  },
+  "probe_facts.py": {
+    "funcoes": {
+      "facts": 13,
+      "self_test": 9
+    },
+    "linhas": 44
+  },
+  "problemas.py": {
+    "funcoes": {
+      "acrescenta": 6,
+      "caminho": 2,
+      "celula": 2,
+      "chave": 2,
+      "compara": 9,
+      "contem": 5,
+      "exige": 6,
+      "linhas": 9,
+      "principal": 4,
+      "registra": 10,
+      "repo": 2,
+      "so_ios": 2,
+      "tabela": 17,
+      "verifica": 16
+    },
+    "linhas": 153
+  },
+  "recompila-mac.sh": {
+    "funcoes": {},
+    "linhas": 22
+  },
+  "reconstruct_frames.py": {
+    "funcoes": {
+      "disasm": 9,
+      "name_at": 6,
+      "run": 50,
+      "saves": 37,
+      "start_of": 13
+    },
+    "linhas": 184
+  },
+  "referencia.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "referencia/parte-01.py": {
+    "funcoes": {
+      "clean": 3,
+      "corr": 2,
+      "fonte": 7,
+      "gray": 2,
+      "hue": 30,
+      "hue_off": 7,
+      "load_ref": 8,
+      "ocr": 11,
+      "prepara": 20,
+      "prepara_fonte": 24,
+      "sat": 4,
+      "sat_off": 3,
+      "shape": 6,
+      "thumb_ppm": 20
+    },
+    "linhas": 237
+  },
+  "referencia/parte-02.py": {
+    "funcoes": {
+      "_sim_ou_nao": 3,
+      "align": 30,
+      "alike": 10,
+      "anchors": 42,
+      "expected": 13,
+      "pares": 15,
+      "pergunta": 21,
+      "side_by_side": 8,
+      "sim_de": 4
+    },
+    "linhas": 170
+  },
+  "referencia/parte-03.py": {
+    "funcoes": {
+      "_descarrega": 9,
+      "_juiz_local": 20,
+      "cache_grava": 8,
+      "cache_le": 8,
+      "cache_versao": 2,
+      "caps_text": 3,
+      "caps_text_paths": 12,
+      "captures": 16,
+      "chave": 3,
+      "juiz": 52,
+      "roda": 22,
+      "thumb_de": 11
+    },
+    "linhas": 165
+  },
+  "referencia/parte-04.py": {
+    "funcoes": {
+      "_cmp_alinha": 24,
+      "_cmp_caps": 16,
+      "_cmp_falha_imagem": 11,
+      "_cmp_fatos": 30,
+      "_cmp_juiz": 20,
+      "_cmp_julga": 49,
+      "_cmp_pace": 5,
+      "compara": 59
+    },
+    "linhas": 199
+  },
+  "referencia/parte-04b.py": {
+    "funcoes": {
+      "_st_branco": 3,
+      "_st_cor": 9,
+      "_st_exposicao": 11,
+      "_st_juiz": 11,
+      "_st_juiz_compara": 15,
+      "_st_juiz_inicio": 20,
+      "_st_juiz_pares": 17,
+      "_st_limpa": 3,
+      "_st_novo": 10,
+      "_st_pct": 12,
+      "_st_png": 23,
+      "_st_ppm": 3,
+      "_st_roda": 5,
+      "_st_texto": 17,
+      "judge": 3,
+      "self_test": 10
+    },
+    "linhas": 217
+  },
+  "region_facts.py": {
+    "funcoes": {},
+    "linhas": 26
+  },
+  "regras.py": {
+    "funcoes": {
+      "check": 35,
+      "close": 3,
+      "self_test": 16
+    },
+    "linhas": 78
+  },
+  "relatorio_passada.py": {
+    "funcoes": {
+      "classe": 3,
+      "main": 30,
+      "modelos": 13,
+      "origem": 11,
+      "tentativas": 10
+    },
+    "linhas": 101
+  },
+  "repair_diff.py": {
+    "funcoes": {
+      "blocks_to_diff": 46,
+      "find": 4,
+      "hunks": 13,
+      "repair": 34,
+      "split_files": 17
+    },
+    "linhas": 149
+  },
+  "review_patch.py": {
+    "funcoes": {
+      "_uma_vez": 7,
+      "read": 5,
+      "vote": 20
+    },
+    "linhas": 213
+  },
+  "seguro.py": {
+    "funcoes": {
+      "sensivel": 12,
+      "settings": 8,
+      "teste": 10
+    },
+    "linhas": 59
+  },
+  "silences.py": {
+    "funcoes": {
+      "changes": 2,
+      "read": 2
+    },
+    "linhas": 86
+  },
+  "sistema_ios.py": {
+    "funcoes": {
+      "frame": 9,
+      "frames": 8,
+      "lines": 5,
+      "of_run": 5,
+      "say": 2,
+      "symbols": 12
+    },
+    "linhas": 169
+  },
+  "snx-etapas-parte2.sh": {
+    "funcoes": {
+      "_iss_cat": 10,
+      "_iss_jogo": 7,
+      "_iss_jogos": 9,
+      "_iss_modo": 4,
+      "_iss_onde": 16,
+      "_iss_quais": 15,
+      "_plataforma_issues": 17,
+      "_plataforma_matriz": 27,
+      "_plataforma_prs": 28,
+      "plataforma": 40
+    },
+    "linhas": 208
+  },
+  "snx-etapas.sh": {
+    "funcoes": {
+      "escolhe_loop": 23,
+      "escolhe_senha": 13
+    },
+    "linhas": 129
+  },
+  "so-lab/toques-rapidos.sh": {
+    "funcoes": {},
+    "linhas": 36
+  },
+  "so-lab/toques_rapidos.py": {
+    "funcoes": {
+      "pixels": 8
+    },
+    "linhas": 59
+  },
+  "status.py": {
+    "funcoes": {
+      "classe": 2,
+      "commits_da_passada": 11,
+      "estado_workers": 25,
+      "falhas_e_funil": 30,
+      "fmt_duracao": 4,
+      "git_repo_status": 28,
+      "git_section": 24,
+      "main": 27,
+      "placar_modelos": 29
+    },
+    "linhas": 209
+  },
+  "status.sh": {
+    "funcoes": {},
+    "linhas": 5
+  },
+  "sync_melhorias.py": {
+    "funcoes": {
+      "field": 6,
+      "main": 31,
+      "parse": 15
+    },
+    "linhas": 64
+  },
+  "tamanho.py": {
+    "funcoes": {
+      "arquivos_versionados": 3,
+      "conta_linhas": 3,
+      "funcoes": 6,
+      "funcoes_python": 12,
+      "funcoes_shell": 25,
+      "main": 49,
+      "mede": 7,
+      "self_test": 10
+    },
+    "linhas": 140
+  },
+  "tas.py": {
+    "funcoes": {
+      "_self_test": 7,
+      "check_fps_limit": 6,
+      "main": 22,
+      "read_fps_limit": 10,
+      "tag_fps_limit": 12,
+      "trim_file": 11,
+      "trim_lines": 14
+    },
+    "linhas": 109
+  },
+  "teorias.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "teorias/parte-01.py": {
+    "funcoes": {
+      "_checa_app": 7,
+      "_checa_basicos": 43,
+      "_checa_variantes": 24,
+      "_le_linhas": 12,
+      "chaves_dos_patches": 10,
+      "chaves_validas": 8,
+      "le": 14,
+      "pasta": 2,
+      "script_longo": 9
+    },
+    "linhas": 195
+  },
+  "teorias/parte-02.py": {
+    "funcoes": {
+      "_builds": 7,
+      "_carga": 11,
+      "_falha_e_scan": 25,
+      "_soma_console": 18,
+      "faixa": 2,
+      "le_cmd": 15,
+      "lista": 12,
+      "marca": 16,
+      "medidas": 29
+    },
+    "linhas": 153
+  },
+  "teorias/parte-03.py": {
+    "funcoes": {
+      "_avisos_app": 8,
+      "_teo_rt": 4,
+      "_teste_app": 21,
+      "_teste_relatorio_app": 17,
+      "_teste_relatorio_sinal": 14,
+      "_teste_roteiro_carga": 16,
+      "_teste_runtime": 27,
+      "main": 21,
+      "plano": 49,
+      "relatorio": 60,
+      "teo": 4,
+      "teste": 8
+    },
+    "linhas": 264
+  },
+  "testa-pipeline.sh": {
+    "funcoes": {},
+    "linhas": 39
+  },
+  "testa_parar.py": {
+    "funcoes": {
+      "falha": 3,
+      "le_ate": 12
+    },
+    "linhas": 87
+  },
+  "testar-iphone.sh": {
+    "funcoes": {
+      "espera_lock": 22
+    },
+    "linhas": 116
+  },
+  "testar-issues.sh": {
+    "funcoes": {},
+    "linhas": 127
+  },
+  "testar-macos.sh": {
+    "funcoes": {
+      "espera_lock": 22
+    },
+    "linhas": 92
+  },
+  "testar-matriz.sh": {
+    "funcoes": {},
+    "linhas": 58
+  },
+  "testar-prs.sh": {
+    "funcoes": {},
+    "linhas": 73
+  },
+  "testar-simulador.sh": {
+    "funcoes": {
+      "espera_lock": 22
+    },
+    "linhas": 80
+  },
+  "testar-teorias.sh": {
+    "funcoes": {},
+    "linhas": 52
+  },
+  "teste_main.py": {
+    "funcoes": {
+      "block": 4,
+      "main": 20
+    },
+    "linhas": 40
+  },
+  "testes-pipeline/casos/M1186.sh": {
+    "funcoes": {},
+    "linhas": 15
+  },
+  "testes-pipeline/casos/M1188.sh": {
+    "funcoes": {},
+    "linhas": 13
+  },
+  "testes-pipeline/casos/M1194.sh": {
+    "funcoes": {},
+    "linhas": 13
+  },
+  "testes-pipeline/casos/M1215.sh": {
+    "funcoes": {},
+    "linhas": 13
+  },
+  "testes-pipeline/casos/M1232.sh": {
+    "funcoes": {},
+    "linhas": 19
+  },
+  "testes-pipeline/casos/M1235.sh": {
+    "funcoes": {},
+    "linhas": 26
+  },
+  "testes-pipeline/casos/M1237.sh": {
+    "funcoes": {},
+    "linhas": 20
+  },
+  "testes-pipeline/casos/M1244.sh": {
+    "funcoes": {},
+    "linhas": 126
+  },
+  "testes-pipeline/casos/M1245.sh": {
+    "funcoes": {},
+    "linhas": 50
+  },
+  "testes-pipeline/casos/M1246.sh": {
+    "funcoes": {},
+    "linhas": 73
+  },
+  "testes-pipeline/casos/M1247.sh": {
+    "funcoes": {},
+    "linhas": 14
+  },
+  "testes-pipeline/casos/M1263.sh": {
+    "funcoes": {},
+    "linhas": 25
+  },
+  "testes-pipeline/casos/M1265.sh": {
+    "funcoes": {},
+    "linhas": 17
+  },
+  "testes-pipeline/casos/M1271.sh": {
+    "funcoes": {},
+    "linhas": 39
+  },
+  "testes-pipeline/casos/M1272.sh": {
+    "funcoes": {},
+    "linhas": 25
+  },
+  "testes-pipeline/casos/M1275.sh": {
+    "funcoes": {},
+    "linhas": 30
+  },
+  "testes-pipeline/casos/M1282.sh": {
+    "funcoes": {},
+    "linhas": 30
+  },
+  "testes-pipeline/casos/M1283.sh": {
+    "funcoes": {},
+    "linhas": 88
+  },
+  "testes-pipeline/casos/M1284.sh": {
+    "funcoes": {},
+    "linhas": 24
+  },
+  "testes-pipeline/casos/M1285.sh": {
+    "funcoes": {},
+    "linhas": 28
+  },
+  "testes-pipeline/casos/M1286.sh": {
+    "funcoes": {},
+    "linhas": 36
+  },
+  "testes-pipeline/casos/M1287.sh": {
+    "funcoes": {},
+    "linhas": 43
+  },
+  "testes-pipeline/casos/M1288.sh": {
+    "funcoes": {},
+    "linhas": 30
+  },
+  "testes-pipeline/casos/M1300.sh": {
+    "funcoes": {},
+    "linhas": 21
+  },
+  "testes-pipeline/casos/M1301.sh": {
+    "funcoes": {},
+    "linhas": 15
+  },
+  "testes-pipeline/casos/M1302.sh": {
+    "funcoes": {},
+    "linhas": 43
+  },
+  "testes-pipeline/casos/M1305.sh": {
+    "funcoes": {},
+    "linhas": 28
+  },
+  "testes-pipeline/casos/M1346.sh": {
+    "funcoes": {},
+    "linhas": 10
+  },
+  "testes-pipeline/casos/M1381.sh": {
+    "funcoes": {},
+    "linhas": 9
+  },
+  "testes-pipeline/casos/M1383.sh": {
+    "funcoes": {},
+    "linhas": 17
+  },
+  "testes-pipeline/casos/M189.sh": {
+    "funcoes": {},
+    "linhas": 16
+  },
+  "testes-pipeline/casos/M695.sh": {
+    "funcoes": {},
+    "linhas": 8
+  },
+  "testes-pipeline/casos/M715.sh": {
+    "funcoes": {},
+    "linhas": 9
+  },
+  "testes-pipeline/casos/M877.sh": {
+    "funcoes": {},
+    "linhas": 14
+  },
+  "testes-pipeline/casos/M897.sh": {
+    "funcoes": {},
+    "linhas": 25
+  },
+  "testes-pipeline/casos/M900-android.sh": {
+    "funcoes": {},
+    "linhas": 18
+  },
+  "testes-pipeline/casos/M915.sh": {
+    "funcoes": {},
+    "linhas": 25
+  },
+  "testes-pipeline/casos/M940.sh": {
+    "funcoes": {},
+    "linhas": 22
+  },
+  "testes-pipeline/compara.sh": {
+    "funcoes": {
+      "compara": 9
+    },
+    "linhas": 12
+  },
+  "testes-pipeline/roda-caso.sh": {
+    "funcoes": {},
+    "linhas": 24
+  },
+  "testes-pipeline/rodada-revisor/oc.py": {
+    "funcoes": {
+      "ask": 6,
+      "ordena": 2,
+      "pede_local": 2,
+      "pede_local_com_memoria": 5
+    },
+    "linhas": 27
+  },
+  "testes/checa/checa-01.sh": {
+    "funcoes": {
+      "classifica": 10
+    },
+    "linhas": 272
+  },
+  "testes/checa/checa-02.sh": {
+    "funcoes": {},
+    "linhas": 295
+  },
+  "testes/checa/checa-03.sh": {
+    "funcoes": {},
+    "linhas": 297
+  },
+  "testes/checa/checa-04.sh": {
+    "funcoes": {},
+    "linhas": 286
+  },
+  "testes/checa/checa-05.sh": {
+    "funcoes": {},
+    "linhas": 264
+  },
+  "testes/checa/checa-06.sh": {
+    "funcoes": {},
+    "linhas": 294
+  },
+  "testes/checa/checa-07.sh": {
+    "funcoes": {},
+    "linhas": 289
+  },
+  "testes/checa/checa-08.sh": {
+    "funcoes": {},
+    "linhas": 294
+  },
+  "testes/checa/checa-09.sh": {
+    "funcoes": {},
+    "linhas": 34
+  },
+  "trace_ident.py": {
+    "funcoes": {
+      "callers": 15,
+      "function_param": 20,
+      "grep": 10,
+      "joined": 3,
+      "lines_of": 4,
+      "show": 9,
+      "split_args": 22,
+      "trace": 46,
+      "walk": 24
+    },
+    "linhas": 156
+  },
+  "travamento.py": {
+    "funcoes": {
+      "hang": 19,
+      "image_change": 13,
+      "loading": 34,
+      "main": 21,
+      "self_test": 39,
+      "shots": 7
+    },
+    "linhas": 169
+  },
+  "valida_item.sh": {
+    "funcoes": {
+      "checa_patch": 46,
+      "checa_regras_claude": 24,
+      "executa_loop": 42,
+      "extrai_arquivos": 4,
+      "extrai_ctest": 6,
+      "extrai_verif": 9,
+      "main": 16,
+      "roda_build": 9,
+      "roda_clang_format": 14,
+      "roda_ctest": 9,
+      "roda_verif": 4
+    },
+    "linhas": 205
+  },
+  "validate_step.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "validate_step/parte-01.py": {
+    "funcoes": {
+      "_fatal_addrs": 7,
+      "_func_entry_of": 8,
+      "_game_disasm": 51,
+      "code_at": 7,
+      "fora": 6,
+      "no_log": 3,
+      "read": 5
+    },
+    "linhas": 253
+  },
+  "validate_step/parte-02.py": {
+    "funcoes": {
+      "ask_claude": 4,
+      "ask_level": 22,
+      "ask_local": 28,
+      "ask_online": 4,
+      "finish": 4,
+      "in_src": 10,
+      "lens_q": 7,
+      "local_model": 13,
+      "problem": 4,
+      "record_refusal": 5,
+      "refused_approved": 6,
+      "runtime_names": 10,
+      "sha": 2
+    },
+    "linhas": 261
+  },
+  "veredito.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "veredito/parte-01.py": {
+    "funcoes": {
+      "bad_range": 10,
+      "fatal_at": 7,
+      "invalid_reasons": 27,
+      "perf_seconds": 9,
+      "run_resolution": 8,
+      "say": 2,
+      "told_mib": 8
+    },
+    "linhas": 164
+  },
+  "veredito/parte-02.py": {
+    "funcoes": {
+      "brightness": 36,
+      "key": 3,
+      "last_shot": 9,
+      "num": 5,
+      "pipeline_failures": 10
+    },
+    "linhas": 257
+  },
+  "write_probe.py": {
+    "funcoes": {},
+    "linhas": 6
+  },
+  "write_probe_partes/parte-01.py": {
+    "funcoes": {
+      "checks": 47,
+      "files_of": 3,
+      "git": 2,
+      "leave_category": 5,
+      "logged": 5,
+      "read": 3,
+      "thread_report": 7
+    },
+    "linhas": 263
+  },
+  "write_probe_partes/parte-02.py": {
+    "funcoes": {},
+    "linhas": 39
+  },
+  "write_test.py": {
+    "funcoes": {
+      "_ask": 24,
+      "_compile_error": 23,
+      "_parse": 13,
+      "_save_reply": 7,
+      "read": 6
+    },
+    "linhas": 222
+  }
+}

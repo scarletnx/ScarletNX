@@ -1,0 +1,2 @@
+Logs at startup each setting of the run that is not at its default, for the sections Game, Display, Graphics, Performance and Backend.
+Use it for each failure (ADDRESS_SPACE_RESERVE_FAILED, GUEST_HEAP_INIT_FAILED, HOST_THREAD_LIMIT, JIT_NOT_ENABLED, CODE_MISSED_BY_RECOMPILER, KILLED_BY_SYSTEM, GPU_OOM, GPU_DRIVER_CRASH, HOST_ABORT_OOM_OR_DRIVER, GUEST_CRASH, SERVICE_COMMAND_MISSING): a setting such as memory_gb or fps_limit changes what the game sees.

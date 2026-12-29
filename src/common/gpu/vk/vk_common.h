@@ -39,6 +39,9 @@ typedef struct {
     VkInstance instance;
     VkDebugUtilsMessengerEXT messenger;
     bool validation;  /* the layer is on: false when it was asked for and is not installed */
+    /* validation was asked for with no layer, and MoltenVK's debug mode is on in its place: Metal reports the state of
+       each encoder of a failed command buffer, with its signposts, to the messenger at the info level */
+    bool driver_debug;
     bool portability; /* VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR */
 } SnxVkInstance;
 VkResult snx_vk_instance_create(const SnxVkInstanceInfo* info, SnxVkInstance* out);

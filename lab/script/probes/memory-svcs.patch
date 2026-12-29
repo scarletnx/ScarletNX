@@ -1,0 +1,44 @@
+diff --git a/src/nx/hle/svc/svc_mem.c b/src/nx/hle/svc/svc_mem.c
+index 7dc5e24f7..abbd6f914 100644
+--- a/src/nx/hle/svc/svc_mem.c
++++ b/src/nx/hle/svc/svc_mem.c
+@@ -250,10 +250,22 @@ static u32 check_physical(u64 addr, u64 size) {
+     R_UNLESS(in_region(addr, size, ALIAS_BASE, ALIAS_SIZE), SNX_RC_SVC_INVALID_MEMORY_REGION);
+     R_SUCCEED();
+ }
+-u32 svc_map_physical(u64 addr, u64 size) {
++/* LAB PROBE (not a fix, never commit): the first memory SVCs of a run, with their arguments and results */
++static int probe_left(void) {
++    static int n;
++    return __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 4000;
++}
++static u32 svc_map_physical_impl(u64 addr, u64 size) {
+     R_TRY(check_physical(addr, size));
+     return mem_result(mem_map_physical(addr, size, heap_budget()));
+ }
++u32 svc_map_physical(u64 addr, u64 size) {
++    u32 r = svc_map_physical_impl(addr, size);
++    if (probe_left())
++        LOG("probe: svcMapPhysicalMemory addr=%llx size=%llx -> %x\n", (unsigned long long)addr,
++            (unsigned long long)size, r);
++    return r;
++}
+ u32 svc_unmap_physical(u64 addr, u64 size) {
+     R_TRY(check_physical(addr, size));
+     return mem_result(mem_unmap_physical(addr, size));
+@@ -1261,7 +1273,15 @@ static u32 process_info(u32 id, u64* out) {
+     }
+ }
+ /* The rest of svcGetInfo; ResourceLimit (9), which makes a handle, is svc.c's */
++static u32 svc_get_info_impl(u32 id0, u32 h, u64 id1, u64* out);
+ u32 svc_get_info(u32 id0, u32 h, u64 id1, u64* out) {
++    u32 r = svc_get_info_impl(id0, h, id1, out);
++    if (probe_left())
++        LOG("probe: svcGetInfo id0=%u handle=%x id1=%llx -> %x out=%llx\n", id0, h, (unsigned long long)id1, r,
++            (unsigned long long)(r ? 0 : *out));
++    return r;
++}
++static u32 svc_get_info_impl(u32 id0, u32 h, u64 id1, u64* out) {
+     switch (id0) {
+         case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 12: case 13: case 14: case 15: case 16:
+         case 17:

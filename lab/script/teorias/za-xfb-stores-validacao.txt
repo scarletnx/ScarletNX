@@ -1,0 +1,14 @@
+# The #812 port after its review (~/snx-lab/wt-812, branch vk/xfb-stores-v2): what the review could not check in a
+# game. The sinal counts the Vulkan validation messages and the "meets a writable" lines (a capture range that partly
+# overlaps a writable global buffer, whose capture is skipped). Compare with the same counts of the base.
+# xfb-stores-v2.patch is the branch's whole diff against origin/main, and it needs the wt-main on current main (M286).
+titulo: Z-A: transform feedback por stores (#812 depois do review), validacao e sobreposicao
+tipo: runtime
+variantes: vk_validation=1 | patch:xfb-stores-v2 vk_validation=1
+desempenho: 0
+corridas: 3
+segundos: 300
+roteiro: za-explore
+save: novo
+sinal: vulkan validation:|meets a writable|transform-feedback control operation
+base: origin/main

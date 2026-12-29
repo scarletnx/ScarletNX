@@ -1,0 +1,11 @@
+== rodada 1
+melhorias: 6 candidata(s), 0 entra(m): 0 vista(s) antes, 2 vaga(s) nesta noite
+== a mesma rodada de novo
+melhorias: 6 candidata(s), 0 entra(m): 0 vista(s) antes, 2 vaga(s) nesta noite
+== rodada 2
+melhorias: 6 candidata(s), 2 entra(m): 6 vista(s) antes, 2 vaga(s) nesta noite
+M001 (regra lab): uma etapa falhou por causa do lab, nao do jogo: 6. probe vma-heaps nao aplica na base: ficou de fora
+M002 (regra lab): uma etapa falhou por causa do lab, nao do jogo: PAROU: o planejador nao respondeu
+== rodada 2 de novo, sem vaga
+melhorias: 6 candidata(s), 0 entra(m): 6 vista(s) antes, 0 vaga(s) nesta noite
+entradas: 2

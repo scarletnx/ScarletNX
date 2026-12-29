@@ -1,0 +1,115 @@
+diff --git a/src/nx/gpu/vk/pipeline.c b/src/nx/gpu/vk/pipeline.c
+index 5c98dc8c7..f4ad28664 100644
+--- a/src/nx/gpu/vk/pipeline.c
++++ b/src/nx/gpu/vk/pipeline.c
+@@ -1041,6 +1041,42 @@ static int code_same(const ShA* ca, u64 gva, u32 len, u64 qh) {
+     return code_hash(gva, len, &hash) && hash == qh;
+ }
+ 
++/* LAB PROBE (not a fix, never commit): pipelines-metal. The time of each shader module and graphics pipeline that the
++   driver makes (MoltenVK converts SPIR-V to Metal there), and of each wait of a draw for a pipeline that a worker
++   makes. One line for each slow one, and the counts of each second with any of them */
++enum { PROBE_PM_MODULE, PROBE_PM_PIPELINE, PROBE_PM_WAIT_GPU, PROBE_PM_WAIT_REC, PROBE_PM_N };
++static void probe_pm_note(int kind, u64 ns, u64 hash, int cached) {
++    static const char* const name[PROBE_PM_N] = {"shader modules", "graphics pipelines", "GPU thread waits",
++                                                 "recording thread waits"};
++    static u64 count[PROBE_PM_N], total[PROBE_PM_N], most[PROBE_PM_N], hits, next;
++    static u32 said, lines;
++    __atomic_add_fetch(&count[kind], 1, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&total[kind], ns, __ATOMIC_RELAXED);
++    if (cached) __atomic_add_fetch(&hits, 1, __ATOMIC_RELAXED);
++    u64 m = __atomic_load_n(&most[kind], __ATOMIC_RELAXED);
++    while (ns > m && !__atomic_compare_exchange_n(&most[kind], &m, ns, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
++    if (ns > (kind >= PROBE_PM_WAIT_GPU ? 2000000u : 20000000u) && __atomic_add_fetch(&said, 1, __ATOMIC_RELAXED) <= 600)
++        LOG("probe: pipelines %s took %.1f ms, hash %016llx%s at %llu ms\n", name[kind], (double)ns / 1e6,
++            (unsigned long long)hash, cached ? " (pipeline cache hit)" : "", (unsigned long long)(probe_ns() / 1000000));
++    u64 now = probe_ns(), was = __atomic_load_n(&next, __ATOMIC_RELAXED);
++    if (now < was || lines >= 900 || !__atomic_compare_exchange_n(&next, &was, now + 1000000000u, 0,
++                                                                   __ATOMIC_RELAXED, __ATOMIC_RELAXED))
++        return;
++    if (!was) return; /* the first call starts the clock */
++    lines++;
++    char line[512];
++    size_t at = 0;
++    for (int k = 0; k < PROBE_PM_N && at < sizeof line; k++) {
++        u64 c = __atomic_exchange_n(&count[k], 0, __ATOMIC_RELAXED), t = __atomic_exchange_n(&total[k], 0, __ATOMIC_RELAXED),
++            mx = __atomic_exchange_n(&most[k], 0, __ATOMIC_RELAXED);
++        if (c)
++            at += (size_t)snprintf(line + at, sizeof line - at, " %s %llu (%.1f ms, the longest %.1f ms)", name[k],
++                                   (unsigned long long)c, (double)t / 1e6, (double)mx / 1e6);
++    }
++    LOG("probe: pipelines in about 1 s:%s, %llu cache hits\n", line,
++        (unsigned long long)__atomic_exchange_n(&hits, 0, __ATOMIC_RELAXED));
++}
++
+ /* what a shader's key words (vk_shader_get's mask) tell its translation, into si zeroed */
+ static void sh_key_info(ShaderInfo* si, int stage, const u32 mask[SH_KEY_WORDS], const ShXfb* xfb) {
+     u64 ints = mask[0] | (u64)mask[1] << 32, sints = mask[2] | (u64)mask[3] << 32;
+@@ -1178,7 +1214,10 @@ static VkSh* sh_make(const u8* code, u32 mlen, u64 h, int stage, const u32 mask[
+     if (spv) {
+         VkShaderModuleCreateInfo mi = {
+             .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = nw * 4, .pCode = spv};
+-        if (!VK_OK(vkCreateShaderModule(g_vk.dev, &mi, NULL, &s->mod))) {
++        u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit): pipelines-metal */
++        VkResult probe_r = vkCreateShaderModule(g_vk.dev, &mi, NULL, &s->mod);
++        probe_pm_note(PROBE_PM_MODULE, probe_ns() - probe_t0, h, 0);
++        if (!VK_OK(probe_r)) {
+             s->failed = 1;
+             snprintf(s->si.first_unsupported, sizeof s->si.first_unsupported, "vkCreateShaderModule failed");
+         } else {
+@@ -1899,9 +1938,11 @@ static VkPipeline pipe_create(const Pipe* e, int* hit) {
+     VkPipeline p = VK_NULL_HANDLE;
+     const VkShaderModule modules[5] = {e->k.vs, e->k.tcs, e->k.tes, e->k.gs, e->fs};
+     pipe_note("making the graphics pipeline", e->h, modules, &e->k);
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit): pipelines-metal */
+     COMPILED(VK_OK(vkCreateGraphicsPipelines(g_vk.dev, g_pipeline.pcache, 1, &gi, NULL, &p)));
+     plat_thread_note_clear();
+     *hit = (o.made.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
++    probe_pm_note(PROBE_PM_PIPELINE, probe_ns() - probe_t0, e->h, *hit);
+     if (*hit)
+         atomic_fetch_add_explicit(e->prewarm ? &g_pipeline.pf.hits : &g_pipeline.pipe_hits, 1, memory_order_relaxed);
+     return p;
+@@ -2124,9 +2165,11 @@ static VkPipeline lib_create(const PipeLib* l, int* hit) {
+     char what[64];
+     snprintf(what, sizeof what, "making the %s pipeline library", g_part_names[i]);
+     pipe_note(what, l->h, modules, &l->src);
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit): pipelines-metal, a library part */
+     COMPILED(VK_OK(vkCreateGraphicsPipelines(g_vk.dev, cache, 1, &gi, NULL, &p)));
+     plat_thread_note_clear();
+     *hit = (o.made.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
++    probe_pm_note(PROBE_PM_PIPELINE, probe_ns() - probe_t0, l->h, *hit);
+     return p;
+ }
+ /* l's library, made here unless a thread makes it already, then waited for: VK_NULL_HANDLE when it can't be made */
+@@ -2218,6 +2261,7 @@ static VkPipeline gpl_link(const Pipe* e, int mode, int* hit) {
+               : lto              ? "making the optimized graphics pipeline, from libraries,"
+                                  : "linking the graphics pipeline",
+               e->h, modules, &e->k);
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit): pipelines-metal, a library link */
+     VkResult r = VK_SUCCESS;
+     COMPILED(r = vkCreateGraphicsPipelines(g_vk.dev, lto ? g_pipeline.pcache : VK_NULL_HANDLE, 1, &gi, NULL, &p));
+     plat_thread_note_clear();
+@@ -2225,6 +2269,7 @@ static VkPipeline gpl_link(const Pipe* e, int mode, int* hit) {
+     if (r != VK_PIPELINE_COMPILE_REQUIRED) VK_OK(r);
+     if (r != VK_SUCCESS) p = VK_NULL_HANDLE;
+     *hit = (made.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT) != 0;
++    probe_pm_note(PROBE_PM_PIPELINE, probe_ns() - probe_t0, e->h, *hit);
+     return p;
+ }
+ /* e's optimized link from the pipeline cache alone: VK_NULL_HANDLE when the driver would have to compile it. A run
+@@ -2581,6 +2626,7 @@ static VkPipeline pipe_wait_here(Pipe* p) {
+     VkPipeline got = pipe_wait(p, -1);
+     gpu_wait_note(NULL, 0);
+     atomic_fetch_add_explicit(&g_pipeline.pipe_wait_ns, plat_ns() - t0, memory_order_relaxed);
++    probe_pm_note(PROBE_PM_WAIT_GPU, plat_ns() - t0, p->h, 0); /* LAB PROBE (not a fix, never commit) */
+     return got;
+ }
+ /* k's entry, found or added (NULL with no memory): *found says whether it was there */
+@@ -2709,6 +2755,7 @@ VkPipeline vk_pipeline_resolve(VkPipeline h) {
+     u64 t0 = plat_ns();
+     (void)pipe_wait(p, -1);
+     atomic_fetch_add_explicit(&g_pipeline.pipe_wait_ns, plat_ns() - t0, memory_order_relaxed);
++    probe_pm_note(PROBE_PM_WAIT_REC, plat_ns() - t0, p->h, 0); /* LAB PROBE (not a fix, never commit) */
+     return standin_made(p, h);
+ }
+ /* the pipeline a handle from vk_pipeline_get_deferred names once it is ready, else the handle: without waiting */

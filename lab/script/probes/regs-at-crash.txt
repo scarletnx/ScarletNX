@@ -1,0 +1,2 @@
+Logs, at a crash of a game thread, 32 bytes at each register x0 to x30 that points at mapped, readable game memory (mem_query).
+Use it for a crash on an invalid memory access (GUEST_CRASH). The investigation asks for the memory at the registers of the crashing function, and a crash keeps those registers.

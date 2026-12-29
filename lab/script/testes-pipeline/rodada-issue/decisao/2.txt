@@ -1,0 +1,1 @@
+{"decisao": "the issue does not say which ring size the game expects"}

@@ -1,0 +1,13 @@
+# Ideas 1 and 6 of PENDENCIAS-ZA-MACOS.md: KosmicKrisp against MoltenVK in Z-A's first cutscene, 10 runs each, to see
+# how often MoltenVK is fast (2 of 10 runs at 59 fps on 2026-11-05) and how the drivers compare per scene.
+# pr1206.patch is PR #1206 (the vulkan_driver setting); it has to apply on the wt-main.
+titulo: Z-A: cutscene no KosmicKrisp e no MoltenVK (PR #1206)
+tipo: runtime
+variantes: patch:pr1206 vulkan_driver=kosmickrisp | patch:pr1206 vulkan_driver=moltenvk
+desempenho: 1
+corridas: 10
+segundos: 240
+roteiro: za-cutscene
+save: novo
+sinal: occlusion-tested draws are predicated on the GPU
+base: macos

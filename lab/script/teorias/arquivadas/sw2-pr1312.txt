@@ -1,0 +1,13 @@
+arquivada: 2026-11-14, M1059. A teoria testava uma causa do loading parado do Pokopia, que o fix do hwopus resolveu em 2026-11-09 (o jogo chega ao menu de idioma). A base sw2 nao existe mais.
+# Switch 2 lead (2026-11-07, accra): PR #1312 fixed five runtime bugs of feat/ounce. They are the tex_hash of piecewise
+# textures, the single landing of own.c, and the advanced blend equation in the key of the fragment output part. The
+# others are the dangling advanced blend info of pipe_info, and the small sparse levels that start inside a page. The
+# patch has them, without the NV checkpoint fix (sw2 has it as b9c86b8a3) and without the tests. On 2026-11-06 at
+# 21:57 the iPhone stayed on the loading screen with the Ditto at 10 fps and GPU 0%. Does the loading change?
+titulo: Switch 2: os fixes de runtime do PR #1312 no loading
+tipo: runtime
+variantes: base | patch:sw2-pr1312
+segundos: 120
+corridas: 3
+sinal: nvn: the first texture of format|shaders found|\[undeclared\]
+base: sw2

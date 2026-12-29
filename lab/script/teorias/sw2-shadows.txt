@@ -1,0 +1,11 @@
+# M834 (2026-11-11, Fernando): 40% of the draws of the white 3D scene are skipped. With shadows=0 (SW2_ARGS),
+# render.c:4004-4024 skips each depth-only pass into a shadow map on purpose. If shadows=1 takes the skips near 0,
+# they are the setting, and the white scene has another cause.
+# sinal counts the vulkan draw lines (the skipped count is in them) and the lines of the draw-skip-reasons probe.
+titulo: Switch 2: os draws pulados vem do shadows=0? (shadows 0, 1)
+tipo: runtime
+variantes: shadows=0 | shadows=1
+segundos: 206
+corridas: 3
+sinal: draws, [0-9]+ skipped|probe: draw-skip
+base: 99fc15a1e

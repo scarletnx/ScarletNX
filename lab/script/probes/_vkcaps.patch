@@ -1,0 +1,25 @@
+diff --git a/src/nx/gpu/vk/device.c b/src/nx/gpu/vk/device.c
+index 0422bbab..70818869 100644
+--- a/src/nx/gpu/vk/device.c
++++ b/src/nx/gpu/vk/device.c
+@@ -913,6 +913,20 @@ static int create_device(void) {
+     g_vk.cb_windows_ban = vk_ban_find("maxPushConstantsSize");
+     g_vk_preserve_infnan64 = p12.shaderSignedZeroInfNanPreserveFloat64 != 0;
+     g_vk.has_minmax_swizzle = p12.filterMinmaxImageComponentMapping != 0;
++    {
++        /* LAB PROBE (not a fix, never commit): the device capabilities behind the translator's rejects */
++        VkPhysicalDeviceFeatures pf;
++        vkGetPhysicalDeviceFeatures(g_vk.phys, &pf);
++        LOG("probe: vkcaps subgroup size %u stages 0x%x ops 0x%x, translator subgroup stages 0x%x, quad %d, "
++            "shaderFloat64 %d, preserve infnan32 %d infnan64 %d, denorm flush32 %d preserve32 %d, "
++            "rounding rte32 %d rtz32 %d, float controls independence %d\n",
++            subgroup.subgroupSize, (unsigned)subgroup.supportedStages, (unsigned)subgroup.supportedOperations,
++            (unsigned)g_vk_subgroup_stages, g_shader_quad ? 1 : 0, pf.shaderFloat64 ? 1 : 0,
++            p12.shaderSignedZeroInfNanPreserveFloat32 ? 1 : 0, p12.shaderSignedZeroInfNanPreserveFloat64 ? 1 : 0,
++            p12.shaderDenormFlushToZeroFloat32 ? 1 : 0, p12.shaderDenormPreserveFloat32 ? 1 : 0,
++            p12.shaderRoundingModeRTEFloat32 ? 1 : 0, p12.shaderRoundingModeRTZFloat32 ? 1 : 0,
++            (int)p12.denormBehaviorIndependence);
++    }
+     /* 32 bit alone: a device whose denorm modes can't differ per width would need 16 and 64 bit declared too. A driver
+        banned from the mode (Qualcomm's miscompiles with it) has its FTZ done per instruction, as on a device without
+        it */

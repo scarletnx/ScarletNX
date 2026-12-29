@@ -389,7 +389,7 @@ static void open_file(PFile* pf, const char* key, u64 first_module, int fail_fir
     pf_open(pf, PATH, key, guest_bytes, &load, loaded);
 }
 static void close_file(PFile* pf) {
-    pf_save(pf); /* as the game's close does: the records a units file holds */
+    pf_save(pf, 0); /* as the game's close does: the records a units file holds */
     if (pf->f) fclose(pf->f);
     free(pf->map);
     pm_destroy(&pf->lock);
@@ -883,10 +883,10 @@ static void units_held(void) {
     unit_open(&pf, 0x500, loaded);
     CHECK(!loaded[0] && !loaded[1] && pf.size == header);
     unit_add(&pf, 0, UNIT_N, 0);
-    pf_save(&pf);
+    pf_save(&pf, 0);
     CHECK(pf.f && !pf.held_n && pf.size == pf.open && file_size() == (long)pf.size && pf.size > header);
     const long saved = file_size();
-    pf_save(&pf); /* nothing new */
+    pf_save(&pf, 0); /* nothing new */
     CHECK(file_size() == saved);
     unit_add(&pf, UNIT_N, UNIT_N + 40, 0x100000 + UNIT_N - 1);
     CHECK(file_size() == saved && pf.held_n);
@@ -959,7 +959,7 @@ static u64 units_raw(const u8* d, size_t n, size_t at, int* count) {
     return raw;
 }
 static void* save_thread(void* pf) {
-    pf_save(pf);
+    pf_save(pf, 0);
     return NULL;
 }
 #endif
@@ -980,7 +980,7 @@ static void units_stop(void) {
     CHECK(!total && !packed && !kept);
     unit_add(&pf, 0, UNIT_N, 0);
     const u64 held = pf.held_n;
-    pf_save(&pf);
+    pf_save(&pf, 0);
     pf_saving(&pf, &total, &packed, &kept);
     CHECK(total == held && packed == held && kept == held && pf.size == pf.open && file_size() > (long)header);
     close_file(&pf);
@@ -991,7 +991,7 @@ static void units_stop(void) {
     const u64 held2 = pf.held_n;
     pf_save_stop(&pf);
     logged[0] = 0;
-    pf_save(&pf);
+    pf_save(&pf, 0);
     pf_saving(&pf, &total, &packed, &kept);
     CHECK(total == held2 && !packed && !kept && file_size() == (long)header && pf.size == header);
     {

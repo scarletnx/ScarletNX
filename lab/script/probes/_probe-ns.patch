@@ -1,0 +1,18 @@
+diff --git a/src/nx/runtime/platform/plat.h b/src/nx/runtime/platform/plat.h
+index e13fd67d5..d184803a9 100644
+--- a/src/nx/runtime/platform/plat.h
++++ b/src/nx/runtime/platform/plat.h
+@@ -16,2 +16,13 @@
+ #include <stdio.h>
++#ifndef _WIN32
++#include <time.h>
++/* LAB PROBE (not a fix, never commit): the clock of the probes, which needs no link to the platform layer. Tests
++   compile some runtime files alone, with no plat_ns. Beside the includes, so the patch applies to the main of 11-07
++   and of 11-13 (plat_ns moved to common/platform/time.h) */
++static inline u64 probe_ns(void) {
++    struct timespec t;
++    clock_gettime(CLOCK_MONOTONIC, &t);
++    return (u64)t.tv_sec * 1000000000u + (u64)t.tv_nsec;
++}
++#endif
+ 

@@ -1,0 +1,11 @@
+Values in this run: none.
+
+```diff
+--- a/src/nx/ring.c
++++ b/src/nx/ring.c
+@@ -8,3 +8,3 @@
+ {
+-    return 4;
++    return 2;
+ }
+```

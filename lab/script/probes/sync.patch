@@ -1,0 +1,78 @@
+diff --git a/src/nx/hle/kernel/sync.c b/src/nx/hle/kernel/sync.c
+--- a/src/nx/hle/kernel/sync.c
++++ b/src/nx/hle/kernel/sync.c
+@@ -26,5 +26,14 @@
+ static unsigned bucket(u64 word) { return (unsigned)(((word >> 2) * 0x9E3779B97F4A7C15ull) >> 56); }
+ /* the list a thread waiting in that kind on that word is in (its wait_key for a condition variable, else wait_addr) */
++/* LAB PROBE (not a fix, never commit): a wait that took more than 1 s of host time, the first 300. The caller logs
++   after it lets the kernel lock go */
++static void probe_long_wait(const KThread* t, const char* what, u64 addr, i64 timeout, u64 t0, u32 r) {
++    u64 took = t0 ? probe_ns() - t0 : 0;
++    if (took > 1000000000ull)
++        LOG_LIMIT(300, "probe: long wait: thread %llu %s at %llx took %llu ms (timeout %lld ns) -> %x\n",
++                  (unsigned long long)t->id, what, (unsigned long long)addr, (unsigned long long)(took / 1000000),
++                  (long long)timeout, r);
++}
+ static u32* wait_list_for(int kind, u64 word) {
+     switch (kind) {
+         case 2: return &g_hle.sync.mwait;
+@@ -265,9 +274,11 @@ u32 svc_arbitrate_lock(KThread* t, u32 owner, u64 addr, u32 tag) {
+     *mwait_how(t) = atomic_load_explicit(&g_host.thread.handed[kt_ix((KThread*)o) - 1], memory_order_relaxed)
+                         ? MWAIT_LATE
+                         : MWAIT_LOCK;
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit) */
+     sleep_nl(t, -1); /* until it is handed the mutex: nothing cancels this wait */
+     r = (u32)t->wait_result;
+     klock_unlock();
++    probe_long_wait(t, "ArbitrateLock", addr, -1, probe_t0, r); /* LAB PROBE */
+     return r;
+ }
+ /* svcArbitrateUnlock (Eden's KConditionVariable::SignalToAddress): the owner unlocks a mutex with waiters, the best of
+@@ -384,9 +395,11 @@ u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout) {
+     t->wait_tag = tag;
+     t->wait_svc = WAIT_SVC_CV;
+     list_add(wait_list(t), t);
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit) */
+     r = cv_finish_nl(t, sleep_nl(t, timeout));
+     klock_unlock();
+     mutex_handoff_flush(why);
++    probe_long_wait(t, "WaitProcessWideKeyAtomic", key, timeout, probe_t0, r); /* LAB PROBE */
+     return r;
+ }
+ /* svcSignalProcessWideKey (Eden's KConditionVariable::Signal): wakes count waiters (all of them when count <= 0), and
+@@ -496,8 +509,11 @@ u32 svc_wait_addr(KThread* t, u64 addr, u32 type, i64 value, i64 timeout) {
+                           memory_order_relaxed);
+     list_add(&g_hle.sync.arbwait[bucket(addr)], t);
+     atomic_store_explicit(&t->arb_in, (int)bucket(addr) + 1, memory_order_release);
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit) */
+     r = addr_finish_held(t, sleep_held(t, m, timeout));
+     arb_unlock(m);
++    probe_long_wait(t, type == 2 ? "WaitForAddress (equal)" : "WaitForAddress (less than)", addr, timeout, probe_t0,
++                    r); /* LAB PROBE */
+     return r;
+ }
+ /* svcSignalToAddress (Eden's KAddressArbiter::Signal, SignalAndIncrementIfEqual and
+@@ -582,6 +598,7 @@ u32 svc_wait_sync(KThread* t, u64 hptr, u32 n, i64 timeout, u32* out_idx) {
+     u32 hs[64];
+     KObj* objs[64];
+     u32 i, r = 0;
++    u64 probe_t0 = 0; /* LAB PROBE (not a fix, never commit) */
+     R_UNLESS(n <= 64, SNX_RC_SVC_OUT_OF_RANGE);
+     if (n && (hptr > AS_SIZE || AS_SIZE - hptr < 4ull * n || !mem_user_mapped(hptr, 4ull * n)))
+         R_THROW(SNX_RC_SVC_INVALID_POINTER);
+@@ -622,9 +639,15 @@ u32 svc_wait_sync(KThread* t, u64 hptr, u32 n, i64 timeout, u32* out_idx) {
+                         : "no handles");
+         t->wait_tid = n && objs[0]->type == KO_THREAD ? ((KThread*)objs[0])->id : 0; /* a join */
+         for (i = 0; i < n; i++) waiter_add(objs[i], t);
++        probe_t0 = probe_ns(); /* LAB PROBE */
+         r = sync_finish_nl(t, objs, n, sleep_nl(t, timeout), out_idx);
+     }
+     klock_unlock();
++    if (probe_t0) { /* LAB PROBE: the name of the object, as the wait saw it */
++        char probe_what[96];
++        snprintf(probe_what, sizeof probe_what, "WaitSynchronization on %u (%s)", n, t->wait_name);
++        probe_long_wait(t, probe_what, hptr, timeout, probe_t0, r);
++    }
+     for (i = 0; i < n; i++) kobj_unref(objs[i]);
+     return r;
+ }

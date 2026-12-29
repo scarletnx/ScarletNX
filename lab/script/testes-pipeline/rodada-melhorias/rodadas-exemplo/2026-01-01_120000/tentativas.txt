@@ -1,0 +1,4 @@
+## 12:00, experimento vk_budget_mb=1024: IGUAL: a mesma falha
+fact: x
+
+## 12:05, experimento vk_budget_mb=1024: IGUAL: a mesma falha

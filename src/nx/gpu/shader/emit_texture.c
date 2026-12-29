@@ -131,6 +131,7 @@ static u32 floor_of(DirectCtx* c, u32 value) {
    and so does its place. A target of another size (a table, a smaller level) gives every fragment the pixel at the
    texel's centre. Another texture keeps p. fragcoord is the FragCoord input, a vec4 */
 void shader_scaled_fetch(DirectCtx* c, u32 push, u32 fragcoord, u32 vec4, int slot, u32 i32_type, u32* x, u32* y) {
+    if (g_spirv_translate.unscaled) return;
     u32 scaled = scaled_slot(c, push, slot, 0), own = scaled_slot(c, push, slot, 1);
     u32 scale = scale_component(c, 2), over = scale_component(c, 0);
     u32 lower_left =
@@ -164,6 +165,7 @@ void shader_scaled_fetch(DirectCtx* c, u32 push, u32 fragcoord, u32 vec4, int sl
 /* The size *x by *y of texture slot's image as the guest has it: a scaled target's over the scale, rounded as vk_sc
    rounds a scaled size */
 void shader_scaled_size(DirectCtx* c, u32 push, int slot, u32* x, u32* y) {
+    if (g_spirv_translate.unscaled) return;
     u32 factor = spv_emit_ternary(&c->emit, SPV_OP_SELECT, c->f32_type, scaled_slot(c, push, slot, 0), scale_component(c, 0),
                                  spv_emit_constant_f32(&c->emit, c->f32_type, 1.0f));
     u32* v[2] = {x, y};

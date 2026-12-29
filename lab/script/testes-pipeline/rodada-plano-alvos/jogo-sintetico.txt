@@ -1,0 +1,8 @@
+[  70.10] perf: 10.0 frames a second over 5.0 s (700 shown in all)
+[  71.62] probe: vk alloc 64 MiB ring (usage 0x1ff, VMA usage 9, flags 0x404, required 0, result 0)
+[  71.62] probe: vk ring stage of slot 1 from 16 to 64 MiB for 65536 KiB (frame 765)
+[  71.66] probe: vk alloc 256 MiB block (memory type 0, heap 0, flags 0x1, VMA now 1011 MiB)
+[  71.66] probe: vk alloc 128 MiB ring (usage 0x1ff, VMA usage 9, flags 0x404, required 0, result 0)
+[  71.66] probe: vk ring stage of slot 1 from 64 to 128 MiB for 2 KiB (frame 765)
+[  71.91] probe: vk alloc 16 MiB image (2048x2048x1, 1 layers, 1 levels, format 37)
+[  72.40] IPC nn::audio::detail::IAudioOut cmd 8

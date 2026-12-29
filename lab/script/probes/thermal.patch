@@ -1,0 +1,72 @@
+diff --git a/src/nx/runtime/main.c b/src/nx/runtime/main.c
+index 52d4afc3f..380d05dd5 100644
+--- a/src/nx/runtime/main.c
++++ b/src/nx/runtime/main.c
+@@ -911,5 +911,58 @@ static void memory_floors(void) {
+     if (g_renderer && g_renderer->memory_text) g_renderer->memory_text(gpu, sizeof gpu);
+     LOG("memory: under %u MiB free: %s, %s\n", under, stats, gpu);
+     log_sync();
+ }
++/* LAB PROBE (not a fix, never commit): each second, the CPU time of the process in that second (user and system,
++   getrusage), its context switches and, on iOS, the thermal state and the low power mode of NSProcessInfo, through
++   the ObjC runtime. The first 900 seconds, and a line at each change of the thermal state or the low power mode */
++#ifndef _WIN32
++#include <sys/resource.h>
++#ifdef SNX_IOS
++#include <objc/message.h>
++#include <objc/runtime.h>
++#endif
++static void probe_thermal_tick(u64 now) {
++    static u64 next, was_ns, was_cpu, was_vcsw, was_ivcsw;
++    static u32 lines;
++    static long was_state = -2;
++    static int was_low = -2;
++    if (now < next) return;
++    next = now + 1000000000ull;
++    struct rusage ru;
++    if (getrusage(RUSAGE_SELF, &ru)) return;
++    u64 user = (u64)ru.ru_utime.tv_sec * 1000000u + (u64)ru.ru_utime.tv_usec;
++    u64 sys = (u64)ru.ru_stime.tv_sec * 1000000u + (u64)ru.ru_stime.tv_usec;
++    u64 cpu = user + sys, vcsw = (u64)ru.ru_nvcsw, ivcsw = (u64)ru.ru_nivcsw;
++    long state = -1;
++    int low = -1;
++#ifdef SNX_IOS
++    id info = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSProcessInfo"), sel_registerName("processInfo"));
++    if (info) {
++        state = ((long (*)(id, SEL))objc_msgSend)(info, sel_registerName("thermalState"));
++        low = ((_Bool (*)(id, SEL))objc_msgSend)(info, sel_registerName("isLowPowerModeEnabled")) ? 1 : 0;
++    }
++#endif
++    if (was_ns) {
++        u64 wall = now - was_ns, used = cpu - was_cpu;
++        if (lines++ < 900)
++            LOG("probe: thermal %ld (0 nominal, 1 fair, 2 serious, 3 critical, -1 unknown), low power %d, process "
++                "cpu %llu ms in %llu ms (%llu%% of one core), user %llu.%01llu s and system %llu.%01llu s in all, "
++                "%llu voluntary and %llu involuntary context switches\n",
++                state, low, (unsigned long long)(used / 1000), (unsigned long long)(wall / 1000000),
++                (unsigned long long)(wall ? used * 100000 / wall : 0), (unsigned long long)(user / 1000000),
++                (unsigned long long)(user / 100000 % 10), (unsigned long long)(sys / 1000000),
++                (unsigned long long)(sys / 100000 % 10), (unsigned long long)(vcsw - was_vcsw),
++                (unsigned long long)(ivcsw - was_ivcsw));
++    }
++    if ((state != was_state || low != was_low) && was_state != -2)
++        LOG_LIMIT(100, "probe: thermal change at %llu ms: state %ld to %ld, low power %d to %d\n",
++                  (unsigned long long)(now / 1000000), was_state, state, was_low, low);
++    was_state = state;
++    was_low = low;
++    was_ns = now;
++    was_cpu = cpu;
++    was_vcsw = vcsw;
++    was_ivcsw = ivcsw;
++}
++#endif
+ #if defined(SNX_TRACY)
+@@ -979,5 +1032,8 @@ static void frontend_loop(void) {
+         int due = ini_poll_due(); /* a pick the menu took out, shown at once */
+         if (++tick % 60 == 0 || due) ini_poll(0);
+         frontend_frame();
++#ifndef _WIN32
++        probe_thermal_tick(probe_ns()); /* LAB PROBE (not a fix, never commit) */
++#endif
+         switch_tick();
+         SNX_ZONE_END(z_frontend);

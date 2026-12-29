@@ -4,6 +4,8 @@
 #include "nx/gpu/renderer.h"
 #include "nx/gpu/gpu_queue.h"
 #include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "nx/runtime/options.h"
 #include "nx/runtime/platform/log.h"
@@ -592,4 +594,20 @@ u32 gpu_shading_rate(const GpuShadingRate* r) {
 const Renderer* gpu_renderer_now_at(const char* file, int line) {
     if (gq_queues()) gq_drain_at(file, line);
     return g_renderer;
+}
+int gpu_renderer_is_metal(void) {
+#ifdef SNX_WITH_MTL
+    return g_renderer == &mtl_renderer;
+#else
+    return 0;
+#endif
+}
+int gpu_renderer_select(void) {
+#ifdef SNX_WITH_MTL
+    if (g_settings.metal_renderer) {
+        g_renderer = &mtl_renderer;
+        return 1;
+    }
+#endif
+    return 0;
 }

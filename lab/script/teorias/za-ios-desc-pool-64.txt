@@ -1,0 +1,10 @@
+# iPhone memory (survey 2026-11-06, cancun): MVKDescriptorPool held 467 MiB. Each pool has 1024 sets of the full stage
+# layout (cmd.c vk_desc_pool_new). Eden makes 64 sets for each pool, and nx2android and totk-pc-recomp size the pools
+# by what each set takes (#832). A frame chains more pools when it needs them, so 64 only changes the step.
+titulo: Z-A no iPhone: pools de descriptors de 64 sets, nao 1024 (#832)
+tipo: runtime
+variantes: base | patch:desc-pool-64
+desempenho: 1
+corridas: 4
+segundos: 120
+roteiro: za-cutscene
