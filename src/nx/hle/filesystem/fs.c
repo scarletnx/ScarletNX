@@ -1207,7 +1207,7 @@ static FILE* rf_open(FsNode* node) {
 }
 /* size bytes of the file at offset rel into dst: 0, or -1 with the part that couldn't be read zeroed. quiet: the
    runtime's own read, which doesn't count as the game's first of the file */
-static int rfile_read(RFile* rf, u64 rel, u8* dst, u64 size, int quiet) {
+static int rfile_read_at(RFile* rf, u64 rel, u8* dst, u64 size, int quiet) {
     FsNode* node = rf->node;
     i64 got = (i64)size;
     /* why this read did not take the host's path: 0 the image, 1 already mapped, 2 mapped now, 3 virtual,
@@ -1260,6 +1260,23 @@ static int rfile_read(RFile* rf, u64 rel, u8* dst, u64 size, int quiet) {
         WARN("RomFS: could not read %s at %llx (%llx bytes): the game gets zeros\n", node->name,
              (unsigned long long)rel, (unsigned long long)size);
     return -1;
+}
+/* Read files of the game's own that are big enough for one read to be worth measuring, and say how long it took: on a
+   run whose line never arrives, the stall was the process's (a debugger holding it) and not the host's page cache. Wall
+   time past the copy, which the line follows */
+#define ROMFS_TIMED_BYTES (8u << 20)
+static int rfile_read(RFile* rf, u64 rel, u8* dst, u64 size, int quiet) {
+    u64 t0;
+    int rc;
+    double mb, secs;
+    if (quiet || size < ROMFS_TIMED_BYTES) return rfile_read_at(rf, rel, dst, size, quiet);
+    t0 = plat_ns();
+    rc = rfile_read_at(rf, rel, dst, size, quiet);
+    mb = (double)size / 1048576.0;
+    secs = (double)(plat_ns() - t0) / 1e9; /* 0 when the clock stood still */
+    LOG("RomFS: read %s %.1f MB in %.1f ms (%.0f MB/s)\n", rf->node ? rf->node->name : "the image", mb, secs * 1000.0,
+        secs > 0.0 ? mb / secs : 0.0);
+    return rc;
 }
 /* size bytes of the image at off into dst. The caller checked the range against rtotal. 0, or -1 when part of it
    couldn't be read from the host, that part zeroed. quiet: as rfile_read's */
