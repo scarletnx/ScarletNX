@@ -4,7 +4,8 @@
    older versions did that this one does otherwise (the notices), then the language, the install, the folders, the keys
    and the first user. setup.ini in the config folder says how far it went: the version of the steps it asked and the
    notices it showed. A step a newer version adds raises SNX_SETUP_VERSION and is asked alone where setup.ini is of an
-   older one; a notice goes last in snx_notices and is shown alone the next start. --no-setup leaves it out of a run,
+   older one; a notice goes last in snx_notices and is shown alone the next start. The launcher shows none on
+   a new install (no setup.ini, settings, user or game). --no-setup leaves it out of a run,
    writing nothing: a run without users.ini plays as Player, of the fixed uid. --setup goes through it again */
 #ifndef SNX_COMMON_SETUP_H
 #define SNX_COMMON_SETUP_H

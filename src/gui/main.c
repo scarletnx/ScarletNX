@@ -16391,6 +16391,22 @@ static void scale_keep(App* app) {
         app_save(app);
     app->scale_new = false;
 }
+/* whether no ScarletNX was used here before the setup: none of the menu's settings, no user, no prepared game and
+   nothing an older version left. Asked before the start writes any of them */
+static bool first_install(const App* app) {
+    const char* const files[] = {app->app_file, app->settings_file, app->folders_file};
+    char* users = app->users_dir ? snx_path_join(app->users_dir, "users.ini") : NULL;
+    bool used = app->lefts > 0 || app->llvm_old.count || (users && snx_path_exists(users));
+    for (size_t i = 0; i < SDL_arraysize(files); ++i) used = used || (files[i] && snx_path_exists(files[i]));
+    free(users);
+    if (!used && app->games_dir) {
+        int n = 0; /* "*": the games' folders, not a .DS_Store */
+        char** names = SDL_GlobDirectory(app->games_dir, NULL, 0, &n);
+        for (int i = 0; i < n; ++i) used = used || names[i][0] != '.';
+        SDL_free(names);
+    }
+    return !used;
+}
 /* the setup at the start, unless --no-setup leaves it out: the pages setup.ini has left, or none */
 static void setup_start(App* app) {
     char why[512], *file = snx_setup_file(app->home_dir ? app->home_dir : app->data_dir);
@@ -16420,6 +16436,13 @@ static void setup_start(App* app) {
         snprintf(app->message, sizeof app->message, snx_tr("%s: the setup asks again"), why);
     else if (why[0]) /* what another version keeps there */
         gui_log("%s", why);
+    if (!snx_path_exists(file) && first_install(app)) { /* a new install has no older version to hear of */
+        char count[16];
+        snprintf(count, sizeof count, "%d", SNX_NOTICES);
+        app->setup.notices = SNX_NOTICES;
+        /* kept at once: a setup left halfway, its app.ini written, must not come back as an update's */
+        if (snx_ini_put(file, "setup", "notices", count, why, sizeof why)) gui_log("%s", why);
+    }
     free(file);
     for (i = 0; i < SNX_NOTICES && !snx_setup_shows(&app->setup, i); ++i) {}
     if (i < SNX_NOTICES) app->setup_pages[app->setup_count++] = SETUP_NOTICE;

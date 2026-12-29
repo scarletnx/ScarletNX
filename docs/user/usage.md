@@ -767,7 +767,8 @@ nickname lines as it leaves `[user1]`. An empty `user_uid` plays as whoever is `
 
 The first start goes through a setup: in the launcher's window ([GUI](gui.md#setup)), or in the terminal a dump is
 first run from. It says first what older versions did that this one does otherwise ([Deprecations](deprecations.md):
-only said, nothing is moved), then asks:
+only said, nothing is moved; the launcher says none on a new install, one with no `setup.ini`, settings, user or
+prepared game), then asks:
 
 1. **Appearance**: the launcher's language (app.ini's `language`), starting on the one it has (the system's, until
    one is picked), and in the launcher's setup its theme, UI scale, side panel and Games' view and icon size beside it;
