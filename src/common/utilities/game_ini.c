@@ -240,7 +240,7 @@ int snx_extracted_game(const char* path) {
     return found;
 }
 int snx_switch_dump_name(const char* name) {
-    static const char* const dumps[] = {".xci", ".nsp", ".dxci", ".dnsp", ".xcz", ".nsz"};
+    static const char* const dumps[] = {".xci", ".nsp", ".dxci", ".dnsp", ".xcz", ".nsz", ".nup"};
     size_t i;
     for (i = 0; i < sizeof dumps / sizeof *dumps; i++)
         if (snx_ends_with_nocase(name, dumps[i])) return 1;

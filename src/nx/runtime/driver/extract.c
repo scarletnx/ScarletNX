@@ -5,6 +5,7 @@
    error, keys left out */
 #include "nx/runtime/driver/extract.h"
 #include "nx/runtime/driver/container.h"
+#include "nx/runtime/driver/nup.h"
 #include "nx/loader/loader.h"
 #include "common/utilities/common.h"
 #include "common/utilities/game_ini.h"
@@ -33,7 +34,7 @@ typedef struct {
 } ExtractState;
 
 static void extract_help(void) {
-    puts("Usage: scarletnx -x BASE.xci|BASE.nsp|BASE.xcz|BASE.nsz|BASE.dxci|BASE.dnsp|FOLDER [options]\n"
+    puts("Usage: scarletnx -x BASE.xci|BASE.nsp|BASE.xcz|BASE.nsz|BASE.dxci|BASE.dnsp|BASE.nup|FOLDER [options]\n"
          "  FOLDER, an extracted game (exefs/, romfs/), is copied into --out as it is\n"
          "  --update FILE       Apply a same-title update during extraction, or add a DLC's RomFS image\n"
          "  --name NAME         Output name (default: base dump stem)\n"
@@ -146,14 +147,19 @@ static char* dump_name(const char* path) {
 
 static int prepare_paths(ExtractState* state, const ExtractOptions* options, const SnxPaths* paths) {
     char *name, *work, *target, why[256];
-    int made_out, xci;
+    int made_out, xci, nup;
     state->base = snx_absolute(options->base);
     if (options->update) state->update = snx_absolute(options->update);
     if (!state->base || (options->update && !state->update))
         return snx_error("cannot resolve %s", state->base ? options->update : options->base);
     if (!snx_is_file(state->base) || (state->update && !snx_is_file(state->update)))
         return snx_error("%s is not a file", snx_is_file(state->base) ? state->update : state->base);
-    if (snx_container_kind(state->base, &xci) || (state->update && snx_container_kind(state->update, &xci))) return 1;
+    nup = snx_is_nup(state->base);
+    if (nup && (state->update || options->program))
+        return snx_error("%s is a NUP package, extracted with the update it holds: --update and --program take an XCI "
+                         "or an NSP", state->base);
+    if (!nup && (snx_container_kind(state->base, &xci) || (state->update && snx_container_kind(state->update, &xci))))
+        return 1;
     name = options->name ? text_copy(options->name, strlen(options->name)) : dump_name(state->base);
     if (!name) return snx_error("out of memory resolving extraction output");
     if (!name[0] || !strcmp(name, ".") || !strcmp(name, "..") || strpbrk(name, "/\\:")) {
@@ -547,7 +553,10 @@ int snx_extract(int argc, char** argv, const SnxPaths* paths) {
     }
     memset(&state, 0, sizeof state);
     result = prepare_paths(&state, &options, paths);
-    if (!result) {
+    if (!result && snx_is_nup(state.base)) {
+        result = snx_nup_extract(state.base, state.out, options.exefs_only);
+        if (!result) say_extracted(&state);
+    } else if (!result) {
         snx_hac_on_exit(hactool_exit, &state);
         result = extract_files(&state, &options, paths);
         snx_hac_on_exit(NULL, NULL);
@@ -571,18 +580,16 @@ static int nro_icon(const char* nro, const char* to) {
     free(jpeg);
     return result;
 }
-/* what the dump is, title.ini in out, for the launcher, which lists a game's update and DLC dumps as one item of their
-   own: its title ID, its game's (its own for a game's dump), its content meta's version, and the name and version its
-   control.nacp gives (a DLC has none). 0, else said why */
-static int title_write(SnxDump* dump, SnxU64 title, SnxU64 game, SnxU64 version, const char* out) {
+/* title.ini in out, from what a dump or a NUP package says it is; nacp NULL without a control.nacp, numbered display
+   the package's own, taken when the control.nacp gives none. 0, else said why */
+static int title_ini(SnxU64 title, SnxU64 game, SnxU64 version, const unsigned char* nacp, size_t size,
+                     const char* shown, const char* out) {
     char own[17] = {0}, of[17] = {0}, name[0x200] = {0}, display[0x20] = {0}, numbered[24] = {0}, *path, *text;
-    const char* why = NULL;
-    size_t size = 0, i;
-    unsigned char* nacp = dump->control.found ? snx_dump_nacp(dump, &size, &why) : NULL;
+    size_t i;
     int failed;
     if (nacp && !snx_nacp_name(nacp, size, name, sizeof name)) name[0] = 0;
     if (nacp && !snx_nacp_version(nacp, size, display, sizeof display)) display[0] = 0;
-    free(nacp);
+    if (!display[0] && shown) snprintf(display, sizeof display, "%s", shown);
     for (i = 0; name[i]; ++i) /* one line each */
         if (name[i] == '\r' || name[i] == '\n') name[i] = ' ';
     for (i = 0; display[i]; ++i)
@@ -600,6 +607,29 @@ static int title_write(SnxDump* dump, SnxU64 title, SnxU64 game, SnxU64 version,
     free(path);
     return failed;
 }
+/* own: its title ID, its game's (its own for a game's dump), its content meta's version, and the name and version its
+   control.nacp gives (a DLC has none). 0, else said why */
+static int title_write(SnxDump* dump, SnxU64 title, SnxU64 game, SnxU64 version, const char* out) {
+    const char* why = NULL;
+    size_t size = 0;
+    unsigned char* nacp = dump->control.found ? snx_dump_nacp(dump, &size, &why) : NULL;
+    int failed = title_ini(title, game, version, nacp, size, NULL, out);
+    free(nacp);
+    return failed;
+}
+/* a NUP package's icon into to, and with titled its title.ini into out: 0, else said why */
+static int nup_icon(const char* path, const char* out, const char* to, int titled) {
+    SnxNupInfo info;
+    int result = snx_nup_info(path, &info);
+    if (!result && titled)
+        result = title_ini(info.title, info.title, info.version, info.nacp, info.nacp_size, info.display, out);
+    if (!result && !info.icon)
+        result = snx_error("Games shows no icon for %s: the package holds none", path);
+    else if (!result && snx_write_file(to, info.icon, info.icon_size))
+        result = snx_error("Games shows no icon for %s: %s cannot be written", path, to);
+    snx_nup_info_free(&info);
+    return result;
+}
 /* dump's icon into out/icon.jpg, and with titled what it is into out/title.ini first (title_write): a DLC's alone has
    no icon, which is no failure then. 0, else nonzero, said why */
 static int dump_icon(const char* dump, const SnxPaths* paths, const char* out, int titled) {
@@ -612,6 +642,11 @@ static int dump_icon(const char* dump, const SnxPaths* paths, const char* out, i
     int result, dlc = 0;
     if (snx_ends_with_nocase(dump, ".nro")) { /* no extraction: its assets after its code */
         result = to ? nro_icon(dump, to) : snx_error("cannot resolve %s", dump);
+        free(to);
+        return result;
+    }
+    if (snx_is_nup(dump)) {
+        result = to ? nup_icon(dump, out, to, titled) : snx_error("cannot resolve %s", dump);
         free(to);
         return result;
     }
@@ -650,6 +685,15 @@ int snx_extract_title(const char* dump, const SnxPaths* paths, SnxU64* title, Sn
                       int* programs) {
     ExtractState state;
     int result;
+    if (snx_is_nup(dump)) {
+        SnxNupInfo info;
+        if (snx_nup_info(dump, &info)) return 1;
+        *title = *game = info.title;
+        if (version) *version = info.version;
+        if (programs) *programs = 1;
+        snx_nup_info_free(&info);
+        return 0;
+    }
     memset(&state, 0, sizeof state);
     state.base = snx_absolute(dump);
     if (!state.base)
