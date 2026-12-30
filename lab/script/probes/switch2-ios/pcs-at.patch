@@ -1,0 +1,93 @@
+diff --git a/src/common/cpu/recompiler/llvm/ir_codegen.c b/src/common/cpu/recompiler/llvm/ir_codegen.c
+index 12ef35c..359f55c 100644
+--- a/src/common/cpu/recompiler/llvm/ir_codegen.c
++++ b/src/common/cpu/recompiler/llvm/ir_codegen.c
+@@ -204,6 +204,45 @@ static void check_return(SnxIr* ir, SnxU64 next) {
+     }
+ }
+ 
++/* LAB PROBE (not a fix, never commit): SNX_PROBE_PCS="addr,addr,..." (hex guest addresses) at recompile time. Before
++   each listed instruction, the code calls the runtime's svc with 0xF0A7, and the runtime logs the registers */
++#define PROBE_PCS_MAX 64
++static SnxU64 g_probe_pcs[PROBE_PCS_MAX];
++static int g_probe_npcs, g_probe_state; /* 0: not read, 1: a thread reads it, 2: read */
++static int probe_pc_listed(SnxU64 pc) {
++    int st = __atomic_load_n(&g_probe_state, __ATOMIC_ACQUIRE);
++    if (st != 2) {
++        int zero = 0;
++        if (__atomic_compare_exchange_n(&g_probe_state, &zero, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++            const char* s = getenv("SNX_PROBE_PCS");
++            while (s && *s && g_probe_npcs < PROBE_PCS_MAX) {
++                char* e;
++                unsigned long long v = strtoull(s, &e, 16);
++                if (e == s) break;
++                g_probe_pcs[g_probe_npcs++] = (SnxU64)v;
++                s = *e ? e + 1 : e;
++            }
++            if (g_probe_npcs) fprintf(stderr, "probe: SNX_PROBE_PCS has %d addresses\n", g_probe_npcs);
++            __atomic_store_n(&g_probe_state, 2, __ATOMIC_RELEASE);
++        } else
++            while (__atomic_load_n(&g_probe_state, __ATOMIC_ACQUIRE) != 2) {
++            }
++    }
++    for (int i = 0; i < g_probe_npcs; i++)
++        if (g_probe_pcs[i] == pc) return 1;
++    return 0;
++}
++static void probe_pc(SnxIr* ir, SnxU64 pc) {
++    LLVMTypeRef params[2];
++    LLVMValueRef args[2];
++    ir_set_pc(ir, ir_i64(ir, pc));
++    params[0] = ir->t_ptr;
++    params[1] = ir->t_i32;
++    args[0] = ir->c;
++    args[1] = ir_i32(ir, 0xF0A7);
++    ir_rt_call(ir, ir_rt_svc(), ir->t_void, params, args, 2);
++}
++
+ /* SVC #imm: c->rt->svcs[imm](c, imm), the SVC's own entry, in an NX module (codegen->direct_svc), else
+    c->rt->svc(c, imm) */
+ static void svc(SnxIr* ir, const SnxCodegen* codegen, SnxU64 pc, SnxU32 word, LLVMValueRef imm) {
+@@ -358,6 +397,7 @@ void snx_ir_emit(SnxIr* ir, SnxCodegen* codegen, const SnxFunction* function) {
+             LLVMPositionBuilderAtEnd(B, labels[i]);
+         }
+         open_block(ir);
++        if (probe_pc_listed(address)) probe_pc(ir, address);
+         word = 0;
+         (void)snx_codegen_word(codegen, address, &word);
+         if (ir->dump_active) ir->dump_instruction_pc = address;
+diff --git a/src/nx/hle/svc/svc.c b/src/nx/hle/svc/svc.c
+index 8875c61..9549eb7 100644
+--- a/src/nx/hle/svc/svc.c
++++ b/src/nx/hle/svc/svc.c
+@@ -595,7 +595,29 @@ static void svc32_unknown(SnxArmCPU* a, u32 imm) {
+ }
+ 
+ const char* svc_name(u32 imm) { return imm < SNX_SVC_COUNT ? g_svc_name[imm] : NULL; }
+-void snx_svc(CPU* c, u32 imm) { (imm < SNX_SVC_COUNT ? g_svc64[imm] : svc64_unknown)(c, imm); }
++/* LAB PROBE (not a fix, never commit): the registers before an instruction that SNX_PROBE_PCS listed at recompile
++   time (ir_codegen.c). It changes no register */
++static void probe_at_pc(const CPU* c) {
++    static int n;
++    if (__atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) >= 2000) return;
++    const KThread* t = (const KThread*)c->thread;
++    for (int r = 0; r < 31; r += 8) {
++        char line[400];
++        int at = snprintf(line, sizeof line, "probe: at pc %llx thread %p:", (unsigned long long)c->pc, (const void*)t);
++        for (int k = r; k < r + 8 && k < 31 && at > 0 && (size_t)at < sizeof line; k++)
++            at += snprintf(line + at, sizeof line - (size_t)at, " x%d=%llx", k, (unsigned long long)c->x[k]);
++        LOG("%s\n", line);
++    }
++    LOG("probe: at pc %llx sp=%llx nzcv=%u%u%u%u\n", (unsigned long long)c->pc, (unsigned long long)c->x[31], c->n,
++        c->z, c->cf, c->vf);
++}
++void snx_svc(CPU* c, u32 imm) {
++    if (imm == 0xF0A7) {
++        probe_at_pc(c);
++        return;
++    }
++    (imm < SNX_SVC_COUNT ? g_svc64[imm] : svc64_unknown)(c, imm);
++}
+ void snx_svc32(SnxArmCPU* a, u32 imm) { (imm < SNX_SVC_COUNT ? g_svc32[imm] : svc32_unknown)(a, imm); }
+ 
+ /* ============================================================ the handlers, in hos.svc's order */

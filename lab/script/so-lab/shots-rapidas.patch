@@ -1,0 +1,38 @@
+diff -ru a/src/nx/runtime/platform/backend/sdl3.c b/src/nx/runtime/platform/backend/sdl3.c
+--- a/src/nx/runtime/platform/backend/sdl3.c	2026-11-04 10:17:35
++++ b/src/nx/runtime/platform/backend/sdl3.c	2026-11-04 10:17:35
+@@ -1809,7 +1809,20 @@
+         overlay_toast("Screenshot saved in captures", plat_ns());
+         ui_unlock();
+     }
+-    if (unattended_periodic_shot(p, sizeof p)) g_renderer->screenshot(p);
++    if (unattended_periodic_shot(p, sizeof p)) {
++        /* lab (shots-rapidas): a small PPM of each shot, for the timing of the tap script */
++        static u8 px[320 * 180 * 4];
++        if (g_renderer->thumbnail && !g_renderer->thumbnail(px, 320, 180)) {
++            char fn[1100];
++            snprintf(fn, sizeof fn, "%s.ppm", p);
++            FILE* f = fopen(fn, "wb");
++            if (f) {
++                fprintf(f, "P6\n320 180\n255\n");
++                for (int i = 0; i < 320 * 180; i++) fwrite(px + i * 4, 1, 3, f);
++                fclose(f);
++            }
++        }
++    }
+     if (unattended_done()) {
+         /* the size of the image the renderer saved isn't known here: the window's would be a different one */
+         unattended_exit(g_renderer->screenshot(unattended_shot()), 0, 0);
+diff -ru a/src/nx/runtime/platform/unattended.c b/src/nx/runtime/platform/unattended.c
+--- a/src/nx/runtime/platform/unattended.c	2026-11-04 10:17:35
++++ b/src/nx/runtime/platform/unattended.c	2026-11-04 10:17:35
+@@ -152,7 +152,8 @@
+     bucket = frames_now() / g_settings.screenshot_every;
+     if (bucket == g_shot_bucket) return 0;
+     g_shot_bucket = bucket;
+-    snprintf(path, n, "%s_%04d", g_settings.screenshot, g_shot_count++);
++    snprintf(path, n, "%s_%05d", g_settings.screenshot, frames_now()); /* lab: by frame, as the tap script */
++    g_shot_count++;
+     return 1;
+ }
+ 

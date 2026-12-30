@@ -1,0 +1,33 @@
+diff --git a/src/nx/hle/services/audio.c b/src/nx/hle/services/audio.c
+index 4bd12b63c..556546c8a 100644
+--- a/src/nx/hle/services/audio.c
++++ b/src/nx/hle/services/audio.c
+@@ -11,6 +11,7 @@
+    audio outs' buffers at 48 kHz as the console's DSP does. Games sync against that release (CRI's movie player
+    waits for its buffers back), so it follows the clock whether or not the host has an audio device */
+ #include "nx/hle/services/services_int.h"
++#include "common/utilities/bits.h"
+ #include "nx/hle/hle.h"
+ #include "nx/hle/services/audren_dsp.h"
+ #include "nx/hle/services/services.h"
+@@ -1051,14 +1052,17 @@ static int nn_codec_detail_IHardwareOpusDecoder_DecodeInterleavedForMultiStream(
+ }
+ 
+ /* ------------------------------------------------------------ hwopus */
+-/* the work buffer: the runtime decodes in host memory and never touches it, so any plausible size will do: 32 KiB,
+-   and 32 KiB a stream */
++/* the work buffer: the runtime decodes in host memory and never touches it, but the game sizes its audio budget from
++   the reply, so give the console's sizes (Eden: libopus with no DRED or OSCE) */
+ static int work_size(u32 rate, u32 channels, u32 streams, u32 stereo_streams, int multi, u32* size) {
+     if (multi ? !channels || channels > 255 : channels != 1 && channels != 2) R_THROW(OPUS_INVALID_CHANNEL_COUNT);
+     R_UNLESS(opus_rate_ok(rate), OPUS_INVALID_SAMPLE_RATE);
+     if (multi && (!streams || stereo_streams > streams || streams + stereo_streams > 255))
+         R_THROW(OPUS_INVALID_SAMPLE_RATE); /* Eden's answer for a bad stream count */
+-    *size = 0x8000u + 0x8000u * (multi ? streams : 1);
++    u32 frame = (u32)snx_align_up(1920u * channels / (48000u / rate), 64);
++    *size = multi ? 27240u * stereo_streams + 18472u * (streams - stereo_streams) + (u32)snx_align_up(1500u * streams, 64) +
++                        frame + 0x18u
++                  : 0x18u + (channels == 2 ? 27236u : 18468u) + frame + 0x600u;
+     R_SUCCEED();
+ }
+ 

@@ -1,0 +1,8 @@
+# Does NVN's storage ordering mode change the frame rate? (2026-11-06, worcester)
+# The default is 2 (Deferred). Each pass break costs on a tile GPU (Apple), so 0 and 1 may cost more.
+# Limit of the theory runs: 90 s from the start, so it measures the menus, not a game's first cutscene.
+titulo: Modo de ordenacao de storage do NVN (nvn_storage_order 2, 1, 0)
+tipo: ini
+variantes: nvn_storage_order=2 | nvn_storage_order=1 | nvn_storage_order=0
+desempenho: 1
+corridas: 3

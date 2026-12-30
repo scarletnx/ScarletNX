@@ -1,0 +1,22 @@
+diff --git a/src/nx/gpu/nvn/nvn_queue.c b/src/nx/gpu/nvn/nvn_queue.c
+index 0ef5ef4..ea742b9 100644
+--- a/src/nx/gpu/nvn/nvn_queue.c
++++ b/src/nx/gpu/nvn/nvn_queue.c
+@@ -591,7 +591,17 @@ static u32 vi_format(u32 format) {
+    the engines that run without NVN (NVDEC's pictures, VIC's compositions of a movie) took in it: without one, a
+    frame's staging grew by a fresh ring each time one filled, until about a minute into a movie the pictures stopped
+    and the game, waiting on them, stopped presenting */
++/* LAB TEST (a theory, never commit): each present lands all the GPU results in guest memory. Weak, because the test
++   programs link this file without the Vulkan renderer */
++__attribute__((weak)) void vk_compute_land(void);
++__attribute__((weak)) void vk_buf_land(void);
+ void nvn_QueuePresentTexture(CPU* c, u64 q, u64 w, i32 index) {
++    {
++        static int n;
++        if (n++ < 3) LOG("probe: present lands the GPU results\n");
++    }
++    if (vk_compute_land) vk_compute_land();
++    if (vk_buf_land) vk_buf_land();
+     NvnWindow* o = NVN_OBJ(NvnWindow, w);
+     NvnQueue* queue = NVN_OBJ(NvnQueue, q);
+     u64 tex = index >= 0 && index < 4 && index < o->count ? o->texture[index] : 0;

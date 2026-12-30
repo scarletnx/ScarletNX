@@ -1,0 +1,18 @@
+--- a/src/nx/gpu/vk/render.c	2026-11-06 23:04:05
++++ b/src/nx/gpu/vk/render.c	2026-11-06 23:32:33
+@@ -388,11 +388,12 @@
+     }
+     if (!what) {
+         for (u32 b = 0; b < 4; b++) end[b] = 0;
+-        snx_st_le32(block, stride);
+-        return !gmem_write(control, block, 4);
++        (void)stride; /* LAB EXPERIMENT (never commit): no CPU write of the control memory */
++        return 1;
+     }
+     for (u32 b = 0; b < 4; b++) snx_st_le32(block + 4 * b, end[b]);
+-    return !gmem_write(control + 4, block, sizeof block);
++    (void)block; /* LAB EXPERIMENT: no CPU write of the byte counts */
++    return 1;
+ }
+ int vk_render_xfb_control(u32 owner_id, u64 control, u32 what, u32 stride, DrawOwner* owner) {
+     if ((owner_id & 0x7fffffff) >= GPU_CHANNELS) return 0;

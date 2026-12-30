@@ -1,0 +1,1 @@
+Lab only, for ios_sem_jit.sh: SNX_IOS_TRIPLE in the environment replaces the iOS triple of the recompiler (arm64-apple-ios16.0 gives Mach-O objects that the app can link). With no variable, nothing changes.

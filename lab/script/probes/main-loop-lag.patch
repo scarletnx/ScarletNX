@@ -1,0 +1,73 @@
+diff --git a/src/nx/runtime/main.c b/src/nx/runtime/main.c
+index 69c516682..b9f6a772e 100644
+--- a/src/nx/runtime/main.c
++++ b/src/nx/runtime/main.c
+@@ -814,7 +814,38 @@ static void write_threads(u64 second) {
+     t_plat.log_redirect = NULL;
+     fclose(f);
+ }
+ 
++#ifndef _WIN32
++/* LAB PROBE (not a fix, never commit): main-loop-lag. A tick of frontend_loop that starts more than 50 ms after the
++   start of the tick before plus the period, one line each second at most, the first 900. The line gives the parts of
++   the tick before: from the top to after the saves (video poll, input, vsync, frame, unattended, state, hints and
++   saves), from there to after the pace (the perf line, the stall check and the sleep, with the sleep asked), and the
++   way back to the top. Only the main thread touches this */
++static u64 probe_lag_at[3], probe_lag_sleep; /* the top, after the saves, after the sleep; the sleep asked */
++static void probe_lag_mark(int i) { probe_lag_at[i] = probe_ns(); }
++static void probe_lag_top(u64 period) {
++    static u64 next_line, late_ticks, worst;
++    static u32 lines;
++    u64 now = probe_ns(), was = probe_lag_at[0];
++    probe_lag_at[0] = now;
++    if (!was || now - was <= period + 50000000ull) return;
++    u64 late = now - was - period;
++    late_ticks++;
++    if (late > worst) worst = late;
++    if (now < next_line || lines >= 900) return;
++    next_line = now + 1000000000ull;
++    lines++;
++    const u64* at = probe_lag_at;
++    u64 work = at[1] >= was ? at[1] - was : 0, pace = at[2] >= at[1] ? at[2] - at[1] : 0;
++    u64 back = now >= at[2] ? now - at[2] : 0;
++    LOG("probe: main loop late by %llu ms (%llu late ticks since the line before, the worst %llu ms). The tick before: "
++        "%llu ms to after the saves, %llu ms to after the pace (%llu ms of sleep asked), %llu ms to the top\n",
++        (unsigned long long)(late / 1000000), (unsigned long long)late_ticks, (unsigned long long)(worst / 1000000),
++        (unsigned long long)(work / 1000000), (unsigned long long)(pace / 1000000),
++        (unsigned long long)(probe_lag_sleep / 1000000), (unsigned long long)(back / 1000000));
++    late_ticks = worst = 0;
++}
++#endif
+ /* the host threads blocked on a mutex or waiting on a condition variable: the caller as an offset from pm_lock and the
+    mutex as one from pm_wait_base, which the runtime's symbols name (nm, addr2line). The watchdog's own report of a
+    deadlock, where no thread notes what it waits for in game terms. Waits of one mutex and caller that many threads
+@@ -964,5 +995,8 @@ static void frontend_loop(void) {
+     while (!g_quit) {
+         int shown, paused;
++#ifndef _WIN32
++        probe_lag_top(period); /* LAB PROBE (not a fix, never commit) */
++#endif
+         SNX_ZONE_V(z_frontend, "runtime: frontend tick", tick);
+         video_poll();
+         options_tv_mode_update();
+@@ -1013,6 +1047,9 @@ static void frontend_loop(void) {
+             if (g_renderer->save) g_renderer->save(0);
+             plat_crash_handler_check(); /* a driver may take the crash filter once its device is up */
+         }
++#ifndef _WIN32
++        probe_lag_mark(1); /* LAB PROBE (not a fix, never commit) */
++#endif
+         /* Walking every guest stack is diagnostic work, not a normal frontend tick. Real stalls still dump below;
+            a verbose run explicitly opts into periodic snapshots. */
+         if (tick % 900 == 0 && g_settings.log_level >= 2) write_threads(tick / VI_REFRESH_HZ);
+@@ -1054,6 +1091,10 @@ static void frontend_loop(void) {
+         next += period;
+         if (now > next + 100000000u) next = now;
+         vsync = vsync_until(next, vsync, paused);
++#ifndef _WIN32
++        probe_lag_sleep = next > now ? next - now : 0; /* LAB PROBE (not a fix, never commit) */
++        probe_lag_mark(2);
++#endif
+     }
+     ini_poll(1); /* the settings the game's menu changed, even over an edit of the file */
+     snx_save_before_exit(1);

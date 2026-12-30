@@ -1,0 +1,46 @@
+diff --git a/src/nx/hle/services/audio.c b/src/nx/hle/services/audio.c
+index 4bd12b63c..b43f76630 100644
+--- a/src/nx/hle/services/audio.c
++++ b/src/nx/hle/services/audio.c
+@@ -711,6 +711,25 @@ static int nn_audio_detail_IAudioDevice_QueryAudioDeviceOutputEvent(SvcObj* self
+     R_SUCCEED();
+ }
+ 
++static int nn_audio_detail_IAudioDevice_AcquireAudioInputDeviceNotification(SvcObj* self, u64 id, u32* event) {
++    (void)id;
++    *event = ev_handle(((AudDevice*)self->data)->ev[1]);
++    R_SUCCEED();
++}
++static int nn_audio_detail_IAudioDevice_ReleaseAudioInputDeviceNotification(SvcObj* self, u64 id) {
++    (void)self, (void)id;
++    R_SUCCEED();
++}
++static int nn_audio_detail_IAudioDevice_AcquireAudioOutputDeviceNotification(SvcObj* self, u64 id, u32* event) {
++    (void)id;
++    *event = ev_handle(((AudDevice*)self->data)->ev[2]);
++    R_SUCCEED();
++}
++static int nn_audio_detail_IAudioDevice_ReleaseAudioOutputDeviceNotification(SvcObj* self, u64 id) {
++    (void)self, (void)id;
++    R_SUCCEED();
++}
++
+ SvcObj* new_audren(void) { return nn_audio_detail_IAudioRendererManager_new(); }
+ 
+ /* ============================================================ the clock */
+diff --git a/src/nx/hle/services/audio.swipc b/src/nx/hle/services/audio.swipc
+index 7d58ca117..d099648d8 100644
+--- a/src/nx/hle/services/audio.swipc
++++ b/src/nx/hle/services/audio.swipc
+@@ -126,6 +126,11 @@ interface nn::audio::detail::IAudioDevice {
+     [14] ListAudioOutputDeviceName(array<nn::audio::AudioDeviceName, 6> names) -> i32 count;
+     # 18.0.0 and later: a mode in which the console tunes the output volume. A failed result stops the SDK's wrapper
+     # (an abort)
++    # device notifications (Eden-NS2 f3f422e34, Eglantine 20df0fa): an event for each id, the event never fires
++    [15] AcquireAudioInputDeviceNotification(u64 id) -> handle<copy, event> event;
++    [16] ReleaseAudioInputDeviceNotification(u64 id);
++    [17] AcquireAudioOutputDeviceNotification(u64 id) -> handle<copy, event> event;
++    [18] ReleaseAudioOutputDeviceNotification(u64 id);
+     [19] SetAudioDeviceOutputVolumeAutoTuneEnabled(b8 enabled);
+     [20] IsAudioDeviceOutputVolumeAutoTuneEnabled() -> b8 enabled;
+ }

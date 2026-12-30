@@ -1,0 +1,5 @@
+o mesmo hash duas vezes: sim
+o mesmo hash com a pcs-at mudada: sim
+outro hash com a vma-heaps mudada: sim
+outro hash com uma probe nova: sim
+o hash tem 16 caracteres: sim

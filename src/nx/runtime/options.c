@@ -279,7 +279,7 @@ int snx_setting_text(const char* key, char* out, size_t size) {
 /* every setting the runtime knows, which a file it wrote holds, and room for keys it doesn't (an older or newer
    runtime's). At 128, below the settings it knows, a file it wrote lost the keys after the 128th */
 #define STORE_MAX (SETTINGS_KEYS + 64)
-#define VALUE_MAX 2048
+#define VALUE_MAX 4096
 #define OVERRIDE_MAX 64
 #define PENDING_MAX 64
 #define PENDING_VALUE 256 /* a gamepad map's text is up to 165 bytes (pad_map.h) */

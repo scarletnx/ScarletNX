@@ -125,21 +125,21 @@
 }
 [[maybe_unused]] static SgV sg_DFromHigh(SgG* g, SgV high) {
     DirectCtx* c = g->c;
-    u32 pair = spv_emit_vec2_construct(&c->emit, g->t->vec2_u32, c->zero, sg_u32(g, high));
-    return sg53_f64(g, spv_emit_unary(&c->emit, SPV_OP_BITCAST, c->f64_type, pair));
+    return sg53_f64(g, shader_double_of(c, g->t->vec2_u32, c->zero, sg_u32(g, high)));
 }
 [[maybe_unused]] static SgV sg_DRcp(SgG* g, SgV x) {
     DirectCtx* c = g->c;
     return sg53_f64(g, spv_emit_binary(&c->emit, SPV_OP_F_DIV, c->f64_type,
-                                       spv_emit_constant64(&c->emit, c->f64_type, 0x3ff0000000000000ull), x.id));
+                                       shader_double_constant(c, 0x3ff0000000000000ull), x.id));
 }
 [[maybe_unused]] static SgV sg_DInvSqrt(SgG* g, SgV x) {
     return sg53_f64(g, spv_emit_glsl_unary(&g->c->emit, g->c->f64_type, g->c->glsl, SPV_GLSL_INVERSE_SQRT, x.id));
 }
 [[maybe_unused]] static SgV sg_DHigh(SgG* g, SgV x) {
     DirectCtx* c = g->c;
-    return sg_v(spv_emit_vec4_extract(&c->emit, c->u32_type, spv_emit_unary(&c->emit, SPV_OP_BITCAST, g->t->vec2_u32, x.id), 1),
-                SGT_U32);
+    u32 low, high;
+    shader_double_words(c, g->t->vec2_u32, x.id, &low, &high);
+    return sg_v(high, SGT_U32);
 }
 [[maybe_unused]] static SgV sg_DCompare(SgG* g, int64_t op, SgV a, SgV b) {
     return sg_v(spv_emit_fcompare(&g->c->emit, g->c->bool_type, (u32)op, a.id, b.id), SGT_BOOL);

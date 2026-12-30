@@ -1,0 +1,10 @@
+arquivada: 2026-11-14, M1059. A teoria testava uma causa do loading parado do Pokopia, que o fix do hwopus resolveu em 2026-11-09 (o jogo chega ao menu de idioma). A base sw2 nao existe mais.
+# Switch 2 lead (2026-11-06, nukualofa): macOS has no memory traps, so the GPU results land in guest memory only at
+# fences. Does a land of all the results at each present end the loading screen? One manual run said no.
+titulo: Switch 2: pousar os resultados da GPU a cada present
+tipo: runtime
+variantes: base | patch:sw2-pouso-no-present
+segundos: 120
+corridas: 3
+sinal: nvn: the first texture of format|shaders found|\[undeclared\]
+base: sw2

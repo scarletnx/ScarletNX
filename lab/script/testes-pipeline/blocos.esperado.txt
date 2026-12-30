@@ -1,0 +1,49 @@
+== resposta blocos
+patch.diff written
+diff --git a/src/nx/ring.c b/src/nx/ring.c
+--- a/src/nx/ring.c
++++ b/src/nx/ring.c
+@@ -1,7 +1,7 @@
+ // a synthetic file of the self-test (testa-pipeline.sh, the blocks of the generators)
+ static int ring_size(int n)
+ {
+-    return n * 2;
++    return n;
+ }
+ 
+ int ring_count(void)
+aplica: sim
+== resposta diff
+patch.diff written
+--- a/src/nx/ring.c
++++ b/src/nx/ring.c
+@@ -8,3 +8,3 @@
+ {
+-    return 4;
++    return 2;
+ }
+aplica: sim
+== resposta errada
+the blocks do not apply (the OLD text of a block of src/nx/ring.c is there 0 times, not 1:     return n * 3;): asking again
+BLOCKS: the OLD text of a block of src/nx/ring.c is there 0 times, not 1:     return n * 3;
+no diff in the answer
+== resposta nova
+patch.diff written
+diff --git a/src/nx/ring.c b/src/nx/ring.c
+--- a/src/nx/ring.c
++++ b/src/nx/ring.c
+@@ -4,6 +4,7 @@
+     return n * 2;
+ }
+ 
++int ring_total(void);
+ int ring_count(void)
+ {
+     return 4;
+diff --git a/src/nx/ring_total.c b/src/nx/ring_total.c
+new file mode 100644
+--- /dev/null
++++ b/src/nx/ring_total.c
+@@ -0,0 +1 @@
++int ring_total(void) { return 8; }
+aplica: sim

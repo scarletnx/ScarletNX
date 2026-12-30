@@ -1,0 +1,26 @@
+diff --git a/src/nx/gpu/vk/render.c b/src/nx/gpu/vk/render.c
+index 22563cc..7167911 100644
+--- a/src/nx/gpu/vk/render.c
++++ b/src/nx/gpu/vk/render.c
+@@ -376,7 +376,20 @@ static int xfb_counters(void) {
+ }
+ static u64 xfb_counter_offset(u32 owner) { return ((u64)(owner & 0x7fffffff) + (owner >> 31 ? GPU_CHANNELS : 0)) * 16; }
+ int vk_render_xfb_control(u32 owner_id, u64 control, u32 what, u32 stride, DrawOwner* owner) {
+-    if ((owner_id & 0x7fffffff) >= GPU_CHANNELS || !g_vk.has_xfb || !xfb_counters()) return 0;
++    if ((owner_id & 0x7fffffff) >= GPU_CHANNELS) return 0;
++    if (!g_vk.has_xfb && g_shader_xfb_stores) {
++        /* capture by stores: a begin starts every buffer at 0 again, and a resume goes on from the CPU's ends
++           (g_xfb.end). The control memory gets no byte counts, so a draw of them (DrawAuto) still does nothing */
++        if (!what) {
++            owner->xfb_started = 0;
++            owner->xfb_reload = 15;
++        } else if (what == 3 && control) {
++            owner->xfb_started = 15;
++            owner->xfb_reload = 0;
++        }
++        return 1;
++    }
++    if (!g_vk.has_xfb || !xfb_counters()) return 0;
+     vk_render_end(); /* counter transfers occur outside rendering */
+     if (!vk_xfb_control_buffer(g_xfb.buf, xfb_counter_offset(owner_id), control, what, stride)) return 0;
+     if (!what) {

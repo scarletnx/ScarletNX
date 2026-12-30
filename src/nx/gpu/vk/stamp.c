@@ -85,9 +85,11 @@ static u32 slot(u64 n) { return (u32)((n - 1) % STAMP_N); }
 static int start(void) {
     if (g_st.state) return g_st.state > 0;
     g_st.state = -1;
-    if (!g_vk.gfx_timestamp_bits || !g_vk.has_host_query_reset) {
+    if (!g_vk.gfx_timestamp_bits || !g_vk.has_host_query_reset || g_vk.has_portability) {
         LOG("vulkan: %s: report timestamps keep the GPU thread's time\n",
-            !g_vk.gfx_timestamp_bits ? "no timestamps on the graphics queue" : "no host query reset");
+            g_vk.has_portability ? "portability driver (MoltenVK)"
+            : !g_vk.gfx_timestamp_bits ? "no timestamps on the graphics queue"
+                                       : "no host query reset");
         return 0;
     }
     VkQueryPoolCreateInfo ci = {

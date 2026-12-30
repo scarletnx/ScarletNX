@@ -1,0 +1,64 @@
+diff --git a/src/nx/gpu/vk/release.c b/src/nx/gpu/vk/release.c
+index b3aaab402..2a9151fde 100644
+--- a/src/nx/gpu/vk/release.c
++++ b/src/nx/gpu/vk/release.c
+@@ -15,6 +15,7 @@
+    draws after it read the next frame's slots there, and vertices flew to other characters. So the stream holds its
+    releases until it stops, at its end or at a wait (vk_release_submit), when the commands after them have read guest
+    memory, and the ones no GPU work holds are performed then. */
++#include <stdlib.h>
+ #include <string.h>
+ #include "common/utilities/common.h"
+ #include "common/utilities/endian.h"
+@@ -626,6 +627,38 @@ static int compare_on_gpu(u64 a, int equal, u32* pred) {
+     *pred = (slot + 1) | (equal ? VK_PRED_EQUAL : 0);
+     return 2;
+ }
++/* LAB PROBE (not a fix, never commit): SNX_LAB_CMPQ=1 */
++static int lab_cmpq(void) { static int on = -1; if (on < 0) on = getenv("SNX_LAB_CMPQ") && *getenv("SNX_LAB_CMPQ") == '1'; return on; }
++/* two samples reports both still queued, of one counter's epoch: their counts are equal when no segment between their
++   ends counted a sample, which the GPU finds as it finds a report's count against zero (query.c's predicate job, over
++   the segments from the earlier report's end to the later one's). With vk_lock held: 2 with *pred, 0 or 1 when known
++   without the GPU, else -1 */
++static int compare_queued(i64 ia, i64 ib, int equal, u32* pred) {
++    u32 qch, slot = 0;
++    u64 lo, hi;
++    int k;
++    pm_lock(&g_rlock);
++    {
++        const Release* x = &g_rq[ia % RQ_N];
++        const Release* y = &g_rq[ib % RQ_N];
++        if (x->qch != y->qch || x->qfirst != y->qfirst || x->qch >= VK_QUERY_COUNTERS) {
++            pm_unlock(&g_rlock);
++            return -1;
++        }
++        qch = x->qch;
++        lo = x->qend < y->qend ? x->qend : y->qend;
++        hi = x->qend < y->qend ? y->qend : x->qend;
++    }
++    pm_unlock(&g_rlock);
++    if (lo == hi) return !!equal; /* the same count */
++    k = vk_query_pred_job(qch, lo, hi, 0, VK_PRED_PREV_NONE, 0, &slot);
++    if (k == 0 || k == 1) return (k == 0) == !!equal; /* 0: no sample between them, so equal */
++    if (k != 2) return -1;
++    if (!vk_query_pred_flush()) return -1; /* the batch's slots went back */
++    /* the slot's word is 1 when the counts differ: the "equal" form is the inverted one */
++    *pred = (slot + 1) | (equal ? VK_PRED_EQUAL : 0);
++    return 2;
++}
+ int vk_render_predicate(u64 a, int equal, u32* pred) {
+     i64 ia, ib, at;
+     u32 slot = 0;
+@@ -650,7 +683,11 @@ int vk_render_predicate(u64 a, int equal, u32* pred) {
+         at = ia;
+     else if (ib >= 0 && ia == -1 && reads_zero(a))
+         at = ib;
+-    else {
++    else if (ia >= 0 && ib >= 0 && lab_cmpq()) {
++        got = compare_queued(ia, ib, equal, pred);
++        vk_unlock();
++        return got;
++    } else {
+         got = ia == -1 && ib == -1 ? compare_on_gpu(a, equal, pred) : -1;
+         vk_unlock();
+         return got;

@@ -1,0 +1,833 @@
+diff --git a/src/nx/gpu/shader/emit_flow.c b/src/nx/gpu/shader/emit_flow.c
+index 6a2a47d53..fac941e20 100644
+--- a/src/nx/gpu/shader/emit_flow.c
++++ b/src/nx/gpu/shader/emit_flow.c
+@@ -262,8 +262,6 @@ void emit_flow(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
+     u32* output_attrs = t->output_attrs;
+     u32 point_size = t->point_size;
+     u32 layer_output = t->layer_output;
+-    u8* attr_private = t->attr_private;
+-    u32(*xfb_components)[4] = t->xfb_components;
+     int xfb_on = t->xfb_on;
+     u32 clip_output = t->clip_output;
+     u32 clip_count = t->clip_count;
+@@ -391,7 +389,7 @@ void emit_flow(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
+             shader_geometry_passthrough(c, si, in_vertices, vec4, position, position_in, output_attrs, inputs,
+                                         point_size, layer_output, i32_type, clip_output, clip_count, primitive_id,
+                                         primitive_id_out, position_fix, push, push_pointer);
+-        if (xfb_on && stage != ST_GS) shader_xfb_store(c, vec4, output_attrs, attr_private, xfb_components);
++        if (xfb_on && stage != ST_GS) shader_xfb_store(c, t->xfb_out);
+         if (position_fix && stage != ST_GS) { /* a geometry program's vertices are fixed as it emits them */
+             shader_vertex_position_fix(c, position, push, push_pointer, vec4);
+         } else if (stage == ST_FS) {
+diff --git a/src/nx/gpu/shader/emit_io.c b/src/nx/gpu/shader/emit_io.c
+index 6243ec6d7..d096bdb3f 100644
+--- a/src/nx/gpu/shader/emit_io.c
++++ b/src/nx/gpu/shader/emit_io.c
+@@ -112,14 +112,71 @@ void shader_vertex_position_fix(DirectCtx* c, u32 position, u32 push, u32 push_p
+     spv_emit_label(&c->emit, merge);
+ }
+ 
+-/* Transform feedback: each captured output's private vec4 (ShaderInfo.xfb) copied into its component outputs, the
+-   variables that carry the capture's offsets, before the program ends or emits a vertex */
+-void shader_xfb_store(DirectCtx* c, u32 vec4, const u32* output_attrs, const u8* attr_private, u32 (*components)[4]) {
++/* a captured word's bits (ShXfb.layout), 0 for one with no output (left as it is, as the extension does) */
++static u32 xfb_word(DirectCtx* c, const XfbOut* x, u32 word) {
++    u32 var = 0;
++    if (shader_legacy_group(word * 4) >= 0) word = shader_legacy_address(word * 4) / 4; /* where it moved */
++    u32 component = word & 3; /* of the remapped word: the fog coordinate is a component 0 */
++    if (word >= 28 && word < 32 && x->position_used)
++        var = x->position;
++    else if (word >= 32 && word < 160 && x->outputs_used[(word - 32) >> 2])
++        var = x->output_attrs[(word - 32) >> 2];
++    if (!var) return 0;
++    u32 value = spv_emit_vec4_extract(&c->emit, c->f32_type, spv_emit_load(&c->emit, x->vec4, var), component);
++    return spv_emit_bitcast(&c->emit, c->u32_type, value);
++}
++
++/* Transform feedback by stores: a vertex's place is VertexIndex - first + (InstanceIndex - first instance) * the
++   vertices an instance captures, and below the draw's count each layout word goes to place * stride / 4 + its index,
++   in the buffers whose bit is set in the parameters' bound mask (the others are 16-byte placeholders) */
++static void xfb_write(DirectCtx* c, const XfbOut* x) {
++    SpvEmitter* e = &c->emit;
++    u32 u = c->u32_type, p[5];
++    for (u32 i = 0; i < 5; i++)
++        p[i] = spv_emit_load(
++            e, u, spv_emit_storage_access_u32(e, x->pointer, x->params, c->zero, spv_emit_constant_u32(e, u, i)));
++    u32 vertex = spv_emit_isub_u32(e, u, spv_emit_load(e, u, x->vertex_index), p[0]);
++    u32 instance = spv_emit_isub_u32(e, u, spv_emit_load(e, u, x->instance_index), p[1]);
++    u32 place = spv_emit_iadd_u32(e, u, vertex, spv_emit_imul_u32(e, u, instance, p[2]));
++    u32 in = spv_emit_bool_binary(e, c->bool_type, 0, spv_emit_u_less(e, c->bool_type, vertex, p[2]), /* and */
++                                  spv_emit_u_less(e, c->bool_type, place, p[3]));
++    u32 yes = spv_emit_id(e), done = spv_emit_id(e);
++    spv_emit_selection_merge(e, done);
++    spv_emit_branch_conditional(e, in, yes, done);
++    spv_emit_label(e, yes);
++    for (u32 b = 0; b < 4; b++) {
++        if (!x->buffer[b]) continue;
++        u32 bit = spv_emit_bitwise_and_u32(e, u, p[4], spv_emit_constant_u32(e, u, 1u << b));
++        u32 set = spv_emit_i_not_equal(e, c->bool_type, bit, c->zero), store = spv_emit_id(e), skip = spv_emit_id(e);
++        spv_emit_selection_merge(e, skip);
++        spv_emit_branch_conditional(e, set, store, skip);
++        spv_emit_label(e, store);
++        u32 base = spv_emit_imul_u32(e, u, place, spv_emit_constant_u32(e, u, x->key->stride[b] / 4u));
++        for (u32 w = 0; w < x->key->count[b] && w < 128; w++) {
++            u32 value = xfb_word(c, x, x->key->layout[b][w]);
++            if (!value) continue;
++            u32 at = spv_emit_iadd_u32(e, u, base, spv_emit_constant_u32(e, u, w));
++            spv_emit_store(e, spv_emit_storage_access_u32(e, x->pointer, x->buffer[b], c->zero, at), value);
++        }
++        spv_emit_branch(e, skip);
++        spv_emit_label(e, skip);
++    }
++    spv_emit_branch(e, done);
++    spv_emit_label(e, done);
++}
++
++/* Transform feedback at an exit or emitted vertex: the stores, or each captured output's private vec4 copied into
++   its component outputs, the variables that carry the extension's offsets */
++void shader_xfb_store(DirectCtx* c, const XfbOut* x) {
++    if (x->stores) {
++        xfb_write(c, x);
++        return;
++    }
+     for (u32 i = 0; i < 32; i++) {
+-        if (!attr_private[i]) continue;
+-        u32 value = spv_emit_load(&c->emit, vec4, output_attrs[i]);
++        if (!x->attr_private[i]) continue;
++        u32 value = spv_emit_load(&c->emit, x->vec4, x->output_attrs[i]);
+         for (u32 k = 0; k < 4; k++)
+-            spv_emit_store(&c->emit, components[i][k], spv_emit_vec4_extract(&c->emit, c->f32_type, value, k));
++            spv_emit_store(&c->emit, x->components[i][k], spv_emit_vec4_extract(&c->emit, c->f32_type, value, k));
+     }
+ }
+ 
+@@ -197,8 +254,7 @@ void emit_io(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
+     u32 layer_output = t->layer_output;
+     u32 layer_input = t->layer_input;
+     u32 viewport_output = t->viewport_output;
+-    u8* attr_private = t->attr_private;
+-    u32(*xfb_components)[4] = t->xfb_components;
++    const u8* attr_private = t->xfb_out->attr_private;
+     int xfb_on = t->xfb_on;
+     u32 clip_output = t->clip_output;
+     u32 position_in = t->position_in;
+@@ -390,7 +446,7 @@ void emit_io(const Tr* t, u32 i, u64 w, int op, u32 d, u32 a, u32 b) {
+             if (B(w, 39, 1)) {
+                 if (position_fix) shader_vertex_position_fix(c, position, push, push_pointer, vec4);
+                 spv_emit_store(&c->emit, primitive_id_out, spv_emit_load(&c->emit, c->u32_type, primitive_id));
+-                if (xfb_on) shader_xfb_store(c, vec4, output_attrs, attr_private, xfb_components);
++                if (xfb_on) shader_xfb_store(c, t->xfb_out);
+                 spv_emit_emit_vertex(&c->emit);
+                 /* outputs are undefined after it: the next vertex gets the default point size, unless the
+                    program writes its own */
+diff --git a/src/nx/gpu/shader/shader.h b/src/nx/gpu/shader/shader.h
+index 1f2d0c5f8..ff48db84c 100644
+--- a/src/nx/gpu/shader/shader.h
++++ b/src/nx/gpu/shader/shader.h
+@@ -170,6 +170,13 @@ static inline void shader_query_hint_unpack(const u32 words[SH_QUERY_WORDS], u8
+ #define SNX_VKB_TEXDEPTH (SNX_VKB_TEXFUNCS + 1) /* their depth views */
+ #define SNX_VKB_TEXMAP   (SNX_VKB_TEXDEPTH + 1) /* table and element to compact descriptor index */
+ #define SNX_VKB_END      (SNX_VKB_TEXMAP + 1)   /* one past the last binding */
++/* Transform feedback by stores (g_shader_xfb_stores), in the global buffer slots after a program's own (at most
++   SNX_XFB_GBUF_MAX): the parameters (first vertex, first instance, vertices an instance and a draw capture), then the
++   4 buffers from where the capture starts */
++#define SNX_XFB_GBUF_MAX   11
++#define SNX_VKB_XFB_PARAMS (SNX_VKB_SSBO + SNX_XFB_GBUF_MAX)
++#define SNX_VKB_XFB        (SNX_VKB_XFB_PARAMS + 1)
++typedef char snx_vkb_xfb_fits[SNX_VKB_XFB + 4 <= SNX_VKB_TEX ? 1 : -1]; /* the 4 buffers end before the textures */
+ /* An indexed texture loads its handle with an LDC whose address has a register in it: one of SNX_TEX_ARRAY handles
+    from cbuf_off on, each (1 << shift) bytes after the last, with the shift in bits 4-7 of ShTex.flags. */
+ #define SNX_TEX_ARRAY    256
+@@ -191,6 +198,8 @@ extern int g_shader_float16;
+ /* shaderDrawParameters: a vertex program's instance ID is InstanceIndex less BaseInstance, which an indirect draw's
+    arguments set on the GPU. 1 offline */
+ extern int g_shader_draw_parameters;
++/* no VK_EXT_transform_feedback but vertex stores: vertex programs store what is captured (SNX_VKB_XFB). 0 offline */
++extern int g_shader_xfb_stores;
+ /* NVN's draw parameters: its driver writes each draw's base vertex and base instance into constant buffer 0 at these
+    offsets, which vertex programs read (an instanced program adds the base instance to its instance ID). An indirect
+    draw's are in its record, on the GPU: with draw parameters, a vertex program's reads of these words take
+diff --git a/src/nx/gpu/shader/spirv_translate.c b/src/nx/gpu/shader/spirv_translate.c
+index 55eb53b30..7ef15e180 100644
+--- a/src/nx/gpu/shader/spirv_translate.c
++++ b/src/nx/gpu/shader/spirv_translate.c
+@@ -63,6 +63,7 @@ int g_shader_quad = 1;
+ int g_shader_tessellation = 1;
+ int g_shader_clock_scopes;
+ int g_shader_maximal_reconvergence;
++int g_shader_xfb_stores;
+ 
+ /* the family of instructions whose branches take each opcode, FAM_NONE for one no branch takes (refused by
+    the prescan, or one that writes nothing): a family's function is the only one with branches for its opcodes */
+@@ -1555,7 +1556,8 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage,
+     u8 xfb_buf[160], attr_private[32] = {0};
+     u16 xfb_off[160] = {0};
+     u32 xfb_components[32][4] = {{0}};
+-    int xfb_on = 0;
++    int xfb_on = 0, xfb_stores = 0;
++    XfbOut xo = {0};
+     memset(xfb_buf, 0xFF, sizeof xfb_buf);
+     u32 clip_output = 0, clip_count = 0;
+     u32 depth_output = 0, interfaces[384], count = 0;
+@@ -1634,12 +1636,17 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage,
+                     xfb_off[word] = (u16)(w * 4);
+                     xfb_on = 1;
+                 }
++        /* without the extension the vertex program stores the capture (xfb_write) */
++        if (xfb_on && g_shader_xfb_stores) {
++            xfb_stores = stage == ST_VS && ngbuf <= SNX_XFB_GBUF_MAX;
++            xfb_on = xfb_stores;
++        }
+         if (position_used) {
+             position = per_vertex ? spv_emit_interface_variable(&c->emit, 3, vec4, c->u32_type, per_vertex, 0, 0, 0)
+                                   : spv_emit_position_output(&c->emit, vec4);
+             interfaces[count++] = position;
+             /* the position is a built-in: captured only whole, its four words in order in one buffer */
+-            if (xfb_buf[28] != 0xFF && xfb_buf[29] == xfb_buf[28] && xfb_buf[30] == xfb_buf[28] &&
++            if (!xfb_stores && xfb_buf[28] != 0xFF && xfb_buf[29] == xfb_buf[28] && xfb_buf[30] == xfb_buf[28] &&
+                 xfb_buf[31] == xfb_buf[28] && xfb_off[29] == xfb_off[28] + 4 && xfb_off[30] == xfb_off[28] + 8 &&
+                 xfb_off[31] == xfb_off[28] + 12)
+                 spv_emit_xfb_capture(&c->emit, position, xfb_buf[28], si->xfb.stride[xfb_buf[28]], xfb_off[28]);
+@@ -1649,7 +1656,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage,
+                 u32 k;
+                 int captured = 0;
+                 for (k = 0; k < 4; k++) captured |= xfb_buf[32 + 4 * i + k] != 0xFF;
+-                if (captured) {
++                if (captured && !xfb_stores) {
+                     /* a captured output is written to a private vec4 and copied out a component a variable
+                        (shader_xfb_store), so that each captured component has an offset of its own: the next stage's vec4
+                        input takes the four at its location */
+@@ -1790,12 +1797,12 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage,
+         if (stage == ST_FS) spv_emit_flat(&c->emit, c->subgroup_lane_input);
+         interfaces[count++] = c->subgroup_lane_input;
+     }
+-    if (needs_instance) {
++    if (needs_instance || xfb_stores) { /* the stores' vertex places (xfb_write) */
+         instance_index = spv_emit_builtin_input_u32(&c->emit, c->u32_type, 43);
+         vertex_index = spv_emit_builtin_input_u32(&c->emit, c->u32_type, 42);
+         interfaces[count++] = instance_index;
+         interfaces[count++] = vertex_index;
+-        if (g_shader_draw_parameters && stage == ST_VS) {
++        if (needs_instance && g_shader_draw_parameters && stage == ST_VS) {
+             base_instance = spv_emit_builtin_input_u32(&c->emit, c->u32_type, 4425); /* BaseInstance */
+             interfaces[count++] = base_instance;
+         }
+@@ -1900,19 +1907,44 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage,
+                                              &c->image_type[i]);
+         interfaces[count++] = c->image[i];
+     }
+-    if (ngbuf) {
++    u32 gbuf_struct = 0;
++    if (ngbuf || xfb_stores) {
+         u32 array = spv_emit_type_runtime_array(&c->emit, c->u32_type, 4);
+-        u32 structure = spv_emit_type_struct_one(&c->emit, array);
++        gbuf_struct = spv_emit_type_struct_one(&c->emit, array);
+         c->gbuf_pointer = spv_emit_type_storage_pointer(&c->emit, c->u32_type);
++    }
++    if (ngbuf) {
+         for (int i = 0; i < ngbuf; i++) {
+-            c->gbuf[i] = spv_emit_storage_buffer(&c->emit, structure, shader_vk_set(stage), SNX_VKB_SSBO + (u32)i);
++            c->gbuf[i] = spv_emit_storage_buffer(&c->emit, gbuf_struct, shader_vk_set(stage), SNX_VKB_SSBO + (u32)i);
+             interfaces[count++] = c->gbuf[i];
+         }
+         if (stage != ST_CS) {
+-            c->smap = spv_emit_storage_buffer(&c->emit, structure, shader_vk_set(stage), SNX_VKB_SMAP);
++            c->smap = spv_emit_storage_buffer(&c->emit, gbuf_struct, shader_vk_set(stage), SNX_VKB_SMAP);
+             interfaces[count++] = c->smap;
+         }
+     }
++    /* what the program's transform feedback writes (shader_xfb_store): with stores, the buffers it stores into */
++    xo = (XfbOut){.stores = xfb_stores,
++                  .key = &si->xfb,
++                  .vec4 = vec4,
++                  .position = position,
++                  .output_attrs = output_attrs,
++                  .attr_private = attr_private,
++                  .components = xfb_components,
++                  .pointer = c->gbuf_pointer,
++                  .vertex_index = vertex_index,
++                  .instance_index = instance_index,
++                  .outputs_used = outputs_used,
++                  .position_used = position_used};
++    if (xfb_stores) {
++        xo.params = spv_emit_storage_buffer(&c->emit, gbuf_struct, shader_vk_set(stage), SNX_VKB_XFB_PARAMS);
++        interfaces[count++] = xo.params;
++        for (u32 b = 0; b < 4; b++)
++            if (si->xfb.count[b] && si->xfb.stride[b] >= 4 && !(si->xfb.stride[b] & 3)) {
++                xo.buffer[b] = spv_emit_storage_buffer(&c->emit, gbuf_struct, shader_vk_set(stage), SNX_VKB_XFB + b);
++                interfaces[count++] = xo.buffer[b];
++            }
++    }
+     u32 shared_array = 0, shared_element_pointer = 0, shared_words = 0;
+     if (needs_shared) {
+         shared_words = ((u32)si->shared_size + 3) / 4;
+@@ -1947,7 +1979,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage,
+         c->dp_base_instance = base_instance;
+     }
+     spv_emit_entry_str(&c->emit, (SpvShaderStage)stage, fn, "main", interfaces, count); /* ST_ is SPIR-V's model */
+-    if (xfb_on) {
++    if (xfb_on && !xfb_stores) {
+         spv_emit_capability(&c->emit, 53);               /* TransformFeedback */
+         spv_emit_execution_mode(&c->emit, fn, 11, 0, 0); /* Xfb */
+     }
+@@ -2244,8 +2276,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage,
+         .layer_output = layer_output,
+         .layer_input = layer_input,
+         .viewport_output = viewport_output,
+-        .attr_private = attr_private,
+-        .xfb_components = xfb_components,
++        .xfb_out = &xo,
+         .xfb_on = xfb_on,
+         .clip_output = clip_output,
+         .clip_count = clip_count,
+@@ -2316,7 +2347,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage,
+                 shader_geometry_passthrough(c, si, in_vertices, vec4, position, position_in, output_attrs, inputs,
+                                             point_size, layer_output, i32_type, clip_output, clip_count, primitive_id,
+                                             primitive_id_out, position_fix, push, push_pointer);
+-            if (xfb_on && stage != ST_GS) shader_xfb_store(c, vec4, output_attrs, attr_private, xfb_components);
++            if (xfb_on && stage != ST_GS) shader_xfb_store(c, &xo);
+             if (position_fix && stage != ST_GS) shader_vertex_position_fix(c, position, push, push_pointer, vec4);
+             if (c->blend_end)
+                 spv_emit_branch(&c->emit, c->blend_end);
+@@ -2422,7 +2453,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage,
+             shader_geometry_passthrough(c, si, in_vertices, vec4, position, position_in, output_attrs, inputs,
+                                         point_size, layer_output, i32_type, clip_output, clip_count, primitive_id,
+                                         primitive_id_out, position_fix, push, push_pointer);
+-        if (xfb_on && stage != ST_GS) shader_xfb_store(c, vec4, output_attrs, attr_private, xfb_components);
++        if (xfb_on && stage != ST_GS) shader_xfb_store(c, &xo);
+         if (position_fix && stage != ST_GS) shader_vertex_position_fix(c, position, push, push_pointer, vec4);
+         if (c->blend_end)
+             spv_emit_branch(&c->emit, c->blend_end);
+@@ -2454,6 +2485,7 @@ static u32* to_spirv(const u8* code, const u64* insn, u32 max_bytes, int stage,
+     next.attr_sint_mask = si->attr_sint_mask;
+     next.clip_enable = si->clip_enable;
+     memcpy(next.gp_skip_mask, si->gp_skip_mask, sizeof next.gp_skip_mask);
++    if (xfb_stores) next.xfb = si->xfb; /* the renderer binds the buffers the stores name */
+     next.uses_clip_mask = clip_used;
+     next.writes_viewport = viewport_used;
+     next.rt_int_mask = si->rt_int_mask;
+diff --git a/src/nx/gpu/shader/translate.h b/src/nx/gpu/shader/translate.h
+index b7e0e018c..9f2c43d65 100644
+--- a/src/nx/gpu/shader/translate.h
++++ b/src/nx/gpu/shader/translate.h
+@@ -242,7 +242,21 @@ u32 shader_ipa_interpolation(const u32* sph, u32 input);
+ void shader_alpha_test(DirectCtx* c, u32 push, u32 push_pointer, u32 alpha);
+ u32 shader_frag_y_origin(DirectCtx* c, u32 push, u32 y);
+ void shader_vertex_position_fix(DirectCtx* c, u32 position, u32 push, u32 push_pointer, u32 vec4_type);
+-void shader_xfb_store(DirectCtx* c, u32 vec4, const u32* output_attrs, const u8* attr_private, u32 (*components)[4]);
++/* What a program's transform feedback writes at each exit or emitted vertex (shader_xfb_store) */
++typedef struct {
++    int stores; /* by storage buffer stores (g_shader_xfb_stores), else by the extension's decorations */
++    const ShXfb* key;
++    u32 vec4, position;
++    const u32* output_attrs;
++    /* the extension's: the captured outputs' private vec4s and their component outputs */
++    const u8* attr_private;
++    u32 (*components)[4];
++    /* the stores': their storage buffers, a word pointer type, VertexIndex and InstanceIndex */
++    u32 params, buffer[4], pointer, vertex_index, instance_index;
++    const u8* outputs_used;
++    int position_used;
++} XfbOut;
++void shader_xfb_store(DirectCtx* c, const XfbOut* x);
+ void shader_geometry_passthrough(DirectCtx* c, const ShaderInfo* si, u32 vertices, u32 vec4, u32 position,
+                                  u32 position_in, const u32* outputs, const u32* inputs, u32 point_size, u32 layer,
+                                  u32 layer_type, u32 clip, u32 clip_count, u32 primitive_id, u32 primitive_id_out,
+@@ -413,8 +427,7 @@ typedef struct {
+     u32 layer_output;
+     u32 layer_input;
+     u32 viewport_output;
+-    u8* attr_private;
+-    u32 (*xfb_components)[4];
++    const XfbOut* xfb_out;
+     int xfb_on;
+     u32 clip_output;
+     u32 clip_count;
+diff --git a/src/nx/gpu/vk/device.c b/src/nx/gpu/vk/device.c
+index 5743bdecf..1e0e281fa 100644
+--- a/src/nx/gpu/vk/device.c
++++ b/src/nx/gpu/vk/device.c
+@@ -617,6 +617,10 @@ static int create_device(void) {
+         has_shader_clock ? (qclock.shaderSubgroupClock ? 1 : 0) | (qclock.shaderDeviceClock ? 2 : 0) : 0;
+     g_vk.has_divisor = g_vk.has_divisor && fdiv.vertexAttributeInstanceRateDivisor;
+     g_vk.has_xfb = g_vk.has_xfb && fxfb.transformFeedback;
++    /* without the extension (MoltenVK) a capture's vertex program stores its words itself, which vertex stores allow */
++    g_shader_xfb_stores = !g_vk.has_xfb && want->vertexPipelineStoresAndAtomics;
++    if (g_shader_xfb_stores)
++        LOG("vulkan: no VK_EXT_transform_feedback: vertex programs store what transform feedback captures\n");
+     g_vk.has_fragment_interlock = g_vk.has_fragment_interlock && qinterlock.fragmentShaderPixelInterlock;
+     if (g_vk.advanced_blend_caps.available) {
+         VkPhysicalDeviceBlendOperationAdvancedPropertiesEXT advanced = {
+diff --git a/src/nx/gpu/vk/pipeline.c b/src/nx/gpu/vk/pipeline.c
+index 08100cbb6..8da79490a 100644
+--- a/src/nx/gpu/vk/pipeline.c
++++ b/src/nx/gpu/vk/pipeline.c
+@@ -1622,6 +1622,8 @@ static void pf_key(char* out, size_t n, size_t* guest) {
+                   (u32)g_shader_geometry,
+                   (u32)g_shader_float16,
+                   (u32)g_shader_tessellation,
++                  (u32)g_shader_xfb_stores,
++                  (u32)g_vk.has_xfb,
+                   (u32)g_shader_clock_scopes,
+                   (u32)g_vk_flush_denorm,
+                   (u32)g_vk_preserve_infnan,
+diff --git a/src/nx/gpu/vk/render.c b/src/nx/gpu/vk/render.c
+index 1159aba5f..2fb5069ab 100644
+--- a/src/nx/gpu/vk/render.c
++++ b/src/nx/gpu/vk/render.c
+@@ -354,10 +354,13 @@ static int render_begin_empty(void) {
+ }
+ 
+ /* Transform feedback's byte counters, a word for each of the 4 buffers: where a capture's end left each buffer, which
+-   the next draw's capture resumes from (3D 0x1D1; made at the first capture) */
++   the next draw's capture resumes from (3D 0x1D1; made at the first capture). Without the extension the CPU keeps
++   them (end, in bytes from each buffer's start offset, an owner's at its counters' place): a draw in vertex order
++   captures as many vertices as it has, in whole primitives, while they fit in every buffer */
+ static struct {
+     VkBuffer buf;
+     VmaAllocation mem;
++    u32 end[GPU_CHANNELS * 2][4];
+ } g_xfb;
+ static int xfb_counters(void) {
+     if (g_xfb.buf) return 1;
+@@ -373,9 +376,18 @@ static int xfb_counters(void) {
+ }
+ static u64 xfb_counter_offset(u32 owner) { return ((u64)(owner & 0x7fffffff) + (owner >> 31 ? GPU_CHANNELS : 0)) * 16; }
+ int vk_render_xfb_control(u32 owner_id, u64 control, u32 what, u32 stride, DrawOwner* owner) {
+-    if ((owner_id & 0x7fffffff) >= GPU_CHANNELS || !g_vk.has_xfb || !xfb_counters()) return 0;
+-    vk_render_end(); /* counter transfers occur outside rendering */
+-    if (!vk_xfb_control_buffer(g_xfb.buf, xfb_counter_offset(owner_id), control, what, stride)) return 0;
++    if ((owner_id & 0x7fffffff) >= GPU_CHANNELS) return 0;
++    if (g_vk.has_xfb) {
++        if (!xfb_counters()) return 0;
++        vk_render_end(); /* counter transfers occur outside rendering */
++        if (!vk_xfb_control_buffer(g_xfb.buf, xfb_counter_offset(owner_id), control, what, stride)) return 0;
++    } else if (g_shader_xfb_stores) {
++        /* capture by stores: a begin starts every buffer at 0 again, and a resume goes on from the CPU's ends
++           (g_xfb.end). The control memory gets no byte counts, so a draw of them (DrawAuto) still does nothing */
++        if (!what) memset(g_xfb.end[xfb_counter_offset(owner_id) / 16], 0, sizeof g_xfb.end[0]);
++    } else {
++        return 0;
++    }
+     if (!what) {
+         owner->xfb_started = 0;
+         owner->xfb_reload = 15;
+@@ -385,6 +397,112 @@ int vk_render_xfb_control(u32 owner_id, u64 control, u32 what, u32 stride, DrawO
+     }
+     return 1;
+ }
++/* whether a draw captures its vertices (DsPrograms.xfb_on): by the extension once its counters exist, or by stores */
++static int xfb_wanted(int on) {
++    if (!on) return 0;
++    return g_vk.has_xfb ? xfb_counters() : g_shader_xfb_stores;
++}
++
++/* a draw's capture by stores: the vertex stage's bindings and where each buffer's capture ends */
++typedef struct {
++    VkBuffer buf[5]; /* [4] the parameters */
++    u64 off[5], size[5];
++    u32 declared; /* the buffers the program stores into, bound */
++    u32 bound;    /* those of them the draw captures into */
++    u32 end[4];
++    u32 slot; /* the owner's place in g_xfb.end */
++} XfbBind;
++/* x (zeroed by the caller) for a capture by stores, in the hardware's order: direct point, line and triangle lists
++   only (others are logged and skipped). A draw predicated on the GPU counts as drawn. A buffer that meets a writable
++   global buffer of the draw, other than as the same range, captures nothing: the two would be separate copies
++   (vk_buf_copy_writable shares only an exact range). 0 when a buffer can't be had, or the owner has no ends */
++static int xfb_bind(const DsState* ds, const DrawOwner* o, const VkSh* vs, const VkDrawStorage* storage, int indexed,
++                    int indirect, u32 topology, u32 first, u32 count, u32 base_instance, u32 instances, XfbBind* x) {
++    const ShXfb* key = &vs->si.xfb;
++    u32 per = topology == 0 ? 1 : topology == 1 ? 2 : topology == 4 ? 3 : 0; /* vertices a primitive */
++    u32 n = per && !indexed && !indirect ? count - count % per : 0, start[4] = {0}, last[4] = {0};
++    u64 limit = (u64)n * instances, addr[4] = {0};
++    if (vs->si.ngbuf > SNX_XFB_GBUF_MAX) { /* the program was translated without stores */
++        LOG_LIMIT(1, "vulkan: a vertex program with %d global buffers can't store what transform feedback captures\n",
++                  vs->si.ngbuf);
++        return 1;
++    }
++    x->slot = (u32)(xfb_counter_offset(ds->owner) / 16);
++    if (x->slot >= GPU_CHANNELS * 2) { /* no place for its ends */
++        LOG_LIMIT(1, "vulkan: transform feedback of draw owner %08x isn't captured\n", ds->owner);
++        return 0;
++    }
++    /* shortcut: indexed, strip, fan, loop and indirect draws capture nothing and leave g_xfb.end as it was */
++    if (!per || indexed || indirect)
++        LOG_LIMIT(4, "vulkan: transform feedback of %s topology %u isn't captured without the extension\n",
++                  indexed ? "an indexed" : indirect ? "an indirect" : "a", topology);
++    if (limit > UINT32_MAX) { /* the program's vertex places are 32-bit */
++        LOG_LIMIT(1, "vulkan: a transform feedback draw of %llu vertices isn't captured\n", (unsigned long long)limit);
++        limit = 0;
++    }
++    for (u32 b = 0; b < 4; b++) {
++        u32 stride = key->stride[b], words = key->count[b], size;
++        if (!words || stride < 4 || (stride & 3)) continue; /* xfb_write stores nothing there */
++        x->declared |= 1u << b;
++        addr[b] = ds->bind.xfb[b].addr;
++        size = ds->bind.xfb[b].size;
++        if (!ds->bind.xfb[b].on || (i32)size <= 0) {
++            /* not written, as the extension's path leaves it: the others still capture */
++            LOG_LIMIT(1, "vulkan: transform feedback into a buffer that isn't enabled (that buffer gets nothing)\n");
++            continue;
++        }
++        if (limit && (o->xfb_started & ~o->xfb_reload & (1u << b)))
++            start[b] = g_xfb.end[x->slot][b] < size ? g_xfb.end[x->slot][b] : size;
++        /* the vertices that fit from there: each takes stride bytes, the last at least its words */
++        u32 room = size - start[b];
++        last[b] = words * 4 > stride ? words * 4 : stride;
++        u64 fit = room >= last[b] ? (room - last[b]) / stride + 1 : 0;
++        fit -= per ? fit % per : 0;
++        if (fit < limit) limit = fit;
++        x->bound |= 1u << b;
++    }
++    if (!x->declared) return 1;
++    for (u32 b = 0; b < 4; b++) {
++        if (!(x->declared >> b & 1)) continue;
++        u32 stride = key->stride[b];
++        u64 used = limit ? (limit - 1) * stride + last[b] : 0, at = addr[b] + start[b];
++        for (int s = 0; used && (x->bound >> b & 1) && s < VK_DRAW_STAGES; s++)
++            for (int i = 0; i < storage->n[s]; i++) {
++                const VkDrawGbuf* g = &storage->b[s][i];
++                if (!g->writable || (g->addr == at && g->size == used) || g->addr >= at + used ||
++                    at >= g->addr + g->size)
++                    continue;
++                LOG_LIMIT(4, "vulkan: transform feedback buffer %u meets a writable global buffer (not captured)\n", b);
++                x->bound &= ~(1u << b);
++                break;
++            }
++        if (!(x->bound >> b & 1) || !used) { /* nothing stored: a buffer for the binding */
++            x->bound &= ~(1u << b);
++            if (!vk_buf_copy(0, 16, &x->buf[b], &x->off[b])) return 0;
++            x->size[b] = 16;
++            continue;
++        }
++        /* a writable copy of guest memory from the capture's start, which later draws read (vk_buf_copy_writable) */
++        if (!vk_buf_copy_writable(at, (u32)used, &x->buf[b], &x->off[b], 1)) return 0;
++        x->size[b] = used;
++        x->end[b] = start[b] + (u32)limit * stride;
++    }
++    /* the bound mask last: xfb_write stores only into those, the others being 16-byte placeholders */
++    u32 params[5] = {first, base_instance, n, (u32)limit, x->bound};
++    u8* p = vk_stage(sizeof params, vk_stage_align(), &x->buf[4], &x->off[4]);
++    if (!p) return 0;
++    memcpy(p, params, sizeof params);
++    snx_le32_array(p, 5);
++    x->size[4] = sizeof params;
++    return 1;
++}
++/* after the draw: each buffer's capture resumes from where it ended, until its write pointer is loaded again */
++static void xfb_bind_done(DrawOwner* o, const XfbBind* x) {
++    for (u32 b = 0; b < 4; b++)
++        if (x->bound >> b & 1) g_xfb.end[x->slot][b] = x->end[b];
++    o->xfb_started = (u8)((o->xfb_started | x->bound) & 15);
++    o->xfb_reload = (u8)(o->xfb_reload & ~x->bound);
++}
+ 
+ /* Feedback loops. A Maxwell draw may sample a color target it renders to: a game may blend in its shaders,
+    reading the pixel under the fragment and writing it back, in hundreds of draws a frame. With
+@@ -1864,17 +1982,21 @@ static VkDescriptorSet desc_set_cached(VkDescriptorSetLayout layout, DescWrites*
+     return set;
+ }
+ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
+-                                  u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images);
+-/* scaled: a bit for each texture slot bound to a scaled render target (shader_scaled_coords in shader/emit_texture.c) */
++                                  u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
++                                  const XfbBind* xfb);
++/* scaled: a bit for each texture slot bound to a scaled render target (shader_scaled_coords in shader/emit_texture.c).
++   xfb: the vertex stage's transform feedback stores (xfb_bind), NULL for none */
+ static VkDescriptorSet stage_set(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro, u32* fb,
+-                                 u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images) {
++                                 u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
++                                 const XfbBind* xfb) {
+     SNX_ZONE(z, "stage set");
+-    VkDescriptorSet set = stage_set_(ds, stage, s, rt, zt, n, zt_ro, fb, scaled, res, draw, images);
++    VkDescriptorSet set = stage_set_(ds, stage, s, rt, zt, n, zt_ro, fb, scaled, res, draw, images, xfb);
+     SNX_ZONE_END(z);
+     return set;
+ }
+ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf** rt, Surf* zt, u32 n, int* zt_ro,
+-                                  u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images) {
++                                  u32* fb, u64* scaled, TexRes* res, const VkDrawStorage* draw, DrawImages* images,
++                                  const XfbBind* xfb) {
+     VkDescriptorSetLayout layout = g_vk_dslayout[s->indexed][shader_vk_set(stage)];
+     VkDescriptorSet set = VK_NULL_HANDLE; /* the writes take it once their contents are known (desc_set_cached) */
+     DescWrites d;
+@@ -1906,6 +2028,14 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf**
+     if (s->si.ngbuf)
+         dw_buffer(&d, set, SNX_VKB_SMAP, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, draw->map_buf[stage], draw->map_off[stage],
+                   draw->map_size[stage]);
++    if (xfb && xfb->declared) {
++        dw_buffer(&d, set, SNX_VKB_XFB_PARAMS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, xfb->buf[4], xfb->off[4],
++                  xfb->size[4]);
++        for (u32 b = 0; b < 4; b++)
++            if (xfb->declared >> b & 1)
++                dw_buffer(&d, set, SNX_VKB_XFB + b, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, xfb->buf[b], xfb->off[b],
++                          xfb->size[b]);
++    }
+     VkBuffer cb;
+     u64 co;
+     if (stage == 4 && frame_consts(&cb, &co))
+@@ -2397,7 +2527,7 @@ static int draw_kept(const DsState* ds, u32 topology, u32 epoch) {
+         if (!vertex_format_holds(&ds->vfmt, s)) return 0;
+         g_draw.gen[DS_VFORMAT] = ds->gen[DS_VFORMAT];
+     }
+-    if (s->xfb_on != (g_vk.has_xfb && ds->prog.xfb_on && xfb_counters())) return 0; /* the counters were made since */
++    if (s->xfb_on != xfb_wanted(ds->prog.xfb_on)) return 0; /* capture began or ended, or its counters were made */
+     if (s->window_xy != !ds->vp.transform_on) return 0; /* the viewports' group keys no shader otherwise */
+     const VkSh* used[6] = {s->vs, s->tcs, s->tes, s->gs, s->fs0, g_draw.fs};
+     for (int i = 0; i < 6; i++)
+@@ -2438,7 +2568,12 @@ static int draw_shaders(const DsState* ds, u32 topology, DrawShaders* o) {
+     clip = p->clip_enable | (ds->vp.transform_on ? 0 : SNX_SH_WINDOW_XY);
+     /* transform feedback: what the last stage before rasterization captures */
+     const ShXfb* xfb = &ds->xfb;
+-    int xfb_on = g_vk.has_xfb && p->xfb_on && xfb_counters();
++    int xfb_on = xfb_wanted(p->xfb_on), xfb_key = xfb_on;
++    if (xfb_on && !g_vk.has_xfb && (tes_on || gs_on)) { /* xfb_write stores from the vertex stage */
++        LOG_LIMIT(1,
++                  "vulkan: transform feedback after tessellation or geometry isn't captured without the extension\n");
++        xfb_key = 0;
++    }
+     o->topology = topology;
+     o->xfb_on = xfb_on;
+     o->window_xy = !ds->vp.transform_on;
+@@ -2446,7 +2581,7 @@ static int draw_shaders(const DsState* ds, u32 topology, DrawShaders* o) {
+     o->attr_sint = attr_sint;
+     o->vs = vk_shader_get(ds, p->code[1], (p->on & 1) ? p->code[0] : 0, ST_VS, attr_int, attr_sint, 0, 0,
+                           tes_on || gs_on ? SNX_SH_NOT_LAST : clip, 0, 0, 0, 0,
+-                          xfb_on && !tes_on && !gs_on ? xfb : NULL, NULL, 0, 0);
++                          xfb_key && !tes_on && !gs_on ? xfb : NULL, NULL, 0, 0);
+     /* a vertex program's images and integer textures pick its variant as a fragment program's do (fs_key) */
+     u32 vs_signed_images = 0, vs_signed_tex = 0;
+     u32 vs_images = o->vs && !o->vs->failed && o->vs->si.nimg ? image_variant(ds, 0, o->vs, &vs_signed_images) : 0;
+@@ -2459,18 +2594,18 @@ static int draw_shaders(const DsState* ds, u32 topology, DrawShaders* o) {
+     if (vs_images || vs_signed_images || vs_tex || vs_rect || vs_queried)
+         o->vs = vk_shader_get(ds, p->code[1], (p->on & 1) ? p->code[0] : 0, ST_VS, attr_int, attr_sint, vs_images << 8,
+                               vs_signed_images << 8, tes_on || gs_on ? SNX_SH_NOT_LAST : clip, 0, vs_tex, vs_signed_tex,
+-                              vs_rect, xfb_on && !tes_on && !gs_on ? xfb : NULL, vs_queried ? vs_query : NULL, 0, 0);
++                              vs_rect, xfb_key && !tes_on && !gs_on ? xfb : NULL, vs_queried ? vs_query : NULL, 0, 0);
+     o->tcs = tcs_on
+                  ? vk_shader_get(ds, p->code[2], 0, ST_TCS, 0, 0, 0, 0, SNX_SH_NOT_LAST, 0, 0, 0, 0, NULL, NULL, 0, 0)
+                  : NULL;
+     o->tes = tes_on
+                  ? vk_shader_get(ds, p->code[3], 0, ST_TES, 0, 0, p->tess_params & 0x333, 0,
+-                                 gs_on ? SNX_SH_NOT_LAST : clip, 0, 0, 0, 0, xfb_on && !gs_on ? xfb : NULL, NULL, 0, 0)
++                                 gs_on ? SNX_SH_NOT_LAST : clip, 0, 0, 0, 0, xfb_key && !gs_on ? xfb : NULL, NULL, 0, 0)
+                  : NULL;
+     if (tes_on && !tcs_on)
+         o->tcs = vk_tess_passthrough(ds->rkey.patch_vertices ? ds->rkey.patch_vertices : 1, o->vs, o->tes);
+     o->gs = gs_on ? vk_shader_get(ds, p->code[4], 0, ST_GS, 0, 0, gs_input_vertices(topology, tes_on, p->tess_params),
+-                                  0, clip, 0, 0, 0, 0, xfb_on ? xfb : NULL, NULL, 0, 0)
++                                  0, clip, 0, 0, 0, 0, xfb_key ? xfb : NULL, NULL, 0, 0)
+                   : NULL;
+     {
+         /* the first stage that has no shader to run: the draw is left out, and the log says which program and why */
+@@ -3348,9 +3483,17 @@ retry:
+     u32 fb = 0;
+     u64 scaled = 0;
+     DrawImages images = {0};
+-    VkDescriptorSet vset = stage_set(ds, 0, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, &storage, &images);
++    /* transform feedback without the extension: the buffers the vertex program stores into */
++    XfbBind xfb_stores = {0};
++    if (xfb_on && !g_vk.has_xfb &&
++        !xfb_bind(ds, o, vs, &storage, indexed, dc->indirect != 0, topology, first, count, base_instance, instances,
++                  &xfb_stores)) {
++        g_vk_skipped++;
++        return;
++    }
++    VkDescriptorSet vset = stage_set(ds, 0, vs, rt, zt, n, &zt_ro, NULL, NULL, NULL, &storage, &images, &xfb_stores);
+     VkDescriptorSet fset =
+-        fs ? stage_set(ds, 4, fs, rt, zt, n, &zt_ro, &fb, &scaled, res, &storage, &images) : VK_NULL_HANDLE;
++        fs ? stage_set(ds, 4, fs, rt, zt, n, &zt_ro, &fb, &scaled, res, &storage, &images, NULL) : VK_NULL_HANDLE;
+     /* the sets of the stages between, at their stage's index (shader_vk_set) */
+     between[0] = tcs;
+     between[1] = tes;
+@@ -3368,7 +3511,7 @@ retry:
+             bset_ok = 0;
+             break;
+         }
+-        bset[b] = stage_set(ds, b + 1, between[b], rt, zt, n, &zt_ro, NULL, NULL, NULL, &storage, NULL);
++        bset[b] = stage_set(ds, b + 1, between[b], rt, zt, n, &zt_ro, NULL, NULL, NULL, &storage, NULL, NULL);
+         if (!bset[b]) bset_ok = 0;
+     }
+     if (!vset || (fs && !fset) || !bset_ok) {
+@@ -3473,7 +3616,7 @@ retry:
+     VkBuffer xbuf[4];
+     VkDeviceSize xoff[4], xsize[4];
+     u32 xbound = 0;
+-    for (int i = 0; i < 4 && xfb_on; i++) {
++    for (int i = 0; i < 4 && xfb_on && g_vk.has_xfb; i++) {
+         i32 size = (i32)ds->bind.xfb[i].size;
+         u64 a = ds->bind.xfb[i].addr;
+         if (!ds->bind.xfb[i].on || size <= 0) continue;
+@@ -3834,6 +3977,7 @@ retry:
+         o->xfb_reload = (u8)(o->xfb_reload & ~xbound);
+         vk_render_end(); /* the next capture's begin waits for this end outside a pass, and readers for its writes */
+     }
++    if (xfb_stores.declared) xfb_bind_done(o, &xfb_stores);
+     vk_buf_writable_commit();
+     draw_images_commit(&images);
+     feedback_done(fb, writes);
+diff --git a/src/nx/gpu/vk/vk.h b/src/nx/gpu/vk/vk.h
+index e1bc5b071..e36fd0cee 100644
+--- a/src/nx/gpu/vk/vk.h
++++ b/src/nx/gpu/vk/vk.h
+@@ -111,7 +111,7 @@ typedef struct {
+     int has_vertex_robustness2; /* exact zero/default components for out-of-range mesh fetches */
+     int has_calibrated_host;    /* VK_EXT_calibrated_timestamps with CLOCK_MONOTONIC_RAW: the GPU's clock goes next to
+                                 the client's, one driver call (gpuprof.c's calibration) */
+-    int has_xfb;                /* VK_EXT_transform_feedback: draws capture their outputs into guest memory */
++    int has_xfb;                /* VK_EXT_transform_feedback (without it, g_shader_xfb_stores) */
+     int has_mixed_samples;      /* VK_NV_framebuffer_mixed_samples: coverage at more samples than color storage */
+     VkAdvancedBlendCaps advanced_blend_caps;
+     int has_fragment_interlock; /* ordered pixel storage-image read/modify/write */
+diff --git a/tests/shader_direct_regressions.c b/tests/shader_direct_regressions.c
+index 4f1cf3eea..c6397acbd 100644
+--- a/tests/shader_direct_regressions.c
++++ b/tests/shader_direct_regressions.c
+@@ -40,6 +40,7 @@ static const char* attribute_paths[7];
+ static const char* pexit_path;
+ static const char* global_dynamic_path;
+ static const char* xfb_path;
++static const char* xfb_stores_path;
+ static const char* passthrough_paths[6];
+ static const char* structured_paths[2];
+ static const char* fswzadd_path;
+@@ -47,7 +48,7 @@ static const char* surface_op_paths[7];
+ static const char* legacy_paths[4];
+ static const char* rect_paths[3];
+ static const char* window_paths[3];
+-static char* fixture_paths[112];
++static char* fixture_paths[113];
+ static size_t fixture_count;
+ 
+ static const char* fixture_path(const char* directory, const char* name) {
+@@ -2955,6 +2956,99 @@ static void transform_feedback(void) {
+     free(spv);
+ }
+ 
++/* whether the module binds a resource at binding (OpDecorate Binding) */
++static int has_binding(const u32* code, size_t words, u32 binding) {
++    for (size_t i = 5; i < words;) {
++        u32 width = code[i] >> 16;
++        if (!width || i + width > words) return 0;
++        if ((code[i] & 0xffff) == 71 && width == 4 && code[i + 2] == 33 && code[i + 3] == binding) return 1;
++        i += width;
++    }
++    return 0;
++}
++/* how many OpBitwiseAnd take the constant value as their second operand */
++static int ands_with(const u32* code, size_t words, u32 value) {
++    int found = 0;
++    for (size_t i = 5; i < words;) {
++        u32 width = code[i] >> 16;
++        if (!width || i + width > words) return 0;
++        if ((code[i] & 0xffff) == 199 && width == 5 && is_constant_value(code, words, code[i + 4], value)) found++;
++        i += width;
++    }
++    return found;
++}
++/* how many OpCompositeExtract take this single index */
++static int extracts_of(const u32* code, size_t words, u32 index) {
++    int found = 0;
++    for (size_t i = 5; i < words;) {
++        u32 width = code[i] >> 16;
++        if (!width || i + width > words) return 0;
++        if ((code[i] & 0xffff) == 81 && width == 5 && code[i + 4] == index) found++;
++        i += width;
++    }
++    return found;
++}
++/* without the extension (MoltenVK) the vertex program stores the capture into storage buffers after its global
++   buffers, with no TransformFeedback capability, and keeps the key for the renderer */
++static void transform_feedback_stores(void) {
++    const u64 instructions[] = {mov32i(0, 0x3f800000), mov32i(1, 0x40000000), mov32i(2, 0x40400000),
++                                mov32i(3, 0x40800000), 0xeff000000007ff00ull | (0x80ull << 20) | (3ull << 47)};
++    ShaderInfo info;
++    size_t slots, words = 0;
++    u64* code = guest_program(instructions, 5, NULL, &slots);
++    if (!code) return;
++    memset(&info, 0, sizeof info);
++    info.xfb.layout[0][0] = 33;
++    info.xfb.layout[0][1] = 34;
++    info.xfb.count[0] = 2;
++    info.xfb.stride[0] = 8;
++    info.xfb.layout[1][0] = 32;
++    info.xfb.count[1] = 1;
++    info.xfb.stride[1] = 4;
++    g_shader_xfb_stores = 1;
++    u32* spv = spirv_of(code, slots * sizeof *code, ST_VS, &info, &words, 0, 1, 1, 1);
++    g_shader_xfb_stores = 0;
++    free(code);
++    check_translated(spv, &info, "a transform feedback capture by stores translates");
++    if (spv) {
++        check(count_opcode(spv, words, 17, 53) == 0 && count_opcode(spv, words, 16, 11) == 0,
++              "a capture by stores declares no TransformFeedback and no Xfb");
++        check(count_opcode(spv, words, 71, 36) == 0, "a capture by stores decorates no XfbBuffer");
++        check(has_binding(spv, words, SNX_VKB_XFB_PARAMS) && has_binding(spv, words, SNX_VKB_XFB) &&
++                  has_binding(spv, words, SNX_VKB_XFB + 1) && !has_binding(spv, words, SNX_VKB_XFB + 2),
++              "a capture by stores binds its parameters and the buffers it captures into");
++        check(info.xfb.count[0] == 2 && info.xfb.count[1] == 1, "a capture by stores keeps its layout in its info");
++        check(ands_with(spv, words, 1) >= 1 && ands_with(spv, words, 2) >= 1 && ands_with(spv, words, 4) == 0,
++              "a capture by stores stores into a buffer only when its bit is set in the bound mask");
++        save_fixture(xfb_stores_path, spv, words);
++    }
++    free(spv);
++}
++
++/* the fog coordinate (0x2e8, a legacy varying) moves to component 0 of its generic: a capture by stores of it takes
++   that component, not the one of its own address (2) */
++static void transform_feedback_stores_fog(void) {
++    const u64 instructions[] = {mov32i(0, 0x3f800000), 0xeff000000007ff00ull | (0x2e8ull << 20)};
++    ShaderInfo info;
++    size_t slots, words = 0;
++    u64* code = guest_program(instructions, 2, NULL, &slots);
++    if (!code) return;
++    memset(&info, 0, sizeof info);
++    info.xfb.layout[0][0] = 0x2e8 / 4;
++    info.xfb.count[0] = 1;
++    info.xfb.stride[0] = 4;
++    g_shader_xfb_stores = 1;
++    u32* spv = spirv_of(code, slots * sizeof *code, ST_VS, &info, &words, 0, 1, 1, 1);
++    g_shader_xfb_stores = 0;
++    free(code);
++    check_translated(spv, &info, "a transform feedback capture of the fog coordinate by stores translates");
++    if (spv)
++        check(extracts_of(spv, words, 0) >= 1 && extracts_of(spv, words, 2) == 0,
++              "a capture by stores of the fog coordinate takes component 0 of its generic");
++    free(spv);
++}
++
++
+ /* how many OpDecorate give decoration (30 Location, 14 Flat) with this literal, or with none when literal is ~0 */
+ static int decorations(const u32* code, size_t words, u32 decoration, u32 literal) {
+     int found = 0;
+@@ -3993,6 +4087,7 @@ int main(int argc, char** argv) {
+         pexit_path = fixture_path(argv[1], "pexit");
+         global_dynamic_path = fixture_path(argv[1], "global_dynamic");
+         xfb_path = fixture_path(argv[1], "xfb");
++        xfb_stores_path = fixture_path(argv[1], "xfb_stores");
+         for (int i = 0; i < 6; i++) {
+             char name[32];
+             snprintf(name, sizeof name, "passthrough_%d", i);
+@@ -4061,6 +4156,8 @@ int main(int argc, char** argv) {
+     draw_buffer_surfaces();
+     layered_surface_loads();
+     transform_feedback();
++    transform_feedback_stores();
++    transform_feedback_stores_fog();
+     nro_shader_modes();
+     issue126_shader_modes();
+     between_stages();
+diff --git a/tests/shader_direct_test.py b/tests/shader_direct_test.py
+index 751bad9de..ec6fd747c 100644
+--- a/tests/shader_direct_test.py
++++ b/tests/shader_direct_test.py
+@@ -78,6 +78,7 @@ def main():
+             pexit,
+             Path(directory) / 'global_dynamic.spv',
+             Path(directory) / 'xfb.spv',
++            Path(directory) / 'xfb_stores.spv',
+             *(Path(directory) / f'passthrough_{i}.spv' for i in range(6)),
+             *(Path(directory) / f'audit_{i}.spv' for i in range(7)),
+             *(Path(directory) / f'structured_{i}.spv' for i in range(2)),

@@ -1,0 +1,2 @@
+Logs each change of a block state in mem.c (address, size, state, permission), the first 4000.
+Use it for a crash on memory that is not mapped (GUEST_CRASH): the last change that covers the crash address tells if the memory was freed.

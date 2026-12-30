@@ -1,0 +1,122 @@
+[
+ {
+  "id": "5c5ce00705",
+  "label": "NO_FAILURE",
+  "path": "$HOME/snx-lab/shots/absmall-small4-3/run.log"
+ },
+ {
+  "id": "9dbdafdd6d",
+  "label": "NO_FAILURE",
+  "path": "$HOME/snx-lab/shots/b8-smb-828-2/run.log"
+ },
+ {
+  "id": "883789a435",
+  "label": "NO_FAILURE",
+  "path": "$HOME/snx-lab/shots/abp-pr776b-3/run.log"
+ },
+ {
+  "id": "b4fc154a6f",
+  "label": "NO_FAILURE",
+  "path": "$HOME/snx-lab/shots/b6-bud700-1/run.log"
+ },
+ {
+  "id": "49ee3efe81",
+  "label": "GPU_DRIVER_CRASH",
+  "path": "$HOME/snx-lab/ios-cfg/lg4.log"
+ },
+ {
+  "id": "86adc18e67",
+  "label": "GPU_DRIVER_CRASH",
+  "path": "$HOME/snx-lab/ios-cfg/run2.log"
+ },
+ {
+  "id": "f72c006ab4",
+  "label": "GPU_DRIVER_CRASH",
+  "path": "$HOME/Documents/ScarletNX/.notes/workspaces/iphone/attachments/8R8Emn/pasted_text_2026-10-22_19-07-30.txt"
+ },
+ {
+  "id": "8f16b8635e",
+  "label": "GUEST_CRASH",
+  "path": "$HOME/snx-lab/ios-cfg/pc.log"
+ },
+ {
+  "id": "0070025863",
+  "label": "GUEST_CRASH",
+  "path": "$HOME/snx-lab/iphone-backup-2026-10-26/logs-790/scarletnx-console.log"
+ },
+ {
+  "id": "909405c2ab",
+  "label": "HOST_ABORT_OOM_OR_DRIVER",
+  "path": "$HOME/snx-lab/ios-812/run-base.log"
+ },
+ {
+  "id": "e1a85a38dd",
+  "label": "HOST_ABORT_OOM_OR_DRIVER",
+  "path": "$HOME/snx-lab/ios-812/c.log"
+ },
+ {
+  "id": "3cceaf0f81",
+  "label": "HOST_ABORT_OOM_OR_DRIVER",
+  "path": "$HOME/snx-lab/ios-812/n.log"
+ },
+ {
+  "id": "b98c259888",
+  "label": "GUEST_HEAP_INIT_FAILED",
+  "path": "$HOME/snx-lab/ios-cfg/m-0100F43008C44000.log"
+ },
+ {
+  "id": "5da72abd1f",
+  "label": "GUEST_HEAP_INIT_FAILED",
+  "path": "$HOME/snx-lab/iphone/runs/2026-10-28_183833-0100F43008C44000/game.log"
+ },
+ {
+  "id": "2c2386be5b",
+  "label": "GUEST_HEAP_INIT_FAILED",
+  "path": "$HOME/snx-lab/iphone-backup-2026-10-26/logs-790/game.log"
+ },
+ {
+  "id": "ceb8e19cfb",
+  "label": "JIT_NOT_ENABLED",
+  "path": "$HOME/snx-lab/ios-cfg/lg6.log"
+ },
+ {
+  "id": "52f73e3686",
+  "label": "JIT_NOT_ENABLED",
+  "path": "$HOME/snx-lab/ios-cfg/lg6-crash4.log"
+ },
+ {
+  "id": "67330b4127",
+  "label": "HOST_THREAD_LIMIT",
+  "path": "$HOME/snx-lab/ios-812/j4.log"
+ },
+ {
+  "id": "c7e38a5c9f",
+  "label": "HOST_THREAD_LIMIT",
+  "path": "$HOME/snx-lab/ios-812/j5.log"
+ },
+ {
+  "id": "d64a20a4f9",
+  "label": "HOST_THREAD_LIMIT",
+  "path": "$HOME/snx-lab/ios-812/j3.log"
+ },
+ {
+  "id": "7b5b711793",
+  "label": "CODE_MISSED_BY_RECOMPILER",
+  "path": "$HOME/snx-lab/ios-812/jit2.log"
+ },
+ {
+  "id": "3d2a5c0220",
+  "label": "ADDRESS_SPACE_RESERVE_FAILED",
+  "path": "$HOME/Documents/ScarletNX/.notes/workspaces/iphone/attachments/3RMfIo/scarletnx (6).log"
+ },
+ {
+  "id": "dd55ca8fc6",
+  "label": "ADDRESS_SPACE_RESERVE_FAILED",
+  "path": "$HOME/Documents/ScarletNX/.notes/workspaces/macos/attachments/Uocu51/scarletnx (7).log"
+ },
+ {
+  "id": "adfcc46bda",
+  "label": "ADDRESS_SPACE_RESERVE_FAILED",
+  "path": "$HOME/Documents/ScarletNX/.notes/workspaces/macos/attachments/uPrTcy/scarletnx (9).log"
+ }
+]

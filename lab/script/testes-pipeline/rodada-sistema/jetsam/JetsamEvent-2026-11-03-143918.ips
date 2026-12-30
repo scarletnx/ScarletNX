@@ -1,0 +1,2 @@
+{"bug_type":"298"}
+{"largestProcess":"scarletnx","memoryStatus":{"pageSize":16384},"processes":[{"name":"scarletnx","pid":123,"rpages":262144,"lifetimeMax":265000,"reason":"per-process-limit","states":["frontmost"]},{"name":"SpringBoard","rpages":6400}]}

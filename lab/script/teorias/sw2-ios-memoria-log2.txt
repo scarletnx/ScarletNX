@@ -1,0 +1,11 @@
+# Switch 2 lead (2026-11-06, nukualofa, iPhone run rodadas-ios-switch2/2026-11-06_235009): with log=2 and the probes,
+# the footprint reached 3728 MiB, and iOS allowed only 367 MiB more ("under 512 MiB free"). With log=1 the morning run
+# had 3629 MiB. How much do log=2 and the probes add? It needs the iPhone: etapas/teoria.sh:287 runs a Switch 2
+# theory only on the Mac today, so this theory waits for that change (MELHORIAS.md).
+titulo: Switch 2 no iPhone: a memoria de log=2 e das probes perto do limite
+tipo: runtime
+variantes: log=1 | log=2
+segundos: 240
+corridas: 3
+sinal: resources: footprint
+base: sw2-ios

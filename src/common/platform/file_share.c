@@ -22,6 +22,9 @@
 /* descriptors a shared file may not take: they stay for the files opened on demand (saves, the SD card, unmapped
    RomFS files) */
 #define SHARE_RESERVE 256
+/* from this size up, a shared view is read front to back in one go (a game's 275 MB RomFS file): the kernel is told,
+   so that it reads ahead instead of taking one page fault per page */
+#define SHARE_SEQUENTIAL_BYTES (32u << 20)
 
 #if defined(_WIN32)
 /* the CRT has room for 8192 descriptors, handed out lowest first */
@@ -115,6 +118,11 @@ int plat_file_share(const char* path, uint64_t size, int* fd, const uint8_t** da
             close(d);
             return -1;
         }
+#if defined(MADV_SEQUENTIAL)
+        /* advice only, and nothing in the view changes: a big file is read on in one memcpy, and the kernel's read
+           ahead is worth more than a fault a page */
+        if (size >= SHARE_SEQUENTIAL_BYTES) (void)madvise(view, (size_t)size, MADV_SEQUENTIAL);
+#endif
     }
     *fd = d;
     *data = view;

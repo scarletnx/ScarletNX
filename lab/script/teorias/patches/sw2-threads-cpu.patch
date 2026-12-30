@@ -1,0 +1,116 @@
+diff --git a/src/nx/runtime/main.c b/src/nx/runtime/main.c
+index 0f023161f..67f661a29 100644
+--- a/src/nx/runtime/main.c
++++ b/src/nx/runtime/main.c
+@@ -577,6 +577,101 @@ static void read_npdm(void) {
+     free(d);
+ }
+ 
++/* LAB PROBE (not a fix, never commit): each 5 s on Apple systems, the CPU time of the host threads in those 5 s
++   (task_threads, thread_info THREAD_EXTENDED_INFO), with the name, the QoS class and the current priority of the 12
++   threads that took the most. One line each 5 s, the first 180 */
++#ifdef __APPLE__
++#include <mach/mach.h>
++#include <pthread.h>
++#include <pthread/qos.h>
++#define PROBE_THREADS_CPU_N 512
++#define PROBE_THREADS_CPU_TOP 12
++static struct {
++    u64 id, ns;
++} g_probe_threads_cpu[PROBE_THREADS_CPU_N];
++static u32 g_probe_threads_cpu_n;
++static const char* probe_threads_cpu_qos(qos_class_t q) {
++    switch (q) {
++        case QOS_CLASS_USER_INTERACTIVE: return "interactive";
++        case QOS_CLASS_USER_INITIATED: return "initiated";
++        case QOS_CLASS_DEFAULT: return "default";
++        case QOS_CLASS_UTILITY: return "utility";
++        case QOS_CLASS_BACKGROUND: return "background";
++        default: return "none";
++    }
++}
++/* the CPU time of thread id since the last round: its whole time for a thread not seen before */
++static u64 probe_threads_cpu_delta(u64 id, u64 ns) {
++    for (u32 i = 0; i < g_probe_threads_cpu_n; i++)
++        if (g_probe_threads_cpu[i].id == id) {
++            u64 d = ns >= g_probe_threads_cpu[i].ns ? ns - g_probe_threads_cpu[i].ns : 0;
++            g_probe_threads_cpu[i].ns = ns;
++            return d;
++        }
++    if (g_probe_threads_cpu_n == PROBE_THREADS_CPU_N) g_probe_threads_cpu_n = 0; /* full of threads that ended */
++    g_probe_threads_cpu[g_probe_threads_cpu_n].id = id;
++    g_probe_threads_cpu[g_probe_threads_cpu_n++].ns = ns;
++    return ns;
++}
++static void probe_threads_cpu_tick(u64 now) {
++    static u64 next, was_ns;
++    static u32 rounds;
++    if (now < next || rounds >= 180) return;
++    next = now + 5000000000ull;
++    thread_act_array_t list = NULL;
++    mach_msg_type_number_t n = 0;
++    if (task_threads(mach_task_self(), &list, &n) != KERN_SUCCESS) return;
++    struct {
++        u64 d;
++        int pri;
++        const char* qos;
++        char name[28];
++    } top[PROBE_THREADS_CPU_TOP];
++    u32 ntop = 0;
++    u64 total = 0;
++    for (mach_msg_type_number_t i = 0; i < n; i++) {
++        thread_identifier_info_data_t ident;
++        thread_extended_info_data_t ext;
++        mach_msg_type_number_t c1 = THREAD_IDENTIFIER_INFO_COUNT, c2 = THREAD_EXTENDED_INFO_COUNT;
++        if (thread_info(list[i], THREAD_IDENTIFIER_INFO, (thread_info_t)&ident, &c1) == KERN_SUCCESS &&
++            thread_info(list[i], THREAD_EXTENDED_INFO, (thread_info_t)&ext, &c2) == KERN_SUCCESS) {
++            u64 d = probe_threads_cpu_delta(ident.thread_id, ext.pth_user_time + ext.pth_system_time);
++            total += d;
++            u32 at = ntop;
++            while (at && top[at - 1].d < d) at--;
++            if (at < PROBE_THREADS_CPU_TOP) {
++                u32 last = ntop < PROBE_THREADS_CPU_TOP ? ntop : PROBE_THREADS_CPU_TOP - 1;
++                for (u32 k = last; k > at; k--) top[k] = top[k - 1];
++                if (ntop < PROBE_THREADS_CPU_TOP) ntop++;
++                qos_class_t q = QOS_CLASS_UNSPECIFIED;
++                int rel = 0;
++                pthread_t pt = pthread_from_mach_thread_np(list[i]);
++                if (pt) pthread_get_qos_class_np(pt, &q, &rel);
++                top[at].d = d;
++                top[at].pri = ext.pth_curpri;
++                top[at].qos = probe_threads_cpu_qos(q);
++                if (ext.pth_name[0])
++                    snprintf(top[at].name, sizeof top[at].name, "%s", ext.pth_name);
++                else
++                    snprintf(top[at].name, sizeof top[at].name, "tid%llu", (unsigned long long)ident.thread_id);
++            }
++        }
++        mach_port_deallocate(mach_task_self(), list[i]);
++    }
++    vm_deallocate(mach_task_self(), (vm_address_t)list, n * sizeof *list);
++    if (was_ns) {
++        char line[1024];
++        int at = 0;
++        for (u32 k = 0; k < ntop && at < (int)sizeof line; k++)
++            at += snprintf(line + at, sizeof line - (size_t)at, " %s %llu ms (%s, pri %d);", top[k].name,
++                           (unsigned long long)(top[k].d / 1000000), top[k].qos, top[k].pri);
++        rounds++;
++        LOG("probe: threads cpu in %llu ms: %u threads, %llu ms in all, the most:%s\n",
++            (unsigned long long)((now - was_ns) / 1000000), (unsigned)n, (unsigned long long)(total / 1000000), line);
++    }
++    was_ns = now;
++}
++#endif
+ /* ---- exit ---- */
+ 
+ void snx_save_before_exit(void) {
+@@ -728,6 +823,9 @@ static void frontend_loop(void) {
+         pause_unattended();
+         state_poll();
+         if (!paused) kernel_core_watch();
++#ifdef __APPLE__
++        probe_threads_cpu_tick(probe_ns()); /* LAB PROBE (not a fix, never commit) */
++#endif
+         /* here and not on the GPU thread, where writing the pipeline cache would hold up every channel */
+         if (tick % 300 == 0) {
+             save_hints();

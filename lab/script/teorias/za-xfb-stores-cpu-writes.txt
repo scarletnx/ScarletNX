@@ -1,0 +1,18 @@
+# PR #1306, commit d9f38d258 (o fix do review): os modelos explodem na caminhada (triangulos gigantes, perto de 138 s)
+# em 3 de 4 corridas no MoltenVK. ccdbc204a (sem o fix) ficou inteiro em 2 de 2.
+# Suspeito: xfb_control_stores (vk/render.c) grava pela CPU (gmem_write) o stride no Begin e os contadores de bytes no End,
+# na memoria de controle do jogo. A variante nowrite tira as duas gravacoes: inteira em 2 de 2 (worcester, 2026-11-06).
+# As probes (xfb-stores-probes) logam sempre Pause, Resume, falha e limit 0, e 1 em 256 do resto.
+# O relatorio NAO ve os triangulos: olhar o grid.png das screenshots (campo screenshots: 300) de cada corrida.
+# As corridas do worcester: worcester/.context/za60/xfb-bad2, xfb-bad3, xfb-bad4a, xfb-bad4b, xfb-nowrite-a, xfb-nowrite-b.
+titulo: Z-A: #1306 d9f38d258 com e sem as gravacoes da CPU na memoria de controle do xfb
+tipo: runtime
+variantes: patch:xfb-stores-probes | patch:xfb-stores-probes patch:xfb-stores-nowrite
+desempenho: 0
+corridas: 6
+segundos: 300
+screenshots: 300
+roteiro: za-explore
+save: novo
+sinal: probe: xfb ctl
+base: d9f38d258

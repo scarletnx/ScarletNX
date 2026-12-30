@@ -1,0 +1,10 @@
+arquivada: 2026-11-14, M1059. A teoria testava uma causa do loading parado do Pokopia, que o fix do hwopus resolveu em 2026-11-09 (o jogo chega ao menu de idioma). A base sw2 nao existe mais.
+# Switch 2 lead (2026-11-06, nukualofa): does the docked mode end the loading screen? One manual run said no.
+# sinal counts the lines of a new scene (new texture formats, new shaders, new service calls) after the load.
+titulo: Switch 2: modo dock no loading (docked 0, 1)
+tipo: runtime
+variantes: docked=0 | docked=1
+segundos: 120
+corridas: 3
+sinal: nvn: the first texture of format|shaders found|\[undeclared\]
+base: sw2

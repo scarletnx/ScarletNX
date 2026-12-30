@@ -1,0 +1,34 @@
+diff --git a/src/nx/runtime/crash.c b/src/nx/runtime/crash.c
+index 339d5d092..585327282 100644
+--- a/src/nx/runtime/crash.c
++++ b/src/nx/runtime/crash.c
+@@ -9,6 +9,7 @@
+ #include "nx/hle/hle.h"
+ #include "nx/hle/kernel/kernel.h"
+ #include "nx/memory/mem.h"
++#include "nx/memory/own.h"
+ #include "nx/runtime/arm.h"
+ #include "nx/runtime/loader.h"
+ #include "nx/runtime/platform/log.h"
+@@ -158,6 +159,21 @@ void crash_report(void* host_pc, void* fault, int sig) {
+         mem_place(fault, place, sizeof place);
+         WARN("  %s\n", place);
+     }
++    /* LAB PROBE (not a fix, never commit): the state of the game's page that the access hit, and whether the GPU
++       owned it (own.c), for ~/snx-lab/logcls */
++    if (fault && in_guest) {
++        MemBlock b;
++        OwnRange r[4];
++        u64 pg = guest & ~(u64)0xfff;
++        u32 n = own_lookup(pg, 0x1000, r, 4), i;
++        mem_query(guest, &b);
++        LOG("probe: page %llx: block %llx size %llx state %x perm %x attr %x\n", (unsigned long long)pg,
++            (unsigned long long)b.addr, (unsigned long long)b.size, b.state, b.perm, b.attr);
++        LOG("probe: page %llx: %u GPU-owned range(s), traps=%d\n", (unsigned long long)pg, n, own_traps());
++        for (i = 0; i < n && i < 4; i++)
++            LOG("probe: page %llx: owned range %llx size %llx\n", (unsigned long long)pg, (unsigned long long)r[i].addr,
++                (unsigned long long)r[i].size);
++    }
+     report_place(host_pc);
+     /* the low pages are never mapped: a pointer the game failed to get (an allocation it ran out of memory for) plus
+        a field's offset lands there */

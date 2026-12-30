@@ -1,0 +1,2 @@
+Logs each IPC command that answers an error (service, command, result with module and description, the first two input words), the first 2000. It also logs each @stub that the game calls, one time for each command (the swipc generator emits the line).
+Use it for a failure after a service answer (SERVICE_COMMAND_MISSING, GUEST_CRASH, GUEST_HEAP_INIT_FAILED, ADDRESS_SPACE_RESERVE_FAILED): the SDK often asserts on an answer that real hardware never gives.

@@ -1,0 +1,16 @@
+diff --git a/src/nx/gpu/vk/render.c b/src/nx/gpu/vk/render.c
+index 1465af147..6a0f3632a 100644
+--- a/src/nx/gpu/vk/render.c
++++ b/src/nx/gpu/vk/render.c
+@@ -2164,6 +2164,11 @@ static VkDescriptorSet stage_set_(const DsState* ds, int stage, VkSh* s, Surf**
+         if (!view) return VK_NULL_HANDLE;
+         VkSampler smp = vk_tex_bind_sampler(x->tsc, x->tic, st, num, sampled, want);
+         if (!smp) return VK_NULL_HANDLE;
++        { /* probe onesampler (lab only, never committed): a program past 16 slots takes one sampler for all */
++            static VkSampler probe_first;
++            if (i == 0) probe_first = smp;
++            if (s->si.ntex > 16 && probe_first) smp = probe_first;
++        }
+         u32 b = SNX_VKB_TEX + i;
+         d.ii[b] = (VkDescriptorImageInfo){smp, view, layout};
+         d.w[d.n++] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,

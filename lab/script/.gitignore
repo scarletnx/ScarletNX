@@ -1,0 +1,55 @@
+# run state and measured data: they change every run and stay out of the history
+__pycache__/
+rodadas/
+rodadas-ios/
+rodadas-switch2/
+rodadas-ios-switch2/
+capacidade/
+testes/*
+!testes/checa/
+scan/
+candidatos/
+pendentes/
+progresso/
+camadas/
+desistidos/
+fatos/
+aceitos/rejeitados/
+bin/snx-logscan-base
+*.log
+*.err
+auto-*.txt
+qwen38-*.txt
+eval-*.json
+results.jsonl
+index.tsv
+tempos.tsv
+patch.diff
+.DS_Store
+MELHORIAS.md.lock
+noites/
+melhorias-resposta.txt
+features/estado/
+memoria_mac.log
+melhorias-todas.log
+.trava-memoria-desligada
+rodadas-*-simbolos/
+issues/
+prs/
+rebase-cache/
+# the providers with no quota today (oc.py), state of the day
+cota-esgotada.tsv
+
+# os resultados das teorias (logs do jogo, codigo das variantes): so locais
+teorias/resultados/
+oc-chamadas.tsv
+referencias/
+bin/ocr
+KANBAN.md
+KANBAN.md.tmp
+agy-erros.log
+problemas.tsv
+verificar.tsv
+
+# logs/: the log of each script (lib/log.sh), local only
+logs/

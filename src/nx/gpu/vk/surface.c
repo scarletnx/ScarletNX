@@ -622,6 +622,14 @@ static int surf_image_info(Surf* s, VkImageCreateInfo* ii, VkViewFormats* vf, Vk
     VkImageCreateFlags flags = 0;
     VkFormatProperties format_props;
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, storage_format, &format_props);
+    /* a packed float target the GPU won't store to stores through a view of its bytes as R32_UINT (texture.c's
+       vk_tex_storage_alias, which tex_view takes): the image has to list that format, or the view is invalid */
+    const int alias = !msaa && !f.depth && !(format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+                      vk_tex_storage_alias(f.vk);
+    if (alias) {
+        storage_format = VK_FORMAT_R32_UINT;
+        vkGetPhysicalDeviceFormatProperties(g_vk.phys, storage_format, &format_props);
+    }
     if ((!msaa || g_vk.feat.shaderStorageImageMultisample) &&
         (format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
         VkImageCreateFlags storage_flags =
@@ -675,7 +683,7 @@ static int surf_image_info(Surf* s, VkImageCreateInfo* ii, VkViewFormats* vf, Vk
                               .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
     s->sample_locations_compatible = (ii->flags & VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT) != 0;
     if (s->sample_locations_compatible) s->sample_locations = vk_sample_locations_standard(vk_surf_samples(s));
-    vk_view_formats(ii, vf, raw);
+    vk_view_formats(ii, vf, raw ? raw : alias && s->storage_capable ? VK_FORMAT_R32_UINT : VK_FORMAT_UNDEFINED);
     *usage_out = usage;
     *storage_out = storage_format;
     return 1;
@@ -1888,8 +1896,8 @@ static int flush_record_(VkCommandBuffer cb, Surf* s, VkBuffer buf, u64 at, cons
         }
     return 1;
 }
-/* the copies recorded so far done, and their bytes readable by the host */
-static void flush_wait(VkCommandBuffer cb) {
+/* the copies recorded so far done, and their bytes readable by the host. file and line: the caller's, for the wait */
+static void flush_wait_at(VkCommandBuffer cb, const char* file, int line) {
     /* the copy's writes made visible to the host reads below (the fence wait alone doesn't) */
     VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
                            .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
@@ -1898,9 +1906,10 @@ static void flush_wait(VkCommandBuffer cb) {
                            .dstAccessMask = VK_ACCESS_2_HOST_READ_BIT};
     VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
     rec_CmdPipelineBarrier2(cb, &di);
-    vk_finish_at(g_vk_finish_who ? g_vk_finish_who : __FILE__, g_vk_finish_who ? 0 : __LINE__);
+    vk_finish_at(g_vk_finish_who ? g_vk_finish_who : file, g_vk_finish_who ? 0 : line);
     vk_readback_ready();
 }
+#define flush_wait(cb) flush_wait_at(cb, __FILE__, __LINE__)
 /* A write-back keeps what the CPU wrote over a target after its draws. On the console the GPU's writes reached memory
    as it drew, and a game reuses that memory once its sync wait says the GPU is done: the CPU's bytes there are newer
    than the pixels. The renderer holds the pixels until something needs them, by then over the CPU's bytes. One game

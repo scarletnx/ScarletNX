@@ -1,0 +1,18 @@
+COMMIT SHA [runtime] Make ring_count follow ring_size (#901) (partial)
+issue-901-DATA
+[runtime] Make ring_count follow ring_size (#901) (partial)
+
+The issue #901 asked: The ring count does not follow the ring size
+
+The steps:
+- STEP 1: one slot count
+- STEP 2: ring_count from ring_size
+
+No regression, and the check of each step passed.
+
+Verified on: macOS
+
+This commit came from the logcls pipeline (ri). Read it again before a PR.
+
+== sem ACEITO
+SEM COMMIT: nenhuma plataforma com ACEITO

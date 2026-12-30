@@ -1,0 +1,16 @@
+diff --git a/src/nx/gpu/vk/cmd.c b/src/nx/gpu/vk/cmd.c
+index 92d02c40f..48ce03b4d 100644
+--- a/src/nx/gpu/vk/cmd.c
++++ b/src/nx/gpu/vk/cmd.c
+@@ -881,9 +881,9 @@ VkDescriptorPool vk_desc_pool_new(void) {
+        pools when it needs them */
+     VkDescriptorPoolSize sz[VK_POOL_TYPES];
+     VkDescriptorPoolCreateInfo ci = {0};
+-    vk_pool_sizes(sz, 1024);
++    vk_pool_sizes(sz, 64);
+     ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+-    ci.maxSets = 1024;
++    ci.maxSets = 64;
+     ci.poolSizeCount = VK_POOL_TYPES;
+     ci.pPoolSizes = sz;
+     VkDescriptorPool p = VK_NULL_HANDLE;

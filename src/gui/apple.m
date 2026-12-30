@@ -216,12 +216,15 @@ void gui_apple_stats(char* out, size_t size) {
     });
     snprintf(out, size,
              "resources: footprint %llu MiB, may still take %llu MiB, Metal %llu of %llu MiB, cpu %.1f s user %.1f s "
-             "system, thermal %ld, low power %d",
+             "system, thermal %ld, low power %d%s",
              footprint, (unsigned long long)(os_proc_available_memory() >> 20),
              (unsigned long long)(metal.currentAllocatedSize >> 20),
              (unsigned long long)(metal.recommendedMaxWorkingSetSize >> 20),
              usage.ru_utime.tv_sec + usage.ru_utime.tv_usec / 1e6, usage.ru_stime.tv_sec + usage.ru_stime.tv_usec / 1e6,
-             (long)NSProcessInfo.processInfo.thermalState, (int)NSProcessInfo.processInfo.lowPowerModeEnabled);
+             (long)NSProcessInfo.processInfo.thermalState, (int)NSProcessInfo.processInfo.lowPowerModeEnabled,
+             /* a run kept by a debugger's breakpoints shows frames that never come and cpu that does not move: the
+                line says it, so a log read later does not blame the game (poko-fix5-rec1: 235 s of it) */
+             gui_apple_jit_on() ? ", traced by a debugger" : "");
     }
 #else
     snprintf(out, size, "resources: (not iOS)");
@@ -404,6 +407,21 @@ static void* native_window(SDL_Window* window) {
     return properties ? SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, NULL) : NULL;
 #else
     return properties ? SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL) : NULL;
+#endif
+}
+
+void gui_apple_window_closing(SDL_Window* window) {
+#if TARGET_OS_IPHONE
+    @autoreleasepool {
+        UIWindow* w = (__bridge UIWindow*)native_window(window);
+        UIViewController* vc = w.rootViewController;
+        /* SDL's view controller watches the keyboard's notifications, and SDL_DestroyWindow leaves it with a pointer to
+           the freed window: the game's keyboard later showed, the menu's old controller moved its view, and the app
+           crashed in objc_retain under -[SDL_uikitviewcontroller updateKeyboard] */
+        if (vc) [[NSNotificationCenter defaultCenter] removeObserver:vc];
+    }
+#else
+    (void)window;
 #endif
 }
 

@@ -1,0 +1,1287 @@
+diff --git a/.claude/skills/ste100/test/test-check.sh b/.claude/skills/ste100/test/test-check.sh
+index 7e53122a7..619638717 100755
+--- a/.claude/skills/ste100/test/test-check.sh
++++ b/.claude/skills/ste100/test/test-check.sh
+@@ -28,8 +28,9 @@ printf '{"hook_event_name":"PreToolUse","tool_name":"Edit","tool_input":{"file_p
+     python3 "$CHECK" --hook 2>/dev/null
+ [ $? -eq 2 ] || { echo "FAIL: the hook must stop an edit that adds a rule break"; fail=1; }
+ rm -rf "$dir"
+-# A report: the hook asks for it again with a block decision
+-r=$(printf '%s' '{"hook_event_name":"SubagentStop","session_id":"t","agent_id":"t'$$'","last_assistant_message":"It is done."}' |
++# A report: the hook asks for it again with a block decision. printf's %s takes the agent's ID as an argument, because
++# bash 3.2, the sh of macOS, drops $$ that stands between quotes inside $( )
++r=$(printf '{"hook_event_name":"SubagentStop","session_id":"t","agent_id":"%s","last_assistant_message":"It is done."}' "t$$" |
+     python3 "$CHECK" --hook)
+ printf '%s' "$r" | grep -q '"decision": "block"' || { echo "FAIL: the hook must block a report with a rule break"; fail=1; }
+ [ $fail -eq 0 ] && echo "check.py: each rule in flagged.md, none in clean.md, exit codes and hooks: passed"
+diff --git a/.github/workflows/build.yml b/.github/workflows/build.yml
+index 652a05f1d..3cf2f95f6 100644
+--- a/.github/workflows/build.yml
++++ b/.github/workflows/build.yml
+@@ -1476,7 +1476,7 @@ jobs:
+             "https://github.com/V380-Ori/Ryujinx.MoltenVK/releases/download/$MOLTENVK_RELEASE/MoltenVK-macos.tar"
+           echo "$MOLTENVK_MACOS_SHA256  moltenvk-macos.tar" | shasum -a 256 -c
+           mkdir moltenvk-macos && tar -xf moltenvk-macos.tar -C moltenvk-macos
+-          cmake build/macos -DSNX_MOLTENVK="$PWD/moltenvk-macos"
++          cmake build/macos -DSNX_MOLTENVK="$PWD/moltenvk-macos" -DCMAKE_DISABLE_FIND_PACKAGE_SDL3=ON
+           cpack --config build/macos/CPackConfig.cmake -B app-macos \
+             -D CPACK_PACKAGE_FILE_NAME=ScarletNX-macos-arm64-${{ steps.commit.outputs.short }}
+           mv app-macos/ScarletNX-macos-arm64-${{ steps.commit.outputs.short }}.zip .
+diff --git a/cmake/apple_package.cmake b/cmake/apple_package.cmake
+index 7ebe0817b..986163404 100644
+--- a/cmake/apple_package.cmake
++++ b/cmake/apple_package.cmake
+@@ -15,6 +15,25 @@
+ # library goes in the app's Frameworks, where the runtime has SDL load it (backend/sdl3.c). Without it the macOS app
+ # uses the system's Vulkan loader (Homebrew's molten-vk), and the iOS app has none.
+ set(SNX_MOLTENVK "" CACHE PATH "An extracted MoltenVK release whose library the Apple app carries (empty: none)")
++# SNX_KOSMICKRISP is a LunarG Vulkan SDK's macOS folder: lib/libvulkan_kosmickrisp.dylib, lib/libvulkan.1.dylib and
++# share/vulkan/icd.d/'s KosmicKrisp JSON. The macOS app carries the driver, its loader and an ICD JSON whose path is
++# relative, so a game's runtime copy of them works outside the bundle too (docs/APPLE.md). The system's KosmicKrisp
++# serves a build without it, from Homebrew's mesa or the SDK on the Mac. LunarG's build is self-contained, unlike
++# Homebrew's, which links the prefix's libraries.
++set(SNX_KOSMICKRISP "" CACHE PATH "A LunarG Vulkan SDK's macOS folder whose KosmicKrisp the app carries (empty: none)")
++
++# the file leaf of the KosmicKrisp install at SNX_KOSMICKRISP, its macOS/, or their lib/, into var; a missing one stops
++# the configure
++function(snx_kosmickrisp_part leaf var)
++    foreach(dir "${SNX_KOSMICKRISP}" "${SNX_KOSMICKRISP}/macOS" "${SNX_KOSMICKRISP}/lib"
++            "${SNX_KOSMICKRISP}/macOS/lib")
++        if(EXISTS "${dir}/${leaf}")
++            set(${var} "${dir}/${leaf}" PARENT_SCOPE)
++            return()
++        endif()
++    endforeach()
++    message(FATAL_ERROR "SNX_KOSMICKRISP=${SNX_KOSMICKRISP} has no ${leaf} in it, its macOS/ or a lib/")
++endfunction()
+ 
+ # the file or folder of the MoltenVK release under dynamic/ whose path ends as regex says, into var; and its license,
+ # installed beside the app's other ones
+@@ -36,6 +55,9 @@ endfunction()
+ set(CPACK_PACKAGE_NAME ScarletNX)
+ set(CPACK_PACKAGE_VENDOR "the ScarletNX contributors")
+ set(CPACK_INCLUDE_TOPLEVEL_DIRECTORY OFF)
++if(SNX_KOSMICKRISP AND IOS)
++    message(WARNING "SNX_KOSMICKRISP is a macOS driver: the iOS app carries MoltenVK alone")
++endif()
+ if(IOS)
+     install(FILES dist/icons/hicolor/256x256/apps/wimsy.png DESTINATION scarletnx.app RENAME AppIcon.png)
+     if(SNX_MOLTENVK)
+@@ -65,6 +87,62 @@ else()
+         snx_moltenvk_part("dylib/macOS/libMoltenVK\\.dylib" dylib)
+         install(FILES "${dylib}" DESTINATION Frameworks)
+     endif()
++    if(SNX_KOSMICKRISP)
++        snx_kosmickrisp_part("libvulkan_kosmickrisp.dylib" kk_driver)
++        # the loader as the runtime names it (snx_vulkan_driver_choose), whether the SDK has that name or a versioned one
++        set(kk_loader "")
++        foreach(dir "${SNX_KOSMICKRISP}" "${SNX_KOSMICKRISP}/lib")
++            if(EXISTS "${dir}/libvulkan.1.dylib")
++                set(kk_loader "${dir}/libvulkan.1.dylib")
++            elseif(NOT kk_loader)
++                file(GLOB kk_versioned "${dir}/libvulkan.1.*.dylib")
++                if(kk_versioned)
++                    list(GET kk_versioned 0 kk_loader)
++                endif()
++            endif()
++        endforeach()
++        if(NOT kk_loader)
++            message(FATAL_ERROR "SNX_KOSMICKRISP=${SNX_KOSMICKRISP} has no Vulkan loader (libvulkan.1.dylib)")
++        endif()
++        # the API version its own ICD JSON names, so the loader takes the driver for what it is
++        set(kk_api "1.3.0")
++        file(GLOB kk_jsons "${SNX_KOSMICKRISP}/share/vulkan/icd.d/*.json"
++             "${SNX_KOSMICKRISP}/../share/vulkan/icd.d/*.json")
++        foreach(kk_json IN LISTS kk_jsons)
++            if(kk_json MATCHES "[Kk]osmic[Kk]risp")
++                file(READ "${kk_json}" kk_text)
++                if(kk_text MATCHES "\"api_version\"[ \t\r\n]*:[ \t\r\n]*\"([0-9.]+)\"")
++                    set(kk_api "${CMAKE_MATCH_1}")
++                endif()
++                break()
++            endif()
++        endforeach()
++        # a path relative to the JSON: the copy a game's runtime has in its own folder finds its driver there
++        set(kk_icd "${PROJECT_BINARY_DIR}/libkosmickrisp_icd.json")
++        file(WRITE "${kk_icd}" "{\n    \"file_format_version\": \"1.0.0\",\n    \"ICD\": {\n        \"library_path\": \"libvulkan_kosmickrisp.dylib\",\n        \"api_version\": \"${kk_api}\"\n    }\n}\n")
++        # the library each name stands for: install() keeps a symbolic link as it is, and a link into the SDK's or
++        # Homebrew's own folder would break in the app, or in a game's folder that has no such folder
++        get_filename_component(kk_driver "${kk_driver}" REALPATH)
++        get_filename_component(kk_loader "${kk_loader}" REALPATH)
++        install(FILES "${kk_driver}" DESTINATION Frameworks RENAME libvulkan_kosmickrisp.dylib)
++        install(FILES "${kk_loader}" DESTINATION Frameworks RENAME libvulkan.1.dylib)
++        install(FILES "${kk_icd}" DESTINATION Frameworks)
++        # the licenses the SDK carries with the driver and the loader: its Licenses folder, and a LICENSE file
++        if(IS_DIRECTORY "${SNX_KOSMICKRISP}/../Licenses")
++            install(DIRECTORY "${SNX_KOSMICKRISP}/../Licenses/"
++                    DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/scarletnx/KosmicKrisp/Licenses)
++        endif()
++        file(GLOB kk_licenses "${SNX_KOSMICKRISP}/LICENSE*" "${SNX_KOSMICKRISP}/../LICENSE*")
++        set(kk_license_files)
++        foreach(kk_license IN LISTS kk_licenses)
++            if(NOT IS_DIRECTORY "${kk_license}")
++                list(APPEND kk_license_files "${kk_license}")
++            endif()
++        endforeach()
++        if(kk_license_files)
++            install(FILES ${kk_license_files} DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/scarletnx/KosmicKrisp)
++        endif()
++    endif()
+     # Apple silicon runs no unsigned code: the app signed ad hoc, for the Mac it is copied to, after everything else is
+     # in it (the rules run in the order they are declared, CMP0082, and this is the last). Only when the prefix is an
+     # app's Contents
+diff --git a/docs/APPLE.md b/docs/APPLE.md
+index 0d562d896..237d32fc0 100644
+--- a/docs/APPLE.md
++++ b/docs/APPLE.md
+@@ -6,6 +6,7 @@
+ 
+ * [The frontend](#the-frontend)
+   * [macOS](#macos)
++  * [KosmicKrisp (experimental)](#kosmickrisp-experimental)
+   * [iOS](#ios)
+   * [Running a game on iOS](#running-a-game-on-ios)
+   * [Installing from a Mac](#installing-from-a-mac)
+@@ -53,6 +54,63 @@ different type, so the surface call hands one copy's instance to the other's `vk
+ segfaults. That is what a Mac with Homebrew's `molten-vk` in the loader's ICD folders saw when volk took the system
+ loader and SDL took the bundle's library.
+ 
++### KosmicKrisp (experimental)
++
++A game can run on [KosmicKrisp](https://docs.mesa3d.org/drivers/kosmickrisp.html) instead, Mesa's Vulkan driver on
++Metal. Set `vulkan_driver = kosmickrisp` in the game's `.ini`, or start it with `--vulkan_driver=kosmickrisp`. The
++option is in Graphics in the launcher's Settings and in the game's menu. The setting also takes `moltenvk`, and `auto`
++keeps the MoltenVK the app carries.
++
++The support is experimental. A game may draw wrong or stop on KosmicKrisp, and MoltenVK stays the default until the
++support is stable. After that, KosmicKrisp becomes the default on a Mac and MoltenVK the fallback.
++
++Where KosmicKrisp lacks an extension or a feature that the renderer asks for, the runtime takes the path it has for a
++driver without it, as it does for the features MoltenVK lacks. The game keeps running on KosmicKrisp, and a run does not
++change driver half way. What that costs today: transform feedback is not captured, a sampler with a border colour of its
++own takes the nearest of black and white, wireframe draws solid, and the frame pacing falls back to its timer. One game's
++title screen has run on it, at the frames a second the game caps itself to.
++
++The app's default run loads its MoltenVK directly, as before, so `VK_DRIVER_FILES` has no effect on it. A checkout's run
++uses the system loader, where `VK_DRIVER_FILES` alone selects KosmicKrisp. The setting is the app's way to do the same:
++it gives SDL the Vulkan loader and sets the ICD. SDL and volk take that one library.
++
++KosmicKrisp needs an Apple silicon Mac with macOS 26 or later, and the Vulkan loader (`VK_DRIVER_FILES`).
++The runtime finds it:
++
++- beside the program, from an app built with `SNX_KOSMICKRISP` (its own folder holds the driver, its loader and the
++  ICD JSON, and a game's folder gets the same three from the deploy), else
++- in Homebrew's `mesa` (`/opt/homebrew/share/vulkan/icd.d`, or `/usr/local` on Intel), else
++- in a LunarG Vulkan SDK under `~/VulkanSDK`.
++
++The loader comes from the same folders, or from `/opt/homebrew/lib/libvulkan.1.dylib` or `/usr/local/lib` when the
++driver and the loader are installed apart. LunarG's build is self-contained, and Homebrew's links the prefix's
++libraries. Homebrew's build can also need a newer macOS than the SDK's, so the SDK's driver is the one to carry. Do not
++put Homebrew's driver in the app. A driver the setting names and the Mac does not have is said in the log, and the
++other driver plays instead, so a game still starts.
++
++The setting is the app's, for its Switch games. The 3DS and Vita frontends take the driver through the Vulkan
++loader, and a Mac without `VK_DRIVER_FILES` gives them MoltenVK. Their own settings do not name a driver yet.
++
++The app carries KosmicKrisp when the build gets the SDK's macOS folder:
++
++```sh
++cmake --preset macos -DLLVM_DIR=$HOME/apple-llvm/macos/lib/cmake/llvm \
++    -DSNX_MOLTENVK=$HOME/moltenvk-macos -DSNX_KOSMICKRISP=$HOME/VulkanSDK/1.4.363.0/macOS
++```
++
++The app then carries both drivers. The build takes the SDK's `lib/libvulkan_kosmickrisp.dylib`, its
++`lib/libvulkan.1.dylib` and the API version of its ICD JSON, and writes an ICD JSON whose library path is relative.
++
++The Vulkan tests run on the driver that the Vulkan loader picks. To run them on KosmicKrisp, name its ICD:
++
++```sh
++VK_DRIVER_FILES=/opt/homebrew/share/vulkan/icd.d/kosmickrisp_mesa_icd.aarch64.json \
++    ctest --test-dir build/macos -R '^(3ds_vk_.*|vulkan_.*|vk_.*)$' --output-on-failure
++```
++
++They pass on both drivers on a Mac that has KosmicKrisp. The `vulkan_driver` test makes a device through the ICD where
++the Mac has one, and checks nothing where it has none, as a machine without mesa or the SDK does.
++
+ ### iOS
+ 
+ An iOS app runs one process and may not start another, so the iOS app works like Android's game activity without its
+diff --git a/docs/BUILD.md b/docs/BUILD.md
+index a6ab78ac4..e1b732790 100644
+--- a/docs/BUILD.md
++++ b/docs/BUILD.md
+@@ -229,6 +229,10 @@ already has MoltenVK. The app is signed ad hoc, so a downloaded copy may need *O
+ time (`xattr -cr ScarletNX.app` clears the quarantine). More on the frontend, the data folder, iOS and what is missing
+ in [macOS and iOS](APPLE.md).
+ 
++   `-DSNX_KOSMICKRISP=<sdk>/macOS` also carries Mesa's KosmicKrisp and its Vulkan loader, from a LunarG Vulkan SDK's
++   macOS folder. It is experimental, and `vulkan_driver=auto` still picks MoltenVK. A game that asks for
++   `vulkan_driver=kosmickrisp` uses it, from the app or from the Mac's own install ([macOS and iOS](APPLE.md)).
++
+ ## Windows / PowerShell
+ 
+ ```powershell
+diff --git a/docs/CREDITS.md b/docs/CREDITS.md
+index 89b955385..13044645e 100644
+--- a/docs/CREDITS.md
++++ b/docs/CREDITS.md
+@@ -30,6 +30,8 @@ Generated modules include runtime ABI code. Game assets, keys and firmware are e
+ | xxHash 0.8.4 (XXH3 and its x86 dispatcher, the renderer's content hashes: `src/nx/gpu/vk/xxh3.c`) | BSD-2-Clause |
+ | Vulkan-Headers | Apache 2.0 |
+ | volk / Vulkan Memory Allocator | MIT |
++| KosmicKrisp (Mesa's Vulkan driver on Metal, which the macOS app carries with `SNX_KOSMICKRISP`) | MIT |
++| The Vulkan Loader (the macOS app carries it for KosmicKrisp) | Apache 2.0 |
+ | SDL3 | zlib |
+ | The AppImage's runtime (uruntime) and launcher (sharun, with Anylinux-sharun's `anylinux.so` and cross-libc-dlopen) | MIT |
+ | Tracy (the profiler client, built only with `SNX_TRACY`) | BSD-3-Clause |
+diff --git a/docs/SETTINGS.md b/docs/SETTINGS.md
+index 328de8fde..b25623635 100644
+--- a/docs/SETTINGS.md
++++ b/docs/SETTINGS.md
+@@ -68,6 +68,7 @@ type, range and help, tab-separated. Every setting, the recompiler's too, is des
+ | `frame_pacing` | `1` | With VSync and `fps_limit=game`: `0` paces the game's frames by a timer; `1` also has the next frame wait until the one before is on the display (`VK_KHR_present_wait` or `VK_GOOGLE_display_timing`), so frames don't queue for it; `2` also holds each frame of a game that asks for two refreshes or more a frame until its refresh, where the display can say when (`VK_EXT_present_timing` or `VK_GOOGLE_display_timing`). Where the display can't do one, the one before it |
+ | `anisotropy` | `0` | Texture filtering as the game asks. `2` to `16` sharpens surfaces seen at an angle |
+ | `vulkan_video` | `0` | `1` decodes H.264 movies on the GPU with Vulkan Video (FFmpeg's Vulkan decoder), where the GPU and its driver have an H.264 decode queue. Experimental and untested. `0` decodes them on the CPU, as VP9 movies always are |
++| `vulkan_driver` | `auto` | The Vulkan driver on macOS. `auto` is the MoltenVK the app carries, else the system's own driver. `moltenvk` is a MoltenVK library, carried or installed on the Mac (Homebrew, `/usr/local`, the Vulkan SDK). `kosmickrisp` is Mesa's KosmicKrisp through the Vulkan loader, from Homebrew's `mesa`, the LunarG Vulkan SDK, or the app when it carries one. KosmicKrisp is experimental: a game may draw wrong or stop on it, and MoltenVK stays the default until its support is stable. It needs an Apple silicon Mac with macOS 26 or later. The log says which driver runs. A value that is not one of the three stops the game with a line saying so, and a driver that is not there is said in the log, with the other driver playing instead. It is listed on macOS only. |
+ | `vertex_input_dynamic_state` | `auto` | How a draw gives the GPU its vertex layout. `auto` sets it as dynamic state (`VK_EXT_vertex_input_dynamic_state`) where the GPU's driver has the extension and its `vertexInputDynamicState` feature, but not on the drivers known to draw it wrong: NVIDIA's before 580.119.02 and Intel's Windows driver before 27.20.100.0 (of whose four numbers the driver gives the last two: below 100.0), and not on Android, whatever the driver, as Eden: Qualcomm's 512.800.48 draws it wrong. `on` sets it as dynamic state wherever the driver has it, those too. `off` puts it in the pipeline: each layout a program is drawn with takes a pipeline of its own, where dynamic state has one serve them all. The log says which, with the device, its driver and version. `on` on a device without the extension says so and puts the layout in the pipeline; any value but `auto`, `on` and `off` stops the game, saying so. Pipelines kept for the next run (`.vkshaders`) are made again when the choice changes |
+ | `astc_mode` | `0` | `0` (Auto), on a GPU that samples BCn but not ASTC (most desktop ones), decodes ASTC textures and encodes them again as BC7, in a quarter of RGBA8's memory, close to what the blocks decode to but not always the same. `1` (Exact) decodes them to RGBA8 exactly, in four times the memory. Where the GPU samples ASTC it does nothing. It takes the place of `astc_bc`, whose `1` was Auto ([DEPRECATIONS](DEPRECATIONS.md)) |
+ 
+diff --git a/src/3ds/gpu/vk/device.c b/src/3ds/gpu/vk/device.c
+index 494cdd168..91b09d6dc 100644
+--- a/src/3ds/gpu/vk/device.c
++++ b/src/3ds/gpu/vk/device.c
+@@ -9,6 +9,7 @@
+ #include <SDL3/SDL_vulkan.h>
+ #include <errno.h>
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ static struct {
+diff --git a/src/common/gpu/vk/vk_common.c b/src/common/gpu/vk/vk_common.c
+index 128c307a7..f8557dd5e 100644
+--- a/src/common/gpu/vk/vk_common.c
++++ b/src/common/gpu/vk/vk_common.c
+@@ -1,6 +1,7 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later
+    Copyright 2026 the ScarletNX contributors */
+ #include "common/gpu/vk/vk_common.h"
++#include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ 
+@@ -27,6 +28,7 @@ const char* snx_vk_result_str(VkResult r) {
+     }
+ }
+ 
++
+ bool snx_vk_has_layer(const char* name) {
+     uint32_t n = 0;
+     if (vkEnumerateInstanceLayerProperties(&n, NULL) != VK_SUCCESS || !n) return false;
+diff --git a/src/common/utilities/common.c b/src/common/utilities/common.c
+index 44c70aab3..85c5f2e43 100644
+--- a/src/common/utilities/common.c
++++ b/src/common/utilities/common.c
+@@ -872,48 +872,276 @@ int snx_symlink(const char* target, const char* link) {
+     return symlink(target, link) != 0;
+ #endif
+ }
+-char* snx_vulkan_driver(const char* program) {
+ #ifdef __APPLE__
+-    /* beside the program: the copy a game's runtime is deployed with (snx_deploy_vulkan_driver), which is outside the
+-       app that carries the library; then the app bundle's Frameworks, ../Frameworks from its Contents/MacOS; then the
+-       framework an iOS app holds in the bundle itself */
+-    static const char* const own[] = {"libMoltenVK.dylib", "../Frameworks/libMoltenVK.dylib",
+-                                      "Frameworks/MoltenVK.framework/MoltenVK"};
++/* the first of leaves that exists in program's folders: beside it, then ../Frameworks of an app's Contents/MacOS */
++static char* program_file(const char* program, const char* const* leaves, size_t count) {
+     char* dir = snx_dirname(program);
+     char* path = NULL;
+-    for (size_t i = 0; !path && dir && i < sizeof own / sizeof* own; ++i) {
+-        char* found = snx_path_join(dir, own[i]);
++    for (size_t i = 0; !path && dir && i < count; ++i) {
++        char* found = snx_path_join(dir, leaves[i]);
+         if (found && snx_is_file(found)) path = found;
+         else free(found);
+     }
+     free(dir);
+     return path;
++}
++#endif
++#if defined(__APPLE__) && !defined(SNX_IOS)
++/* the first file of folder whose name holds word and ends with ending: an ICD JSON's name differs between Mesa's
++   Homebrew package and the Vulkan SDK */
++static char* folder_file(const char* folder, const char* word, const char* ending) {
++    char** names = NULL;
++    size_t count = 0, i;
++    char* path = NULL;
++    if (!folder || snx_list_dir(folder, &names, &count)) return NULL;
++    for (i = 0; !path && i < count; ++i) {
++        char* found;
++        if (!strstr(names[i], word) || !snx_ends_with_nocase(names[i], ending)) continue;
++        found = snx_path_join(folder, names[i]);
++        if (found && snx_is_file(found)) path = found;
++        else free(found);
++    }
++    snx_free_strings(names, count);
++    return path;
++}
++/* rel's file under prefix, NULL when the prefix has none */
++static char* prefix_file(const char* prefix, const char* rel) {
++    char* path = snx_path_join(prefix, rel);
++    if (path && !snx_is_file(path)) {
++        free(path);
++        path = NULL;
++    }
++    return path;
++}
++/* the newer version name first: each number of the name compared (1.4.9.0 before 1.4.10.0), then the text */
++static int newer_first(const void* a, const void* b) {
++    const char* x = *(const char* const*)a;
++    const char* y = *(const char* const*)b;
++    while (*x || *y) {
++        unsigned long nx = 0, ny = 0;
++        int digits = 0;
++        while (*x >= '0' && *x <= '9') {
++            nx = nx * 10 + (unsigned long)(*x++ - '0');
++            digits = 1;
++        }
++        while (*y >= '0' && *y <= '9') {
++            ny = ny * 10 + (unsigned long)(*y++ - '0');
++            digits = 1;
++        }
++        if (nx != ny) return nx > ny ? -1 : 1;
++        if (*x == '.') ++x;
++        if (*y == '.') ++y;
++        if (!*x && !*y) break;
++        if (!digits) break;
++    }
++    return strcmp(x, y) < 0 ? 1 : strcmp(x, y) > 0 ? -1 : 0; /* the newer text first */
++}
++/* the folders a Vulkan SDK is installed in, the newest version first: ~/VulkanSDK/<version>/macOS, then <version> for
++   an older layout */
++static char** sdk_roots(size_t* count) {
++    const char* home = getenv("HOME");
++    char* base = home && home[0] ? snx_path_join(home, "VulkanSDK") : NULL;
++    char** versions = NULL;
++    char** roots = NULL;
++    size_t n = 0, cap = 0, i;
++    *count = 0;
++    if (!base || snx_list_dir(base, &versions, &n)) {
++        free(base);
++        return NULL;
++    }
++    if (n > 1) qsort(versions, n, sizeof *versions, newer_first);
++    for (i = 0; i < n; ++i) {
++        char* version = snx_path_join(base, versions[i]);
++        char* macos = version ? snx_path_join(version, "macOS") : NULL;
++        const char* two[2] = {macos, version};
++        for (int k = 0; k < 2; ++k) {
++            if (!two[k] || !snx_is_dir(two[k])) continue;
++            if (*count == cap) {
++                cap = cap ? cap * 2 : 4;
++                roots = (char**)snx_realloc(roots, cap * sizeof *roots);
++            }
++            roots[(*count)++] = snx_strdup(two[k]);
++        }
++        free(macos);
++        free(version);
++    }
++    snx_free_strings(versions, n);
++    free(base);
++    return roots;
++}
++/* the ICD JSONs under prefix's share/vulkan/icd.d (Homebrew's Mesa, an SDK installed for the whole Mac) */
++static char* prefix_icd(const char* prefix) {
++    char* dir = snx_path_join(prefix, "share/vulkan/icd.d");
++    char* icd = folder_file(dir, "kosmickrisp", ".json");
++    free(dir);
++    return icd;
++}
++static char* sdk_icd(void) {
++    size_t count = 0, i;
++    char** roots = sdk_roots(&count);
++    char* path = NULL;
++    for (i = 0; !path && i < count; ++i) {
++        char* dir = snx_path_join(roots[i], "share/vulkan/icd.d");
++        path = folder_file(dir, "kosmickrisp", ".json");
++        free(dir);
++    }
++    snx_free_strings(roots, count);
++    return path;
++}
++/* the library leaf under a Vulkan SDK's lib (its loader, or MoltenVK's) */
++static char* sdk_library(const char* leaf) {
++    size_t count = 0, i;
++    char** roots = sdk_roots(&count);
++    char* path = NULL;
++    for (i = 0; !path && i < count; ++i) {
++        char* rel = snx_path_join("lib", leaf);
++        path = rel ? prefix_file(roots[i], rel) : NULL;
++        free(rel);
++    }
++    snx_free_strings(roots, count);
++    return path;
++}
++#endif
++char* snx_vulkan_driver(const char* program) {
++#ifdef __APPLE__
++    /* beside the program: the copy a game's runtime is deployed with (snx_deploy_vulkan_driver), which is outside the
++       app that carries the library; then the app bundle's Frameworks, ../Frameworks from its Contents/MacOS; then the
++       framework an iOS app holds in the bundle itself */
++    static const char* const own[] = {"libMoltenVK.dylib", "../Frameworks/libMoltenVK.dylib",
++                                      "Frameworks/MoltenVK.framework/MoltenVK"};
++    return program_file(program, own, sizeof own / sizeof* own);
+ #else
+     (void)program;
+     return NULL;
+ #endif
+ }
+-int snx_deploy_vulkan_driver(const char* program, const char* folder) {
+-    char *from = snx_vulkan_driver(program), why[256];
+-    int rc = 0;
+-    /* the system's loader serves everywhere else, and a build that carries none (a checkout's) leaves the system's */
+-    if (!from) return 0;
+-    char* to = snx_path_join(folder, "libMoltenVK.dylib");
+-    if (!to) {
+-        snx_error("cannot name the Vulkan driver's place in %s", folder);
+-        free(from);
++char* snx_vulkan_kosmickrisp_icd(const char* program) {
++#ifdef __APPLE__
++    /* as MoltenVK's: beside the program (a game's runtime copy), then the app bundle's Frameworks */
++    static const char* const own[] = {"libkosmickrisp_icd.json", "../Frameworks/libkosmickrisp_icd.json"};
++    return program_file(program, own, sizeof own / sizeof* own);
++#else
++    (void)program;
++    return NULL;
++#endif
++}
++void snx_vulkan_driver_free(SnxVulkanDriver* driver) {
++    free(driver->library);
++    free(driver->icd);
++    *driver = (SnxVulkanDriver){0};
++}
++int snx_vulkan_driver_choose(const char* program, const char* pick, SnxVulkanDriver* out, char* reason, size_t reason_size) {
++    *out = (SnxVulkanDriver){0};
++    if (!pick || !pick[0] || !strcmp(pick, "auto")) {
++        out->library = snx_vulkan_driver(program);
++        out->name = out->library ? "MoltenVK" : "the system's";
+         return 1;
+     }
+-    /* A second name where the disk allows one, so each game does not hold a copy, else a copy. A read-only app image,
+-       and an app macOS translocated, take no second name of the library they carry, which is why the copy follows a
+-       link that failed. A name of another app's library is broken rather than written through, which would change that
+-       app's library and signature too */
++    if (!strcmp(pick, "moltenvk")) {
++#ifdef __APPLE__
++        static const char* const system[] = {"/opt/homebrew/lib/libMoltenVK.dylib",
++                                             "/usr/local/lib/libMoltenVK.dylib"};
++        out->library = snx_vulkan_driver(program);
++        for (size_t i = 0; !out->library && i < sizeof system / sizeof* system; ++i)
++            if (snx_is_file(system[i])) out->library = snx_strdup(system[i]);
++#ifndef SNX_IOS
++        if (!out->library) out->library = sdk_library("libMoltenVK.dylib");
++#endif
++#endif
++        if (!out->library) {
++            snprintf(reason, reason_size,
++                     "MoltenVK was not found: not beside the program or in its app's Frameworks, in "
++                     "/opt/homebrew/lib or /usr/local/lib, or in a Vulkan SDK under ~/VulkanSDK");
++            return 0;
++        }
++        out->name = "MoltenVK";
++        return 1;
++    }
++    if (!strcmp(pick, "kosmickrisp")) {
++#ifdef SNX_IOS
++        snprintf(reason, reason_size, "KosmicKrisp is a driver of macOS, and this app runs on iOS");
++        return 0;
++#elif defined(__APPLE__)
++        static const char* const system[] = {"/opt/homebrew/lib/libvulkan.1.dylib",
++                                             "/usr/local/lib/libvulkan.1.dylib"};
++        out->icd = snx_vulkan_kosmickrisp_icd(program);
++        if (!out->icd) out->icd = prefix_icd("/opt/homebrew");
++        if (!out->icd) out->icd = prefix_icd("/usr/local");
++        if (!out->icd) out->icd = sdk_icd();
++        if (!out->icd) {
++            snprintf(reason, reason_size,
++                     "KosmicKrisp was not found: no ICD beside the program or in its app's Frameworks, in "
++                     "/opt/homebrew/share/vulkan/icd.d or /usr/local/share/vulkan/icd.d, or in a Vulkan SDK under "
++                     "~/VulkanSDK");
++            return 0;
++        }
++        out->library = program_file(program, (const char*[]){"libvulkan.1.dylib", "../Frameworks/libvulkan.1.dylib"},
++                                    2);
++        for (size_t i = 0; !out->library && i < sizeof system / sizeof* system; ++i)
++            if (snx_is_file(system[i])) out->library = snx_strdup(system[i]);
++        if (!out->library) out->library = sdk_library("libvulkan.1.dylib");
++        if (!out->library) {
++            snprintf(reason, reason_size,
++                     "KosmicKrisp needs the Vulkan loader, and none was found beside the program or in its app's "
++                     "Frameworks, in /opt/homebrew/lib or /usr/local/lib, or in a Vulkan SDK under ~/VulkanSDK");
++            snx_vulkan_driver_free(out);
++            return 0;
++        }
++        out->name = "KosmicKrisp";
++        return 1;
++#else
++        snprintf(reason, reason_size, "KosmicKrisp is a macOS option");
++        return 0;
++#endif
++    }
++    snprintf(reason, reason_size, "%s is not auto, moltenvk or kosmickrisp", pick);
++    return 0;
++}
++/* from put in folder under leaf, a second name where the disk allows one, else a copy: a read-only app image, and an
++   app macOS translocated, take no second name of the library they carry. A name of another app's library is broken
++   rather than written through, which would change that app's library and signature too. 0, or 1 with the reason said */
++static int copy_beside(const char* from, const char* folder, const char* leaf) {
++    char error[256];
++    char* to = snx_path_join(folder, leaf);
++    int rc = 0;
++    if (!to) return snx_error("cannot name the Vulkan driver %s in %s", leaf, folder);
+     if (snx_is_file(to) && snx_remove_tree(to))
+-        rc = snx_error("cannot remove the Vulkan driver at %s: %s", to, snx_os_error(why, sizeof why));
++        rc = snx_error("cannot remove the Vulkan driver at %s: %s", to, snx_os_error(error, sizeof error));
+     else if (snx_link_file(from, to) && snx_copy_file(from, to))
+-        rc = snx_error("cannot put the Vulkan driver %s in %s: %s", from, folder, snx_os_error(why, sizeof why));
++        rc = snx_error("cannot put the Vulkan driver %s in %s: %s", from, folder, snx_os_error(error, sizeof error));
+     free(to);
+-    free(from);
++    return rc;
++}
++int snx_deploy_vulkan_driver(const char* program, const char* folder) {
++    int rc = 0;
++#if defined(__APPLE__) && !defined(SNX_IOS)
++    /* KosmicKrisp: the JSON the loader reads, the driver it names and the loader itself go beside it. A build that
++       carries none has nothing to put (a checkout's, and an app built without SNX_KOSMICKRISP) */
++    char* icd = snx_vulkan_kosmickrisp_icd(program);
++    if (icd) {
++        static const char* const parts[] = {"libvulkan_kosmickrisp.dylib", "libvulkan.1.dylib"};
++        char* dir = snx_dirname(icd);
++        for (size_t i = 0; i < sizeof parts / sizeof* parts; ++i) {
++            char* from = dir ? snx_path_join(dir, parts[i]) : NULL;
++            int rc_here = !from || !snx_is_file(from)
++                              ? snx_error("the KosmicKrisp driver %s, which %s carries, is not there", parts[i], program)
++                              : copy_beside(from, folder, parts[i]);
++            if (!rc) rc = rc_here;
++            free(from);
++        }
++        /* the JSON last: its presence in a game's folder says that the driver and its loader are there too */
++        if (!rc) rc = copy_beside(icd, folder, "libkosmickrisp_icd.json");
++        free(dir);
++        free(icd);
++    }
++#endif
++    {
++        char* from = snx_vulkan_driver(program);
++        int rc_here = from ? copy_beside(from, folder, "libMoltenVK.dylib") : 0;
++        /* the system's loader serves everywhere else, and a build that carries none (a checkout's) leaves the system's */
++        if (!rc) rc = rc_here;
++        free(from);
++    }
+     return rc;
+ }
+ int snx_path_within(const char* path, const char* parent) {
+diff --git a/src/common/utilities/common.h b/src/common/utilities/common.h
+index 6009a86a9..e0bc11791 100644
+--- a/src/common/utilities/common.h
++++ b/src/common/utilities/common.h
+@@ -91,8 +91,24 @@ int snx_symlink(const char* target, const char* link);
+    MoltenVK beside it (a game's runtime copy), the app bundle's Frameworks, or the framework in an iOS app. NULL
+    elsewhere, and when its folders have none (the system's loader, which the app's own bundle finds by itself) */
+ char* snx_vulkan_driver(const char* program);
+-/* put the Vulkan driver program carries in folder, beside the program a game runs there: its copy of the runtime is
+-   outside the app's bundle, where neither SDL's search nor a system's loader reaches the library. 0, or 1 with the
++/* the KosmicKrisp ICD JSON that a program's folders carry, beside the driver and the Vulkan loader it names (an app
++   built with SNX_KOSMICKRISP, or a game's runtime copy of it). NULL when it carries none */
++char* snx_vulkan_kosmickrisp_icd(const char* program);
++/* the Vulkan driver a macOS run picks (the vulkan_driver setting of a game): the library to load, and the ICD JSON
++   when the Vulkan loader must choose the driver for it */
++typedef struct {
++    char* library;    /* the library to load: the driver's, or the loader's that takes icd; NULL for the system's */
++    char* icd;        /* the ICD JSON for the loader (VK_DRIVER_FILES), NULL when library is the driver itself */
++    const char* name; /* "MoltenVK", "KosmicKrisp", or "the system's", for the log */
++} SnxVulkanDriver;
++/* The pick's files, found. auto is the MoltenVK the program's folders carry, else the system's; moltenvk and
++   kosmickrisp are that one driver, carried or installed on the Mac, and are an error where the Mac has none. 1, else 0
++   with the reason in reason */
++int snx_vulkan_driver_choose(const char* program, const char* pick, SnxVulkanDriver* out, char* reason,
++                             size_t reason_size);
++void snx_vulkan_driver_free(SnxVulkanDriver* driver);
++/* put the Vulkan drivers program carries in folder, beside the program a game runs there: its copy of the runtime is
++   outside the app's bundle, where neither SDL's search nor a system's loader reaches the libraries. 0, or 1 with the
+    reason said. Nothing to do, and 0, where the system's loader serves or the program carries none */
+ int snx_deploy_vulkan_driver(const char* program, const char* folder);
+ int snx_path_within(const char* path, const char* parent);
+diff --git a/src/gui/main.c b/src/gui/main.c
+index f3db4a9df..87950af32 100644
+--- a/src/gui/main.c
++++ b/src/gui/main.c
+@@ -4357,8 +4357,11 @@ enum {
+    folders), Save States (S's box, the way a finger has to it), Clean Cache, its own GPU Driver and Freedreno Settings
+    (their pages), Save and Play; on every system, a phone's Files app showing the folders */
+ static const int addons_tail[] = {ROW_ADD_MOD,     ROW_MODS_FOLDER, ROW_ADD_CHEATS,  ROW_CHEATS_FOLDER,
+-                                  ROW_OPEN_FOLDER, ROW_STATES,      ROW_CLEAN_CACHE, ROW_GPU_DRIVER,
+-                                  ROW_FREEDRENO,   ROW_SAVE,        ROW_PLAY};
++                                  ROW_OPEN_FOLDER, ROW_STATES,      ROW_CLEAN_CACHE,
++#ifdef __ANDROID__ /* the GPU driver package and Turnip's variables: no other platform has them */
++                                  ROW_GPU_DRIVER,   ROW_FREEDRENO,
++#endif
++                                  ROW_SAVE,        ROW_PLAY};
+ #define ADDONS_TAIL ((int)SDL_arraysize(addons_tail))
+ /* the box's rows; on Open Folder's page, a folder of the game's each */
+ static int addons_rows(const App* app) {
+@@ -7481,6 +7484,7 @@ static const GuiThemeKey app_keys[] = {
+     {"", SNX_TR_NOOP("Folders"), GUI_KEY_ACTION, offsetof(GuiAppForm, places), sizeof(((GuiAppForm*)0)->places), NULL,
+      0, SNX_TR_NOOP("The data and the extractions, and the libraries Games lists: recompiled games and dumps"), 0, 0, 0,
+      0, NULL},
++#ifdef __ANDROID__ /* an Android driver package and Turnip's variables: no other platform has them */
+     {"", SNX_TR_NOOP("GPU Drivers"), GUI_KEY_ACTION, offsetof(GuiAppForm, drivers), sizeof(((GuiAppForm*)0)->drivers),
+      NULL, 0,
+      SNX_TR_NOOP("Vulkan drivers for Adreno GPUs on Android, Turnip among them: add, remove, and the one games use"), 0,
+@@ -7489,6 +7493,7 @@ static const GuiThemeKey app_keys[] = {
+      sizeof(((GuiAppForm*)0)->freedreno), NULL, 0,
+      SNX_TR_NOOP("Mesa's Freedreno and Turnip variables every game starts with (TU_DEBUG...), and their presets"), 0, 0,
+      0, 0, NULL},
++#endif
+     {"", SNX_TR_NOOP("Clean Old Settings"), GUI_KEY_ACTION, 0, 0, NULL, 0,
+      SNX_TR_NOOP("Removes the settings this version no longer reads. Asks first"), 0, 0, 0, 0, NULL},
+     {"", SNX_TR_NOOP("Move Old Files"), GUI_KEY_ACTION, offsetof(GuiAppForm, moves), sizeof(((GuiAppForm*)0)->moves),
+@@ -7504,8 +7509,10 @@ enum {
+     GUI_APP_BACKGROUND,
+     GUI_APP_EDITOR,
+     GUI_APP_PLACES,
++#ifdef __ANDROID__
+     GUI_APP_DRIVERS,
+     GUI_APP_FREEDRENO,
++#endif
+     GUI_APP_CLEAN,
+     GUI_APP_MOVE,
+     GUI_APP_RESET,
+@@ -9878,10 +9885,13 @@ static void leave_form(App* app) {
+         drivers_show(app, 0);
+         app->editor.row = gui_editor_rows(&app->editor) - 2;
+         drivers_note(app);
+-    } else if (form == GUI_FORM_DRIVERS)
++    }
++#ifdef __ANDROID__
++    else if (form == GUI_FORM_DRIVERS)
+         open_app(app, GUI_APP_DRIVERS);
+     else if (form == GUI_FORM_FREEDRENO)
+         open_app(app, GUI_APP_FREEDRENO);
++#endif
+     else if (form == GUI_FORM_THEME && app->theme_from_app) {
+         app->theme_from_app = false;
+         open_app(app, GUI_APP_EDITOR);
+@@ -10150,13 +10160,17 @@ static void app_action(App* app, int row, int step) {
+     } else if (row == GUI_APP_PLACES && !step) {
+         open_folders(app, 0);
+         return;
+-    } else if (row == GUI_APP_DRIVERS) {
++    }
++#ifdef __ANDROID__
++    else if (row == GUI_APP_DRIVERS) {
+         if (!step) open_drivers(app, NULL, NULL, 0);
+         return;
+     } else if (row == GUI_APP_FREEDRENO) {
+         if (!step) open_freedreno(app, NULL, NULL);
+         return;
+-    } else if (row == GUI_APP_CLEAN) {
++    }
++#endif
++    else if (row == GUI_APP_CLEAN) {
+         if (!step && !queue_waits(app, SNX_TR_NOOP("Clean Old Settings"))) clean_row(app);
+         return;
+     } else if (row == GUI_APP_MOVE) {
+@@ -11100,8 +11114,10 @@ static unsigned form_icon(const App* app, const GuiEditor* e, int r) {
+     if (e->keys == app_keys)
+         return r == GUI_APP_EDITOR      ? GUI_ICON_PAINTBRUSH
+                : r == GUI_APP_PLACES    ? GUI_ICON_FOLDER
++#ifdef __ANDROID__
+                : r == GUI_APP_DRIVERS   ? GUI_ICON_CPU
+                : r == GUI_APP_FREEDRENO ? GUI_ICON_SETTINGS
++#endif
+                : r == GUI_APP_CLEAN     ? GUI_ICON_ERASER
+                : r == GUI_APP_MOVE      ? GUI_ICON_FOLDER_INPUT
+                : r == GUI_APP_RESET     ? GUI_ICON_ROTATE_CCW
+diff --git a/src/nx/gpu/vk/device.c b/src/nx/gpu/vk/device.c
+index 5743bdecf..1bb2b7d18 100644
+--- a/src/nx/gpu/vk/device.c
++++ b/src/nx/gpu/vk/device.c
+@@ -288,7 +288,10 @@ static int create_device(void) {
+     g_shader_quad = (g_vk_subgroup_stages & VK_SHADER_STAGE_FRAGMENT_BIT) &&
+                     (subgroup.supportedOperations & VK_SUBGROUP_FEATURE_QUAD_BIT);
+     g_vk_preserve_infnan = p12.shaderSignedZeroInfNanPreserveFloat32 != 0;
+-    /* MoltenVK fails every pipeline that lists VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE (Metal's dynamic stride) */
++    /* Every feature comes from what the device reports, not from the driver under it: a driver that has one the other
++       lacks uses it, and one that lacks it takes the path of a device without it. The driver named below is one whose
++       bug makes a feature it claims unusable: MoltenVK fails every pipeline that lists
++       VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE (Metal's dynamic stride) */
+     g_vk.has_dynamic_stride = p12.driverID != VK_DRIVER_ID_MOLTENVK;
+     g_vk_preserve_infnan64 = p12.shaderSignedZeroInfNanPreserveFloat64 != 0;
+     g_vk.has_minmax_swizzle = p12.filterMinmaxImageComponentMapping != 0;
+diff --git a/src/nx/runtime/driver/driver.c b/src/nx/runtime/driver/driver.c
+index 34d26ff24..64cf72e35 100644
+--- a/src/nx/runtime/driver/driver.c
++++ b/src/nx/runtime/driver/driver.c
+@@ -173,15 +173,19 @@ static int same_bytes(const char* a, const char* b) {
+     if (y) fclose(y);
+     return same;
+ }
+-/* 1 when the runtime a game runs carries a Vulkan driver its folder has not (snx_vulkan_driver): the deploy puts it
+-   there, and a folder that lost it gets it again (docs/APPLE.md) */
++/* 1 when the runtime a game runs carries a Vulkan driver its folder has not (snx_vulkan_driver, and KosmicKrisp's
++   ICD): the deploy puts them there, and a folder that lost one gets it again (docs/APPLE.md) */
+ static int driver_missing(const char* run, const char* game) {
+ #if defined(__APPLE__) && !defined(SNX_IOS)
+     char* carried = snx_vulkan_driver(run);
+     char* there = carried ? snx_vulkan_driver(game) : NULL;
+-    int missing = carried && !there;
++    char* kosmic = snx_vulkan_kosmickrisp_icd(run);
++    char* kosmic_there = kosmic ? snx_vulkan_kosmickrisp_icd(game) : NULL;
++    int missing = (carried && !there) || (kosmic && !kosmic_there);
+     free(carried);
+     free(there);
++    free(kosmic);
++    free(kosmic_there);
+     return missing;
+ #else
+     (void)run;
+diff --git a/src/nx/runtime/ini.c b/src/nx/runtime/ini.c
+index a6ca10bd1..bcd41b5b3 100644
+--- a/src/nx/runtime/ini.c
++++ b/src/nx/runtime/ini.c
+@@ -213,6 +213,16 @@ static const char* repeated_help(const IniOpt* table, const IniOpt* o) {
+     }
+     return "";
+ }
++/* the platform this build's menus show: a Mac's (not iOS), Android's, or any for every setting */
++static int platform_here(void) {
++#if defined(__APPLE__) && !defined(SNX_IOS)
++    return INI_PLATFORM_MACOS;
++#elif defined(__ANDROID__)
++    return INI_PLATFORM_ANDROID;
++#else
++    return 0;
++#endif
++}
+ size_t ini_list_text(const IniSection* sections, int count, char* out, size_t size) {
+     static const char* const types[] = {"int", "float", "text"};
+     Listing l;
+@@ -232,6 +242,7 @@ size_t ini_list_text(const IniSection* sections, int count, char* out, size_t si
+                     help = repeated_help(sections[s].table[t], o);
+                 /* else none: the one before covers it */
+                 if (o->flags & INI_IN_GAME) continue;
++                if ((o->flags & INI_PLATFORM_MASK) && (o->flags & INI_PLATFORM_MASK) != platform_here()) continue;
+                 /* the range in its digits, which the launcher's Settings take and say as they read: %g's six cut
+                    1048576 to 1.04858e+06 */
+                 put(&l, "%s%s%s\t%s\t%s\t%s\t%.15g\t%.15g\t", sections[s].name, sections[s].page[t] ? "/" : "",
+diff --git a/src/nx/runtime/ini.h b/src/nx/runtime/ini.h
+index dc14acf93..bce9e07e7 100644
+--- a/src/nx/runtime/ini.h
++++ b/src/nx/runtime/ini.h
+@@ -18,6 +18,10 @@ enum {
+ /* the game's own, set in its menu (a control's place) or by the driver (its dump): the launcher's Settings leave it
+    out */
+ #define INI_IN_GAME 2
++/* the platform whose menus list a setting: no bits for every platform, a Mac's (not iOS) or Android's */
++#define INI_PLATFORM_MASK  12
++#define INI_PLATFORM_MACOS 4
++#define INI_PLATFORM_ANDROID 8
+ 
+ typedef struct IniOpt IniOpt;
+ struct IniOpt {
+diff --git a/src/nx/runtime/platform/backend/sdl3.c b/src/nx/runtime/platform/backend/sdl3.c
+index 33172966e..e954477d4 100644
+--- a/src/nx/runtime/platform/backend/sdl3.c
++++ b/src/nx/runtime/platform/backend/sdl3.c
+@@ -419,6 +419,42 @@ static void renderer_failed(const char* what) {
+     if (why && why[0]) fatal("%s: %s.", what, why);
+     fatal("%s (see the log). ScarletNX needs a GPU and driver with Vulkan 1.3.", what);
+ }
++#ifdef __APPLE__
++/* The Vulkan driver this run picked (the game's vulkan_driver, docs/APPLE.md): the library SDL loads, and for
++   KosmicKrisp the ICD the Vulkan loader takes. Once a run, before SDL opens the window or the headless path its loader */
++static const SnxVulkanDriver* vulkan_driver(void) {
++    static SnxVulkanDriver pick;
++    static int picked;
++    if (!picked) {
++        char reason[600];
++        char* self;
++        picked = 1;
++        self = snx_executable(NULL);
++        if (!snx_vulkan_driver_choose(self, g_settings.vulkan_driver, &pick, reason, sizeof reason)) {
++            /* a driver the Mac has not, or cannot load: the other one plays, said, so that a game still starts. A value
++               that is no driver stops, as a menu that shows no other would hide the mistake (docs/APPLE.md) */
++            if (strcmp(g_settings.vulkan_driver, "kosmickrisp") && strcmp(g_settings.vulkan_driver, "moltenvk"))
++                fatal("%s", reason);
++            WARN("%s. The other driver plays instead\n", reason);
++            if (!snx_vulkan_driver_choose(self, "auto", &pick, reason, sizeof reason)) fatal("%s", reason);
++        }
++        free(self);
++        /* the loader takes the driver its ICD names, and no other */
++        if (pick.icd && setenv("VK_DRIVER_FILES", pick.icd, 1))
++            fatal("vulkan: VK_DRIVER_FILES=%s could not be set", pick.icd);
++        /* an auto run leaves a library SDL already names alone, as it did before the setting (a checkout's test) */
++        if (pick.library && (strcmp(g_settings.vulkan_driver, "auto") || !SDL_GetHint(SDL_HINT_VULKAN_LIBRARY)))
++            SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, pick.library);
++        {
++            const char* library = SDL_GetHint(SDL_HINT_VULKAN_LIBRARY);
++            if (pick.icd) LOG("vulkan: %s, ICD %s, through the Vulkan loader %s\n", pick.name, pick.icd, library);
++            else if (library && library[0]) LOG("vulkan: the Vulkan library at %s\n", library);
++            else LOG("vulkan: %s\n", pick.name);
++        }
++    }
++    return &pick;
++}
++#endif
+ void video_init(const char* title, const char* addons) {
+     if (g_opt_headless) {
+         /* No SDL video subsystem: this also works without DISPLAY, WAYLAND_DISPLAY or a seat. */
+@@ -436,16 +472,8 @@ void video_init(const char* title, const char* addons) {
+     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
+     SDL_SetHint(SDL_HINT_PEN_MOUSE_EVENTS, "0");
+ #ifdef __APPLE__
+-    { /* the app's MoltenVK, or the copy deployed beside a game's runtime, which is outside the bundle: SDL's own search
+-         finds neither there, and the system may have no loader (docs/APPLE.md). Elsewhere the system's loader */
+-        char* self = snx_executable(NULL), *driver = self ? snx_vulkan_driver(self) : NULL;
+-        if (driver && !SDL_GetHint(SDL_HINT_VULKAN_LIBRARY)) {
+-            SDL_SetHint(SDL_HINT_VULKAN_LIBRARY, driver);
+-            LOG("vulkan: the Vulkan driver at %s\n", driver);
+-        }
+-        free(self);
+-        free(driver);
+-    }
++    /* MoltenVK's library or the KosmicKrisp loader, before SDL opens the window and loads one of its own (docs/APPLE.md) */
++    vulkan_driver();
+ #endif
+     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMEPAD)) fatal("SDL could not start its video: %s", SDL_GetError());
+     gamepad_scan();
+@@ -500,18 +528,15 @@ void* backend_vk_driver(void) {
+     void* own = gpu_driver_open();
+     if (own) return own;
+ #ifdef __APPLE__
+-    /* The library the program's folders carry (snx_vulkan_driver), for a run with no window: SDL's own search of the
+-       bundle needs its video subsystem, and a game's runtime copy is outside the bundle. It stays loaded for the run,
+-       as SDL's does */
++    /* The library this run picked (vulkan_driver), for a run with no window: SDL's own search of the bundle needs its
++       video subsystem, and a game's runtime copy is outside the bundle. It stays loaded for the run, as SDL's does */
+     static void* module;
+     static int looked;
+     if (!looked) {
+-        char* self = snx_executable(NULL), *driver = self ? snx_vulkan_driver(self) : NULL;
++        const SnxVulkanDriver* pick = vulkan_driver();
+         looked = 1;
+-        if (driver && (module = dlopen(driver, RTLD_NOW | RTLD_LOCAL)) != NULL)
+-            LOG("vulkan: the Vulkan driver at %s\n", driver);
+-        free(self);
+-        free(driver);
++        if (pick->library && (module = dlopen(pick->library, RTLD_NOW | RTLD_LOCAL)) != NULL)
++            LOG("vulkan: the Vulkan driver at %s\n", pick->library);
+     }
+     return module ? (void*)dlsym(module, "vkGetInstanceProcAddr") : NULL;
+ #else
+diff --git a/src/nx/runtime/settings.txt b/src/nx/runtime/settings.txt
+index 54eba0e8e..4442e7603 100644
+--- a/src/nx/runtime/settings.txt
++++ b/src/nx/runtime/settings.txt
+@@ -34,6 +34,7 @@
+ #     label TEXT          the menus' name when it is not NAME (the game's menu shows a page's settings by it)
+ #     startup             read when the game starts only
+ #     in-game             the game's own (its menu's, or the driver's): the launcher's Settings leave it out
++#     platform MACOS       the menus that list it: a Mac's (not iOS) or Android's (ANDROID); left out, every one
+ #     recompile           a game's setting the recompile takes too, as -r's --KEY=VALUE and from a played dump's
+ #                         options: its row also in g_recompile_game_ini, which the driver links (one value, no set)
+ #     set FUNCTION        called after each read (ini.h's set), declared by settings.h
+@@ -95,6 +96,7 @@ setting GPU driver
+     once
+     startup
+     in-game
++    platform ANDROID
+     help The Vulkan driver the game runs with: empty = the system's, else a driver package the launcher's GPU Drivers
+     help added, by its folder's name in gpu_drivers/ of the user's data folder. Packages load on Android 9 or newer,
+     help arm64, with an Adreno GPU. One that does not load stops the game, saying why. Left out, the launcher passes
+@@ -236,6 +238,16 @@ setting Vulkan Video decode
+     help 1 = H.264 movies decode on the GPU with Vulkan Video (FFmpeg's Vulkan decoder), where the GPU and its driver
+     help have an H.264 decode queue. Experimental and untested. 0 = FFmpeg decodes them on the CPU. VP9 movies always
+     help decode on the CPU
++setting Vulkan driver
++    key vulkan_driver
++    label Vulkan driver
++    text 16
++    default auto
++    startup
++    platform MACOS
++    words auto=Auto|moltenvk=MoltenVK|kosmickrisp=KosmicKrisp (experimental)
++    help The Vulkan driver a game runs on, on macOS: auto = the MoltenVK the app carries, moltenvk = a MoltenVK
++    help library, kosmickrisp = Mesa's KosmicKrisp through the Vulkan loader (experimental, macOS 26 or later)
+ setting Vertex input dynamic state
+     key vertex_input_dynamic_state
+     text 16
+diff --git a/src/vita/gpu/vk.c b/src/vita/gpu/vk.c
+index 8061164c1..7a99ea036 100644
+--- a/src/vita/gpu/vk.c
++++ b/src/vita/gpu/vk.c
+@@ -1,8 +1,10 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later
+    Copyright 2026 the ScarletNX contributors */
+ #include "vita/gpu/vk.h"
++#include "common/gpu/vk/vk_common.h"
+ #include "common/utilities/window_icon.h"
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <string.h>
+ 
+ static struct {
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index c54f58885..07b577146 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -1652,10 +1652,12 @@ snx_test_target(snx-test-link-file 99)
+ target_link_libraries(snx-test-link-file PRIVATE snx_test_common)
+ add_test(NAME link_file COMMAND snx-test-link-file)
+ if(APPLE)
+-    # MoltenVK, which the app carries and a game's runtime copy (outside the bundle) gets beside it (docs/APPLE.md)
++    # MoltenVK and KosmicKrisp, which the app carries and a game's runtime copy (outside the bundle) gets beside it: the
++    # paths, and the KosmicKrisp device of the Mac through its ICD and the loader (docs/APPLE.md)
+     add_executable(snx-test-vulkan-driver vulkan_driver.c)
+     snx_test_target(snx-test-vulkan-driver 99)
+-    target_link_libraries(snx-test-vulkan-driver PRIVATE snx_test_common)
++    target_link_libraries(snx-test-vulkan-driver PRIVATE snx_test_common Vulkan::Headers)
++    target_compile_definitions(snx-test-vulkan-driver PRIVATE VK_NO_PROTOTYPES)
+     add_test(NAME vulkan_driver COMMAND snx-test-vulkan-driver)
+ endif()
+ add_executable(snx-test-launcher-name launcher_name.c)
+diff --git a/tests/gui_sdl.c b/tests/gui_sdl.c
+index adedaa584..5a3b56739 100644
+--- a/tests/gui_sdl.c
++++ b/tests/gui_sdl.c
+@@ -2102,8 +2102,11 @@ static void add_mod(App* app, const char* temporary) {
+     char *to = snx_path_join(mods, "Better Fonts"), *to_first = snx_path_join(mods, "A first"), want[2048];
+     const char* cloud = "content://com.example.cloud.documents/tree/abc%3Amods";
+     static const int tail[] = {ROW_ADD_MOD,     ROW_MODS_FOLDER, ROW_ADD_CHEATS,  ROW_CHEATS_FOLDER,
+-                               ROW_OPEN_FOLDER, ROW_STATES,      ROW_CLEAN_CACHE, ROW_GPU_DRIVER,
+-                               ROW_FREEDRENO,   ROW_SAVE,        ROW_PLAY};
++                               ROW_OPEN_FOLDER, ROW_STATES,      ROW_CLEAN_CACHE,
++#ifdef __ANDROID__ /* the GPU driver package and Turnip's variables: no other platform has them */
++                               ROW_GPU_DRIVER,   ROW_FREEDRENO,
++#endif
++                               ROW_SAVE,        ROW_PLAY};
+     size_t index = 0;
+     int i, nx, ny;
+     while (index < app->games.count &&
+@@ -2564,6 +2567,7 @@ static void add_cheats(App* app, const char* temporary) {
+     free(cheats);
+     free(root);
+ }
++#ifdef __ANDROID__ /* the Android driver pages and the game box rows */
+ /* a GPU driver package's zip, as released: meta.json, an arm64 library (its ELF header) and its folder name's file */
+ static char* driver_zip(const char* temporary, const char* name) {
+     mz_zip_archive z = {0};
+@@ -2863,6 +2867,7 @@ static void game_gpu_driver(App* app) {
+     free(ini);
+     free(game);
+ }
++#endif
+ #ifdef SNX_XDG
+ /* the message an answer from a picker's own thread leaves, waited for up to 5 seconds */
+ static void message_waited(App* app) {
+@@ -4528,9 +4533,17 @@ int main(int argc, char** argv) {
+     /* App: the theme and the letters, either way round, and the theme editor, which comes back here */
+     app.editor.row = 0;
+     key(&app, SDLK_RETURN);
++#ifdef __ANDROID__
+     assert(app.form == GUI_FORM_APP && app.editor.row == GUI_APP_THEME && GUI_APP_ROWS == 13);
++#else /* the two Android pages are not App's rows */
++    assert(app.form == GUI_FORM_APP && app.editor.row == GUI_APP_THEME && GUI_APP_ROWS == 11);
++#endif
++#ifdef __ANDROID__
+     gpu_drivers(&app, temporary); /* GPU Drivers and Freedreno Settings, then back to the App's first row */
++#endif
++#ifdef __ANDROID__
+     download_driver(&app, temporary);
++#endif
+     app.editor.row = GUI_APP_THEME;
+     {
+         char first[64], line[1024];
+@@ -8729,7 +8742,9 @@ int main(int argc, char** argv) {
+                 add_cheats(&app, temporary);
+                 key(&app, SDLK_M);
+                 assert(app.addons_shown && !app.mods_count && !app.cheats_count);
++#ifdef __ANDROID__
+                 game_gpu_driver(&app);
++#endif
+                 key(&app, SDLK_ESCAPE);
+                 assert(!app.addons_shown && !app.menu.running && app.menu.view == GUI_LOAD_GAMES);
+                 { /* and on its row of the recent games: the same box, named as the run named it */
+@@ -8980,13 +8995,18 @@ int main(int argc, char** argv) {
+                Mod, Open Mods Folder, Add Cheats, Open Cheats Folder, Open Folder, Save States, Clean Cache, GPU Driver,
+                Freedreno Settings, Save, Play */
+             assert(app.addons_shown && !app.menu.running && app.addons.count == 3 && app.mods_count == 2 &&
+-                   app.cheats_count == 3 && addons_rows(&app) == 20);
++                   app.cheats_count == 3 && addons_rows(&app) == 9 + ADDONS_TAIL);
+             assert(addons_row(&app, 9) == ROW_ADD_MOD && addons_row(&app, 10) == ROW_MODS_FOLDER &&
+                    addons_row(&app, 11) == ROW_ADD_CHEATS && addons_row(&app, 12) == ROW_CHEATS_FOLDER &&
+                    addons_row(&app, 13) == ROW_OPEN_FOLDER && addons_row(&app, 14) == ROW_STATES &&
+-                   addons_row(&app, 15) == ROW_CLEAN_CACHE && addons_row(&app, 16) == ROW_GPU_DRIVER &&
+-                   addons_row(&app, 17) == ROW_FREEDRENO && addons_row(&app, 18) == ROW_SAVE &&
+-                   addons_row(&app, 19) == ROW_PLAY);
++                   addons_row(&app, 15) == ROW_CLEAN_CACHE
++#ifdef __ANDROID__ /* the GPU driver package and Turnip's variables: no other platform has them */
++                   && addons_row(&app, 16) == ROW_GPU_DRIVER && addons_row(&app, 17) == ROW_FREEDRENO &&
++                   addons_row(&app, 18) == ROW_SAVE && addons_row(&app, 19) == ROW_PLAY
++#else
++                   && addons_row(&app, 16) == ROW_SAVE && addons_row(&app, 17) == ROW_PLAY
++#endif
++                   );
+             build_ids(&app, dirs);
+             assert(!app.addons_checked[0] && !app.addons_checked[1] && app.addons_checked[2]);
+             assert(app.mods_on[0] && !app.mods_on[1] && !strcmp(app.mods[0], "A mod"));
+@@ -9076,8 +9096,8 @@ int main(int argc, char** argv) {
+                    !strcmp(app.message,
+                            "\"Speed x2|x4\" always runs: a | in its name, which cheats_off= puts between two"));
+             /* past Open Folder, Save States, Clean Cache, GPU Driver and Freedreno Settings */
+-            for (i = 0; i < 10; i++) key(&app, SDLK_DOWN);
+-            assert(app.addons_focus == 18);
++            for (i = 0; i < addons_rows(&app) - 10; i++) key(&app, SDLK_DOWN);
++            assert(app.addons_focus == addons_rows(&app) - 2); /* Save */
+             key(&app, SDLK_RETURN);
+             assert(!app.addons_shown && !app.menu.running && strstr(app.message, "kept"));
+             checked = snx_ini_value(ini, "addons");
+@@ -9231,8 +9251,8 @@ int main(int argc, char** argv) {
+             key(&app, SDLK_DOWN);
+             key(&app, SDLK_DOWN);
+             key(&app, SDLK_RETURN);
+-            for (i = 0; i < 17; i++) key(&app, SDLK_DOWN); /* Recompile, the last row */
+-            assert(app.addons_focus == 19);
++            for (i = 0; i < addons_rows(&app) - 3; i++) key(&app, SDLK_DOWN); /* Recompile, the last row */
++            assert(app.addons_focus == addons_rows(&app) - 1);
+             key(&app, SDLK_RETURN);
+             assert(!app.addons_shown && !app.menu.running && !app.recompile && gui_queue_running(&app.queue) == 0);
+             {
+diff --git a/tests/vulkan_driver.c b/tests/vulkan_driver.c
+index 01fc33b06..3a8a37223 100644
+--- a/tests/vulkan_driver.c
++++ b/tests/vulkan_driver.c
+@@ -1,15 +1,17 @@
+ /* SPDX-License-Identifier: GPL-3.0-or-later
+    Copyright 2026 the ScarletNX contributors */
+-/* The Vulkan driver an Apple app carries (MoltenVK): found beside a program or in its bundle, and put beside the runtime
+-   copy a game runs, which is outside the bundle where SDL finds neither the app's Frameworks nor a system loader
+-   (docs/APPLE.md) */
++/* The Vulkan drivers an Apple app carries (MoltenVK, and KosmicKrisp with its loader): found beside a program or in its
++   bundle, picked for a run (snx_vulkan_driver_choose), and put beside the runtime copy a game runs, which is outside
++   the bundle where SDL finds neither the app's Frameworks nor a system loader (docs/APPLE.md) */
+ #define _DARWIN_C_SOURCE /* chflags and UF_IMMUTABLE, which hide behind it in a strict C99 compile */
+ #include "common/utilities/common.h"
+ #include <assert.h>
++#include <dlfcn.h>
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/stat.h>
++#include <vulkan/vulkan.h>
+ 
+ static void put(const char* path, const char* text) { assert(!snx_write_file(path, text, strlen(text))); }
+ static void holds(const char* path, const char* text) {
+@@ -19,19 +21,74 @@ static void holds(const char* path, const char* text) {
+     free(data);
+ }
+ /* the file a search found, held against the one expected: the same file, however the path names it */
+-static void found(char* path, const char* expected) {
++static void named(const char* path, const char* expected) {
+     char* a = path ? snx_absolute(path) : NULL;
+     char* b = a ? snx_absolute(expected) : NULL;
+     assert(a && b && !strcmp(a, b));
+     free(a);
+     free(b);
++}
++static void found(char* path, const char* expected) {
++    named(path, expected);
+     free(path);
+ }
++/* The KosmicKrisp this Mac has, through its ICD and the Vulkan loader: an instance and a device, whose driver ID says
++   that the ICD the pick named was taken. A Mac without it checks nothing: the driver needs macOS 26 or later and an
++   Apple silicon GPU, and a machine that has neither, or has no mesa or Vulkan SDK, has no ICD to name */
++static void kosmickrisp_device(const char* program) {
++    SnxVulkanDriver pick;
++    char reason[512];
++    if (!snx_vulkan_driver_choose(program, "kosmickrisp", &pick, reason, sizeof reason)) {
++        printf("vulkan_driver: no KosmicKrisp on this Mac, so no device: %s\n", reason);
++        return;
++    }
++    assert(pick.icd && pick.library);
++    assert(!setenv("VK_DRIVER_FILES", pick.icd, 1));
++    {
++        void* loader = dlopen(pick.library, RTLD_NOW | RTLD_LOCAL);
++        PFN_vkGetInstanceProcAddr gipa =
++            loader ? (PFN_vkGetInstanceProcAddr)dlsym(loader, "vkGetInstanceProcAddr") : NULL;
++        PFN_vkCreateInstance create = gipa ? (PFN_vkCreateInstance)gipa(VK_NULL_HANDLE, "vkCreateInstance") : NULL;
++        VkApplicationInfo ai = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
++                                .pApplicationName = "ScarletNX test",
++                                .apiVersion = VK_API_VERSION_1_3};
++        VkInstanceCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &ai};
++        VkInstance instance = VK_NULL_HANDLE;
++        VkResult r = create ? create(&ci, NULL, &instance) : VK_ERROR_INITIALIZATION_FAILED;
++        if (r != VK_SUCCESS) {
++            /* an ICD of a Mac older than macOS 26, or one that the loader cannot open: the pick still names it */
++            printf("vulkan_driver: KosmicKrisp made no instance (%d), so no device\n", (int)r);
++        } else {
++            PFN_vkEnumeratePhysicalDevices list =
++                (PFN_vkEnumeratePhysicalDevices)gipa(instance, "vkEnumeratePhysicalDevices");
++            PFN_vkGetPhysicalDeviceProperties2 props =
++                (PFN_vkGetPhysicalDeviceProperties2)gipa(instance, "vkGetPhysicalDeviceProperties2");
++            PFN_vkDestroyInstance destroy = (PFN_vkDestroyInstance)gipa(instance, "vkDestroyInstance");
++            VkPhysicalDevice devices[4];
++            uint32_t n = 4;
++            assert(list && props && destroy && list(instance, &n, devices) == VK_SUCCESS && n >= 1);
++            {
++                VkPhysicalDeviceDriverProperties dp = {.sType =
++                                                           VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
++                VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
++                                                  .pNext = &dp};
++                props(devices[0], &p2);
++                printf("vulkan_driver: KosmicKrisp made %s: %s %s, driver ID %d\n", p2.properties.deviceName,
++                       dp.driverName, dp.driverInfo, (int)dp.driverID);
++                assert(dp.driverID == VK_DRIVER_ID_MESA_KOSMICKRISP);
++            }
++            destroy(instance, NULL);
++        }
++        if (loader) dlclose(loader);
++    }
++    snx_vulkan_driver_free(&pick);
++}
+ int main(void) {
+     char* dir = snx_temp_dir(NULL);
+     char *app, *app_macos, *app_frameworks, *app_program, *app_driver;
+     char *phone, *phone_frameworks, *phone_program, *phone_driver;
+     char *game_dir, *game, *game_driver, *plain_dir, *plain;
++    char *app_loader, *app_kosmickrisp, *app_icd, *game_loader, *game_kosmickrisp, *game_icd;
+     struct stat app_st, game_st;
+     assert(dir);
+     app = snx_path_join(dir, "ScarletNX.app");
+@@ -39,6 +96,9 @@ int main(void) {
+     app_frameworks = snx_path_join(app, "Contents/Frameworks");
+     app_program = snx_path_join(app_macos, "scarletnx");
+     app_driver = snx_path_join(app_frameworks, "libMoltenVK.dylib");
++    app_loader = snx_path_join(app_frameworks, "libvulkan.1.dylib");
++    app_kosmickrisp = snx_path_join(app_frameworks, "libvulkan_kosmickrisp.dylib");
++    app_icd = snx_path_join(app_frameworks, "libkosmickrisp_icd.json");
+     phone = snx_path_join(dir, "scarletnx.app");
+     phone_frameworks = snx_path_join(phone, "Frameworks/MoltenVK.framework");
+     phone_program = snx_path_join(phone, "scarletnx");
+@@ -46,6 +106,9 @@ int main(void) {
+     game_dir = snx_path_join(dir, "recompiled/0100000000000000");
+     game = snx_path_join(game_dir, "0100000000000000");
+     game_driver = snx_path_join(game_dir, "libMoltenVK.dylib");
++    game_loader = snx_path_join(game_dir, "libvulkan.1.dylib");
++    game_kosmickrisp = snx_path_join(game_dir, "libvulkan_kosmickrisp.dylib");
++    game_icd = snx_path_join(game_dir, "libkosmickrisp_icd.json");
+     plain_dir = snx_path_join(dir, "build");
+     plain = snx_path_join(plain_dir, "scarletnx");
+     assert(!snx_mkdirs(app_macos) && !snx_mkdirs(app_frameworks) && !snx_mkdirs(phone_frameworks));
+@@ -59,6 +122,20 @@ int main(void) {
+     found(snx_vulkan_driver(app_program), app_driver);
+     found(snx_vulkan_driver(phone_program), phone_driver);
+     assert(!snx_vulkan_driver(plain));
++    { /* the run's pick: auto and moltenvk are the app's MoltenVK; a value that is no driver is refused with the reason */
++        SnxVulkanDriver pick;
++        char reason[512];
++        assert(snx_vulkan_driver_choose(app_program, "auto", &pick, reason, sizeof reason));
++        named(pick.library, app_driver);
++        assert(!pick.icd && !strcmp(pick.name, "MoltenVK"));
++        snx_vulkan_driver_free(&pick);
++        assert(snx_vulkan_driver_choose(app_program, "moltenvk", &pick, reason, sizeof reason));
++        named(pick.library, app_driver);
++        assert(!pick.icd);
++        snx_vulkan_driver_free(&pick);
++        assert(!snx_vulkan_driver_choose(app_program, "vulkan", &pick, reason, sizeof reason));
++        assert(strstr(reason, "auto, moltenvk or kosmickrisp") && !pick.library && !pick.icd);
++    }
+     /* the game's folder gets the app's, and its own copy of the runtime finds it first */
+     assert(!snx_deploy_vulkan_driver(app_program, game_dir));
+     holds(game_driver, "MoltenVK, the app's");
+@@ -84,6 +161,27 @@ int main(void) {
+     assert(!snx_vulkan_driver(game));
+     assert(!snx_deploy_vulkan_driver(app_program, game_dir));
+     holds(game_driver, "MoltenVK, the app's, newer");
++    /* KosmicKrisp: an app that carries its loader, driver and ICD JSON finds them for the pick, and puts the three
++       beside a game's runtime too */
++    put(app_loader, "the Vulkan loader");
++    put(app_kosmickrisp, "Mesa's KosmicKrisp");
++    put(app_icd, "the ICD JSON of KosmicKrisp");
++    {
++        SnxVulkanDriver pick;
++        char reason[512];
++        assert(snx_vulkan_driver_choose(app_program, "kosmickrisp", &pick, reason, sizeof reason));
++        named(pick.library, app_loader);
++        named(pick.icd, app_icd);
++        assert(!strcmp(pick.name, "KosmicKrisp"));
++        snx_vulkan_driver_free(&pick);
++    }
++    assert(!snx_deploy_vulkan_driver(app_program, game_dir));
++    holds(game_loader, "the Vulkan loader");
++    holds(game_kosmickrisp, "Mesa's KosmicKrisp");
++    holds(game_icd, "the ICD JSON of KosmicKrisp");
++    found(snx_vulkan_kosmickrisp_icd(game), game_icd);
++    /* and the KosmicKrisp the Mac itself has, where it has one: its ICD through the loader makes a device */
++    kosmickrisp_device(plain);
+     assert(!snx_remove_tree(dir));
+     free(dir);
+     free(app);
+@@ -91,6 +189,9 @@ int main(void) {
+     free(app_frameworks);
+     free(app_program);
+     free(app_driver);
++    free(app_loader);
++    free(app_kosmickrisp);
++    free(app_icd);
+     free(phone);
+     free(phone_frameworks);
+     free(phone_program);
+@@ -98,8 +199,11 @@ int main(void) {
+     free(game_dir);
+     free(game);
+     free(game_driver);
++    free(game_loader);
++    free(game_kosmickrisp);
++    free(game_icd);
+     free(plain_dir);
+     free(plain);
+-    puts("vulkan_driver: the app's MoltenVK, found in its bundle and put beside a game's runtime");
++    puts("vulkan_driver: the app's MoltenVK and KosmicKrisp, found in its bundle and put beside a game's runtime");
+     return 0;
+ }
+diff --git a/tools/settingsgen/settingsgen.c b/tools/settingsgen/settingsgen.c
+index 9f4d01a5e..f72bbe216 100644
+--- a/tools/settingsgen/settingsgen.c
++++ b/tools/settingsgen/settingsgen.c
+@@ -37,6 +37,7 @@ enum { L_NONE, L_PASS, L_BUILDER, L_MACHINE };
+ 
+ typedef struct {
+     char *name, *member, *key, *label, *help, *words, *set, *lo, *hi, *def;
++    char* platform; /* MACOS or ANDROID: the menus that show it; NULL for every one */
+     char *def_if[DEF_IFS], *def_if_value[DEF_IFS]; /* default-if's, the first that holds taken */
+     int def_ifs;
+     int type, size, once, startup, in_game, recompile, step, shift, list, repeat, block, table, line;
+@@ -487,6 +488,9 @@ static void read_spec(const char* path) {
+             s->def_if_value[s->def_ifs++] = dup(strcmp(rest, "\"\"") ? rest : "");
+         } else if (!strcmp(word, "once")) {
+             s->once = 1;
++        } else if (!strcmp(word, "platform")) {
++            if (strcmp(rest, "MACOS") && strcmp(rest, "ANDROID")) fail(number, "platform MACOS or ANDROID");
++            s->platform = dup(rest);
+         } else if (!strcmp(word, "words")) {
+             s->words = dup(rest);
+         } else if (!strcmp(word, "step")) {
+@@ -904,7 +908,8 @@ static void out_row(const Setting* s, int index, const char* key, const char* la
+     outs(", ");
+     out_string(index ? NULL : s->help);
+     out(", %s, %s%s%s, ", s->type == T_INT ? "INI_INT" : s->type == T_FLOAT ? "INI_FLOAT" : "INI_TEXT",
+-        s->startup ? "INI_STARTUP" : "0", s->in_game ? " | INI_IN_GAME" : "", "");
++        s->startup ? "INI_STARTUP" : "0", s->in_game ? " | INI_IN_GAME" : "",
++        s->platform ? (s->platform[0] == 'M' ? " | INI_PLATFORM_MACOS" : " | INI_PLATFORM_ANDROID") : "");
+     if (count_of(s)) {
+         if (s->type == T_TEXT)
+             out("g_settings.%s[%d]", s->member, index);

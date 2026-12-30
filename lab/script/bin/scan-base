@@ -1,0 +1,4 @@
+#!/bin/bash
+# scarletnx --scan-log LOG [...] as snx-logscan LOG [...]: the scan of the base (scan_da_base)
+[ "$1" = --scan-log ] && shift
+exec "$HOME/snx-lab/logcls/bin/snx-logscan-base" "$@"

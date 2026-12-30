@@ -438,6 +438,24 @@ if(SNX_BUILD_GUI OR (SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY))
     AddJsonPackage(NAME lunasvg DOWNLOAD_ONLY FORCE_BUNDLED_PACKAGE ON)
 endif()
 
+# SPIRV-Cross (Apache-2.0) for the native Metal renderer (src/nx/gpu/mtl/): converts the translator's SPIR-V into
+# Metal Shading Language (MSL) through its C API. Built only on Apple targets with only the MSL backend enabled.
+if(APPLE AND SNX_BUILD_NX AND NOT SNX_TOOLS_ONLY)
+    AddJsonPackage(NAME spirv-cross DOWNLOAD_ONLY FORCE_BUNDLED_PACKAGE ON)
+    add_library(snx_spirv_cross STATIC
+        "${SPIRV-Cross_SOURCE_DIR}/spirv_cross.cpp"
+        "${SPIRV-Cross_SOURCE_DIR}/spirv_parser.cpp"
+        "${SPIRV-Cross_SOURCE_DIR}/spirv_cross_parsed_ir.cpp"
+        "${SPIRV-Cross_SOURCE_DIR}/spirv_cfg.cpp"
+        "${SPIRV-Cross_SOURCE_DIR}/spirv_glsl.cpp"
+        "${SPIRV-Cross_SOURCE_DIR}/spirv_msl.cpp"
+        "${SPIRV-Cross_SOURCE_DIR}/spirv_cross_c.cpp")
+    set_target_properties(snx_spirv_cross PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
+    target_include_directories(snx_spirv_cross SYSTEM PUBLIC "${SPIRV-Cross_SOURCE_DIR}")
+    target_compile_definitions(snx_spirv_cross PUBLIC SPIRV_CROSS_C_API_GLSL=1 SPIRV_CROSS_C_API_MSL=1)
+    snx_quiet(snx_spirv_cross)
+endif()
+
 # hactool, in the tree (src/nx/runtime/driver/hactool), which scarletnx --extract calls in its own process
 if(SNX_BUILD_NX)
     include("${PROJECT_SOURCE_DIR}/cmake/hactool.cmake")

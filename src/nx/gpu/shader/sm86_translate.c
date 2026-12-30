@@ -985,6 +985,7 @@ static u32 frag_pixel(Ctx* c, u32 k) {
    and its place there would give a texel's value by the fragment's column and row: the pixel at the texel's centre
    is fetched, as the Maxwell translator fetches it (shader_scaled_fetch). Another texture keeps p */
 static void scaled_fetch(Ctx* c, int slot, u32* x, u32* y) {
+    if (g_spirv_translate.unscaled) return;
     u32 scaled = scaled_slot(c, slot, 0), own = scaled_slot(c, slot, 1);
     u32 scale = scale_component(c, 2), over = scale_component(c, 0);
     u32* v[2] = {x, y};
@@ -1019,6 +1020,7 @@ static void scaled_fetch(Ctx* c, int slot, u32* x, u32* y) {
 /* The size *x by *y of texture slot's image as the guest has it: a scaled target's over the scale, rounded as the
    renderer rounds a scaled size */
 static void scaled_size(Ctx* c, int slot, u32* x, u32* y) {
+    if (g_spirv_translate.unscaled) return;
     u32 factor =
         spv_emit_ternary(&c->e, SPV_OP_SELECT, c->t_f32, scaled_slot(c, slot, 0), scale_component(c, 0), cf(c, 1.0f));
     u32* v[2] = {x, y};
@@ -1032,7 +1034,7 @@ static void scaled_size(Ctx* c, int slot, u32* x, u32* y) {
 /* FragCoord's component k: x and y in the guest's pixels, z and w as they are */
 static u32 frag_coord(Ctx* c, u32 k) {
     u32 v = frag_pixel(c, k);
-    return k < 2 ? nocontract(c, spv_emit_binary(&c->e, SPV_OP_F_MUL, c->t_f32, v, scale_component(c, 0))) : v;
+    return k < 2 && !g_spirv_translate.unscaled ? nocontract(c, spv_emit_binary(&c->e, SPV_OP_F_MUL, c->t_f32, v, scale_component(c, 0))) : v;
 }
 /* ALD's attribute at byte address addr, as bits */
 static u32 attr_load(Ctx* c, u32 addr) {

@@ -60,6 +60,7 @@
 typedef struct {
     VkInstance instance;
     VkDebugUtilsMessengerEXT debug;
+    int driver_debug; /* MoltenVK's debug mode in place of the layer: each pipeline bind adds a signpost */
     VkSurfaceKHR surface;
     VkPhysicalDevice phys;
     VkPhysicalDeviceProperties props;
@@ -288,6 +289,8 @@ typedef struct {
     /* Vulkan 1.3's pipelineCreationCacheControl: a pipeline made from the pipeline cache alone, or not at all
        (VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT, pipeline.c's gpl_cached) */
     int has_cache_control;
+    /* vkCreatePipelineCache is off on this driver (extension_bans.txt): pipelines are made with VK_NULL_HANDLE */
+    int no_pipeline_cache;
     /* VK_KHR_pipeline_executable_properties, on only for the pipeline_stats setting (pipeline_stats.c) */
     int has_exec_stats;
     /* VK_EXT_shader_object (shader_objects.c): draws bind shaders, and the device's binaries are of this uuid and
@@ -759,6 +762,8 @@ int vk_uma_can_dmabuf(void);
    g_vk_present moved. vk_present_before: the present before which an entry last used then has gone unused for at
    least ago_ns and at least `presents` presents (0: none has) */
 void vk_mem_use(u64* usage, u64* budget);
+/* what the frame rings may still take before the budget's headroom ends: UINT64_MAX without a live budget (memory.c) */
+u64 vk_mem_staging_room(void);
 /* the main heap's use as the driver counts it, the free space inside the renderer's blocks with it (vk_mem_use
    counts that space as room), less what frees release once their frames are done */
 u64 vk_mem_heap_use(void);
@@ -946,10 +951,27 @@ void vk_submit_progress(u64* submitted, u64* done); /* the last submission and t
 void vk_submit_progress_raw(u64* submitted, u64* done); /* the same, with no stop on a lost device */
 /* a lost device's stop: the fault and checkpoint reports, then fatal(msg). One thread reports, others wait for it */
 [[noreturn]] void vk_lost_stop(const char* msg);
-void vk_wait_submit(u64 value); /* until the GPU has done that submission (any thread, without vk_lock) */
+/* until the GPU has done that submission (any thread, without vk_lock). The caller's file and line name the wait in
+   the stats at log=2 (vk_waits_log) */
+void vk_wait_submit_at(u64 value, const char* file, int line);
+#define vk_wait_submit(value) vk_wait_submit_at(value, __FILE__, __LINE__)
 /* the same, under vk_lock: lets go of it while it waits, as vk_finish_letting_go does, for a caller whose state other
    threads may change meanwhile */
 void vk_wait_submit_letting_go(u64 value);
+/* The call sites that count something since the last stats (a site is its file's literal and a line): each table has
+   one writer at a time. vk_site_add adds to the site's entry, and gives 0 once the table is full. vk_site_take gives
+   the entry with the largest n (NULL for none) and zeroes its count, so each call gives the next one */
+typedef struct {
+    const char* file;
+    int line;
+    u64 n, ns;
+} VkSite;
+int vk_site_add(VkSite* t, u32 cap, const char* file, int line, u64 ns);
+const VkSite* vk_site_take(VkSite* t, u32 cap, u64* n, u64* ns);
+/* the GPU thread's blocking waits for the GPU (graphics, compute, an ownership readback) by call site, counted and
+   logged with the stats at log=2 only. A vk_finish counts in vk_finishes_log's table alone */
+void vk_wait_site(const char* file, int line, u64 ns);
+void vk_waits_log(void);
 /* until sem reaches value, in slices: a GPU whose semaphore stops moving for 15 s ends the run with its hang logged
    (cmd.c), where a wait for good froze the game */
 void vk_wait_semaphore(VkSemaphore sem, u64 value);
@@ -2743,6 +2765,7 @@ const char* vk_tex_view_refusal(const Surf* s, VkImageViewType type);
 const char* vk_view_type_name(VkImageViewType type);
 /* the format of s's views, its sRGB form when srgb (a depth format stays) */
 VkFormat vk_tex_view_format(const Surf* s, int srgb);
+int vk_tex_storage_alias(VkFormat f);
 /* One selected mip for storage; the sampled view retains the complete chain. */
 VkImageView vk_tex_storage_view(Surf* s, VkImageViewType type);
 /* an empty texture of a view type: num 0 float, 1 unsigned, 2 signed integer, 3 depth at 1.0 (shadow samplers);
@@ -3451,6 +3474,9 @@ int vk_release_events_due(void); /* this thread has events for vk_release_events
 #define VK_PRED_EQUAL 0x80000000u
 int vk_render_predicate(u64 a, int equal, u32* pred);
 void vk_render_predicate_drop(u32 pred);
+/* the cases of vk_render_predicate since the last stats, counted under vk_lock and logged at log=2 only. A "CPU" case
+   is a -1: the caller (nvn_draw.c) reads the counts, and waits for them to land */
+void vk_render_predicate_log(void);
 void vk_release_retire(u32 id);
 int vk_release_wait(u32 id, u32 thresh, int block); /* renderer.h's release_wait */
 void vk_release_drain(void);
@@ -3933,8 +3959,9 @@ void vk_tex_check_counts(u64* checks, u64* quiet, u64* quiet_wrong);
 void vk_tex_full_counts(u64 out[6]);
 void vk_pipeline_save(int at_exit);
 /* the shaders and pipelines this session made, held in memory while the game ran, written to the shader cache's file
-   (pipeline_file.h's pf_save): when the game closes. Any thread */
-void vk_pipeline_file_save(void);
+   (pipeline_file.h's pf_save): when the game closes, and when the app leaves the screen. Any thread. A level of 0
+   packs with zstd's highest */
+void vk_pipeline_file_save(int level);
 /* that save as it goes and its stop, from any thread (pipeline_file.h's pf_saving and pf_save_stop) */
 void vk_pipeline_file_saving(u64* total, u64* packed, u64* kept);
 void vk_pipeline_file_save_stop(void);
@@ -3986,7 +4013,9 @@ void vk_dispatch(const DispatchState* d);
 void vk_compute_land(void); /* pending compute results into guest memory, now */
 /* the compute results so far, submitted and put aside to land later: the batch to wait for (0: none pending) */
 u64 vk_compute_put_aside(void);
-void vk_compute_wait(u64 value);                     /* until the compute batch is done (any thread, without vk_lock) */
+/* until the compute batch is done (any thread, without vk_lock). The site as vk_wait_submit's */
+void vk_compute_wait_at(u64 value, const char* file, int line);
+#define vk_compute_wait(value) vk_compute_wait_at(value, __FILE__, __LINE__)
 void vk_compute_progress(u64* submitted, u64* done); /* the last batch and the last done (any thread) */
 /* the batch that holds the dispatches recorded so far: the one being recorded, else the last submitted (vk_lock held) */
 u64 vk_compute_number(void);

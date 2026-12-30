@@ -2882,6 +2882,12 @@ static void crash_signal(int sig, siginfo_t* si, void* ctx) {
     if (!atomic_compare_exchange_strong_explicit(&g_crash_reporting, &idle, 1, memory_order_seq_cst,
                                                  memory_order_seq_cst))
         for (;;) pause();
+    /* the report calls dladdr, backtrace and file writes, which can wait for a lock the crashed thread held: after
+       3 s SIGALRM's default action ends the process, so a crash never turns into a hang (d2r-mobile's idea) */
+    struct sigaction dfl = {0};
+    dfl.sa_handler = SIG_DFL;
+    sigaction(SIGALRM, &dfl, NULL);
+    alarm(3);
     log_crash_mode();
     /* past the tracking and the freeze, a SIGBUS on a committed page of the file slots is the disk's (files_io) */
     if (sig == SIGBUS && files_io(si->si_addr)) logf_(0, "*** " FILES_IO " ***\n");

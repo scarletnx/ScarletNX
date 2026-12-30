@@ -1,0 +1,12 @@
+arquivada: 2026-11-14, M1059. A teoria testava uma causa do loading parado do Pokopia, que o fix do hwopus resolveu em 2026-11-09 (o jogo chega ao menu de idioma). A base sw2 nao existe mais.
+# Switch 2 lead (survey 2026-11-06, cancun): Eglantine adae763 and bb5be44 fixed the Pokopia stop on the Ditto load
+# screen. The game sizes its audio memory from the hwopus GetWorkBufferSize replies. Too large a reply and the load
+# never ends. Ours is 0x10000 for each decoder, Eden's about 0x55bc (mono) and 0x7f7c (stereo) at 48 kHz.
+# Not proven that the game opens hwopus: the sinal counts the hwopus lines (log=2 shows GetServiceHandle).
+titulo: Switch 2: tamanhos do work buffer do hwopus como o console (Eglantine bb5be44)
+tipo: runtime
+variantes: base log=2 | patch:sw2-hwopus-size log=2
+segundos: 120
+corridas: 3
+sinal: hwopus|nvn: the first texture of format|shaders found|\[undeclared\]
+base: sw2

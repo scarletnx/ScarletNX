@@ -1,0 +1,1 @@
+Logs each frame time above 100 ms (present.c vi_show_buffer: the time from the present before), with the present count, the time in the present call, the extent and the vi slot, the first 300. For GPU_OOM, GPU_DRIVER_CRASH, HOST_ABORT_OOM_OR_DRIVER, and a NO_FAILURE run with a freeze, a stutter or a slow load.

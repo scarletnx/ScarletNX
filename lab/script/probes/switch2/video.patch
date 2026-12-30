@@ -1,0 +1,35 @@
+diff --git a/src/nx/gpu/video/nvdec.c b/src/nx/gpu/video/nvdec.c
+index a20e1eaf9..665ccb913 100644
+--- a/src/nx/gpu/video/nvdec.c
++++ b/src/nx/gpu/video/nvdec.c
+@@ -102,6 +102,8 @@ static void ff_warn(const char* what, int err) {
+     msg[0] = 0;
+     av_strerror(err, msg, sizeof msg);
+     WARN_LIMIT(16, "video: NVDEC %s: %s\n", what, msg);
++    /* LAB PROBE (not a fix, never commit): each FFmpeg decode error, the first 300 */
++    LOG_LIMIT(300, "probe: video FFmpeg error %d (%s): %s\n", err, msg, what);
+ }
+ 
+ /* ---- H.264 bitstream writing (Eden's H264BitWriter), into an RBSP, then NAL units */
+@@ -814,10 +816,21 @@ void nvdec_execute(NvdecCtx* d, const u32* r) {
+         job_fail(d, st, 0);
+         return;
+     }
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit) */
+     if (app == NVDEC_CODEC_H264)
+         h264_job(d, r, st);
+     else if (app == NVDEC_CODEC_VP8)
+         vp8_job(d, r, st);
+     else
+         vp9_job(d, r, st);
++    { /* LAB PROBE: each NVDEC frame, the first 3000, with the status that the job wrote */
++        static u32 probe_frames;
++        u32 n = __atomic_add_fetch(&probe_frames, 1, __ATOMIC_RELAXED);
++        if (n <= 3000)
++            LOG("probe: video NVDEC frame %u, %s, %s, %u macroblocks, took %llu us\n", n,
++                app == NVDEC_CODEC_H264 ? "H.264" : "VP9",
++                !st ? "no status" : rd32(st, NVDEC_STATUS_ERROR_STATUS) ? "failed" : "decoded",
++                st ? rd32(st, NVDEC_STATUS_MBS_CORRECTLY_DECODED) + rd32(st, NVDEC_STATUS_MBS_IN_ERROR) : 0,
++                (unsigned long long)((probe_ns() - probe_t0) / 1000));
++    }
+ }

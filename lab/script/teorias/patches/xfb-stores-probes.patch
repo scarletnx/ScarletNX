@@ -1,0 +1,30 @@
+diff --git a/src/nx/gpu/vk/render.c b/src/nx/gpu/vk/render.c
+index 1a395eeeb..3bbc8129f 100644
+--- a/src/nx/gpu/vk/render.c
++++ b/src/nx/gpu/vk/render.c
+@@ -397,7 +397,13 @@ static int xfb_control_stores(u32* end, u64 control, u32 what, u32 stride) {
+ int vk_render_xfb_control(u32 owner_id, u64 control, u32 what, u32 stride, DrawOwner* owner) {
+     if ((owner_id & 0x7fffffff) >= GPU_CHANNELS) return 0;
+     if (g_shader_xfb_stores) {
+-        if (!xfb_control_stores(g_xfb.end[xfb_counter_offset(owner_id) / 16], control, what, stride)) return 0;
++        u32* pe = g_xfb.end[xfb_counter_offset(owner_id) / 16]; /* LAB PROBE (not a fix, never commit): xfb-control */
++        u32 pb[4] = {pe[0], pe[1], pe[2], pe[3]};
++        int pok = xfb_control_stores(pe, control, what, stride);
++        static unsigned probe_nc; /* LAB PROBE: Pause, Resume and failures always, 1 in 256 of the rest */
++        if (what >= 2 || !pok || (++probe_nc & 255) == 0) LOG_LIMIT(3000, "probe: xfb ctl owner %08x what %u control %llx stride %u cpu %u %u %u %u -> %u %u %u %u ok %d\n",
++                  owner_id, what, (unsigned long long)control, stride, pb[0], pb[1], pb[2], pb[3], pe[0], pe[1], pe[2], pe[3], pok);
++        if (!pok) return 0;
+     } else {
+         if (!g_vk.has_xfb || !xfb_counters()) return 0;
+         vk_render_end(); /* counter transfers occur outside rendering */
+@@ -464,6 +470,10 @@ static int xfb_bind(const DsState* ds, const DrawOwner* o, const VkSh* vs, int i
+     if (!r->declared) return 1;
+     /* the bound mask: the program stores into a declared buffer only when the guest enabled it, as the hardware does */
+     u32 params[5] = {first, base_instance, n, r->limit, r->bound};
++    static unsigned probe_nb; /* LAB PROBE: limit 0 always, 1 in 256 of the rest */
++    if (r->limit == 0 || (++probe_nb & 255) == 0) LOG_LIMIT(3000, "probe: xfb bind owner %08x slot %u first %u n %u inst %u limit %u decl %x bound %x start %u %u %u %u size %u %u %u %u started %x reload %x\n", /* LAB PROBE */
++              ds->owner, x->slot, first, n, instances, r->limit, r->declared, r->bound, r->start[0], r->start[1], r->start[2], r->start[3],
++              size[0], size[1], size[2], size[3], o->xfb_started, o->xfb_reload);
+     u8* p = vk_stage(sizeof params, vk_stage_align(), &x->buf[4], &x->off[4]);
+     if (!p) return 0;
+     memcpy(p, params, sizeof params);

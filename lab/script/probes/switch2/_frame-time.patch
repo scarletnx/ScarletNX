@@ -1,0 +1,161 @@
+diff --git a/src/nx/gpu/gpu.c b/src/nx/gpu/gpu.c
+index a1a467d8f..faee5de49 100644
+--- a/src/nx/gpu/gpu.c
++++ b/src/nx/gpu/gpu.c
+@@ -1166,6 +1166,9 @@ void gpu_report_stall(void) {
+ /* the GPU thread's time outside its wait for work (gpu_thread_busy_ns), atomic */
+ static _Atomic u64 g_busy_ns;
+ u64 gpu_thread_busy_ns(void) { return atomic_load_explicit(&g_busy_ns, memory_order_relaxed); }
++/* LAB PROBE (not a fix, never commit): frame-time, the time that the GPU thread waits for work (renderer.c reads it) */
++extern u64 g_probe_gpu_idle_ns;
++u64 g_probe_gpu_idle_ns;
+ static void gpu_thread(void* arg) {
+     (void)arg;
+     t_gpu = 1;
+@@ -1190,7 +1193,9 @@ static void gpu_thread(void* arg) {
+         SNX_PLOT("gpu thread idle", 1);
+         if (gen == g_qgen) {
+             const u64 kicks = g_qkicks, s0 = plat_ns();
++            const u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit): frame-time */
+             pc_wait(&g_qcv, &g_qlk, wake);
++            __atomic_add_fetch(&g_probe_gpu_idle_ns, probe_ns() - probe_t0, __ATOMIC_RELAXED); /* LAB PROBE */
+             const int end = g_qkicks != kicks ? 0 : g_qgen != gen ? 1 : 2;
+             g_qpstat.sleeps[end]++;
+             g_qpstat.last = (u32)end;
+diff --git a/src/nx/gpu/vk/renderer.c b/src/nx/gpu/vk/renderer.c
+index 719af0bd8..9774c8edf 100644
+--- a/src/nx/gpu/vk/renderer.c
++++ b/src/nx/gpu/vk/renderer.c
+@@ -638,6 +638,89 @@ static void resource_plots(const VkResourceStats* is, const VkResourceStats* was
+ }
+ #endif
+ 
++/* LAB PROBE (not a fix, never commit): frame-time. What the time between two presents went to, from counters that
++   other files keep: the GPU thread's idle time (gpu.c), the game's waits in present_pace (present.c), the GPU thread's
++   waits for the GPU (cmd.c, compute.c), and the CPU time of the GPU thread and of the process */
++#ifndef _WIN32
++#include <sys/resource.h>
++#include <time.h>
++#endif
++extern u64 g_probe_gpu_idle_ns, g_probe_pace_ns;
++typedef struct {
++    u64 t, idle, pace, wait[VK_WAIT_N], finish, cs, cpu, gpu_cpu, drawn, subs;
++} ProbeFrameTime;
++static void probe_ft_now(ProbeFrameTime* s, u64 now) {
++    s->t = now;
++    s->idle = __atomic_load_n(&g_probe_gpu_idle_ns, __ATOMIC_RELAXED);
++    s->pace = __atomic_load_n(&g_probe_pace_ns, __ATOMIC_RELAXED);
++    for (int i = 0; i < VK_WAIT_N; i++) s->wait[i] = g_vk_wait_ns[i];
++    s->finish = g_vk_finish_ns;
++    s->cs = atomic_load_explicit(&g_vk_cs_wait_ns, memory_order_relaxed);
++    s->drawn = g_vk_drawn;
++    s->subs = vk_last_submit();
++    s->cpu = s->gpu_cpu = 0;
++#ifndef _WIN32
++    struct rusage ru;
++    struct timespec ts;
++    if (!getrusage(RUSAGE_SELF, &ru))
++        s->cpu = (u64)ru.ru_utime.tv_sec * 1000000000u + (u64)ru.ru_utime.tv_usec * 1000u +
++                 (u64)ru.ru_stime.tv_sec * 1000000000u + (u64)ru.ru_stime.tv_usec * 1000u;
++    if (!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts)) s->gpu_cpu = (u64)ts.tv_sec * 1000000000u + (u64)ts.tv_nsec;
++#endif
++}
++static double probe_ft_ms(u64 a, u64 b) { return a > b ? (double)(a - b) / 1e6 : 0.0; }
++/* at each game present, on the GPU thread: one line for each window of 1 s, also with no slow frame. A window ends at
++   the first present at least 1 s after its start. The line gives the slowest frame of the window with its waits, then
++   the window: its frames, the frames above 40 ms and above 22.2 ms (the floors of 25 and 45 fps), and its sums. The
++   first 3600 windows */
++static void probe_ft_present(u64 released_ns) {
++    static ProbeFrameTime prev, line, sl_prev, sl_now;
++    static u64 frames, slow, slow22, slowest;
++    static u32 said, sl_present;
++    static double sl_buf;
++    ProbeFrameTime now;
++    probe_ft_now(&now, probe_ns());
++    if (!prev.t) {
++        prev = line = now;
++        return;
++    }
++    u64 d = now.t - prev.t;
++    frames++;
++    if (d > 40000000u) slow++;
++    if (d > 22222222u) slow22++;
++    if (d > slowest) {
++        slowest = d;
++        sl_prev = prev;
++        sl_now = now;
++        sl_present = g_vk_present;
++        sl_buf = released_ns ? probe_ft_ms(probe_ns(), released_ns) : 0.0;
++    }
++    if (now.t - line.t >= 1000000000u && said < 3600) {
++        said++;
++        LOG("probe: frame-time %.1f ms (present %u, the game had the buffer %.1f ms): GPU thread cpu %.1f ms, idle "
++            "%.1f ms, waits for the GPU: recycle %.1f, finish %.1f, submit %.1f ms, vk_finish %.1f ms, compute %.1f ms; "
++            "pace waits %.1f ms, process cpu %.1f ms, %llu draws, %llu submits. In the last %.0f ms: %llu frames, %llu "
++            "above 40 ms, %llu above 22.2 ms, the slowest %.1f ms, GPU thread cpu %.0f ms, idle %.0f ms, waits %.0f "
++            "ms, pace waits %.0f ms, process cpu %.0f ms\n",
++            (double)slowest / 1e6, sl_present, sl_buf, probe_ft_ms(sl_now.gpu_cpu, sl_prev.gpu_cpu),
++            probe_ft_ms(sl_now.idle, sl_prev.idle),
++            probe_ft_ms(sl_now.wait[VK_WAIT_RECYCLE], sl_prev.wait[VK_WAIT_RECYCLE]),
++            probe_ft_ms(sl_now.wait[VK_WAIT_FINISH], sl_prev.wait[VK_WAIT_FINISH]),
++            probe_ft_ms(sl_now.wait[VK_WAIT_SUBMIT], sl_prev.wait[VK_WAIT_SUBMIT]),
++            probe_ft_ms(sl_now.finish, sl_prev.finish), probe_ft_ms(sl_now.cs, sl_prev.cs),
++            probe_ft_ms(sl_now.pace, sl_prev.pace), probe_ft_ms(sl_now.cpu, sl_prev.cpu),
++            (unsigned long long)(sl_now.drawn - sl_prev.drawn), (unsigned long long)(sl_now.subs - sl_prev.subs),
++            probe_ft_ms(now.t, line.t), (unsigned long long)frames, (unsigned long long)slow,
++            (unsigned long long)slow22, (double)slowest / 1e6, probe_ft_ms(now.gpu_cpu, line.gpu_cpu),
++            probe_ft_ms(now.idle, line.idle),
++            probe_ft_ms(now.wait[0] + now.wait[1] + now.wait[2], line.wait[0] + line.wait[1] + line.wait[2]),
++            probe_ft_ms(now.pace, line.pace), probe_ft_ms(now.cpu, line.cpu));
++        line = now;
++        frames = slow = slow22 = slowest = 0;
++    }
++    prev = now;
++}
++
+ /* The window's image: src's g_last_ rectangle (a frame of fw x fh, flipped by transform) letterboxed on black, or
+    black alone, with the on-screen controls and the game's menu over it; then the frame's commands are submitted and
+    the image presented. A game's frame (game, which the game released at released_ns, 0 unknown, at its pace of a
+@@ -817,6 +900,7 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
+         }
+         memcpy(was, is, sizeof was);
+         resource_was = resource_is;
++        probe_ft_present(released_ns); /* LAB PROBE (not a fix, never commit): frame-time */
+         last_present_ns = now_ns;
+         g_vk_present++;
+         atomic_fetch_add_explicit(&g_vk_texture_epoch, 1,
+diff --git a/src/nx/runtime/present.c b/src/nx/runtime/present.c
+index b7fb1da61..70de28a0b 100644
+--- a/src/nx/runtime/present.c
++++ b/src/nx/runtime/present.c
+@@ -65,6 +65,10 @@ u64 present_display_period(u64 period, u64 refresh) {
+     return n && (d > period ? d - period : period - d) <= period / 512 ? d : period;
+ }
+ 
++/* LAB PROBE (not a fix, never commit): frame-time, the time that the game's threads wait in present_pace (renderer.c
++   reads it) */
++extern u64 g_probe_pace_ns;
++u64 g_probe_pace_ns;
+ static void released(int slot, u64 period) {
+     if (slot < 0 || slot >= VI_SLOTS) return;
+     atomic_store_explicit(&g_pace.released_ns[slot], plat_ns(), memory_order_relaxed);
+@@ -86,6 +90,7 @@ void present_pace(u32 interval, int slot) {
+         u64 shown = 0, start = plat_ns();
+         /* two periods at most, or none while the display is stuck: only whether it took the frames since */
+         int r = g_renderer->display_wait(stuck ? start : start + 2 * period, &shown);
++        __atomic_add_fetch(&g_probe_pace_ns, plat_ns() - start, __ATOMIC_RELAXED); /* LAB PROBE: frame-time */
+         if (r >= 0) atomic_store_explicit(&g_pace.display_stuck, !r, memory_order_relaxed);
+         if (r > 0 && shown) {
+             u64 d = present_display_period(period, shown);
+@@ -104,7 +109,10 @@ void present_pace(u32 interval, int slot) {
+     if (!g_pace.last || now > next + refresh || (fps != SNX_FPS_GAME && now >= next)) next = now;
+     g_pace.last = next;
+     pm_unlock(&g_pace.lock);
+-    if (next > now) plat_sleep_ns((i64)(next - now));
++    if (next > now) { /* LAB PROBE (not a fix, never commit): frame-time, the sleep of the pace */
++        __atomic_add_fetch(&g_probe_pace_ns, next - now, __ATOMIC_RELAXED);
++        plat_sleep_ns((i64)(next - now));
++    }
+     SNX_PLOT("present pace ms", (double)(plat_ns() - started) / 1e6);
+     released(slot, fps == SNX_FPS_GAME ? period : 0);
+ }

@@ -1,0 +1,12 @@
+# PR #812 ported to main 57a0e6c69 (~/snx-lab/wt-812): transform feedback by vertex program stores, plus the control
+# fix (a begin starts each buffer at 0 again). The sinal counts the "could not run" lines, which must go to 0.
+titulo: Z-A: transform feedback por stores (#812) na caminhada pela cidade
+tipo: runtime
+variantes: base | patch:xfb-stores patch:xfb-stores-control
+desempenho: 1
+corridas: 3
+segundos: 300
+roteiro: za-explore
+save: novo
+sinal: transform-feedback control operation
+base: origin/main

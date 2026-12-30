@@ -1,0 +1,51 @@
+== proxima
+901
+saida: 0
+== desenho
+2 passos
+saida: 0
+== passo
+1|src/nx/ring.c|src/nx/ring.c:1-11|compile
+saida: 0
+== prompt do passo 1, com o erro
+THE STEP: step 1 of 2 of a feature, issue #901 (a smaller ring).
+file: src/nx/ring.c
+where: ring_size
+change: return n, not n * 2.
+check: compile
+
+The last try of this step failed:
+error: x
+Write the step again, so that it does not fail.
+saida: 0
+== passo 1 feito, passo 2
+saida: 0
+2|src/nx/ring_total.c||ctest ring_total
+saida: 0
+== passo 2 feito, nenhum passo
+saida: 0
+saida: 0
+== o jogo sem veredito, a feature continua
+saida: 0
+901
+saida: 0
+== IGUAL: a feature seguinte
+saida: 0
+902
+saida: 0
+== o estado
+# Feature #901: a smaller ring
+
+- categoria: TESTE
+- estado: testada
+- passos feitos: 2
+- falhas do passo: 0
+- jogos sem veredito: 1
+## historico
+
+- DATA desenho: 2 passos (claude/claude-sonnet-5-5)
+- DATA passo 1 feito (m5)
+- DATA passo 2 feito (m6)
+- DATA todos os 2 passos feitos: o jogo roda com a feature
+- DATA jogo: sem veredito do jogo (estado pronta)
+- DATA jogo: IGUAL: a mesma falha (estado testada)
