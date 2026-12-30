@@ -1241,6 +1241,10 @@ uint32_t spv_emit_glsl_unary(SpvEmitter* e, uint32_t f32_type, uint32_t import, 
 
 uint32_t spv_emit_glsl_binary(SpvEmitter* e, uint32_t f32_type, uint32_t import, SpvGlsl450Op op, uint32_t left,
                               uint32_t right) {
+    if (!g_spv_no_contraction) {
+        if (op == SPV_GLSL_N_MIN) op = SPV_GLSL_F_MIN;
+        else if (op == SPV_GLSL_N_MAX) op = SPV_GLSL_F_MAX;
+    }
     uint32_t id = spv_emit_id(e);
     EMIT(&e->functions, SPV_OP_EXT_INST, f32_type, id, import, (uint32_t)op, left, right);
     return id;
@@ -1527,7 +1531,10 @@ uint32_t spv_emit_sample_grad_offset(SpvEmitter* e, uint32_t result_type, uint32
     return id;
 }
 
+int g_spv_no_contraction = 1;
+
 void spv_emit_no_contraction(SpvEmitter* e, uint32_t result) {
+    if (!g_spv_no_contraction) return;
     EMIT(&e->decorations, SPV_OP_DECORATE, result, 42); /* NoContraction */
 }
 

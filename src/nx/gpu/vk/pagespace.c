@@ -775,6 +775,7 @@ static void gran_oldest(PgGran* q) {
 }
 /* the range a asked about brought up to date: its granules given memory, and the pages that take bytes copied from
    guest memory through the ring. 0 when memory or the ring has none, with the pages copied so far up to date */
+static u64 g_pages_fill_gen;
 static int bring(PgAsk* a) {
     PgRegion* r = a->r;
     u64 p0 = a->p0, p1 = a->p1, left = a->stale, piece = 0, done = 0;
@@ -874,10 +875,12 @@ static int bring(PgAsk* a) {
     if (a->stale) {
         g_pages.stats.uploads++;
         g_pages.stats.upload_bytes += a->stale << 12;
+        if (a->stale) g_pages_fill_gen++;
     }
     return 1;
 }
 
+u64 vk_pages_fill_gen(void) { return g_pages_fill_gen; }
 /* the counts of vk_pages_get and vk_pages_read for each slot of the draws that bind (vk_render_slot), each on a line
    of its own */
 static struct {

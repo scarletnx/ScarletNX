@@ -1,0 +1,76 @@
+diff --git a/src/nx/hle/services/gsv.c b/src/nx/hle/services/gsv.c
+index ae017e3fb..2ddd534d2 100644
+--- a/src/nx/hle/services/gsv.c
++++ b/src/nx/hle/services/gsv.c
+@@ -111,45 +111,8 @@ static int nn_gsv_UserSession_InitializeSyncptContext(SvcObj* self, u32* session
+     R_UNLESS(*session, 0xD201); /* OutOfHandles */
+     R_SUCCEED();
+ }
+-/* the syncpoint cache: the game's request page (RW) and the value page (RO) it polls, bound by command 204, and the
+-   events of the protocol: the game signals the first one, and the service signals the second one after a refresh */
++/* the syncpoint cache: the game's request page (RW) and the value page (RO) it polls, bound by command 204 */
+ static u64 gsv_sync_rw, gsv_sync_ro;
+-static u32 gsv_sync_request_ev, gsv_sync_done_ev;
+-static u64 gsv_sync_prev[192]; /* each counter's last 64-bit value, ~0 for none yet */
+-/* The cache's refresh, as Eden-NS2's RefreshSyncpointCache (graphics_supervisor.cpp, graphics_syncpoint_cache.h,
+-   GPL-3.0-or-later) does it. The game sets a bit for each group of 64 counters at RW +0, and a bit for each counter at
+-   RW +8 + 8 * group. The service writes the values that it asks for at RO +0x40, then acks each group's counters at RO
+-   +0x648 + 8 * group and the groups at RO +0x640, and signals the completed event. A value is the 32-bit syncpoint
+-   extended to 64 bits across its wrap, and ~0 for a counter that no one allocated. Called at each vsync (60 Hz):
+-   Eden-NS2 polls each 1 ms */
+-static void gsv_sync_refresh(void) {
+-    if (!gsv_sync_rw) return;
+-    u64 requests = gr64(gsv_sync_rw), groups = (requests ^ gr64(gsv_sync_ro + 0x640)) & 7;
+-    if (!groups) return;
+-    for (u32 g = 0; g < 3; g++) {
+-        if (!(groups >> g & 1)) continue;
+-        u64 asked = gr64(gsv_sync_rw + 8 + 8 * (u64)g), slots = asked ^ gr64(gsv_sync_ro + 0x648 + 8 * (u64)g);
+-        for (u32 bit = 0; bit < 64; bit++) {
+-            if (!(slots >> bit & 1)) continue;
+-            u32 id = g * 64 + bit;
+-            u64 v = ~0ull;
+-            if (id < SYNCPT_N && g_hle.nvdrv.syncpt_used[id]) {
+-                u32 now = syncpt_read(id);
+-                u64 prev = gsv_sync_prev[id];
+-                v = prev == ~0ull ? now : ((prev & ~0xffffffffull) + (now < (u32)prev ? 1ull << 32 : 0)) | now;
+-            }
+-            gsv_sync_prev[id] = v;
+-            gw64(gsv_sync_ro + 0x40 + 8 * (u64)id, v);
+-        }
+-        __atomic_thread_fence(__ATOMIC_RELEASE);
+-        gw64(gsv_sync_ro + 0x648 + 8 * (u64)g, asked);
+-    }
+-    __atomic_thread_fence(__ATOMIC_RELEASE);
+-    gw64(gsv_sync_ro + 0x640, requests);
+-    LOG_LIMIT(8, "gsv: syncpoint cache refreshed, groups %llx\n", (unsigned long long)groups);
+-    ev_clear(gsv_sync_request_ev);
+-    ev_signal(gsv_sync_done_ev);
+-}
+ static int nn_gsv_UserSession_BindSyncpointMemory(SvcObj* self, u32 rw, u32 ro, const u8* request,
+                                                   u32* request_event, u32* completed_event) {
+     KTmem* rwt = (KTmem*)h_get_ref(rw, KO_TMEM);
+@@ -167,12 +130,10 @@ static int nn_gsv_UserSession_BindSyncpointMemory(SvcObj* self, u32 rw, u32 ro,
+     for (i = 0; i < 192; i++) gw64(gsv_sync_ro + 0x40 + (u64)i * 8, ~0ull); /* Unallocated */
+     LOG("gsv: BindSyncpointMemory(rw %#llx, ro %#llx)\n", (unsigned long long)gsv_sync_rw,
+         (unsigned long long)gsv_sync_ro);
+-    for (i = 0; i < 192; i++) gsv_sync_prev[i] = ~0ull;
+-    /* the service keeps both events, to clear and to signal them in gsv_sync_refresh */
+-    if (!gsv_sync_request_ev) gsv_sync_request_ev = owned_event("gsv:syncpoint request");
+-    if (!gsv_sync_done_ev) gsv_sync_done_ev = owned_event("gsv:syncpoint completed");
+-    *request_event = ev_handle(gsv_sync_request_ev);
+-    *completed_event = ev_handle(gsv_sync_done_ev);
++    *request_event = 0;
++    *completed_event = 0;
++    R_UNLESS(!new_event(request_event, "gsv:syncpoint request", 0) &&
++                 !new_event(completed_event, "gsv:syncpoint completed", 0), 0xD201);
+     R_SUCCEED();
+ }
+ static int nn_gsv_UserSession_CreateDisplayContext(SvcObj* self) {
+@@ -867,7 +828,6 @@ static int nn_vi2_IVi2Session_UnregisterDisplayMonitor272(SvcObj* self, const u8
+ /* the display's 60 Hz vsync, from the frontend loop (vi_vsync_tick): signals every group registered for it */
+ void gsv_vsync_tick(void) {
+     u32 i;
+-    gsv_sync_refresh();
+     for (i = 0; i < 8; i++)
+         if (vi2_group_vsync[i] && vi2_group_events[i]) ev_signal(vi2_group_events[i]);
+ }

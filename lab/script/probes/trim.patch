@@ -1,0 +1,52 @@
+diff --git a/src/nx/gpu/vk/surface.c b/src/nx/gpu/vk/surface.c
+--- a/src/nx/gpu/vk/surface.c
++++ b/src/nx/gpu/vk/surface.c
+@@ -4211,6 +4211,31 @@
+ static u32 g_oom_target; /* the same of render targets */
+ static u64 g_oom_target_bytes;
+ u64 vk_mem_trimmed(void) { return g_trimmed; }
++/* LAB PROBE (not a fix, never commit): each vk_mem_trim that frees memory, one line each second at most with the trims
++   since the line before, the first 900 lines. The line gives the last trim: usage and budget before it, the bytes that
++   each kind gave, and its host time */
++static void probe_trim(u64 usage, u64 budget, u64 extra, int force, int short_of, u64 freed, const u64 by[3],
++                       u64 superseded, u64 took) {
++    static u64 next, trims, bytes, ns;
++    static u32 lines;
++    trims++;
++    bytes += freed;
++    ns += took;
++    u64 now = probe_ns();
++    if (now < next || lines >= 900) return;
++    next = now + 1000000000ull;
++    lines++;
++    LOG("probe: trim: %llu trims freed %llu MiB in %llu us since the line before. The last at present %u: %llu of "
++        "%llu MiB in use (with %llu MiB asked%s), freed %llu MiB (textures %llu, buffers %llu, render targets %llu, "
++        "of them superseded %llu)%s, in %llu us. %llu MiB freed in all\n",
++        (unsigned long long)trims, (unsigned long long)(bytes >> 20), (unsigned long long)(ns / 1000), g_vk_present,
++        (unsigned long long)(usage >> 20), (unsigned long long)(budget >> 20), (unsigned long long)(extra >> 20),
++        force ? ", forced by an allocation" : "", (unsigned long long)(freed >> 20), (unsigned long long)(by[0] >> 20),
++        (unsigned long long)(by[1] >> 20), (unsigned long long)(by[2] >> 20), (unsigned long long)(superseded >> 20),
++        short_of ? ", short of its mark" : "", (unsigned long long)(took / 1000),
++        (unsigned long long)(g_trimmed >> 20));
++    trims = bytes = ns = 0;
++}
+ u64 vk_mem_trim_start(u64 budget) { return budget - trim_head(budget); }
+ /* The caches' trim takes only what the last presents didn't use, and on a GPU of 2 GB a racing game's working set
+    didn't fit: its depth targets found no memory, and most of its draws were skipped. Its terrain textures, bound by
+@@ -4516,6 +4541,7 @@
+         return;
+     }
+     SNX_ZONE_V(z, "vk mem trim", force);
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit) */
+     if ((g_rt_sys.n || g_rt_sys.tex_n) && g_rt_sys.heap) {
+         DevMemBudget heaps[VK_MAX_MEMORY_HEAPS];
+         vk_devmem_budgets(heaps);
+@@ -4653,6 +4679,8 @@
+     else if (working)
+         vk_bc1_tight("a trim took textures and targets the last eight presents used");
+     if (short_of) g_trim_dry = g_vk_present + 1;
++    if (freed) /* LAB PROBE (not a fix, never commit): usage is before the trim, with extra in it */
++        probe_trim(usage - extra, budget, extra, force, short_of, freed, by, superseded, probe_ns() - probe_t0);
+     if (force || short_of || (usage > freed ? usage - freed : 0) > budget) g_short_at = g_vk_present + 1;
+     g_left_big = step_big;
+     g_left_back = step_back;

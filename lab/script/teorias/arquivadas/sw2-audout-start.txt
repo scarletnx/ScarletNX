@@ -1,0 +1,10 @@
+arquivada: 2026-11-14, M1059. A teoria testava uma causa do loading parado do Pokopia, que o fix do hwopus resolveu em 2026-11-09 (o jogo chega ao menu de idioma). A base sw2 nao existe mais.
+# Switch 2 lead (2026-11-06, nukualofa): the game appends 4 AudioOut buffers and never calls Start, so no buffer comes
+# back released. Does the load wait for them? The patch starts the out at the first append.
+titulo: Switch 2: AudioOut comeca no primeiro append (sem Start)
+tipo: runtime
+variantes: base | patch:sw2-audout-start-no-append
+segundos: 120
+corridas: 3
+sinal: nvn: the first texture of format|shaders found|\[undeclared\]
+base: sw2

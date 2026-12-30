@@ -1,0 +1,35 @@
+== numa run, 250 MiB a menos
+MELHOROU: o pico do footprint caiu de 3950 para 3700 MiB (-250 MiB) nos 10 s antes da morte da base, numa run: killed by system
+- the peak footprint in the 10 s before the death of the base (70.50 to 80.50 s): 3950 MiB in the base run, 3700 MiB in the run with the change
+== numa run, 200 MiB a mais
+PIOROU: o pico do footprint subiu de 3950 para 4150 MiB (+200 MiB) nos 10 s antes da morte da base, numa run: killed by system
+- the peak footprint in the 10 s before the death of the base (70.50 to 80.50 s): 3950 MiB in the base run, 4150 MiB in the run with the change
+== numa run, 30 MiB a menos
+IGUAL: a mesma falha com o patch (killed by system, 80.5 s)
+- the peak footprint in the 10 s before the death of the base (70.50 to 80.50 s): 3950 MiB in the base run, 3920 MiB in the run with the change
+- the scene (footprint from 3000 MiB): the base lived 79.0 s in it, the run with the change 79.0 s
+== numa run, 250 MiB a menos, para quem nao roda mais 2 vezes (sem SNX_REPETE)
+IGUAL: a mesma falha com o patch (killed by system, 82.5 s)
+- the peak footprint in the 10 s before the death of the base (70.50 to 80.50 s): 3950 MiB in the base run, 3700 MiB in the run with the change
+- the scene (footprint from 3000 MiB): the base lived 79.0 s in it, the run with the change 81.0 s
+== 3 runs, 2 com 100 MiB a menos
+MELHOROU: o pico do footprint caiu 100 MiB ou mais em 2 de 3 runs (3700 MiB, 3600 MiB, 3920 MiB, contra 3950 MiB): killed by system
+- the peak footprint in the 10 s before the death of the base (70.50 to 80.50 s): 3950 MiB in the base run, 3700 MiB, 3600 MiB, 3920 MiB in the runs with the change
+== 3 runs, so 1 com 100 MiB a menos
+IGUAL: a mesma falha com o patch (killed by system, 82.5 s)
+- the peak footprint in the 10 s before the death of the base (70.50 to 80.50 s): 3950 MiB in the base run, 3700 MiB, 3920 MiB, ? in the runs with the change
+- the scene (footprint from 3000 MiB): the base lived 79.0 s in it, the runs with the change 81.0 s, 79.0 s, ?
+== a cena (2026-11-04): numa run, o jogo vive 16 s a mais depois de 3000 MiB
+MUDOU: na cena, 18.5 s contra 2.5 s da base, numa run: killed by system
+- the scene (footprint from 3000 MiB): the base lived 2.5 s in it, the run with the change 18.5 s
+== a cena: 3 runs, 2 vivem 10 s a mais
+MELHOROU: o jogo viveu na cena 10 s ou mais alem da base em 2 de 3 runs (18.5 s, 16.5 s, 3.0 s, contra 2.5 s): killed by system
+- the scene (footprint from 3000 MiB): the base lived 2.5 s in it, the runs with the change 18.5 s, 16.5 s, 3.0 s
+== a cena: 3 runs, so 1 vive mais
+IGUAL: a mesma falha com o patch (killed by system, 90.5 s)
+- the scene (footprint from 3000 MiB): the base lived 2.5 s in it, the runs with the change 18.5 s, 3.0 s, 3.0 s
+== uma_run pede mais 2 runs
+sim: MELHOROU: o pico do footprint caiu de 1 para 2 MiB (-1 MiB) 
+nao: MELHOROU: o pico do footprint caiu 100 MiB ou mais em 2 de 3
+sim: MUDOU: a mesma falha bem mais tarde (1 s contra 2 s): x
+sim: MUDOU: na cena, 18.5 s contra 2.5 s da base, numa run: x

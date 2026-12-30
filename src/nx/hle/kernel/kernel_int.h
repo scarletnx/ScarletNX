@@ -114,6 +114,11 @@ u32 svc_wait_cv(KThread* t, u64 maddr, u64 key, u32 tag, i64 timeout);
 u32 svc_signal_cv(u64 key, i32 count);
 u32 svc_wait_addr(KThread* t, u64 addr, u32 type, i64 value, i64 timeout);
 u32 svc_signal_addr(u64 addr, u32 type, i32 value, i32 count);
+/* the last address waits and signals (lab trace of a lost wake): op 1 wait begins, 2 wait ends, 3 signal, 4 a light
+   object's signal with no waiter (0 to 2), 5 an automatic event's signal taken (2 to 0). arb_notes_dump logs those of
+   one word */
+void arb_note(u64 addr, u32 op, u32 word, u32 res);
+void arb_notes_dump(u64 addr);
 u32 svc_wait_sync(KThread* t, u64 hptr, u32 n, i64 timeout, u32* out_idx);
 
 /* ---- svc_mem.c: the memory SVCs */

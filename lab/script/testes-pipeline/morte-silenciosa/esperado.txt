@@ -1,0 +1,29 @@
+== resumo
+outcome: killed by system
+signature: killed by system: the log stops with no failure line
+seconds: 70.67
+failure: the log stops at 70.67 s of a run of 277 s (measured), with no FATAL, crash or shutdown line; 206 s from the last log line to the end of the run; the last memory line (resources) at 68.05 s: footprint 2445 MiB, may still take 1650 MiB
+== t_falha e secs_do_teste
+t_falha: 70
+secs_do_teste: 140
+== classificacao
+category: KILLED_BY_SYSTEM
+evidence: the log stops at 70.67 s of a run of 277 s (measured), with no FATAL, crash or shutdown line
+evidence: 206 s from the last log line to the end of the run
+evidence: the last memory line (resources) at 68.05 s: footprint 2445 MiB, may still take 1650 MiB
+== memoria
+memory: the window is 60.67 to 70.67 s, the end of the log (no failure line)
+memory: heap 0 memory outside VMA (usage minus VMA blocks) 51 MiB, with no growth
+memory: process footprint 2354 to 2445 MiB (+91 MiB) in 5.01 s (63.04 to 68.05 s)
+memory: at 68.05 s footprint 2445 MiB, the OS may still give 1650 MiB, Metal 806 of 4096 MiB
+== fatos do planejador
+memory: the window is 60.67 to 70.67 s, the end of the log (no failure line)
+memory: heap 0 memory outside VMA (usage minus VMA blocks) 51 MiB, with no growth
+memory: process footprint 2354 to 2445 MiB (+91 MiB) in 5.01 s (63.04 to 68.05 s)
+memory: at 68.05 s footprint 2445 MiB, the OS may still give 1650 MiB, Metal 806 of 4096 MiB
+== prompt do planejador (linhas do resumo)
+saida: 0
+S1: killed by system: the log stops with no failure line
+S2: the log stops at 70.67 s of a run of 277 s (measured), with no FATAL, crash or shutdown line; 206 s from the last log line to the end of the run; the last memory line (resources) at 68.05 s: footprint 2445 MiB, may still take 1650 MiB
+== veredito (o mesmo log com e sem o patch)
+IGUAL: a mesma falha com o patch (killed by system: the log stops with no failure line, 70.67 s)

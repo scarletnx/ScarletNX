@@ -1,0 +1,4 @@
+== veredito: sem o patch gpu-oom, com o patch morte-silenciosa
+IGUAL: a mesma falha com o patch (killed by system: the log stops with no failure line, 70.67 s)
+== veredito: sem o patch morte-silenciosa, com o patch gpu-oom
+IGUAL: a mesma falha com o patch (host abort() (signal N), probably the video driver or out of memory, 72.07 s)

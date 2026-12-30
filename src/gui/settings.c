@@ -941,7 +941,13 @@ int gui_settings_debug(const GuiSettings* s, const char* ini, int picks, char* o
     return count;
 }
 const char* gui_settings_tmpfs(const GuiSettings* s) { return own_on(s, "tmpfs") ? "--tmpfs" : NULL; }
-const char* gui_settings_extract(const GuiSettings* s) { return own_on(s, "extract") ? "--extract-container" : NULL; }
+const char* gui_settings_extract(const GuiSettings* s) {
+#ifdef SNX_IOS
+    return (void)s, "--extract-container"; /* the driver extracts every dump there: the disk check and --out know */
+#else
+    return own_on(s, "extract") ? "--extract-container" : NULL;
+#endif
+}
 /* row i's value a run or a recompile is given: the game's own pick of a setting the recompile takes, which reads its
    settings from its options alone (picks: the game's picks file, NULL for none), else the launcher's pick; NULL for
    none. A value of the game's is kept in the row's option, which the caller writes over with its --key=value */

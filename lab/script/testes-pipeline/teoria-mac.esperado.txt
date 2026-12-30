@@ -1,0 +1,26 @@
+== recompile, 2 variantes x 3 corridas
+corrida 1: codigo [variante --opt=2] args [--fps_limit=15]
+corrida 2: codigo [variante --opt=s] args [--fps_limit=15]
+corrida 3: codigo [variante --opt=2] args [--fps_limit=15]
+corrida 4: codigo [variante --opt=s] args [--fps_limit=15]
+corrida 5: codigo [variante --opt=2] args [--fps_limit=15]
+corrida 6: codigo [variante --opt=s] args [--fps_limit=15]
+res-rec/RELATORIO.md
+o codigo da base no fim: base, marca: nao
+| `opt=2` | 3 (fps em 3) | 40.0 (40.0-40.0) | base | sem valor | base | 0/3 | N | 0.0 | - |
+| `opt=s` | 3 (fps em 3) | 60.0 (60.0-60.0) | **MAIS ALTO +20.0** | sem valor | - | 0/3 | N | 0.0 | - |
+== ini, desempenho 1
+corrida 1: codigo [base] args [--fps_limit=0 --resolution=1]
+corrida 2: codigo [base] args [--fps_limit=0 --resolution=0.5]
+corrida 3: codigo [base] args [--fps_limit=0 --resolution=1]
+corrida 4: codigo [base] args [--fps_limit=0 --resolution=0.5]
+corrida 5: codigo [base] args [--fps_limit=0 --resolution=1]
+corrida 6: codigo [base] args [--fps_limit=0 --resolution=0.5]
+res-ini/RELATORIO.md
+| `resolution=1` | 3 (fps em 3) | 40.0 (40.0-40.0) | base | sem valor | base | 0/3 | - | - | - |
+| `resolution=0.5` | 3 (fps em 3) | 60.0 (60.0-60.0) | **MAIS ALTO +20.0** | sem valor | - | 0/3 | - | - | - |
+== kill -9 na corrida 2
+corrida 1: codigo [variante --opt=2] args [--fps_limit=15]
+corrida 2: codigo [variante --opt=s] args [--fps_limit=15]
+depois do kill: codigo [variante --opt=s], marca: sim
+depois de teo_restaura (pendencias): codigo [base], marca: nao, restos: G 

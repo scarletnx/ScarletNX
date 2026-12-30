@@ -1,0 +1,53 @@
+# Os toques do Z-A no simulador, como um jogador (Fernando, 2026-11-01). Um passo do XCUITest por linha:
+# at|s|X|Y|SEGURA (fracao da tela em paisagem), tapif|s|ROTULO|S, wait|S. "s" e o app do ScarletNX. Jogado a mao em
+# 2026-11-01 14:57: idioma, aparencia, o nome no teclado do iOS, "Ready!". Um toque de 0.2 s no direcional as vezes
+# nao pega: 0.3 s. Os textos dos menus nao aparecem no simulador, e as posicoes vem dos prints
+# A 0.930,0.470  baixo 0.230,0.864  + 0.750,0.068   teclas a 0.171,0.722  s 0.253,0.722  h 0.5815,0.722  Return 0.8285,0.900
+wait|25
+# Language Selection: English
+at|s|0.930|0.470|0.3
+wait|8
+# Appearance: a 2a opcao, como o za-bench
+at|s|0.230|0.864|0.3
+wait|3
+at|s|0.930|0.470|0.3
+wait|8
+# What is your name?: a dica do teclado do iOS aparece so na 1a vez
+tapif|s|Continue|3
+wait|1
+at|s|0.171|0.722
+wait|1
+at|s|0.253|0.722
+wait|1
+at|s|0.5815|0.722
+wait|1
+at|s|0.8285|0.900
+wait|8
+# Confirm Choices: "Ready!" fica 2 itens abaixo do cursor. Com 1 so, a execucao de 15:05 abriu "Looks"
+at|s|0.230|0.864|0.3
+wait|2
+at|s|0.230|0.864|0.3
+wait|3
+at|s|0.930|0.470|0.3
+wait|10
+# a abertura e os dialogos: A a cada 4 s
+at|s|0.930|0.470|0.3
+wait|4
+at|s|0.930|0.470|0.3
+wait|4
+at|s|0.930|0.470|0.3
+wait|4
+at|s|0.930|0.470|0.3
+wait|4
+at|s|0.930|0.470|0.3
+wait|4
+at|s|0.930|0.470|0.3
+wait|4
+at|s|0.930|0.470|0.3
+wait|4
+at|s|0.930|0.470|0.3
+wait|4
+at|s|0.930|0.470|0.3
+wait|4
+at|s|0.930|0.470|0.3
+wait|4

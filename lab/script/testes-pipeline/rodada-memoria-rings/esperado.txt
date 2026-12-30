@@ -1,0 +1,4 @@
+memory: the window is 87.13 to 97.13 s, the end of the log (no failure line)
+memory: at 74.57 s VMA holds 1830 MiB: images alive 655 MiB, rings of all slots 480 MiB, the rest (buffers, readback) 695 MiB
+memory: at 72.34 s ring output of slot 0 grew from 16 to 32 MiB for a request of 64 KiB; the slot keeps 9 dead objects (96 MiB); rings of all slots 272 MiB
+memory: at 74.58 s ring stage of slot 1 grew from 16 to 64 MiB for a request of 35840 KiB; the slot keeps 3 dead objects (16 MiB); rings of all slots 480 MiB

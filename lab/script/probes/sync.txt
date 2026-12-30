@@ -1,0 +1,1 @@
+Logs each kernel wait that took more than 1 s of host time (sync.c): ArbitrateLock, WaitProcessWideKeyAtomic, WaitForAddress and WaitSynchronization, with the thread, the address or the object name, the timeout and the result, the first 300. For a NO_FAILURE run where the game stops, and GUEST_CRASH: a guest thread that waits for a signal that does not come.

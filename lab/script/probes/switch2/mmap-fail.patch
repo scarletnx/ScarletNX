@@ -1,0 +1,109 @@
+diff --git a/src/nx/runtime/main.c b/src/nx/runtime/main.c
+index a3857f413..bda7bdaea 100644
+--- a/src/nx/runtime/main.c
++++ b/src/nx/runtime/main.c
+@@ -687,6 +687,46 @@ void snx_save_before_exit(void) {
+ static void handover_write(void); /* ExecuteProgram's hand-over, written as the program ends */
+ static void switch_tick(void);    /* a program switch's screen (transition_screen), each pass before the first frame */
+ 
++/* LAB PROBE (not a fix, never commit): each second, the failed mmap and mprotect calls that plat_posix.c kept (the
++   first 64 one by one, then their count), and each change of the largest free run of the address space by more than
++   256 MiB (plat_address_space). A walk of the address space that takes more than 2 ms makes the next one wait 10 s */
++#ifndef _WIN32
++extern u64 g_probe_mmap_fail[64][4];
++extern u32 g_probe_mmap_fails;
++static void probe_mmap_fail_tick(u64 now) {
++    static u64 next, was_free, was_mapped;
++    static u32 seen, counted, lines;
++    if (now < next) return;
++    next = now + 1000000000ull;
++    u32 n = __atomic_load_n(&g_probe_mmap_fails, __ATOMIC_RELAXED);
++    for (; seen < n && seen < 64 && __atomic_load_n(&g_probe_mmap_fail[seen][3], __ATOMIC_ACQUIRE); seen++) {
++        u64 w = g_probe_mmap_fail[seen][0];
++        LOG("probe: mmap fail %u: %s at %#llx of %llu KiB, protection %u, errno %u (%s)\n", seen + 1,
++            (w & 0xff) ? "mprotect" : "mmap", (unsigned long long)g_probe_mmap_fail[seen][1],
++            (unsigned long long)(g_probe_mmap_fail[seen][2] >> 10), (unsigned)(w >> 32), (unsigned)(w >> 8 & 0xffffff),
++            strerror((int)(w >> 8 & 0xffffff)));
++    }
++    if (n > 64 && n != counted && lines < 300) {
++        lines++;
++        LOG("probe: mmap fail: %u failed mmap and mprotect calls in all\n", n);
++    }
++    counted = n;
++    u64 mapped = 0, hole = 0, t0 = probe_ns();
++    if (!plat_address_space(&mapped, &hole)) return;
++    u64 took = probe_ns() - t0;
++    if (took > 2000000) next = now + 10000000000ull;
++    if (!was_mapped || (hole > was_free ? hole - was_free : was_free - hole) > (256ull << 20)) {
++        LOG_LIMIT(300,
++                  "probe: mmap free run %llu MiB (was %llu MiB), mapped %llu MiB (was %llu MiB), the walk took %llu "
++                  "us\n",
++                  (unsigned long long)(hole >> 20), (unsigned long long)(was_free >> 20),
++                  (unsigned long long)(mapped >> 20), (unsigned long long)(was_mapped >> 20),
++                  (unsigned long long)(took / 1000));
++        was_free = hole;
++        was_mapped = mapped;
++    }
++}
++#endif
+ /* this long without a new frame is worth a line and a dump; and without progress on the shader loading screen, a
+    line (prepare_wait) */
+ #define STALL_NS ((u64)15000000000u)
+@@ -940,6 +980,9 @@ static void frontend_loop(void) {
+             gpu_report_stall();
+             report_lock_waits();
+         }
++#ifndef _WIN32
++        probe_mmap_fail_tick(probe_ns()); /* LAB PROBE (not a fix, never commit) */
++#endif
+         /* paced at the display's rate, from a schedule: one far behind (a stop in the debugger) starts again */
+         next += period;
+         if (now > next + 100000000u) next = now;
+diff --git a/src/nx/runtime/platform/plat_posix.c b/src/nx/runtime/platform/plat_posix.c
+index 82c729722..bf57117ea 100644
+--- a/src/nx/runtime/platform/plat_posix.c
++++ b/src/nx/runtime/platform/plat_posix.c
+@@ -85,6 +85,43 @@
+ #define MAP_ANONYMOUS MAP_ANON
+ #endif
+ 
++/* LAB PROBE (not a fix, never commit): each failed mmap and mprotect of this file, the first 64, kept for the probe in
++   main.c, which logs them each second. A fault handler calls mprotect, so the record is only atomics and stores: no
++   lock and no log line here. Each record: the call (0 mmap, 1 mprotect) with errno << 8 and the protection << 32, the
++   address, the size, and 1 when it is complete */
++extern u64 g_probe_mmap_fail[64][4];
++extern u32 g_probe_mmap_fails;
++u64 g_probe_mmap_fail[64][4];
++u32 g_probe_mmap_fails;
++static void probe_mmap_fail_note(u64 op, const void* a, size_t size, int prot, int err) {
++    u32 i = __atomic_fetch_add(&g_probe_mmap_fails, 1, __ATOMIC_RELAXED);
++    if (i >= 64) return;
++    g_probe_mmap_fail[i][0] = op | (u64)(u32)err << 8 | (u64)(u32)prot << 32;
++    g_probe_mmap_fail[i][1] = (u64)(uintptr_t)a;
++    g_probe_mmap_fail[i][2] = (u64)size;
++    __atomic_store_n(&g_probe_mmap_fail[i][3], 1, __ATOMIC_RELEASE);
++}
++static void* probe_mmap_fail_mmap(void* a, size_t size, int prot, int flags, int fd, off_t off) {
++    void* r = mmap(a, size, prot, flags, fd, off);
++    if (r == MAP_FAILED) {
++        int err = errno;
++        probe_mmap_fail_note(0, a, size, prot, err);
++        errno = err;
++    }
++    return r;
++}
++static int probe_mmap_fail_mprotect(void* a, size_t size, int prot) {
++    int r = mprotect(a, size, prot);
++    if (r) {
++        int err = errno;
++        probe_mmap_fail_note(1, a, size, prot, err);
++        errno = err;
++    }
++    return r;
++}
++#define mmap(a, size, prot, flags, fd, off) probe_mmap_fail_mmap(a, size, prot, flags, fd, off)
++#define mprotect(a, size, prot) probe_mmap_fail_mprotect(a, size, prot)
++
+ /* ================================================================ threads */
+ /* touches t_plat_posix, which the fault handlers use, before the thread can fault */
+ static void wp_thread_start(void);

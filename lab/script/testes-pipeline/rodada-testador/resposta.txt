@@ -1,0 +1,8 @@
+=== tests/lab_novo.c
+```c
+// SPDX-License-Identifier: GPL-3.0-or-later
+int main(void) { return 0; }
+```
+=== CMAKE
+add_executable(snx-test-lab-novo lab_novo.c)
+add_test(NAME lab_novo COMMAND snx-test-lab-novo)

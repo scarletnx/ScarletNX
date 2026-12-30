@@ -1,0 +1,1 @@
+Logs each host thread start (guest thread, stack size, live host threads, mapped address space, largest free run) and each host thread exit (live count), the first 400 of each. For HOST_THREAD_LIMIT and other failures of a host thread or of the address space.

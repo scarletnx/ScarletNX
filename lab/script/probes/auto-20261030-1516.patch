@@ -1,0 +1,14 @@
+diff --git a/src/nx/runtime/crash.c b/src/nx/runtime/crash.c
+index e2152665..7b6c1be3 100644
+--- a/src/nx/runtime/crash.c
++++ b/src/nx/runtime/crash.c
+@@ -228,3 +228,9 @@ void crash_report(void* host_pc, void* fault, int sig) {
+             WARN("  it noted nothing it was doing (the runtime notes the driver's compiles of the game's pipelines)\n");
+     }
++        /* LAB PROBE (not a fix, never commit): the settings' memory tier and the svc memory fitter's fit value,
++           for the heap/address-space investigation. Both are runtime globals, so the game-thread rule for
++           arguments does not apply (the recompiled code calls no runtime function at a function's entry, so
++           an argument could not be read here; these are not arguments). No game memory is read */
++        LOG("probe: g_settings.memory_gb=%lld\n", (long long)g_settings.memory_gb);
++        LOG("probe: g_hle.svcmem.fit=%lld\n", (long long)g_hle.svcmem.fit);
+     if (mem_reserved()) {

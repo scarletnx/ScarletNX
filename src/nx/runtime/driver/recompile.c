@@ -1124,6 +1124,9 @@ int snx_recompile_game(int argc, char** argv, const SnxPaths* paths) {
         free(folder);
     }
     /* a dump, read in place, else an ExeFS folder or an NRO. An update's dump is its own program; a DLC has none */
+    if (snx_is_file(input) && snx_ends_with_nocase(input, ".nup"))
+        return snx_error("%s is a NUP package, which is not read in place: play it (scarletnx %s), or extract it with "
+                         "-x and give -r its folder", input, input);
     dump = snx_is_file(input) && snx_is_dump(input);
     key_paths = *paths;
     if (keys) key_paths.keys = keys;

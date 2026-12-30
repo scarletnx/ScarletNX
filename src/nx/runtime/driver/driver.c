@@ -562,6 +562,10 @@ static int ensure_romfs(const char** command, const char* folder, const char* na
     size_t size;
     int rc = !source; /* its path did not fit, said */
     if (rc) goto done;
+    if (source && snx_ends_with_nocase(source, ".nup")) { /* never read in place, and not for tmpfs: too large */
+        extract = 1;
+        tmpfs = 0;
+    }
     /* read in place: what an extraction left, here or in tmpfs, taken away; an extracted game's folder with Extract dump
        too, but for Extract to tmpfs */
     if (!extract || (!tmpfs && recorded && snx_extracted_game(source))) {
@@ -1026,6 +1030,10 @@ static int play_dump_at(const char* input, const SnxPaths* paths, unsigned flags
     int programs = 0; /* the application's programs, as its dump says when the dump is read: 0 when not known */
     /* -rx on a dump extracts it, as --extract-container does: -r alone reads it in place */
     int tmpfs = (flags & SNX_TMPFS) != 0, extract = tmpfs || (flags & (SNX_EXTRACT_CONTAINER | SNX_EXTRACT)) != 0;
+#ifdef SNX_IOS
+    /* a dump read in place is mapped whole for the run, which a phone's address space has no room for */
+    extract = 1;
+#endif
     SnxNpdm npdm;
     command[0] = paths->executable;
     command[1] = "--data";
@@ -1044,6 +1052,9 @@ static int play_dump_at(const char* input, const SnxPaths* paths, unsigned flags
             printf("Extract to tmpfs: %s is on %s, not a tmpfs: the dump is read in place\n", root, fs);
             tmpfs = 0;
             extract = (flags & (SNX_EXTRACT_CONTAINER | SNX_EXTRACT)) != 0;
+#ifdef SNX_IOS
+            extract = 1;
+#endif
         }
         free(root);
     }
@@ -1116,6 +1127,10 @@ static int play_dump_at(const char* input, const SnxPaths* paths, unsigned flags
         source = snx_game_source(folder, name, NULL);
         owner = game_id(name);
         goto addon;
+    }
+    if (!prepared && !nro && dump && snx_ends_with_nocase(dump, ".nup")) { /* as in ensure_romfs: extracted, into its folder */
+        extract = 1;
+        tmpfs = 0;
     }
     if (!prepared && !nro && !out) {
         SnxU64 title, version;

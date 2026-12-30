@@ -1,0 +1,64 @@
+diff --git a/src/gui/apple.m b/src/gui/apple.m
+index 3f37ae2bf..70c79dfee 100644
+--- a/src/gui/apple.m
++++ b/src/gui/apple.m
+@@ -217,6 +217,27 @@ static void uncaught(NSException* e) {
+ }
+ #endif
+ 
++/* LAB PROBE (not a fix, never commit): for the main loop's line each second (runtime/main.c, metal-mem), what Metal
++   holds for the app and its working set, the footprint of the process and what it may still take. Zeros when not iOS */
++void probe_metal_mem(unsigned long long out[4]);
++void probe_metal_mem(unsigned long long out[4]) {
++    out[0] = out[1] = out[2] = out[3] = 0;
++#if TARGET_OS_IPHONE
++    static id<MTLDevice> metal;
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        metal = MTLCreateSystemDefaultDevice();
++    });
++    task_vm_info_data_t info;
++    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
++    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
++        out[2] = info.phys_footprint;
++    out[0] = metal.currentAllocatedSize;
++    out[1] = metal.recommendedMaxWorkingSetSize;
++    out[3] = os_proc_available_memory();
++#endif
++}
++
+ void gui_apple_log_start(void) {
+ #if TARGET_OS_IPHONE
+     @autoreleasepool {
+diff --git a/src/nx/runtime/main.c b/src/nx/runtime/main.c
+index b9f6a772e..39adbc361 100644
+--- a/src/nx/runtime/main.c
++++ b/src/nx/runtime/main.c
+@@ -838,6 +838,27 @@ static void frontend_loop(void) {
+             }
+             memory_floors();
+         }
++#ifdef MODULE_PACK
++        { /* LAB PROBE (not a fix, never commit): metal-mem, each second, the first 900 lines */
++            void probe_metal_mem(unsigned long long out[4]); /* src/gui/apple.m */
++            static u64 probe_next;
++            static u32 probe_lines;
++            static unsigned long long probe_was, probe_peak;
++            u64 probe_now = probe_ns();
++            if (probe_now >= probe_next && probe_lines < 900) {
++                unsigned long long v[4];
++                probe_next = probe_now + 1000000000ull;
++                probe_metal_mem(v);
++                if (v[0] > probe_peak) probe_peak = v[0];
++                if (probe_lines++)
++                    LOG("probe: metal %llu of %llu MiB (%lld MiB in 1 s, the peak %llu MiB), footprint %llu MiB, may "
++                        "still take %llu MiB\n",
++                        v[0] >> 20, v[1] >> 20, (long long)(v[0] >> 20) - (long long)(probe_was >> 20),
++                        probe_peak >> 20, v[2] >> 20, v[3] >> 20);
++                probe_was = v[0];
++            }
++        }
++#endif
+         /* a paused game shows nothing new, and isn't stalled; nor is one that waits for the keyboard's box */
+         if (shown != frames || paused || overlay_keyboard_shown()) {
+             frames = shown;

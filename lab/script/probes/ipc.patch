@@ -1,0 +1,70 @@
+diff --git a/src/nx/hle/kernel/ipc.c b/src/nx/hle/kernel/ipc.c
+index fd78420c..2a23f4bc 100644
+--- a/src/nx/hle/kernel/ipc.c
++++ b/src/nx/hle/kernel/ipc.c
+@@ -59,8 +59,65 @@ static void ring_set(u32 seq, u32 kind, const char* name, u32 type, u32 cmd, con
+ /* each request takes the next entry, served or not; the number it returns names it */
+ static u32 ring_claim(void) { return atomic_fetch_add_explicit(&g_hle.ipc.ring_n, 1, memory_order_relaxed); }
++/* LAB PROBE (not a fix, never commit): the count of each service command, which the first served command after each
++   10 s logs and sets back to zero. A slot is free while its key is 0. A hash of the name and the command is the key */
++#define PROBE_IPC_N 1024
++static struct {
++    u64 key;
++    const char* name;
++    u32 cmd, n;
++} g_probe_ipc[PROBE_IPC_N];
++static u64 g_probe_ipc_next;
++static void probe_ipc_count(const char* name, u32 cmd, u64 now) {
++    u64 key = snx_fnv_step(snx_fnv_step(SNX_FNV_BASIS, (u64)(uintptr_t)name), cmd) | 1;
++    u64 next = __atomic_load_n(&g_probe_ipc_next, __ATOMIC_RELAXED);
++    for (u32 i = 0, at = (u32)(key >> 7) % PROBE_IPC_N; i < 16; i++, at = (at + 1) % PROBE_IPC_N) {
++        u64 seen = __atomic_load_n(&g_probe_ipc[at].key, __ATOMIC_ACQUIRE);
++        if (!seen) {
++            u64 none = 0;
++            if (__atomic_compare_exchange_n(&g_probe_ipc[at].key, &none, key, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++                __atomic_store_n(&g_probe_ipc[at].cmd, cmd, __ATOMIC_RELAXED);
++                __atomic_store_n(&g_probe_ipc[at].name, name, __ATOMIC_RELEASE);
++                seen = key;
++            } else
++                seen = none;
++        }
++        if (seen == key) {
++            __atomic_add_fetch(&g_probe_ipc[at].n, 1, __ATOMIC_RELAXED);
++            break;
++        }
++    }
++    if (!next) {
++        __atomic_compare_exchange_n(&g_probe_ipc_next, &next, now + 10000000000ull, 0, __ATOMIC_RELAXED,
++                                    __ATOMIC_RELAXED);
++        return;
++    }
++    if (now < next || !__atomic_compare_exchange_n(&g_probe_ipc_next, &next, now + 10000000000ull, 0, __ATOMIC_RELAXED,
++                                                   __ATOMIC_RELAXED))
++        return;
++    for (u32 at = 0; at < PROBE_IPC_N; at++) {
++        const char* sname = __atomic_load_n(&g_probe_ipc[at].name, __ATOMIC_ACQUIRE);
++        u32 n = sname ? __atomic_exchange_n(&g_probe_ipc[at].n, 0, __ATOMIC_RELAXED) : 0;
++        if (n)
++            LOG_LIMIT(3000, "probe: ipc count in 10 s: %s cmd %u x%u\n", sname,
++                      __atomic_load_n(&g_probe_ipc[at].cmd, __ATOMIC_RELAXED), n);
++    }
++}
+ /* rewrites entry seq, unless 32 later requests have taken its slot meanwhile (a service that ran long). Each request
+    stores its fields, and only a crash report formats them: a text entry cost two vsnprintf calls a request */
+ static void ring_set(u32 seq, u32 kind, const char* name, u32 type, u32 cmd, const u32* in, u32 rc, const char* what) {
++    { /* LAB PROBE (not a fix, never commit): the time of each served command, and the commands above 5 ms */
++        static _Thread_local u64 probe_t0;
++        if (kind == IPC_REC_RUNNING)
++            probe_t0 = probe_ns();
++        else if (kind == IPC_REC_SERVED && probe_t0) {
++            u64 now = probe_ns(), took = now - probe_t0;
++            probe_t0 = 0;
++            if (took > 5000000)
++                LOG_LIMIT(300, "probe: ipc slow %s cmd %u took %llu.%03llu ms (rc %x)\n", name, cmd,
++                          (unsigned long long)(took / 1000000), (unsigned long long)(took / 1000 % 1000), rc);
++            probe_ipc_count(name, cmd, now);
++        }
++    }
+     IpcRec* r = &g_hle.ipc.ring[seq & 31];
+     if (atomic_load_explicit(&g_hle.ipc.ring_n, memory_order_relaxed) - seq > 32) return;
+     r->name = name;

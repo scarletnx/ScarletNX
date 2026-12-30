@@ -1,0 +1,150 @@
+diff --git a/src/nx/hle/services/audren.c b/src/nx/hle/services/audren.c
+index cb1bf5a00..441cb3089 100644
+--- a/src/nx/hle/services/audren.c
++++ b/src/nx/hle/services/audren.c
+@@ -77,6 +77,11 @@ void audren_volume(float gain) {
+     pm_unlock(&g_host.audren.lk);
+ }
+ 
++/* LAB PROBE (not a fix, never commit): the updates of each second, and what audren_tick gave the host. audren_tick
++   logs one line each second while a renderer plays, the first 900 */
++static u32 g_probe_ar_updates, g_probe_ar_failed, g_probe_ar_max_us, g_probe_ar_frames, g_probe_ar_full,
++    g_probe_ar_empty, g_probe_ar_min_queued = UINT32_MAX;
++static u64 g_probe_ar_next;
+ /* RequestUpdate: the input read into the state and the output written by audren_state_update, whose failures are
+    the renderer's results (InvalidUpdateInfo 41, InsufficientBuffer 4) */
+ int audren_update(u32 id, u64 in, u64 in_size, u64 out, u64 out_size) {
+@@ -85,9 +90,17 @@ int audren_update(u32 id, u64 in, u64 in_size, u64 out, u64 out_size) {
+     u32 rev;
+     R_UNLESS(r, SNX_RC_AUDIO_INVALID_HANDLE);
+     R_UNLESS(in && out && in_size >= 0x40, SNX_RC_AUDIO_INVALID_UPDATE_INFO); /* not even an update's header */
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit) */
+     pm_lock(&g_host.audren.lk);
+     rc = audren_state_update(r->s, GP(in), in_size, GP(out), out_size);
+     pm_unlock(&g_host.audren.lk);
++    { /* LAB PROBE: the count, the failures and the longest update */
++        u32 us = (u32)((probe_ns() - probe_t0) / 1000), seen = __atomic_load_n(&g_probe_ar_max_us, __ATOMIC_RELAXED);
++        __atomic_add_fetch(&g_probe_ar_updates, 1, __ATOMIC_RELAXED);
++        if (rc < 0) __atomic_add_fetch(&g_probe_ar_failed, 1, __ATOMIC_RELAXED);
++        while (us > seen && !__atomic_compare_exchange_n(&g_probe_ar_max_us, &seen, us, 1, __ATOMIC_RELAXED,
++                                                         __ATOMIC_RELAXED)) {}
++    }
+     if (rc == -41) R_THROW(SNX_RC_AUDIO_INVALID_UPDATE_INFO);
+     if (rc == -4) R_THROW(SNX_RC_AUDIO_INSUFFICIENT_BUFFER);
+     R_UNLESS(rc >= 0, SNX_RC_AUDIO_OPERATION_FAILED);
+@@ -116,12 +129,18 @@ void audren_tick(void) {
+         u32 queued = plat_audio_queued(r->out);
+         /* stereo s16: the bytes the device still holds, in milliseconds of audio */
+         [[maybe_unused]] double ms = (double)queued / ((double)r->s->rate * 4.0) * 1000.0;
++        { /* LAB PROBE (not a fix, never commit): the host queue as the renderer finds it */
++            if (queued < g_probe_ar_min_queued) g_probe_ar_min_queued = queued;
++            if (!queued && r->out_started) g_probe_ar_empty++;
++            if (queued > r->s->rate * 4 / 1000 * AUDREN_MAX_QUEUED_MS)
++                g_probe_ar_full++;
++            else
++                g_probe_ar_frames++;
++        }
+         SNX_PLOT("audio queued ms", ms);
+         /* nothing left on the device while the renderer is playing: the sound stopped for as long as the host took
+            to give it the next frame, which a stalled run's audio shows as a click */
+         SNX_PLOT("audio underruns", r->out_started && !queued ? 1.0 : 0.0);
+-        SNX_PLOT("audio queued ms", (double)queued / ((double)r->s->rate * 4.0) * 1000.0); /* stereo s16 */
+-        SNX_PLOT("audio underruns", r->out_started && !queued ? 1.0 : 0.0); /* the play nothing left to give it */
+         if (queued > r->s->rate * 4 / 1000 * AUDREN_MAX_QUEUED_MS) continue;
+         snx_le16_array(stereo, (size_t)r->s->frame * 2); /* the host plays little-endian samples, as audout's are */
+         plat_audio_queue(r->out, stereo, bytes);
+@@ -131,6 +150,26 @@ void audren_tick(void) {
+         }
+     }
+     pm_unlock(&g_host.audren.lk);
++    { /* LAB PROBE (not a fix, never commit): one line each second. Only audren_tick changes the tick counters, and
++         one thread runs it */
++        u64 now = probe_ns();
++        if (!g_probe_ar_next) g_probe_ar_next = now + 1000000000ull;
++        if (now >= g_probe_ar_next) {
++            u32 updates = __atomic_exchange_n(&g_probe_ar_updates, 0, __ATOMIC_RELAXED);
++            g_probe_ar_next = now + 1000000000ull;
++            if (updates || g_probe_ar_frames)
++                LOG_LIMIT(900,
++                          "probe: audio renderer in 1 s: %u updates (%u failed, longest %u us), %u frames to the host, "
++                          "%u skipped with the host queue full, %u ticks with the host queue empty, least queued %u "
++                          "bytes\n",
++                          updates, __atomic_exchange_n(&g_probe_ar_failed, 0, __ATOMIC_RELAXED),
++                          __atomic_exchange_n(&g_probe_ar_max_us, 0, __ATOMIC_RELAXED), g_probe_ar_frames,
++                          g_probe_ar_full, g_probe_ar_empty,
++                          g_probe_ar_min_queued == UINT32_MAX ? 0 : g_probe_ar_min_queued);
++            g_probe_ar_frames = g_probe_ar_full = g_probe_ar_empty = 0;
++            g_probe_ar_min_queued = UINT32_MAX;
++        }
++    }
+ }
+ 
+ /* ============================================================ save states */
+diff --git a/src/nx/nn/audio.c b/src/nx/nn/audio.c
+index f987a209c..d3a8e5a01 100644
+--- a/src/nx/nn/audio.c
++++ b/src/nx/nn/audio.c
+@@ -270,6 +270,11 @@ void nnaudio_stop_out(CPU* c, u64 out) {
+     pm_unlock(&g_host.audio.lk);
+ }
+ 
++/* LAB PROBE (not a fix, never commit): the appends of each second to all the outs, with the queue depth that each
++   append found, logged by the first append after the second, the first 900 lines */
++static u32 g_probe_ao_appends, g_probe_ao_full, g_probe_ao_dry, g_probe_ao_max, g_probe_ao_min = UINT32_MAX,
++    g_probe_ao_last;
++static u64 g_probe_ao_next, g_probe_ao_released;
+ /* the AudioOutBuffer's samples copied to the host now, so the guest owns its memory again once the buffer is
+    released; its length in frames sets when that is. False for a full ring, as the SDK answers BufferRingFull */
+ int nnaudio_append_out_buffer(CPU* c, u64 out, u64 buffer) {
+@@ -285,6 +290,15 @@ int nnaudio_append_out_buffer(CPU* c, u64 out, u64 buffer) {
+     for (i = 0; i < OUT_BUFFER_SIZE / 8; i++) d[i] = snx_ld_le64(hook_host(c, buffer + 8 * i));
+     samples = d[1], capacity = d[2], size = d[3], offset = d[4];
+     q = out_lock(out, "AppendAudioOutBuffer");
++    if (q) { /* LAB PROBE (not a fix, never commit): under the audio lock, which each append takes */
++        u32 depth = q->nqueued;
++        g_probe_ao_appends++;
++        g_probe_ao_last = depth;
++        if (!depth && q->started) g_probe_ao_dry++;
++        if (depth > g_probe_ao_max) g_probe_ao_max = depth;
++        if (depth < g_probe_ao_min) g_probe_ao_min = depth;
++        if (q->nreleased + q->nqueued >= AUDOUT_BUFFERS) g_probe_ao_full++;
++    }
+     if (!q || q->nreleased + q->nqueued >= AUDOUT_BUFFERS) {
+         pm_unlock(&g_host.audio.lk);
+         return 0;
+@@ -313,7 +327,27 @@ int nnaudio_append_out_buffer(CPU* c, u64 out, u64 buffer) {
+             WARN_LIMIT(4, "audio: buffer %#llx (%llu bytes at offset %llu) isn't readable, played as silence\n",
+                        (unsigned long long)samples, (unsigned long long)size, (unsigned long long)offset);
+     }
++    /* LAB PROBE (not a fix, never commit): one line each second, the values taken under the lock */
++    u64 probe_now = probe_ns(), probe_released = g_probe_ao_released;
++    u32 probe_say = 0, probe_v[6] = {0};
++    if (!g_probe_ao_next) g_probe_ao_next = probe_now + 1000000000ull;
++    if (probe_now >= g_probe_ao_next) {
++        probe_say = 1;
++        probe_v[0] = g_probe_ao_appends, probe_v[1] = g_probe_ao_full, probe_v[2] = g_probe_ao_dry;
++        probe_v[3] = g_probe_ao_max, probe_v[4] = g_probe_ao_min == UINT32_MAX ? 0 : g_probe_ao_min;
++        probe_v[5] = g_probe_ao_last;
++        g_probe_ao_appends = g_probe_ao_full = g_probe_ao_dry = g_probe_ao_max = 0;
++        g_probe_ao_min = UINT32_MAX;
++        g_probe_ao_released = 0;
++        g_probe_ao_next = probe_now + 1000000000ull;
++    }
+     pm_unlock(&g_host.audio.lk);
++    if (probe_say) /* LAB PROBE */
++        LOG_LIMIT(900,
++                  "probe: audio out in 1 s: %u appends (%u refused as full), queue depth at append %u to %u, last %u, "
++                  "%u appends to an empty started queue, %llu buffers released to the game\n",
++                  probe_v[0], probe_v[1], probe_v[4], probe_v[3], probe_v[5], probe_v[2],
++                  (unsigned long long)probe_released);
+     return 1;
+ }
+ 
+@@ -326,6 +360,7 @@ u64 nnaudio_get_released_out_buffer(CPU* c, u64 out) {
+         buffer = q->tag[q->first];
+         q->first = (q->first + 1) % AUDOUT_BUFFERS;
+         q->nreleased--;
++        g_probe_ao_released++; /* LAB PROBE (not a fix, never commit): under the audio lock */
+     }
+     pm_unlock(&g_host.audio.lk);
+     return buffer;

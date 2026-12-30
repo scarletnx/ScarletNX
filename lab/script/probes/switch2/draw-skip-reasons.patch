@@ -1,0 +1,95 @@
+diff --git a/src/nx/gpu/vk/render.c b/src/nx/gpu/vk/render.c
+index eb1bc679e..97c6d93fe 100644
+--- a/src/nx/gpu/vk/render.c
++++ b/src/nx/gpu/vk/render.c
+@@ -5740,6 +5740,41 @@ static const char* predraw_run(const DsState* ds, const DrawCall* dc, DrawOwner*
+     draw_forget(); /* the next draw keeps nothing of these two */
+     return saved ? NULL : "had its save draw skipped (the log says why above)";
+ }
++/* LAB PROBE (draw-skip-reasons, not a fix, never commit): the draws skipped with no log line of their own, by
++   reason, for ~/snx-lab/logcls. Once in 600 presents a line with the count of each */
++enum { PROBE_SKIP_SHADERS, PROBE_SKIP_TEXTURE_FS, PROBE_SKIP_NO_TARGET, PROBE_SKIPS };
++static u64 g_probe_skips[PROBE_SKIPS];
++static void probe_skips_log(void) {
++    static u32 said = ~0u;
++    if (g_vk_present % 600 || said == g_vk_present) return;
++    said = g_vk_present;
++    LOG("probe: draw-skip counts at present %u: shaders=%llu texture-no-fs=%llu no-target=%llu (of %llu skipped)\n",
++        g_vk_present, (unsigned long long)g_probe_skips[PROBE_SKIP_SHADERS],
++        (unsigned long long)g_probe_skips[PROBE_SKIP_TEXTURE_FS],
++        (unsigned long long)g_probe_skips[PROBE_SKIP_NO_TARGET], (unsigned long long)g_vk_skipped);
++}
++/* the stage draw_shaders (or mesh_shaders) found without a shader, in its own order, and that program's address */
++static const char* probe_skip_stage(const DsState* ds, const DrawShaders* s, int texture, u64* addr) {
++    const DsPrograms* p = &ds->prog;
++    int tes_on = p->on >> 3 & 1, gs_on = p->on >> 4 & 1;
++    *addr = 0;
++    if (texture) return s->vs ? "draw-texture-fragment" : "draw-texture-vertex";
++    if (s->mesh) {
++        *addr = !s->vs || s->vs->failed ? p->mesh : p->task;
++        return !s->vs || s->vs->failed ? "mesh" : "task";
++    }
++    *addr = p->code[1];
++    if (!s->vs) return "vertex-or-setup";
++    if (s->vs->failed) return "vertex";
++    *addr = p->code[2];
++    if (tes_on && (!s->tcs || s->tcs->failed)) return "tessellation-control";
++    *addr = p->code[3];
++    if (tes_on && (!s->tes || s->tes->failed)) return "tessellation-evaluation";
++    *addr = p->code[4];
++    if (gs_on && (!s->gs || s->gs->failed)) return "geometry";
++    *addr = 0;
++    return "unknown";
++}
+ void vk_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
+     SNX_ZONE(z, "draw");
+     int heaps = g_vk.has_descriptor_heaps;
+@@ -5773,6 +5808,7 @@ static void render_draw_main(const DsState* ds, const DrawCall* dc, DrawOwner* o
+     VkDescriptorSet bset[3];
+     if (!count || !instances) return;
+     vk_frame_check();
++    probe_skips_log(); /* LAB PROBE (draw-skip-reasons) */
+     g_mesh_first = VK_NULL_HANDLE; /* an indirect mesh draw's first group is this draw's (mesh_indirect) */
+     g_memh_draw++;                 /* and so are the handles from memory (memh_handle) */
+     /* an Ounce's mesh draw: the mesh program reads the vertex stage's set and push constants and has bindings of its
+@@ -5841,6 +5877,13 @@ retry:
+                 draw_differs("shaders");
+                 draw_drop(found);
+             }
++            { /* LAB PROBE (draw-skip-reasons) */
++                u64 probe_at;
++                const char* probe_stage = probe_skip_stage(ds, &made, texture != NULL, &probe_at);
++                g_probe_skips[PROBE_SKIP_SHADERS]++;
++                LOG_LIMIT(20, "probe: draw-skip shaders: stage %s program %llx (topology %u, mesh %d, kept %d)\n",
++                          probe_stage, (unsigned long long)probe_at, draw_topo, mesh, kept);
++            }
+             g_vk_skipped++;
+             return;
+         }
+@@ -6098,7 +6141,14 @@ retry:
+             }
+             fs = made;
+         }
+-        if (texture && !fs) { g_vk_skipped++; return; }
++        if (texture && !fs) {
++            /* LAB PROBE (draw-skip-reasons) */
++            g_probe_skips[PROBE_SKIP_TEXTURE_FS]++;
++            LOG_LIMIT(20, "probe: draw-skip texture-no-fs: the DrawTexture fragment shader wasn't made (%u targets)\n",
++                      (unsigned)n);
++            g_vk_skipped++;
++            return;
++        }
+         if (fs && fs->failed) {
+             LOG_LIMIT(4, "vulkan: the fragment program at %llx isn't translated (%s): draw skipped\n",
+                       (unsigned long long)ds->prog.code[5], fs->si.first_unsupported);
+@@ -6148,6 +6198,10 @@ retry:
+                  (tcs && (tcs->si.gbuf_wmask || tcs->si.nimg)) ||
+                  (tes && (tes->si.gbuf_wmask || tes->si.nimg)) || (gs && (gs->si.gbuf_wmask || gs->si.nimg));
+     if (!n && !zt && !xfb_on && !stores) {
++        /* LAB PROBE (draw-skip-reasons) */
++        g_probe_skips[PROBE_SKIP_NO_TARGET]++;
++        LOG_LIMIT(20, "probe: draw-skip no-target: no target, capture or store (vs %llx fs %llx)\n",
++                  (unsigned long long)ds->prog.code[1], (unsigned long long)ds->prog.code[5]);
+         g_vk_skipped++;
+         return;
+     }

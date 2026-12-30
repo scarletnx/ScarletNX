@@ -1,0 +1,2 @@
+Logs the registers x0 to x30, sp and NZCV before each game instruction at an address in SNX_PROBE_PCS (hex, with commas), the first 2000 times. The recompiler puts a call to the runtime before each listed instruction, so the game must be recompiled with the variable set. Step 6d does this, and recompiles the game again without it after the measure.
+Use it only through step 6d, when the investigation asks for a register at an address of the game code ("w9 at e2b6164").

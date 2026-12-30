@@ -1,0 +1,54 @@
+diff --git a/src/nx/gpu/vk/render.c b/src/nx/gpu/vk/render.c
+index 1465af147..554c3da25 100644
+--- a/src/nx/gpu/vk/render.c
++++ b/src/nx/gpu/vk/render.c
+@@ -18,6 +18,7 @@
+ #include "nx/gpu/shader/shader.h"
+ #include "nx/hle/services/nvdrv.h"
+ #include "nx/runtime/platform/log.h"
++#include "nx/runtime/platform/plat.h"
+ #include "nx/gpu/vk/vk.h"
+ #include "nx/gpu/vk/descriptors.h"
+ #include "nx/gpu/nvn/nvn_blend.h"
+@@ -3132,6 +3133,33 @@ void vk_render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
+     render_draw(ds, dc, o);
+     SNX_ZONE_END(z);
+ }
++/* probe ntex (lab only, never committed): the draws whose fragment program has more than 16 texture slots or an
++   indexed one, each second; SNX_PROBE_DROP_TEX=N skips each draw with more than N slots */
++static int probe_ntex(const VkSh* fs) {
++    static u64 at, draws, over16, indexed, dropped;
++    static int drop = -2;
++    if (drop == -2) {
++        const char* e = getenv("SNX_PROBE_DROP_TEX");
++        drop = e && *e ? atoi(e) : -1;
++    }
++    int n = fs ? fs->si.ntex : 0, ix = 0;
++    for (int i = 0; fs && i < n; i++) ix |= (fs->si.tex[i].flags & SNX_TEX_INDEXED) != 0;
++    draws++;
++    over16 += n > 16;
++    indexed += ix;
++    int skip = drop >= 0 && n > drop;
++    dropped += skip;
++    u64 now = plat_ns();
++    if (!at) at = now;
++    if (now - at >= 1000000000u) {
++        LOG("probe: ntex %llu draws, %llu with more than 16 texture slots, %llu with an indexed one, %llu dropped\n",
++            (unsigned long long)draws, (unsigned long long)over16, (unsigned long long)indexed,
++            (unsigned long long)dropped);
++        at = now;
++        draws = over16 = indexed = dropped = 0;
++    }
++    return skip;
++}
+ static void render_draw(const DsState* ds, const DrawCall* dc, DrawOwner* o) {
+     DrawCall normalized;
+     if (dc->xfb_control) {
+@@ -3238,6 +3266,7 @@ retry:
+             }
+             fs = made;
+         }
++        if (probe_ntex(sh.fs0)) return;
+         if (fs && fs->failed) {
+             LOG_LIMIT(4, "vulkan: the fragment program at %llx isn't translated (%s): draw skipped\n",
+                       (unsigned long long)ds->prog.code[5], fs->si.first_unsupported);

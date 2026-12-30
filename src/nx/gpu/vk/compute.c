@@ -94,7 +94,7 @@ typedef struct {
     GpOps ops;
     GpOp op[VK_GP_OPS];
 } CsBatch;
-#define CS_PENDING 3
+#define CS_PENDING 8
 static CsBatch g_pend[CS_PENDING];
 static u32 g_phead, g_ptail; /* batches put aside, landed */
 /* the current batch's dispatches' references to their logs (CsBatch.logs) */
@@ -478,17 +478,18 @@ static const char* const cs_wait_plot[CS_WAIT_N] = {
     "vk pipe compute wait land ms per wait",
     "vk pipe compute wait game ms per wait",
 };
-/* why: the short reason from the caller. kind: the wait's plot kind */
-static void cs_wait(u64 value, [[maybe_unused]] const char* why, int kind) {
+/* why: the short reason from the caller. kind: the wait's plot kind. file and line: the caller's site, for vk_wait_site */
+static void cs_wait(u64 value, [[maybe_unused]] const char* why, int kind, const char* file, int line) {
     u64 t0 = plat_ns();
     SNX_ZONE_C(z, "vk compute wait", 0xb05252);
     SNX_ZONE_TEXT(z, "kind %u: %s, gate %llu", (unsigned)kind, why, (unsigned long long)value);
     SNX_ZONE_VALUE(z, value);
-    gpu_wait_note("a compute batch", value);
+    int mine = gpu_wait_note("a compute batch", value);
     vk_wait_semaphore(g_vk_csem, value);
     gpu_wait_note(NULL, 0);
     u64 ns = plat_ns() - t0;
     atomic_fetch_add_explicit(&g_vk_cs_wait_ns, ns, memory_order_relaxed);
+    if (mine) vk_wait_site(file, line, ns);
     SNX_PLOT(cs_wait_plot[kind], (double)ns / 1e6);
 }
 /* the arena's results into guest memory, after its batch is done: of a logged one the bytes its dispatch wrote, each
@@ -535,7 +536,7 @@ static void cs_any_update(void) {
 static void cs_land_oldest(void) {
     CsBatch* b = &g_pend[g_ptail % CS_PENDING];
     int was = g_landing;
-    cs_wait(b->cval, "the oldest pending batch has to land", CS_WAIT_PENDING);
+    cs_wait(b->cval, "the oldest pending batch has to land", CS_WAIT_PENDING, __FILE__, __LINE__);
     g_landing = 1;
     vk_gpuprof_compute_land(&b->ops);
     cs_write_back(b->ar_mem, b->ar_ptr, b->org, b->out, b->nout);
@@ -631,7 +632,7 @@ static void cs_land(void) {
     if (!g_recording && !g_inflight) return;
     g_landing = 1;
     cs_submit();
-    cs_wait(atomic_load_explicit(&g_cval, memory_order_relaxed), "landing the current batch", CS_WAIT_LAND);
+    cs_wait(atomic_load_explicit(&g_cval, memory_order_relaxed), "landing the current batch", CS_WAIT_LAND, __FILE__, __LINE__);
     g_inflight = 0;
     vk_gpuprof_compute_land(&g_ops);
     cs_write_back(g_ar_mem, g_ar_ptr, g_org, g_out, g_nout);
@@ -851,8 +852,8 @@ u64 vk_compute_put_aside(void) {
     vk_unlock();
     return gate;
 }
-void vk_compute_wait(u64 value) {
-    if (value) cs_wait(value, "the game asked for a compute result", CS_WAIT_GAME);
+void vk_compute_wait_at(u64 value, const char* file, int line) {
+    if (value) cs_wait(value, "the game asked for a compute result", CS_WAIT_GAME, file, line);
 }
 u64 vk_compute_number(void) { return atomic_load_explicit(&g_cval, memory_order_relaxed) + (g_recording ? 1 : 0); }
 void vk_compute_progress(u64* submitted, u64* done) {

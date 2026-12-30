@@ -1,0 +1,30 @@
+diff --git a/src/common/utilities/overlay.c b/src/common/utilities/overlay.c
+--- a/src/common/utilities/overlay.c
++++ b/src/common/utilities/overlay.c
+@@ -13,6 +13,7 @@
+ #include "common/utilities/c_locale.h"
+ #include "common/utilities/common.h"
+ #include "common/utilities/bits.h"
++#include "common/utilities/log.h"
+ 
+ /* the runtime's (overlay_set_host), none of it until one is given */
+ static const SnxMenuHost g_no_host;
+@@ -1645,6 +1646,18 @@ void overlay_keyboard_show(const OverlayKeyboard* k) {
+     g_overlay.refused = 0;
+     g_overlay.answer = KB_WAITING;
+     atomic_store_explicit(&g_overlay.kb_shown, 1, memory_order_release);
++    {
++        /* LAB PROBE (not a fix, never commit): the simulator's runs with no person type SNX_LAB_TYPE into the box,
++           as a player does, and press OK (SIMCTL_CHILD_SNX_LAB_TYPE of simctl launch) */
++        const char* typed = getenv("SNX_LAB_TYPE");
++        if (typed && *typed) {
++            overlay_keyboard_type(typed);
++            LOG("probe: lab typed \"%s\" into the keyboard's box (%u to %u characters)\n", g_overlay.kb.text,
++                g_overlay.kb.min, g_overlay.kb.max);
++            if (overlay_keyboard_key(OVERLAY_KEY_ENTER) != OVERLAY_KEYBOARD)
++                LOG("probe: lab OK refused: the box needs %u characters\n", g_overlay.kb.min);
++        }
++    }
+     changed();
+ }
+ void overlay_keyboard_hide(u32 ticket) {

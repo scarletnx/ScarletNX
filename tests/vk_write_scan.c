@@ -226,7 +226,7 @@ void vk_uma_ordered(void) { abort(); }
 void vk_uma_writes_abort(void) { abort(); }
 void vk_uma_writes_commit(void) { abort(); }
 void vk_unlock(void) { abort(); }
-void vk_wait_submit(u64 value) { abort(); }
+void vk_wait_submit_at(u64 value, const char* file, int line) { abort(); }
 u64 vk_wlog_again(void) { abort(); }
 int vk_wlog_merge(VkWriteLog* l, u32 part, u32 from, u32 to, VkBuffer src, u64 src_off, VkBuffer dst, u64 dst_off) {
     abort();

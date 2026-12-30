@@ -1,0 +1,88 @@
+diff --git a/src/nx/gpu/vk/cmd.c b/src/nx/gpu/vk/cmd.c
+index 33e222487..9cfebf19c 100644
+--- a/src/nx/gpu/vk/cmd.c
++++ b/src/nx/gpu/vk/cmd.c
+@@ -11,6 +11,7 @@
+ #include "nx/runtime/platform/log.h"
+ #include "nx/gpu/gpu.h"
+ #include "nx/gpu/vk/vk.h"
++extern int g_probe_uab;
+ #include "nx/gpu/vk/descriptors.h"
+ #include "nx/runtime/platform/plat.h"
+ #include "common/utilities/common.h"
+@@ -934,6 +935,7 @@ VkDescriptorPool vk_desc_pool_new(void) {
+     vk_pool_sizes(sz, 1024);
+     ci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+     ci.maxSets = 1024;
++    if (g_probe_uab) ci.flags |= VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+     ci.poolSizeCount = VK_POOL_TYPES;
+     ci.pPoolSizes = sz;
+     VkDescriptorPool p = VK_NULL_HANDLE;
+diff --git a/src/nx/gpu/vk/device.c b/src/nx/gpu/vk/device.c
+index 1e0e281fa..724f67a88 100644
+--- a/src/nx/gpu/vk/device.c
++++ b/src/nx/gpu/vk/device.c
+@@ -10,6 +10,8 @@
+ #include "nx/runtime/platform/plat.h"
+ #include "nx/gpu/gpu.h"
+ #include "nx/gpu/vk/vk.h"
++extern int g_probe_uab;
++int g_probe_uab;
+ #include "nx/gpu/vk/vertex_input.h"
+ #include "nx/gpu/vk/descriptors.h"
+ #include "common/gpu/vk/swapchain.h"
+@@ -686,7 +688,22 @@ static int create_device(void) {
+                                             .shaderOutputLayer = q12.shaderOutputLayer,
+                                             .drawIndirectCount = q12.drawIndirectCount,
+                                             .shaderSampledImageArrayNonUniformIndexing =
+-                                                q12.shaderSampledImageArrayNonUniformIndexing};
++                                                q12.shaderSampledImageArrayNonUniformIndexing,
++                                            .descriptorBindingSampledImageUpdateAfterBind =
++                                                q12.descriptorBindingSampledImageUpdateAfterBind};
++    /* spike uab (lab only): the stage sets update after bind, for the larger sampler limit that comes with it */
++    g_probe_uab = q12.descriptorBindingSampledImageUpdateAfterBind != 0;
++    {
++        VkPhysicalDeviceVulkan12Properties p12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES};
++        VkPhysicalDeviceProperties2 pp2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p12};
++        vkGetPhysicalDeviceProperties2(g_vk.phys, &pp2);
++        LOG("probe: uab %d, update-after-bind limits: %u samplers, %u sampled images, %u uniform buffers, %u storage "
++            "buffers per stage\n",
++            g_probe_uab, p12.maxPerStageDescriptorUpdateAfterBindSamplers,
++            p12.maxPerStageDescriptorUpdateAfterBindSampledImages,
++            p12.maxPerStageDescriptorUpdateAfterBindUniformBuffers,
++            p12.maxPerStageDescriptorUpdateAfterBindStorageBuffers);
++    }
+     /* shaders pick an indexed texture per invocation from an array (SNX_VKB_TEXARRAY) */
+     g_shader_texture_arrays = q12.shaderSampledImageArrayNonUniformIndexing != 0;
+     g_shader_float16 = q12.shaderFloat16 != 0;
+diff --git a/src/nx/gpu/vk/pipeline.c b/src/nx/gpu/vk/pipeline.c
+index 8da79490a..4f310083e 100644
+--- a/src/nx/gpu/vk/pipeline.c
++++ b/src/nx/gpu/vk/pipeline.c
+@@ -16,6 +16,7 @@
+ #include "nx/runtime/platform/plat.h"
+ #include "common/gpu/vk/vk_common.h"
+ #include "nx/gpu/vk/vk.h"
++extern int g_probe_uab;
+ #include "nx/gpu/vk/descriptors.h"
+ #include "nx/gpu/vk/pipeline_file.h"
+ #include "nx/gpu/vk/internal_spv.h"
+@@ -308,6 +309,18 @@ void vk_pipeline_init(void) {
+                 .flags = g_vk.has_descriptor_buffers ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT : 0,
+                 .bindingCount = n,
+                 .pBindings = b};
++            VkDescriptorBindingFlags bf[SNX_VKB_END];
++            VkDescriptorSetLayoutBindingFlagsCreateInfo bfi = {
++                .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO, .bindingCount = n,
++                .pBindingFlags = bf};
++            if (g_probe_uab && !g_vk.has_descriptor_buffers) {
++                for (u32 k = 0; k < n; k++)
++                    bf[k] = b[k].descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
++                                ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT
++                                : 0;
++                dl.flags |= VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
++                dl.pNext = &bfi;
++            }
+             if (!VK_OK(vkCreateDescriptorSetLayout(g_vk.dev, &dl, NULL, &g_vk_dslayout[arrays][s])))
+                 fatal("vulkan: cannot create shader descriptor layout");
+             vk_descriptors_layout(g_vk_dslayout[arrays][s], b, n);

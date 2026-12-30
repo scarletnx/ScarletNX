@@ -1,0 +1,2 @@
+shots-rapidas (Fernando, 2026-11-04): with shot= and shot_every=1, a 320x180 PPM of each frame, named by the frame
+(shot_NNNNN.ppm), to time the tap script of a game. Lab only, never in a round: the readback of each frame slows the GPU.
