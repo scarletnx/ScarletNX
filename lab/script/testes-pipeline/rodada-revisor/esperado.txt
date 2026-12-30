@@ -1,0 +1,14 @@
+plan nivel 1: PROBLEMA (fake, simples): step 2 repeats align_up of bits.h | (fake, claro): step 1 names no value
+saida: 1
+patch nivel 1: OK (fake)
+saida: 0
+patch geral com problema: PROBLEMA (fake): wrong place
+saida: 1
+plan so a pergunta geral: OK (fake)
+saida: 0
+patch do proprio revisor: SEM RESPOSTA: nenhum revisor do nivel 1 respondeu
+saida: 2
+patch local de outro modelo: OK (loc-b)
+saida: 0
+patch do proprio revisor local: OK (loc-b)
+saida: 0

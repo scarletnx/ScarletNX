@@ -1,0 +1,55 @@
+diff --git a/src/nx/hle/kernel/debug.c b/src/nx/hle/kernel/debug.c
+index bbb4bccb0..c55a3b043 100644
+--- a/src/nx/hle/kernel/debug.c
++++ b/src/nx/hle/kernel/debug.c
+@@ -150,6 +150,42 @@ static int frames(u64 fp, int wide, u64* out, int max) {
+     }
+     return n;
+ }
++/* LAB PROBE (not a fix, never commit): the memory of each guest frame record, 0x80 bytes from its fp. A function's
++   prologue saves its caller's callee-saved registers there, so the values that a caller had at its call can be read
++   back after the fact (~/snx-lab/logcls/reconstruct_frames.py) */
++static void probe_frames(u64 fp) {
++    int k;
++    for (k = 0; k < 16 && fp && !(fp & 7) && readable(fp, 0x80); k++) {
++        u64 w[16];
++        int i;
++        for (i = 0; i < 16; i++) w[i] = rd(fp + 8 * (u64)i, 1);
++        LOG("probe: frame %d fp=%llx mem=%llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx %llx\n",
++            k, (unsigned long long)fp, (unsigned long long)w[0], (unsigned long long)w[1], (unsigned long long)w[2],
++            (unsigned long long)w[3], (unsigned long long)w[4], (unsigned long long)w[5], (unsigned long long)w[6],
++            (unsigned long long)w[7], (unsigned long long)w[8], (unsigned long long)w[9], (unsigned long long)w[10],
++            (unsigned long long)w[11], (unsigned long long)w[12], (unsigned long long)w[13], (unsigned long long)w[14],
++            (unsigned long long)w[15]);
++        /* the 8 bytes that each word points at, when the word is a mapped guest address (the flag at an object's
++           start, for one) */
++        for (i = 2; i < 16; i++) {
++            char text[65];
++            int n = 0;
++            if (!w[i] || !readable(w[i], 8)) continue;
++            if (!(w[i] & 7))
++                LOG("probe: frame %d word %d %llx -> %016llx\n", k, i, (unsigned long long)w[i],
++                    (unsigned long long)rd(w[i], 1));
++            /* a text there (an abort's condition, function or file), when the bytes are printable */
++            while (n < 64 && readable(w[i] + (u64)n, 1)) {
++                unsigned char ch = (unsigned char)(rd(w[i] + (u64)n, 1) & 0xff);
++                if (!ch || ch < 0x20 || ch > 0x7e) break;
++                text[n++] = (char)ch;
++            }
++            text[n] = 0;
++            if (n >= 4) LOG("probe: frame %d word %d %llx text \"%s\"\n", k, i, (unsigned long long)w[i], text);
++        }
++        fp = w[0];
++    }
++}
+ static void backtrace(int lvl, u64 lr, u64 fp, int wide) {
+     char s[200];
+     u64 f[31];
+@@ -251,6 +287,7 @@ void kernel_dump_regs(CPU* c) {
+         sym_name(c->x[30], ls, sizeof ls);
+         WARN("  pc %s  lr %s\n", ps, ls);
+         backtrace(0, c->x[30], c->x[29], 1);
++        probe_frames(c->x[29]);
+         dump_code(0, "code", c->pc - 0x20, c->pc + 0x20, c->pc);
+         if (!readable(c->pc, 4)) /* a branch to where nothing is mapped: the caller's code says through what */
+             dump_code(0, "code at lr", c->x[30] - 0x20, c->x[30] + 0x20, c->x[30]);

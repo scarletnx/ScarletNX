@@ -1,0 +1,2 @@
+Logs the first 4000 svcGetInfo and svcMapPhysicalMemory calls: arguments, result and the value returned.
+Use it for a failure in the startup of the heap or the address space (GUEST_HEAP_INIT_FAILED, ADDRESS_SPACE_RESERVE_FAILED), and for a crash on memory that is not mapped (GUEST_CRASH): it shows what the game mapped.

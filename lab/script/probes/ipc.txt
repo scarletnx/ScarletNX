@@ -1,0 +1,1 @@
+Logs the count of each IPC command of each service in each 10 s (ipc.c ring_set, the first 3000 lines), and each command that took more than 5 ms of host time, with its result (the first 300). For SERVICE_COMMAND_MISSING, GUEST_CRASH, and a NO_FAILURE run where the game stops: a service that answers late, or a command that the game calls in a loop.

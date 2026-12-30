@@ -1,0 +1,58 @@
+diff --git a/src/nx/gpu/vk/query.c b/src/nx/gpu/vk/query.c
+index 76a07cf3d..59a6507c9 100644
+--- a/src/nx/gpu/vk/query.c
++++ b/src/nx/gpu/vk/query.c
+@@ -37,6 +37,7 @@
+ #include "nx/gpu/vk/query_count_spv.h"
+ #include "nx/gpu/vk/query_predicate_spv.h"
+ #include "nx/runtime/platform/log.h"
++#include "nx/runtime/platform/plat.h"
+ 
+ #define QN    4096 /* segments the ring holds: queries in the pool, and result slots */
+ #define QWAIT 1024 /* a counter's reports queued and not performed yet, at most (the release queue's size) */
+@@ -250,6 +251,27 @@ int vk_query_report(u32 owner, u64 gva, u32 len, u64 ticks) {
+ }
+ /* a report of counter ci being performed, in order: the count of its epoch's segments [first, end), whose copies
+    have run */
++/* probe qvis (lab only, never committed): how many samples-passed reads are zero, and SNX_PROBE_QVIS=1 makes each
++   one large (everything visible) */
++static u64 probe_qv(u64 v) {
++    static u64 at, reads, zeros;
++    static int force = -1;
++    if (force < 0) {
++        const char* e = getenv("SNX_PROBE_QVIS");
++        force = e && *e == '1';
++    }
++    reads++;
++    zeros += !v;
++    u64 now = plat_ns();
++    if (!at) at = now;
++    if (now - at >= 1000000000u) {
++        LOG("probe: qvis %llu reads, %llu zero%s\n", (unsigned long long)reads, (unsigned long long)zeros,
++            force ? " (forced visible)" : "");
++        at = now;
++        reads = zeros = 0;
++    }
++    return force ? 1000000 : v;
++}
+ u64 vk_query_value(u32 ci, u64 first, u64 end) {
+     QCounter* c = &g_qc[ci % QCH];
+     vmaInvalidateAllocation(g_vk.vma, g_qmem, 0, VK_WHOLE_SIZE);
+@@ -263,7 +285,7 @@ u64 vk_query_value(u32 ci, u64 first, u64 end) {
+     if (c->whead != c->wtail) c->wtail++;
+     double area = (double)g_vk_scale * (double)g_vk_scale;
+     u64 v = area == 1.0 ? c->sum : (u64)((double)c->sum / area + 0.5);
+-    return c->sum && !v ? 1 : v;
++    return probe_qv(c->sum && !v ? 1 : v);
+ }
+ 
+ /* the same count, for a read of a report still queued (release.c's vk_release_read) once the copies of its segments
+@@ -281,7 +303,7 @@ u64 vk_query_peek(u32 ci, u64 first, u64 end) {
+         if (g_qown[s % QN] == ci % QCH + 1) sum += snx_le64(g_qres[s % QN]);
+     double area = (double)g_vk_scale * (double)g_vk_scale;
+     u64 v = area == 1.0 ? sum : (u64)((double)sum / area + 0.5);
+-    return sum && !v ? 1 : v;
++    return probe_qv(sum && !v ? 1 : v);
+ }
+ 
+ /* ------------------------------------------------------------ render enable predicates */

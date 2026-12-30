@@ -1,0 +1,19 @@
+diff --git a/src/nx/hle/services/audio.c b/src/nx/hle/services/audio.c
+index a92d216..e28d0da 100644
+--- a/src/nx/hle/services/audio.c
++++ b/src/nx/hle/services/audio.c
+@@ -213,6 +213,14 @@ static int audout_append(SvcObj* self, u64 tag, IpcBuf b) {
+         pm_unlock(&g_host.audio.lk);
+         R_THROW(AUDIO_BUFFER_COUNT_FULL);
+     }
++    if (!q->started) { /* LAB TEST (a theory, never commit): an append starts an out that the game never started */
++        static int n;
++        if (n++ < 3) LOG("probe: audout append starts the out\n");
++        q->started = 1;
++        q->t0 = guest_ns();
++        q->t0_frames = 0;
++        plat_audio_start(q->output, 1);
++    }
+     if (q->started && !q->nqueued) { /* idle until now */
+         q->t0 = guest_ns();
+         q->t0_frames = 0;

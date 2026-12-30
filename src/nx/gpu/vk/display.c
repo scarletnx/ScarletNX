@@ -26,8 +26,11 @@
 #include "nx/runtime/platform/backend.h"
 #include "nx/runtime/platform/log.h"
 #include "nx/runtime/platform/plat_apple.h"
+#include "common/utilities/ascii.h"
+#include "common/utilities/common.h"
 #include "nx/runtime/platform/tracy.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
@@ -72,9 +75,15 @@ static struct {
     _Atomic u64 dropped,
         late;          /* atomic: game frames not shown, and held for a later refresh than their period's, since the
                           stats line before */
+    _Atomic u64 dropped_all, unwatched_all; /* atomic: game frames not shown, and game frames presented with no id or
+                                               with the queue full, since the start */
     int held;          /* under lock: the last game frame presented was held until its refresh */
     /* the thread's own: the last game frame's display time (0 none, or not known to a step), the stats */
     u64 last_game_ns, last_ns;
+    /* the display thread's own: the frame log file, a failed open, the lines since the last count line */
+    FILE* log;
+    int log_failed;
+    u32 nlog;
     /* the thread's own: VK_GOOGLE_display_timing's timings of past_sc's presents not yet looked for, in order */
     VkSwapchainKHR past_sc;
     u32 npast;
@@ -149,9 +158,49 @@ static void stats_line(void) {
     g_dc.n = g_dc.nlat = g_dc.npres = g_dc.ndrawn = 0;
 }
 
+static void frame_log(u64 t, int e) {
+    if (!g_settings.frame_log[0] || g_dc.log_failed) return;
+    if (!g_dc.log) {
+        char path[2048];
+        int n = snprintf(path, sizeof path, "%s%s",
+                         (snx_is_separator(g_settings.frame_log[0]) ||
+                          (snx_is_alpha(g_settings.frame_log[0]) &&
+                           g_settings.frame_log[1] == ':'))
+                             ? "" : g_statedir,
+                         g_settings.frame_log);
+        if (n >= (int)sizeof path) {
+            g_dc.log_failed = 1;
+            WARN("vulkan: frame_log: %s can't be written: no frame log\n", path);
+            return;
+        }
+        g_dc.log = snx_fopen(path, "w");
+        if (!g_dc.log) {
+            g_dc.log_failed = 1;
+            WARN("vulkan: frame_log: %s can't be written: no frame log\n", path);
+            return;
+        }
+        setvbuf(g_dc.log, NULL, _IOFBF, 1 << 20);
+        fprintf(g_dc.log, "# fifo=%d refresh_ns=%llu resolution=%g internal_resolution=%d fps_limit=%s vsync=%d\n",
+                atomic_load_explicit(&g_dc.fifo, memory_order_relaxed),
+                (unsigned long long)backend_display_refresh_ns(), (double)g_settings.resolution_scale,
+                g_settings.internal_resolution, g_settings.fps_limit, g_settings.vsync);
+        LOG("vulkan: frame_log: a line for each game frame goes to %s\n", path);
+    }
+    fprintf(g_dc.log, "%llu %d\n", (unsigned long long)t, e);
+    g_dc.nlog++;
+    if (g_dc.nlog == STATS) {
+        fprintf(g_dc.log, "# dropped=%llu unwatched=%llu\n",
+                (unsigned long long)atomic_load_explicit(&g_dc.dropped_all, memory_order_relaxed),
+                (unsigned long long)atomic_load_explicit(&g_dc.unwatched_all, memory_order_relaxed));
+        fflush(g_dc.log);
+        g_dc.nlog = 0;
+    }
+}
+
 /* p displayed at t (exact to a step when exact): the game's pace may go on, and the stats take it */
 static void displayed(const DPresent* p, u64 t, int exact) {
     if (p->game) {
+        frame_log(t, p->id ? exact : 2);
         if (exact && g_dc.last_game_ns && g_dc.n < STATS) g_dc.interval[g_dc.n++] = t - g_dc.last_game_ns;
         g_dc.last_game_ns = exact ? t : 0;
         if (exact && p->released_ns && t > p->released_ns && g_dc.nlat < STATS)
@@ -296,6 +345,7 @@ u64 vk_display_id(void) {
 
 void vk_display_presented(VkSwapchainKHR sc, u64 id, int game, u64 released_ns, u32 syncpt) {
     if (!id) { /* not watched: its syncpoint after those of the frames still watched */
+        if (game) atomic_fetch_add_explicit(&g_dc.unwatched_all, 1, memory_order_relaxed);
         if (!syncpt) return;
         pm_lock(&g_dc.lock);
         if (atomic_load_explicit(&g_dc.started, memory_order_relaxed) && g_dc.head != g_dc.tail &&
@@ -337,7 +387,8 @@ void vk_display_presented(VkSwapchainKHR sc, u64 id, int game, u64 released_ns, 
         }
         pc_signal(&g_dc.work);
         syncpt = 0;
-    }
+    } else if (game)
+        atomic_fetch_add_explicit(&g_dc.unwatched_all, 1, memory_order_relaxed);
     pm_unlock(&g_dc.lock);
     if (syncpt) syncpt_add_quiet(syncpt, 1); /* unwatched, under vk_lock */
 }
@@ -425,7 +476,10 @@ u64 vk_display_target(u64 period_ns) {
     return ts[0] + (mono - ts[1]);
 }
 
-void vk_display_dropped(void) { atomic_fetch_add_explicit(&g_dc.dropped, 1, memory_order_relaxed); }
+void vk_display_dropped(void) {
+    atomic_fetch_add_explicit(&g_dc.dropped, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_dc.dropped_all, 1, memory_order_relaxed);
+}
 
 void vk_display_fifo(int fifo) { atomic_store_explicit(&g_dc.fifo, fifo, memory_order_relaxed); }
 

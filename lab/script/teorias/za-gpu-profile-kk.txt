@@ -1,0 +1,11 @@
+# Idea 3: vk_gpu_profile=1 wrote no "vulkan: GPU" line on KosmicKrisp on 2026-11-06. The sinal counts those lines.
+titulo: Z-A: o profiler de GPU no KosmicKrisp escreve algo?
+tipo: runtime
+variantes: patch:pr1206 vulkan_driver=kosmickrisp | patch:pr1206 vulkan_driver=kosmickrisp vk_gpu_profile=1
+desempenho: 1
+corridas: 3
+segundos: 120
+roteiro: za-cutscene
+save: novo
+sinal: ^vulkan: GPU
+base: macos

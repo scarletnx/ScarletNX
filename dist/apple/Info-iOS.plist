@@ -35,6 +35,11 @@
 			</array>
 		</dict>
 	</dict>
+	<!-- StikDebug, which turns JIT on: SDL_OpenURL asks whether its link can open -->
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>stikjit</string>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>
@@ -52,6 +57,9 @@
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UIRequiresFullScreen</key>
+	<true/>
+	<!-- on an iPhone with ProMotion, without this key the system caps each layer at 60 Hz -->
+	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>UIStatusBarHidden</key>
 	<true/>

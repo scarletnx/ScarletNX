@@ -1,0 +1,72 @@
+== vez 1
+M001 (regra lab): uma etapa falhou por causa do lab, nao do jogo: 6. probe vma-heaps nao aplica na base: ficou de fora
+M002 (regra lab): uma etapa falhou por causa do lab, nao do jogo: PAROU: o planejador nao respondeu
+M003 (regra plano repetido): tres rodadas seguidas com o mesmo lugar no inicio do plano (src/nx/gpu/vk/cmd.c, src/nx/gpu/vk/surface.c)
+M004 (regra patches fora do plano): todos os patches da rodada mudam so src/nx/runtime/platform/backend/sdl3.c, e o plano deu primeiro src/nx/gpu/vk/cmd.c
+M005 (regra revisor): o revisor recusou todos os 2 patches da rodada (revisor-x)
+M006 (regra experimento repetido): o experimento vk_budget_mb=1024 rodou de novo com o mesmo resultado (IGUAL)
+saida: 0
+== vez 2
+saida: 0
+== MELHORIAS.md
+# Melhorias do pipeline
+
+No fim de cada rodada automatica, o melhorias.py escreve entradas novas, e o aplica_melhoria.py implementa a entrada
+aberta mais antiga: um patch do modelo, a sintaxe e o testa-pipeline.sh, e o commit so quando tudo passa. Uma entrada
+que comeca com "decidir" espera o Fernando. Uma sessao do Claude Code tambem pode implementar uma entrada. Para agir numa entrada: leia a evidencia, mude o arquivo que ela da, rode
+./testa-pipeline.sh, faca o commit e mude o estado para feita (com o hash) ou descartada (com o motivo).
+
+- **M001**, aberta: uma etapa falhou por causa do lab, nao do jogo: 6. probe vma-heaps nao aplica na base: ficou de fora
+  - data: DATA
+  - rodada: 2026-01-01_120000 (ios)
+  - arquivo: lib/historico.sh
+  - evidencia: RM/rodadas-exemplo/2026-01-01_120000/relatorio.md:10
+  - mudanca: refazer o contexto do patch (ajusta_contexto) contra a base desta rodada antes de aplicar, e dizer qual hunk falhou
+  - origem: regra lab
+  - chave: lab:ficou de fora
+  - categoria: Script
+- **M002**, aberta: uma etapa falhou por causa do lab, nao do jogo: PAROU: o planejador nao respondeu
+  - data: DATA
+  - rodada: 2026-01-01_120000 (ios)
+  - arquivo: plan.py
+  - evidencia: RM/rodadas-exemplo/2026-01-01_120000/relatorio.md:11
+  - mudanca: tentar o planejador com o modelo local seguinte antes de parar a rodada
+  - origem: regra lab
+  - chave: lab:parou: o planejador nao respondeu
+  - categoria: Script
+- **M003**, aberta: tres rodadas seguidas com o mesmo lugar no inicio do plano (src/nx/gpu/vk/cmd.c, src/nx/gpu/vk/surface.c)
+  - data: DATA
+  - rodada: 2026-01-01_120000 (ios)
+  - arquivo: plan.py
+  - evidencia: RM/rodadas-exemplo/2026-01-01_120000/plano.json:1 (places[0] e [1] nas rodadas 2026-01-01_100000, 2026-01-01_110000, 2026-01-01_120000)
+  - mudanca: dar ao planejador os planos de antes da mesma falha com o veredito de cada um, e pedir um fato novo quando o plano volta a um lugar que o jogo ja refutou
+  - origem: regra plano repetido
+  - chave: plano-repetido:crash (invalid memory access) in example
+  - categoria: Script
+- **M004**, aberta: todos os patches da rodada mudam so src/nx/runtime/platform/backend/sdl3.c, e o plano deu primeiro src/nx/gpu/vk/cmd.c
+  - data: DATA
+  - rodada: 2026-01-01_120000 (ios)
+  - arquivo: gen_patch.py
+  - evidencia: RM/rodadas-exemplo/2026-01-01_120000/plano.json:1 (e patch-gen-a.diff, patch-gen-b.diff)
+  - mudanca: mandar o gerador comecar pelo primeiro lugar do plano, ou fazer o planejador por primeiro o lugar onde os geradores mexem
+  - origem: regra patches fora do plano
+  - chave: patches-fora-do-plano:src/nx/runtime/platform/backend/sdl3.c
+  - categoria: Script
+- **M005**, aberta: o revisor recusou todos os 2 patches da rodada (revisor-x)
+  - data: DATA
+  - rodada: 2026-01-01_120000 (ios)
+  - arquivo: validate_step.py
+  - evidencia: RM/rodadas-exemplo/2026-01-01_120000/relatorio.md:6
+  - mudanca: comparar as recusas deste revisor com os vereditos do jogo dos mesmos patches (a fila de candidatos), e trocar o revisor ou a pergunta quando ele recusa patches que o jogo aprovou
+  - origem: regra revisor
+  - chave: revisor-recusa-tudo:revisor-x
+  - categoria: Script
+- **M006**, aberta: o experimento vk_budget_mb=1024 rodou de novo com o mesmo resultado (IGUAL)
+  - data: DATA
+  - rodada: 2026-01-01_120000 (ios)
+  - arquivo: lib/experimentos.sh
+  - evidencia: RM/rodadas-exemplo/2026-01-01_120000/tentativas.txt:4
+  - mudanca: no experimentos_da_falha, procurar a chave tambem nos diarios das outras assinaturas do mesmo jogo e plataforma antes de rodar
+  - origem: regra experimento repetido
+  - chave: experimento-repetido:vk_budget_mb=1024
+  - categoria: Script

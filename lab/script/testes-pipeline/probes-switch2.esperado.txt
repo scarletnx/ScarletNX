@@ -1,0 +1,5 @@
+textures: switch2
+_probe-ns pelo caminho: switch2
+nvn, sem porte: probes
+textures fora do Switch 2: probes
+as portadas aplicam na wt-switch2: todas

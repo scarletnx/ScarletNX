@@ -1,0 +1,2 @@
+Logs the memory of each guest frame at a svcBreak or crash (0x80 bytes from each fp), for reconstruct_frames.py.
+Use it for a failure that stops in svcBreak (GUEST_HEAP_INIT_FAILED, GUEST_CRASH, ADDRESS_SPACE_RESERVE_FAILED).

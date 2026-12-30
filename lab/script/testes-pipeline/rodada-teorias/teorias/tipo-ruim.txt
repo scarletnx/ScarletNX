@@ -1,0 +1,3 @@
+titulo: x
+tipo: x
+variantes: opt=1 | opt=2

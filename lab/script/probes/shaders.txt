@@ -1,0 +1,1 @@
+Logs each shader that the translator rejects (pipeline.c sh_spirv, for draws and shipped programs, and compute.c), with stage, hash, code size and reason, and each graphics or compute pipeline that took more than 50 ms to make, the first 300 of each. For GPU_OOM, GPU_DRIVER_CRASH, HOST_ABORT_OOM_OR_DRIVER, and a NO_FAILURE run with missing geometry or stutter.

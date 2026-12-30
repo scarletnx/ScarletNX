@@ -746,6 +746,15 @@ setting Thread stack (MB)
     perf
     help The host stack of each of the game's threads, in MB: a game's deep calls take it. Less leaves address space
     help for more threads where a device has little, and a game that calls very deep may then stop
+setting Metal renderer
+    key metal_renderer
+    label Metal renderer
+    int 0 1
+    default 0
+    startup
+    words Off|On
+    help Apple only: 1 = draw with the native Metal renderer instead of Vulkan. It is experimental, and the
+    help Vulkan renderer stays the default. Other hosts ignore it
 setting GPU pstate
     label GPU clocks held
     key gpu_pstate
@@ -1183,7 +1192,8 @@ setting RenderDoc capture shortcut
     label RenderDoc capture
     set hotkey_set
     help The key that captures the next frame with RenderDoc while RenderDoc is in the game (renderdoc), as
-    help hotkey_help's
+    help hotkey_help's.
+    help On iOS, Metal makes the capture: a .gputrace bundle in Documents. Open it in Xcode.
 setting Mouse shortcut
     key hotkey_mouse
     text 64
@@ -1387,7 +1397,9 @@ setting Vulkan validation layer
     words Off|On|GPU-assisted
     help 1 = the Vulkan validation layer (VK_LAYER_KHRONOS_validation, the Vulkan SDK's) checks every Vulkan call and
     help logs what it finds. It slows the game down a lot, and a missing layer is only a warning. 2 = also GPU-assisted
-    help validation, which finds out-of-bounds and unwritten descriptor accesses in shaders, and is slower again
+    help validation, which finds out-of-bounds and unwritten descriptor accesses in shaders, and is slower again.
+    help On MoltenVK with no layer (iOS), 1 or 2 turn on MoltenVK's debug mode instead: a lost device logs which Metal
+    help encoder faulted, and the programs of each pipeline that encoder bound
 setting Vulkan pipeline cache
     key vk_pipeline_cache
     int 0 1
@@ -1769,6 +1781,16 @@ setting Pipeline stats
     help spills and the others that the driver reports, by the program hashes of the log's lines (a shader corpus file
     help of the program starts with the same first 8 hex digits). Draws that bind shader objects get no rows. On some
     help drivers, pipelines made with it are not the ones in the pipeline cache of runs without it. Empty: none
+setting Frame log
+    key frame_log
+    text 1024
+    default ""
+    startup
+    help A text file that gets a line for each game frame that the display showed or let go: its display time in ns,
+    help then 1 (the time is exact to a step), 0 (not exact) or 2 (let go, not shown in half a second). The
+    help first line, and a line every 600 frames, start with #: the settings of the run, and the frames not shown
+    help and not watched since the start. tools/frame_gate.py judges the file.
+    help A relative path starts at the folder of the game's log. Empty: none
 setting GL call census
     key gl_call_census
     text 1024
@@ -2175,14 +2197,16 @@ setting RenderDoc captures
     startup
     help The path's stem of RenderDoc captures (RenderDoc's library is loaded before the Vulkan instance): the capture
     help key's (hotkey_capture) and the game's menu's of the next frame, and the presents RenderDoc frames names. Empty:
-    help RenderDoc isn't loaded, and a game RenderDoc's program started captures where that program says
+    help RenderDoc isn't loaded, and a game RenderDoc's program started captures where that program says.
+    help On iOS, Metal makes the capture: a .gputrace bundle in Documents. Open it in Xcode.
 setting RenderDoc frames
     key renderdoc_frames
     text 512
     default ""
     startup
     help The presents RenderDoc captures takes, a comma between: N is the Nth present, Ns the first after N seconds of
-    help the scripted input's clock. Empty: none
+    help the scripted input's clock. Empty: none.
+    help On iOS, Metal makes the capture: a .gputrace bundle in Documents. Open it in Xcode.
 needs tracy
 setting Tracy profiler
     key tracy_profiler

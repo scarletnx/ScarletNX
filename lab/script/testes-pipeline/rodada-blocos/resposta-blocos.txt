@@ -1,0 +1,11 @@
+Values in this run: none.
+The rings take twice the size.
+
+FILE: src/nx/ring.c
+<<<<<<< OLD
+3: {
+4:     return n * 2;
+=======
+3: {
+4:     return n;
+>>>>>>> NEW

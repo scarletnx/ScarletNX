@@ -1,0 +1,102 @@
+diff --git a/src/nx/gpu/vk/surface.c b/src/nx/gpu/vk/surface.c
+index 720b4e206..d4e5c13f6 100644
+--- a/src/nx/gpu/vk/surface.c
++++ b/src/nx/gpu/vk/surface.c
+@@ -386,6 +386,46 @@ int vk_rt_same_layout(const Surf* s, u32 w, u32 h, int bl, u32 bh, u32 pitch) {
+     if (!bl) return pitch == s->pitch;
+     return (w * s->f.bpp + 63) / 64 == (s->w * s->f.bpp + 63) / 64 && bl_height(h, bh) == bl_height(s->h, s->bh);
+ }
++/* LAB PROBE (not a fix, never commit): the texture and render target caches. Each eviction of 1 MiB or more (the
++   first 600), and each 5 s the evictions, the lookups, the surfaces made and the hit rate. Lookups only add to counters:
++   texture lookups are the calls of vk_surf_first, render target lookups the calls of rt_create */
++enum { PROBE_CACHES_TEX_LOOK, PROBE_CACHES_TEX_MADE, PROBE_CACHES_RT_LOOK, PROBE_CACHES_RT_MADE, PROBE_CACHES_TEX_EV,
++       PROBE_CACHES_TEX_EV_BYTES, PROBE_CACHES_RT_EV, PROBE_CACHES_RT_EV_BYTES, PROBE_CACHES_N };
++static u64 g_probe_caches[PROBE_CACHES_N];
++static void probe_caches_add(int i, u64 n) { __atomic_add_fetch(&g_probe_caches[i], n, __ATOMIC_RELAXED); }
++static void probe_caches_tick(void) {
++    static u64 next, was[PROBE_CACHES_N], calls;
++    static u32 lines;
++    u64 d[PROBE_CACHES_N], now;
++    if (++calls & 63 || lines >= 180) return;
++    now = probe_ns();
++    if (now < next) return;
++    if (!next) {
++        next = now + 5000000000ull;
++        return;
++    }
++    next = now + 5000000000ull;
++    lines++;
++    for (int i = 0; i < PROBE_CACHES_N; i++) {
++        u64 v = __atomic_load_n(&g_probe_caches[i], __ATOMIC_RELAXED);
++        d[i] = v - was[i];
++        was[i] = v;
++    }
++    LOG("probe: caches in 5 s: textures %llu lookups, %llu made (hit %llu%%), %llu evicted (%llu MiB), %u held (%llu "
++        "MiB); render targets %llu lookups, %llu made (hit %llu%%), %llu evicted (%llu MiB), %u held (%llu MiB)\n",
++        (unsigned long long)d[PROBE_CACHES_TEX_LOOK], (unsigned long long)d[PROBE_CACHES_TEX_MADE],
++        (unsigned long long)(d[PROBE_CACHES_TEX_LOOK] > d[PROBE_CACHES_TEX_MADE]
++                                 ? 100 - d[PROBE_CACHES_TEX_MADE] * 100 / d[PROBE_CACHES_TEX_LOOK]
++                                 : 0),
++        (unsigned long long)d[PROBE_CACHES_TEX_EV], (unsigned long long)(d[PROBE_CACHES_TEX_EV_BYTES] >> 20),
++        g_held[VK_LRU_TEX].n, (unsigned long long)(g_held[VK_LRU_TEX].bytes >> 20),
++        (unsigned long long)d[PROBE_CACHES_RT_LOOK], (unsigned long long)d[PROBE_CACHES_RT_MADE],
++        (unsigned long long)(d[PROBE_CACHES_RT_LOOK] > d[PROBE_CACHES_RT_MADE]
++                                 ? 100 - d[PROBE_CACHES_RT_MADE] * 100 / d[PROBE_CACHES_RT_LOOK]
++                                 : 0),
++        (unsigned long long)d[PROBE_CACHES_RT_EV], (unsigned long long)(d[PROBE_CACHES_RT_EV_BYTES] >> 20),
++        g_held[VK_LRU_RT].n, (unsigned long long)(g_held[VK_LRU_RT].bytes >> 20));
++}
+ /* a surface of w by h pixels with the samples of the sample layout msaa (render targets only: textures have one) */
+ /* s's image (a render target, or a surface of the caches): its create info (vf has to live until it is made), the
+    usage, and the format its storage view takes. It sets what s keeps of them (storage_capable, ms_raw, type, the
+@@ -523,6 +563,7 @@ static Surf* surf_create_(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32
+     row_take(s);
+     surf_changed(gva);
+     if (is_rt) lru_add(s, VK_LRU_RT);
++    if (is_rt) probe_caches_add(PROBE_CACHES_RT_MADE, 1); /* LAB PROBE (not a fix, never commit) */
+     return s;
+ }
+ static Surf* surf_create(u64 gva, u32 w, u32 h, VkFmt f, u32 fkey, u32 bl, u32 bh, u32 pitch, int is_rt, u32 layers,
+@@ -613,9 +654,14 @@ VkImageView vk_rt_attachment(Surf* s, int srgb_write) {
+     return s->att_linear;
+ }
+ 
+-Surf* vk_surf_first(u64 gva) { return g_rows.surf ? g_rows.surf[g_rows.hash[hkey(gva)]] : NULL; }
++Surf* vk_surf_first(u64 gva) {
++    probe_caches_add(PROBE_CACHES_TEX_LOOK, 1); /* LAB PROBE (not a fix, never commit) */
++    probe_caches_tick();
++    return g_rows.surf ? g_rows.surf[g_rows.hash[hkey(gva)]] : NULL;
++}
+ Surf* vk_surf_next(const Surf* s) { return g_rows.surf[g_rows.hnext[s->row]]; }
+ void vk_surf_add(Surf* s) {
++    probe_caches_add(PROBE_CACHES_TEX_MADE, 1); /* LAB PROBE (not a fix, never commit) */
+     row_take(s);
+     surf_changed(s->gva);
+     lru_add(s, VK_LRU_TEX);
+@@ -2274,6 +2320,7 @@ static Surf* rt_create_(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, int depth, u32
+ static Surf* rt_create(u64 gva, u32 w, u32 h, u32 fmt, u32 tile, int depth, u32 pitch, u32 layers, u64 layer_size,
+                        int volume, u32 msaa) {
+     SNX_ZONE(z, "render target");
++    probe_caches_add(PROBE_CACHES_RT_LOOK, 1); /* LAB PROBE (not a fix, never commit) */
+     Surf* s = rt_create_(gva, w, h, fmt, tile, depth, pitch, layers, layer_size, volume, msaa);
+     SNX_ZONE_END(z);
+     return s;
+@@ -2816,6 +2863,18 @@ static u64 tex_give_way(Surf* s, u64 want) {
+ }
+ static u64 surf_evict(Surf* s) {
+     if (s->row && lru_kind(s->row) == VK_LRU_TEX) vk_tex_evicted(s); /* statistics: one made again later counts */
++    { /* LAB PROBE (not a fix, never commit): each eviction, before the surface goes */
++        u64 probe_bytes = s->bytes;
++        for (const Surf* c = s->crop; c; c = c->next) probe_bytes += c->bytes;
++        probe_caches_add(s->is_rt ? PROBE_CACHES_RT_EV : PROBE_CACHES_TEX_EV, 1);
++        probe_caches_add(s->is_rt ? PROBE_CACHES_RT_EV_BYTES : PROBE_CACHES_TEX_EV_BYTES, probe_bytes);
++        if (probe_bytes >= (1u << 20))
++            LOG_LIMIT(600, "probe: cache evicts a %s of %llu KiB, %ux%u x%u, VkFormat %d, at %llx, unused for %u "
++                      "presents, %s\n",
++                      s->is_rt ? "render target" : "texture", (unsigned long long)(probe_bytes >> 10), s->w, s->h,
++                      s->layers, (int)s->f.vk, (unsigned long long)s->gva, g_vk_present - (u32)s->last_used,
++                      lossless(s) ? "lossless" : "lossy");
++    }
+     if (s->is_rt && !(s->gva >> 63)) rtx_del(s->gva);
+     if (s->row) row_unhash(s);
+     u64 bytes = s->bytes;

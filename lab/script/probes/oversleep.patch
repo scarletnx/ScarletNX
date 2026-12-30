@@ -1,0 +1,72 @@
+diff --git a/src/nx/hle/svc/svc.c b/src/nx/hle/svc/svc.c
+index 7bcf054c0..a3bab55a0 100644
+--- a/src/nx/hle/svc/svc.c
++++ b/src/nx/hle/svc/svc.c
+@@ -179,6 +179,42 @@ static u32 start_thread(u32 h) {
+     thread_put(t);
+     return rc;
+ }
++/* LAB PROBE (not a fix, never commit): each second, the svcSleepThread calls with a time, by how much later than asked
++   they came back in host time (below 0.5 ms, 0.5 to 2 ms, 2 to 8 ms, above 8 ms), the time asked and the yields. The
++   sleeping thread that first sees the second over logs the line, after g_klock goes, the first 900 lines */
++#ifndef _WIN32
++static u64 probe_sleep_n[4], probe_sleep_asked, probe_sleep_over, probe_sleep_woken, probe_sleep_yields;
++static u64 probe_sleep_next;
++static u32 probe_sleep_lines;
++static void probe_sleep_note(i64 asked, u64 took) {
++    u64 over = took > (u64)asked ? took - (u64)asked : 0;
++    int b = over < 500000u ? 0 : over < 2000000u ? 1 : over < 8000000u ? 2 : 3;
++    __atomic_add_fetch(&probe_sleep_n[b], 1, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&probe_sleep_asked, (u64)asked, __ATOMIC_RELAXED);
++    __atomic_add_fetch(&probe_sleep_over, over, __ATOMIC_RELAXED);
++    if (took + 100000u < (u64)asked) __atomic_add_fetch(&probe_sleep_woken, 1, __ATOMIC_RELAXED);
++}
++static void probe_sleep_tick(void) {
++    u64 now = probe_ns(), next = __atomic_load_n(&probe_sleep_next, __ATOMIC_RELAXED);
++    if (now < next || __atomic_load_n(&probe_sleep_lines, __ATOMIC_RELAXED) >= 900) return;
++    if (!__atomic_compare_exchange_n(&probe_sleep_next, &next, now + 1000000000ull, 0, __ATOMIC_RELAXED,
++                                     __ATOMIC_RELAXED))
++        return; /* another thread logs this second */
++    u64 n[4], all = 0;
++    for (int b = 0; b < 4; b++) all += n[b] = __atomic_exchange_n(&probe_sleep_n[b], 0, __ATOMIC_RELAXED);
++    u64 asked = __atomic_exchange_n(&probe_sleep_asked, 0, __ATOMIC_RELAXED);
++    u64 over = __atomic_exchange_n(&probe_sleep_over, 0, __ATOMIC_RELAXED);
++    u64 woken = __atomic_exchange_n(&probe_sleep_woken, 0, __ATOMIC_RELAXED);
++    u64 yields = __atomic_exchange_n(&probe_sleep_yields, 0, __ATOMIC_RELAXED);
++    if (!next) return; /* the counts from the start, not from one second */
++    __atomic_add_fetch(&probe_sleep_lines, 1, __ATOMIC_RELAXED);
++    LOG("probe: oversleep in 1 s: %llu sleeps, late by below 0.5 ms %llu, 0.5 to 2 ms %llu, 2 to 8 ms %llu, above 8 ms "
++        "%llu, %llu us late on average for %llu us asked on average, %llu ended early, %llu yields\n",
++        (unsigned long long)all, (unsigned long long)n[0], (unsigned long long)n[1], (unsigned long long)n[2],
++        (unsigned long long)n[3], (unsigned long long)(all ? over / all / 1000 : 0),
++        (unsigned long long)(all ? asked / all / 1000 : 0), (unsigned long long)woken, (unsigned long long)yields);
++}
++#endif
+ /* svcSleepThread: a sleep off the core, or one of the three yields (0 on its core, -1 and -2 to any core) */
+ static void sleep_thread(KThread* t, i64 ns) {
+     int i;
+@@ -192,14 +228,24 @@ static void sleep_thread(KThread* t, i64 ns) {
+         memcpy(t->sleep_x, t->cpu.x, sizeof t->sleep_x);
+     }
+     if (ns > 0) {
++#ifndef _WIN32
++        u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit) */
++#endif
+         pm_lock(&g_host.kernel.klock);
+         t->woken = 0;
+         t->wait_svc = WAIT_SVC_SLEEP;
+         sleep_nl(t, ns);
+         klock_unlock();
++#ifndef _WIN32
++        probe_sleep_note(ns, probe_ns() - probe_t0); /* LAB PROBE */
++        probe_sleep_tick();
++#endif
+         return;
+     }
+     if (ns != 0 && ns != -1 && ns != -2) return;
++#ifndef _WIN32
++    __atomic_add_fetch(&probe_sleep_yields, 1, __ATOMIC_RELAXED); /* LAB PROBE (not a fix, never commit) */
++#endif
+     core_yield(t, ns ? 2 : 0);
+     /* a yield loop with nobody waiting for the core spins: let the host run something else now and then */
+     if ((++t->yields & 63) == 0) plat_yield();

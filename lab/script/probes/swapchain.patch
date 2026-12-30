@@ -1,0 +1,83 @@
+diff --git a/src/nx/gpu/vk/device.c b/src/nx/gpu/vk/device.c
+--- a/src/nx/gpu/vk/device.c
++++ b/src/nx/gpu/vk/device.c
+@@ -2997,5 +2997,6 @@ static void present_fail(const char* what, VkResult r) {
+ int vk_swapchain_create(int kind) {
+     if (g_opt_headless) return 0; /* no WSI calls, even on a resize/recreate path */
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit): swapchain, the time of each create */
+     VkSurfaceCapabilitiesKHR caps;
+     VkResult cr = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_vk.phys, g_vk.surface, &caps);
+     if (cr != VK_SUCCESS) { /* asked again on each present while it fails: said a few times */
+@@ -3204,6 +3205,16 @@ int vk_swapchain_create(int kind) {
+         mode == VK_PRESENT_MODE_MAILBOX_KHR     ? "mailbox"
+         : mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate"
+                                                 : "fifo");
++    { /* LAB PROBE (not a fix, never commit): swapchain */
++        static u32 probe_made;
++        u32 n = atomic_fetch_add_explicit(&probe_made, 1, memory_order_relaxed) + 1;
++        if (n <= 300)
++            LOG("probe: swapchain %u made in %.1f ms at %llu ms: %ux%u for a window of %dx%d, %u images (%u asked, "
++                "the surface takes %u to %u), transform %#x of %#x\n",
++                n, (double)(probe_ns() - probe_t0) / 1e6, (unsigned long long)(probe_ns() / 1000000), ext.width,
++                ext.height, ww, wh, g_vk.sc_count, nimg, caps.minImageCount, caps.maxImageCount, (unsigned)transform,
++                (unsigned)caps.currentTransform);
++    }
+     return 1;
+ }
+ 
+diff --git a/src/nx/gpu/vk/record.c b/src/nx/gpu/vk/record.c
+--- a/src/nx/gpu/vk/record.c
++++ b/src/nx/gpu/vk/record.c
+@@ -610,9 +610,24 @@ static VkResult present_run(const Present* x) {
+     SNX_ZONE(z_queue_present, "vkQueuePresentKHR");
+     pm_lock(&g_vk.sc_lock); /* the swapchain, which the GPU thread acquires from and display.c waits on meanwhile */
+     vk_queue_lock(g_vk.gfx);
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit): swapchain */
+     VkResult r = vkQueuePresentKHR(g_vk.gfx, &pi);
++    u64 probe_took = probe_ns() - probe_t0;
+     vk_queue_unlock(g_vk.gfx);
+     pm_unlock(&g_vk.sc_lock);
++    { /* LAB PROBE (not a fix, never commit): swapchain, each present above 5 ms and each result that is not success */
++        static u32 probe_slow, probe_bad;
++        if (probe_took > 5000000u && atomic_fetch_add_explicit(&probe_slow, 1, memory_order_relaxed) < 600)
++            LOG("probe: swapchain present of image %u took %.1f ms at %llu ms (result %d)\n", x->idx,
++                (double)probe_took / 1e6, (unsigned long long)(probe_ns() / 1000000), (int)r);
++        if (r != VK_SUCCESS && atomic_fetch_add_explicit(&probe_bad, 1, memory_order_relaxed) < 300)
++            LOG("probe: swapchain present of image %u: %s (%d) at %llu ms\n", x->idx,
++                r == VK_SUBOPTIMAL_KHR         ? "VK_SUBOPTIMAL_KHR"
++                : r == VK_ERROR_OUT_OF_DATE_KHR ? "VK_ERROR_OUT_OF_DATE_KHR"
++                : r == VK_ERROR_SURFACE_LOST_KHR ? "VK_ERROR_SURFACE_LOST_KHR"
++                                                 : "another result",
++                (int)r, (unsigned long long)(probe_ns() / 1000000));
++    }
+     /* what held or failed this present: the swapchain's answer, and the refresh it was held until */
+     const char* outcome = r == VK_SUCCESS                    ? "ok"
+                           : r == VK_ERROR_OUT_OF_DATE_KHR    ? "out of date"
+diff --git a/src/nx/gpu/vk/renderer.c b/src/nx/gpu/vk/renderer.c
+--- a/src/nx/gpu/vk/renderer.c
++++ b/src/nx/gpu/vk/renderer.c
+@@ -793,8 +793,24 @@ static void show(Surf* src, u32 fw, u32 fh, u32 transform, int game, u64 release
+         /* no wait: vk_lock is held (guest threads mapping memory take it too), and the game's pace is present_pace's.
+            Every image still on the display or queued for it (FIFO behind) leaves this frame unshown */
++        u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit): swapchain, with the wait for its lock */
+         pm_lock(&g_vk.sc_lock);
+         VkResult r = vkAcquireNextImageKHR(g_vk.dev, g_vk.swapchain, 0, acq, VK_NULL_HANDLE, &idx);
+         pm_unlock(&g_vk.sc_lock);
++        { /* LAB PROBE (not a fix, never commit): swapchain, each acquire above 5 ms and each result that is not success */
++            static u32 probe_slow, probe_bad;
++            u64 probe_took = probe_ns() - probe_t0;
++            if (probe_took > 5000000u && atomic_fetch_add_explicit(&probe_slow, 1, memory_order_relaxed) < 600)
++                LOG("probe: swapchain acquire took %.1f ms at %llu ms (result %d, image %u)\n", (double)probe_took / 1e6,
++                    (unsigned long long)(probe_ns() / 1000000), (int)r, idx);
++            if (r != VK_SUCCESS && r != VK_NOT_READY && r != VK_TIMEOUT &&
++                atomic_fetch_add_explicit(&probe_bad, 1, memory_order_relaxed) < 300)
++                LOG("probe: swapchain acquire: %s (%d) at %llu ms\n",
++                    r == VK_SUBOPTIMAL_KHR         ? "VK_SUBOPTIMAL_KHR"
++                    : r == VK_ERROR_OUT_OF_DATE_KHR ? "VK_ERROR_OUT_OF_DATE_KHR"
++                    : r == VK_ERROR_SURFACE_LOST_KHR ? "VK_ERROR_SURFACE_LOST_KHR"
++                                                     : "another result",
++                    (int)r, (unsigned long long)(probe_ns() / 1000000));
++        }
+         if (r == VK_NOT_READY || r == VK_TIMEOUT) {
+             /* the game faster than the display (vsync=1 with fps_limit over its refresh, or a 59.94 Hz one) */
+             acq_out = 1; /* no image free: the display held them all */

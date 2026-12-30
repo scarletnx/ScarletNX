@@ -77,6 +77,7 @@ typedef enum {
     GUI_ASK_DEEP,    /* a folder picked with folders in it: are their games listed too */
     GUI_ASK_OUTSIDE, /* a folder picked in Folders outside the app's own storage, which Android slows */
     GUI_ASK_ROOM,    /* a run whose extraction may not fit (gui_room) */
+    GUI_ASK_JIT,     /* iOS: a game to run with no JIT on: Open StikDebug or Continue */
     /* a change to the player's settings or folders, what it changes in the question (main.c's ask_line) */
     GUI_ASK_CLEAN,     /* App's Clean Old Settings: the [Deprecated] sections and old keys taken out */
     GUI_ASK_CLEAN_OWN, /* the same while games' own picks keep old keys: theirs too (in focus), or kept; Back none */

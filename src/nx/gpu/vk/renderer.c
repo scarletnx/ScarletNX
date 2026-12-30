@@ -779,11 +779,22 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
     }
     shown = shown && !g_lost;
     int tried = 0; /* a create already ran this frame: one that failed waits for the next frame */
+    /* the layer can report its old size for a while after a turn, so the swapchain takes that extent: one new swapchain
+       for each window size that it does not match, not one per frame */
+    static u64 retried_size;
+    const u64 size_key = (u64)(u32)ww << 32 | (u32)wh;
+    const int extent_off = ww > 0 && wh > 0 && (g_vk.sc_extent.width != (u32)ww || g_vk.sc_extent.height != (u32)wh) &&
+                           retried_size != size_key;
     /* a new vsync in the .ini takes a new swapchain, as a new size does, and a frame of another kind: a game's HDR
        frames after its SDR ones, or back */
     if (shown && ww > 0 && wh > 0 &&
-        (ww != g_vk.sc_win_w || wh != g_vk.sc_win_h || kind != g_sc_kind ||
+        (ww != g_vk.sc_win_w || wh != g_vk.sc_win_h || kind != g_sc_kind || extent_off ||
          atomic_load_explicit((_Atomic int*)&g_settings.vsync, memory_order_relaxed) != g_vk.sc_vsync)) {
+        if (extent_off) {
+            retried_size = size_key;
+            LOG("vk pres: the swapchain is %ux%u, the window %dx%d: a new swapchain\n", g_vk.sc_extent.width,
+                g_vk.sc_extent.height, ww, wh);
+        }
         SNX_MSG("vk pres: finish for a new swapchain (size, kind or vsync)",
                 sizeof("vk pres: finish for a new swapchain (size, kind or vsync)") - 1);
         u64 t_fin = snx_tracy_attached() ? plat_ns() : 0;
@@ -1414,6 +1425,8 @@ static void show(Surf* src, const SnxHdrFrame* hdr, u32 fw, u32 fh, u32 transfor
             vk_pass_ends_log();
             vk_vrs_log();
             vk_finishes_log();
+            vk_waits_log();
+            vk_render_predicate_log();
             vk_ww_stats(600);
             {
                 GpuPollStats ps;
@@ -2037,8 +2050,9 @@ static void vkr_reset(void) {
 /* renderer.h's save: before an exit the GPU resolve check's last report (draw_state_check=1), the shaders and pipelines the session made, which nothing wrote while the game ran
    (pipeline_file.h), then the driver's pipeline cache as at its quiet times */
 static void vk_save(int at_exit) {
-    if (at_exit) vk_gmmu_log_exit();
-    if (at_exit) vk_pipeline_file_save();
+    if (at_exit == 1) vk_gmmu_log_exit();
+    /* save(2), the app in the background: zstd's level 1, as the system gives it seconds before it may end it */
+    if (at_exit) vk_pipeline_file_save(at_exit == 2 ? 1 : 0);
     if (at_exit) vk_cb_dynamic_save(); /* the constant buffers' moves, which the next start chooses from */
     if (at_exit) vk_bc7_choices_save(); /* the BC7 encoder's choices, which the next start skips the search with */
     vk_pipeline_save(at_exit);

@@ -1,0 +1,10 @@
+lab: MAQUINA o build do lab falhou numa biblioteca de fora (build.txt)
+sem-log: MAQUINA o jogo com a mudanca nao deu log
+build: FALHOU FALHOU (o build falhou)
+piorou: FALHOU PIOROU: uma falha nova
+mudou-outra: FALHOU MUDOU: outra falha
+igual: ACEITO APROVA: ok (m)
+melhorou-recusa: FALHOU RECUSA: a linha + x (m; 1 de 1 recusaram)
+mais-tarde: SEM REVISAO nenhum modelo do opencode respondeu
+sensivel: FALHOU SENSIVEL: a line in the format of a key file
+traceback: SEM REVISAO o review_patch.py parou: Traceback

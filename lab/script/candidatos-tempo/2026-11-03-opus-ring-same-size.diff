@@ -1,0 +1,20 @@
+--- a/src/nx/gpu/vk/cmd.c
++++ b/src/nx/gpu/vk/cmd.c
+@@ -419,15 +419,15 @@ static int ring_take(Frame* f, Ring* r, u64 size, u64 align, VkBufferUsageFlags usage, VmaAllocationCreateFlags flags,
+         if (stage_rotate(f)) at = 0;
+     }
+     if (!r->buf || at + size > r->cap) {
+-        /* a bigger buffer; the old one stays alive until this frame's work is done */
++        /* a new buffer of the same size, bigger only when size needs it; the old one stays alive until this frame's
++           work is done, so a doubled ring would hold the frame's bytes about two times */
+         if (r->buf) {
+             /* The submit only flushes the current staging ring. Flush a retired one too: earlier copies and ASTC
+                dispatches still read its host writes (the readback ring has none) */
+             if (r == &f->stage || r == &f->output) vmaFlushAllocation(g_vk.vma, r->mem, 0, VK_WHOLE_SIZE);
+             dead_push(f, (Dead){.buf = r->buf, .mem = r->mem});
+         }
+-        u64 cap = r->cap ? r->cap * 2 : STAGE_MIN;
++        u64 cap = r->cap ? r->cap : STAGE_MIN;
+         if (r == &f->stage && f->istage) cap = g_vk.alloc_cap;
+         while (cap < size) cap *= 2;
+         /* at the cap a full ring is followed by another of the same size: a frame's big uploads take several */

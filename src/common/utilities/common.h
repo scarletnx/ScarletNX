@@ -245,6 +245,12 @@ void snx_recompiled_left(const char* data_dir);
    beside the AppImage or the program, when it is there (a portable copy); else the user's data folder. NULL when none
    can be named */
 char* snx_data_dir(const char* program_dir);
+/* iOS gives an app's data container a new <UUID> when the app is updated, and every absolute path kept in it (source=,
+   recent.txt, <name>.folders, a .source link) then names a folder that is not there. Points those under folder at
+   home's container, <...>/Containers/Data/Application/<UUID>: the .ini, .txt, .folders and .source files and the
+   symbolic links, the games' own files (romfs, exefs, saves) left alone. The files and links changed; 0 when home is
+   no such container */
+int snx_rebase_container(const char* folder, const char* home);
 /* SNX_PORTABLE_DIR beside the AppImage or the program in program_dir, there or not; NULL when none can be named */
 char* snx_portable_dir(const char* program_dir);
 /* The checkout a program run from its build tree (build; NULL: any program) was built from, for what only a checkout

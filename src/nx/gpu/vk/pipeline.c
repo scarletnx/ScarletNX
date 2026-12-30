@@ -910,13 +910,20 @@ void vk_pipeline_init(void) {
                                            : "in windows, as the reads by address need constant buffer windows, "
                                              "bufferDeviceAddress and shaderInt64, and for Maxwell programs a plain "
                                              "push of 240 bytes");
-    /* runs of draws as one indirect draw (render.c's draw runs): each vertex program's block by DrawIndex */
+    /* runs of draws as one indirect draw (render.c's draw runs): each vertex program's block by DrawIndex.
+       MoltenVK reports shaderDrawParameters for BaseVertex/BaseInstance, but SPIRV-Cross rejects DrawIndex in MSL */
     g_spirv_translate.draw_index =
-        g_spirv_translate.cb_address && g_vk.has_shader_draw_parameters && g_vk.feat.multiDrawIndirect;
+        g_spirv_translate.cb_address && g_vk.has_shader_draw_parameters && g_vk.feat.multiDrawIndirect &&
+        g_vk.driver_id != VK_DRIVER_ID_MOLTENVK;
+    /* MoltenVK / SPIRV-Cross translates NoContraction to [[clang::optnone]] helper functions, disabling all Metal
+       compiler optimizations and causing massive register spilling on Apple GPUs */
+    g_spv_no_contraction = g_vk.driver_id != VK_DRIVER_ID_MOLTENVK;
     LOG("vulkan: draw runs %s\n", g_spirv_translate.draw_index
                                       ? "on: draws in a row become one indirect draw, each block found by DrawIndex"
-                                      : "off, as they need the constant banks by address, shaderDrawParameters and "
-                                        "multiDrawIndirect");
+                                      : g_vk.driver_id == VK_DRIVER_ID_MOLTENVK
+                                            ? "off, as MoltenVK MSL does not support DrawIndex"
+                                            : "off, as they need the constant banks by address, shaderDrawParameters and "
+                                              "multiDrawIndirect");
     /* SM86 programs' plain textures through the texture table (table.c), a set after the stages' sets: where the
        constant buffers are in windows (the words take one), and the device pushes the words' offsets and binds one
        more set. With descriptor buffers the table has a buffer of its own, which lasts from frame to frame: without
@@ -1169,35 +1176,37 @@ void vk_pipeline_init(void) {
     snx_path_native(g_pipeline.pcache_path);
     /* the driver's compiled pipelines from earlier runs, from a file of this device's and driver build's
        (snx_vk_pipeline_cache_new). Without a file of this driver's, the one every driver wrote before each had its
-       own, left where it is */
-    PFileMap data = {0};
-    /* vk_pipeline_cache=0 reads neither file */
-    char* legacy = g_settings.vulkan_pipeline_cache ? snx_format("%s/vk_pipelines.bin", g_pipeline.cache_dir) : NULL;
-    if (legacy) snx_path_native(legacy);
-    const char* from = g_settings.vulkan_pipeline_cache && !plat_file_map(&data, g_pipeline.pcache_path) && data.data
-                           ? g_pipeline.pcache_path
-                           : NULL;
-    if (!from && legacy && !plat_file_map(&data, legacy) && data.data) {
-        from = legacy;
-        LOG("vulkan: %s, the file every driver shared before each had its own, stays where it is, read as the start "
-            "of %s, which is not there yet\n",
-            legacy, g_pipeline.pcache_path);
+       own, left where it is. Skipped where vkCreatePipelineCache is banned on this driver (extension_bans.txt) */
+    if (!g_vk.no_pipeline_cache) {
+        PFileMap data = {0};
+        /* vk_pipeline_cache=0 reads neither file */
+        char* legacy = g_settings.vulkan_pipeline_cache ? snx_format("%s/vk_pipelines.bin", g_pipeline.cache_dir) : NULL;
+        if (legacy) snx_path_native(legacy);
+        const char* from = g_settings.vulkan_pipeline_cache && !plat_file_map(&data, g_pipeline.pcache_path) && data.data
+                               ? g_pipeline.pcache_path
+                               : NULL;
+        if (!from && legacy && !plat_file_map(&data, legacy) && data.data) {
+            from = legacy;
+            LOG("vulkan: %s, the file every driver shared before each had its own, stays where it is, read as the start "
+                "of %s, which is not there yet\n",
+                legacy, g_pipeline.pcache_path);
+        }
+        size_t loaded = 0;
+        char why[512];
+        g_pipeline.pcache = snx_vk_pipeline_cache_new(g_vk.dev, &g_vk.props, from ? (const void*)data.data : NULL,
+                                                      (size_t)data.size, &loaded, why, sizeof why);
+        if (why[0]) LOG("vulkan: %s: %s\n", from ? from : g_pipeline.pcache_path, why);
+        if (loaded) LOG("vulkan: pipeline cache loaded (%zu KB)\n", loaded >> 10);
+        if (snx_tracy_attached()) {
+            char msg[96];
+            snprintf(msg, sizeof msg, "pipeline cache: %zu bytes read%s", loaded, from ? "" : " (no file)");
+            SNX_MSG(msg, strlen(msg));
+        }
+        SNX_PLOT("vk pipe cache read bytes", (double)loaded);
+        free(legacy);
+        plat_file_unmap(&data); /* the cache copied it, and a mapped file can't be replaced on Windows */
     }
-    size_t loaded = 0;
-    char why[512];
-    g_pipeline.pcache = snx_vk_pipeline_cache_new(g_vk.dev, &g_vk.props, from ? (const void*)data.data : NULL,
-                                                  (size_t)data.size, &loaded, why, sizeof why);
-    if (why[0]) LOG("vulkan: %s: %s\n", from ? from : g_pipeline.pcache_path, why);
-    if (loaded) LOG("vulkan: pipeline cache loaded (%zu KB)\n", loaded >> 10);
-    if (snx_tracy_attached()) {
-        char msg[96];
-        snprintf(msg, sizeof msg, "pipeline cache: %zu bytes read%s", loaded, from ? "" : " (no file)");
-        SNX_MSG(msg, strlen(msg));
-    }
-    SNX_PLOT("vk pipe cache read bytes", (double)loaded);
     vk_so_init();
-    free(legacy);
-    plat_file_unmap(&data); /* the cache copied it, and a mapped file can't be replaced on Windows */
     /* how shaders get the console's FP32 flush to zero, settled before the reading thread translates any */
     if (g_vk_flush_denorm)
         g_vk_ftz = SH_FTZ_MODE;
@@ -3270,8 +3279,30 @@ VkPipeline vk_pipeline_now(VkPipeline h, int* pending) {
     *pending = p && !atomic_load_explicit(&p->ready, memory_order_acquire);
     return *pending ? VK_NULL_HANDLE : p ? standin_made(p, h) : h;
 }
+/* a signpost that names the programs of the pipeline, for the encoders of a lost device in MoltenVK's debug mode */
+static void pipeline_signpost(VkCommandBuffer cb, const Pipe* p, VkPipeline h) {
+    char name[160];
+    if (!p) {
+        u64 bits = 0;
+        memcpy(&bits, &h, sizeof h);
+        snprintf(name, sizeof name, "pipeline %llx", (unsigned long long)bits);
+    } else {
+        const VkShaderModule m[5] = {p->k.vs, p->k.tcs, p->k.tes, p->k.gs, p->k.fs};
+        u64 prog[5] = {0};
+        for (int i = 0; i < 5; i++) {
+            ModInfo mi;
+            if (m[i] && modinfo_get(m[i], &mi)) prog[i] = mi.hash;
+        }
+        snprintf(name, sizeof name, "key %016llx vs %016llx tcs %llx tes %llx gs %llx fs %016llx",
+                 (unsigned long long)p->h, (unsigned long long)prog[0], (unsigned long long)prog[1],
+                 (unsigned long long)prog[2], (unsigned long long)prog[3], (unsigned long long)prog[4]);
+    }
+    vkCmdInsertDebugUtilsLabelEXT(cb, &(VkDebugUtilsLabelEXT){.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_LABEL_EXT,
+                                                              .pLabelName = name});
+}
 void vk_pipeline_bind(VkCommandBuffer cb, VkPipelineBindPoint bp, VkPipeline h) {
     Pipe* p = standin_pipe(h);
+    if (g_vk.driver_debug) pipeline_signpost(cb, p, h);
     if (p && atomic_load_explicit(&p->so, memory_order_relaxed))
         vk_so_bind(cb, &p->k, p->sh);
     else
@@ -4507,7 +4538,7 @@ void vk_pipeline_prepare(RendererPrepare* p) {
 
 /* the reading thread (arg non-NULL), or vk_pipeline_init's when there is none, which doesn't run the pass: the
    shipped file first, whose records the main file's PF_SHIPREFs name, then the main file, then the pass */
-void vk_pipeline_file_save(void) { pf_save(&g_pipeline.pf.file); }
+void vk_pipeline_file_save(int level) { pf_save(&g_pipeline.pf.file, level); }
 void vk_pipeline_file_saving(u64* total, u64* packed, u64* kept) {
     pf_saving(&g_pipeline.pf.file, total, packed, kept);
 }

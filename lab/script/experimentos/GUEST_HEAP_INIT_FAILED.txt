@@ -1,0 +1,2 @@
+# experimentos/GUEST_HEAP_INIT_FAILED.txt: the ini experiments for this category. One a line: key=value | reason.
+# No experiment yet. A key line here runs in the first round of a failure, before the generators (snx-etapas.sh).

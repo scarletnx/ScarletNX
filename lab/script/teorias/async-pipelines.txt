@@ -1,0 +1,7 @@
+# Do asynchronous pipeline builds remove the stutter of a cutscene's first visit (#833)? (2026-11-06, worcester)
+# Limit of the theory runs: 90 s from the start, so this needs a script that reaches the cutscene to say much.
+titulo: Pipelines em segundo plano (async_pipelines 1, 0)
+tipo: ini
+variantes: async_pipelines=1 | async_pipelines=0
+desempenho: 1
+corridas: 3

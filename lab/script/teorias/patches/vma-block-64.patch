@@ -1,0 +1,13 @@
+diff --git a/src/nx/gpu/vk/device.c b/src/nx/gpu/vk/device.c
+index 5743bdecf..aaca74875 100644
+--- a/src/nx/gpu/vk/device.c
++++ b/src/nx/gpu/vk/device.c
+@@ -923,7 +923,7 @@ static int create_device(void) {
+     VmaAllocatorCreateInfo vai = {.physicalDevice = g_vk.phys,
+                                   .device = g_vk.dev,
+                                   .instance = g_vk.instance,
+-                                  .preferredLargeHeapBlockSize = g_vk.alloc_cap < (256ull << 20) ? g_vk.alloc_cap : 0,
++                                  .preferredLargeHeapBlockSize = g_vk.alloc_cap < (64ull << 20) ? g_vk.alloc_cap : (64ull << 20),
+                                   .vulkanApiVersion = VK_API_VERSION_1_3,
+                                   .pVulkanFunctions = &vf,
+                                   .flags = g_vk.has_budget ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT : 0};

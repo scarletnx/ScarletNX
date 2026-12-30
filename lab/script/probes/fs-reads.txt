@@ -1,0 +1,2 @@
+Keeps the last 512 file reads into game memory (fs.c: IFile Read, and IStorage Read of the RomFS), with the buffer, size, offset and file. At a crash of a game thread, it logs the reads whose buffer holds a register value (crash.c).
+Use it for a crash on an invalid memory access (GUEST_CRASH), when the crashing function walks a buffer: it names the file that filled the buffer.

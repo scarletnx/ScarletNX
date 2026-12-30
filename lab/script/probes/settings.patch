@@ -1,0 +1,24 @@
+diff --git a/src/nx/runtime/main.c b/src/nx/runtime/main.c
+index 5dd55ba9f..838004e48 100644
+--- a/src/nx/runtime/main.c
++++ b/src/nx/runtime/main.c
+@@ -1591,6 +1591,19 @@ int snx_main(int argc, char** argv) {
+         if (options_debug(INI_CHANGED_DEFAULT, list, sizeof list))
+             LOG("debug: %s; shown at the top of the picture while the game runs\n", list);
+     }
++    {
++        /* LAB PROBE (not a fix, never commit): each setting of the run that is not at its default, by section */
++        static const struct { const char* name; const IniOpt* table; } sec[] = {
++            {"Game", g_game_ini}, {"Display", g_display_ini}, {"Graphics", g_graphics_ini},
++            {"Performance", g_performance_ini}, {"Backend", g_backend_ini}};
++        char list[2048];
++        for (size_t i = 0; i < sizeof sec / sizeof sec[0]; i++) {
++            if (ini_changed(sec[i].table, INI_CHANGED_DEFAULT, list, sizeof list))
++                LOG("probe: settings [%s] %s\n", sec[i].name, list);
++            else
++                LOG("probe: settings [%s] all at the default\n", sec[i].name);
++        }
++    }
+     /* after the header, so the client's own lines do not come before it and a capture that cannot start still leaves
+        a log: it is asked for by a setting, and a run without it is better than no run */
+     if (snx_tracy_init(title, &(SnxTracyHost){g_exedir, g_exename, g_opt_tracy_capture, g_opt_tracy_client,

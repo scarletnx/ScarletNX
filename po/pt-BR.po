@@ -714,6 +714,12 @@ msgstr "Escolha um arquivo de chaves."
 msgid "Pick a keys file"
 msgstr "Escolha um arquivo de chaves"
 
+#. Keys: "Key: what it does." sentences. Keep each key, or its translation in this file, and each ~
+#: src/gui/main.c
+#, snx-keys
+msgid "Pick a game."
+msgstr "Escolha um jogo."
+
 #: src/gui/main.c
 msgid "tap the box to open the file picker"
 msgstr "toque na caixa para abrir o seletor de arquivos"
@@ -729,6 +735,10 @@ msgstr "Toque para voltar ao menu"
 #: src/gui/main.c
 msgid "Tap here to abort and return to menu"
 msgstr "Toque aqui para abortar e voltar ao menu"
+
+#: src/gui/main.c
+msgid "No games yet. In the Menu, Load Switch NSP/XCI/NRO and pick a game to prepare it."
+msgstr ""
 
 #: src/gui/main.c
 msgid "No games in recompiled/ or dumps/: put a game's .nro, .xci or .nsp in dumps/."
@@ -1775,6 +1785,18 @@ msgid "Outside the app, Android checks every file access: games may run slower."
 msgstr "Fora do app, o Android confere cada acesso a arquivo: os jogos podem rodar mais devagar."
 
 #: src/gui/main.c
+msgid "JIT is on. Press Continue."
+msgstr "O JIT está ligado. Toque em Continuar."
+
+#: src/gui/main.c
+msgid "StikDebug did not open. Open it yourself and enable JIT for ScarletNX."
+msgstr "O StikDebug não abriu. Abra-o e ative o JIT para o ScarletNX."
+
+#: src/gui/main.c
+msgid "JIT is off and the game needs it. Enable it in StikDebug, then Continue."
+msgstr "O JIT está desligado e o jogo precisa dele. Ative-o no StikDebug e depois continue."
+
+#: src/gui/main.c
 msgid "Overwrite users.ini? It is kept as users.ini.old"
 msgstr ""
 
@@ -1883,6 +1905,10 @@ msgstr "Usar assim mesmo"
 #: src/gui/main.c
 msgid "Run Anyway"
 msgstr "Rodar assim mesmo"
+
+#: src/gui/main.c
+msgid "Open StikDebug"
+msgstr "Abrir o StikDebug"
 
 #: src/gui/main.c
 msgid "Clean"
@@ -2866,6 +2892,10 @@ msgstr "Chaves instaladas aqui: instalar de novo as substitui"
 #, c-format
 msgid "Keys in use: %s. Keys dropped here are read before them"
 msgstr "Chaves em uso: %s. As soltas aqui são lidas antes delas"
+
+#: src/gui/main.c
+msgid "Choose a game"
+msgstr "Escolher o jogo"
 
 #: src/gui/main.c
 msgid "Output"

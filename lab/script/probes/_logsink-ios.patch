@@ -1,0 +1,180 @@
+diff --git a/dist/apple/Info-iOS.plist b/dist/apple/Info-iOS.plist
+index c1fab5bd7..3d8d969d9 100644
+--- a/dist/apple/Info-iOS.plist
++++ b/dist/apple/Info-iOS.plist
+@@ -44,6 +44,8 @@
+ 		<integer>2</integer>
+ 	</array>
+ 	<!-- the Documents folder is the data folder: the Files app and the Finder show it, for games/ and the logs -->
++	<key>NSLocalNetworkUsageDescription</key>
++	<string>The lab build sends the game log to a Mac on this network.</string>
+ 	<key>UIFileSharingEnabled</key>
+ 	<true/>
+ 	<key>LSSupportsOpeningDocumentsInPlace</key>
+diff --git a/src/gui/main.c b/src/gui/main.c
+index f441096b0..595b9be8e 100644
+--- a/src/gui/main.c
++++ b/src/gui/main.c
+@@ -4993,8 +4993,144 @@ static int SDLCALL dump_icons_run(void* data) {
+         SDL_UnlockMutex(d->lock);
+     }
+     return 0;
+ }
++
++#ifdef SNX_IOS
++#include <arpa/inet.h>
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <netinet/in.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <sys/stat.h>
++#include <unistd.h>
++/* LAB (logsink, probes/_logsink-ios.patch): the new bytes of the game log go to the Mac that logsink.txt of the data
++   folder names ("HOST PORT TOKEN"), so the pipeline has the log when AFC and CoreDevice drop over Wi-Fi. The log is
++   the newest <state>/recompiled/<id>/<id>.log. The runtime renames the old log and opens a new file at each start,
++   so a new inode starts again at offset 0. Chunks of 256 KiB go one after the other while the file grows. 200 moves
++   the offset, 409 takes the X-Size of the Mac, and anything else waits 5 s */
++typedef struct {
++    char *data_dir, *state_dir;
++} LogsinkArgs;
++
++static char* logsink_newest(const char* state_dir, struct stat* st) {
++    char *root = snx_path_join(state_dir, "recompiled"), *best = NULL;
++    DIR* d = root ? opendir(root) : NULL;
++    struct dirent* e;
++    time_t best_time = 0;
++    while (d && (e = readdir(d))) {
++        char name[300], *path;
++        struct stat s;
++        if (e->d_name[0] == '.') continue;
++        snprintf(name, sizeof name, "%s/%s.log", e->d_name, e->d_name);
++        path = snx_path_join(root, name);
++        if (path && !stat(path, &s) && S_ISREG(s.st_mode) && (!best || s.st_mtime > best_time)) {
++            free(best);
++            best = path;
++            best_time = s.st_mtime;
++            *st = s;
++            path = NULL;
++        }
++        free(path);
++    }
++    if (d) closedir(d);
++    free(root);
++    return best;
++}
++
++/* one POST of body: the HTTP status, and *size the X-Size of a 409. -1 when no answer came */
++static int logsink_post(const char* host, int port, const char* token, const char* file, SnxU64 offset,
++                        const unsigned char* body, size_t len, SnxU64* size) {
++    struct sockaddr_in sa = {0};
++    struct pollfd pf = {0};
++    struct timeval tv = {3, 0};
++    char head[512], ans[512] = {0};
++    int fd, flags, one = 1, status = -1, n, err = 0;
++    socklen_t el = sizeof err;
++    size_t got = 0;
++    if (inet_pton(AF_INET, host, &sa.sin_addr) != 1 || (fd = socket(AF_INET, SOCK_STREAM, 0)) < 0) return -1;
++    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);   /* a closed connection must not kill the app */
++    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
++    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
++    sa.sin_family = AF_INET;
++    sa.sin_port = htons((unsigned short)port);
++    flags = fcntl(fd, F_GETFL, 0);
++    fcntl(fd, F_SETFL, flags | O_NONBLOCK);
++    pf.fd = fd;
++    pf.events = POLLOUT;
++    if ((connect(fd, (struct sockaddr*)&sa, sizeof sa) && (errno != EINPROGRESS || poll(&pf, 1, 3000) != 1)) ||
++        getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &el) || err) {
++        close(fd);
++        return -1;
++    }
++    fcntl(fd, F_SETFL, flags);
++    n = snprintf(head, sizeof head, "POST /log HTTP/1.0\r\nX-Token: %s\r\nX-File: %s\r\nX-Offset: %llu\r\n"
++                 "Content-Length: %zu\r\n\r\n", token, file, (unsigned long long)offset, len);
++    if (n > 0 && (size_t)n < sizeof head && send(fd, head, (size_t)n, 0) == n &&
++        (!len || send(fd, body, len, 0) == (ssize_t)len)) {
++        while (got < sizeof ans - 1 && (n = (int)recv(fd, ans + got, sizeof ans - 1 - got, 0)) > 0) got += (size_t)n;
++        if (got >= 12 && !strncmp(ans, "HTTP/1.", 7)) status = atoi(ans + 9);
++        if (status == 409) {
++            char* x = strstr(ans, "X-Size: ");
++            *size = x ? strtoull(x + 8, NULL, 10) : 0;
++        }
++    }
++    close(fd);
++    return status;
++}
++
++static int SDLCALL logsink_run(void* arg) {
++    LogsinkArgs* a = arg;
++    char *conf = snx_path_join(a->data_dir, "logsink.txt"), *last = NULL;
++    unsigned char* buf = snx_alloc(256 * 1024);
++    dev_t dev = 0;
++    ino_t ino = 0;
++    SnxU64 offset = 0;
++    for (;;) {
++        size_t size = 0;
++        unsigned char* data = conf ? snx_read_file(conf, &size) : NULL;
++        char host[16] = {0}, token[33] = {0}, text[160] = {0}, *log, *base;
++        int port = 0, busy = 0;
++        struct stat st;
++        if (data && size < sizeof text) memcpy(text, data, size);
++        free(data);
++        log = sscanf(text, "%15s %d %32s", host, &port, token) == 3 && port > 0 && port < 65536
++                  ? logsink_newest(a->state_dir, &st) : NULL;
++        if (log) {
++            int fd;
++            if (!last || strcmp(last, log) || st.st_dev != dev || st.st_ino != ino || (SnxU64)st.st_size < offset) {
++                free(last);
++                last = snx_strdup(log);
++                dev = st.st_dev;
++                ino = st.st_ino;
++                offset = 0;
++            }
++            base = strrchr(log, '/');
++            base = base ? base + 1 : log;
++            if ((SnxU64)st.st_size > offset && (fd = open(log, O_RDONLY)) >= 0) {
++                ssize_t n = pread(fd, buf, 256 * 1024, (off_t)offset);
++                close(fd);
++                if (n > 0) {
++                    SnxU64 have = 0;
++                    int status = logsink_post(host, port, token, base, offset, buf, (size_t)n, &have);
++                    if (status == 200) {
++                        offset += (SnxU64)n;
++                        busy = (SnxU64)st.st_size > offset;   /* more to send: no sleep */
++                    } else if (status == 409) {
++                        offset = have <= (SnxU64)st.st_size ? have : 0;
++                        busy = 1;
++                    }
++                }
++            }
++            free(log);
++        }
++        if (!busy) SDL_Delay(5000);
++    }
++    return 0;
++}
++#endif
+ static char* find_driver(const App* app, int item);
+ static bool driver_run(const App* app, int item, GuiDriverRun* run);
+ static void driver_missing(const App* app, int item, char* out, size_t size);
+ static unsigned loads_off(App* app);
+@@ -26404,9 +26540,17 @@ int snx_gui_main(const char* self) {
+     app->dump_icons.live = true; /* the dumps' icons asked on a thread of their own */
+     space_start(app);            /* the footer's disk */
+     splash_start(app);
++#ifdef SNX_IOS
++    if (app->data_dir) {   /* LAB (logsink): copies, because Settings can free the folders of app */
++        LogsinkArgs* la = snx_alloc(sizeof *la);
++        la->data_dir = snx_strdup(app->data_dir);
++        la->state_dir = app->state_dir ? snx_strdup(app->state_dir) : snx_menu_dir(app->data_dir, SNX_USER_STATE);
++        if (la->state_dir) SDL_DetachThread(SDL_CreateThread(logsink_run, "logsink", la));
++    }
++#endif
+ #ifdef SDL_PLATFORM_ANDROID
+     app->play_due = true; /* the PLAY that started the app, if one did */
+ #endif
+     while (!app->menu.quit) {
+         SDL_Event e;
+ #ifdef SDL_PLATFORM_ANDROID

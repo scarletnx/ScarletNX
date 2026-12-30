@@ -195,6 +195,26 @@ static void metrics_start(NSURL* logs) {
 }
 #endif
 
+bool gui_apple_jit_on(void) {
+#if TARGET_OS_IPHONE
+    /* P_TRACED, as the code loader checks before it asks the debugger for memory (code_loader.c) */
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid()};
+    struct kinfo_proc info = {0};
+    size_t n = sizeof info;
+    return sysctl(mib, 4, &info, &n, NULL, 0) == 0 && (info.kp_proc.p_flag & P_TRACED);
+#else
+    return true;
+#endif
+}
+void gui_apple_jit_url(char* url, size_t size) {
+#if TARGET_OS_IPHONE
+    @autoreleasepool {
+        snprintf(url, size, "stikjit://enable-jit?bundle-id=%s", NSBundle.mainBundle.bundleIdentifier.UTF8String);
+    }
+#else
+    if (size) url[0] = 0;
+#endif
+}
 void gui_apple_stats(char* out, size_t size) {
 #if TARGET_OS_IPHONE
     @autoreleasepool { /* the main loop calls this each second, and the memory pressure queue too */
@@ -404,6 +424,21 @@ static void* native_window(SDL_Window* window) {
     return properties ? SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_UIKIT_WINDOW_POINTER, NULL) : NULL;
 #else
     return properties ? SDL_GetPointerProperty(properties, SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, NULL) : NULL;
+#endif
+}
+
+void gui_apple_window_closing(SDL_Window* window) {
+#if TARGET_OS_IPHONE
+    @autoreleasepool {
+        UIWindow* w = (__bridge UIWindow*)native_window(window);
+        UIViewController* vc = w.rootViewController;
+        /* SDL's view controller watches the keyboard's notifications, and SDL_DestroyWindow leaves it with a pointer to
+           the freed window: the game's keyboard later showed, the menu's old controller moved its view, and the app
+           crashed in objc_retain under -[SDL_uikitviewcontroller updateKeyboard] */
+        if (vc) [[NSNotificationCenter defaultCenter] removeObserver:vc];
+    }
+#else
+    (void)window;
 #endif
 }
 

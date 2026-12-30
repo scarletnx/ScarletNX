@@ -13,7 +13,7 @@
 # SNX_MOLTENVK is a MoltenVK release's MoltenVK-macos.tar or MoltenVK-ios.tar, extracted: Ryujinx's (V380-Ori/
 # Ryujinx.MoltenVK, which .github/workflows/build.yml pins), whose patches emulators' pipelines need. Its dynamic
 # library goes in the app's Frameworks, where the runtime has SDL load it (backend/sdl3.c). Without it the macOS app
-# uses the system's Vulkan loader (Homebrew's molten-vk), and the iOS app has none.
+# uses the system's Vulkan loader (Homebrew's molten-vk); iOS has none, so packaging its app without it fails.
 set(SNX_MOLTENVK "" CACHE PATH "An extracted MoltenVK release whose library the Apple app carries (empty: none)")
 # SNX_KOSMICKRISP is a LunarG Vulkan SDK's macOS folder: lib/libvulkan_kosmickrisp.dylib, lib/libvulkan.1.dylib and
 # share/vulkan/icd.d/'s KosmicKrisp JSON. The macOS app carries the driver, its loader and an ICD JSON whose path is
@@ -63,6 +63,9 @@ if(IOS)
     if(SNX_MOLTENVK)
         snx_moltenvk_part("ios-arm64/MoltenVK\\.framework" framework)
         install(DIRECTORY "${framework}" DESTINATION scarletnx.app/Frameworks USE_SOURCE_PERMISSIONS)
+    else()
+        # the build still compiles; packaging fails, so no .ipa is made that cannot open a game's window
+        install(CODE [[message(FATAL_ERROR "The iOS app needs MoltenVK: configure with -DSNX_MOLTENVK=<extracted MoltenVK-ios.tar> (docs/hosts/apple.md)")]])
     endif()
     # an IPA is a zip of Payload/<name>.app
     set(CPACK_GENERATOR ZIP)

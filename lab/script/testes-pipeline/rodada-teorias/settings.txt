@@ -1,0 +1,4 @@
+setting Optimization
+    key opt
+setting Resolution
+    key resolution

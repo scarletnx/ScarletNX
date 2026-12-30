@@ -1,0 +1,36 @@
+diff --git a/src/nx/gpu/vk/texconv.c b/src/nx/gpu/vk/texconv.c
+index 54e1d3ad..c677b7aa 100644
+--- a/src/nx/gpu/vk/texconv.c
++++ b/src/nx/gpu/vk/texconv.c
+@@ -127,6 +127,10 @@ u64 vk_tc_out_size(const VkTcShape* s, u32 rows, u32 slices) {
+    output's of out (offsets the device's alignment for storage, which p's biases count from) */
+ static int tc_dispatch(VkCommandBuffer cb, const TcParams* p, u32 gx, u32 rows, u32 slices, VkBuffer in, u64 in_off,
+                        u64 in_size, VkBuffer out, u64 out_off, u64 out_size) {
++    if (in_size > (8ull << 20) || out_size > (8ull << 20)) /* LAB PROBE (not a fix, never commit): above 8 MiB */
++        LOG_LIMIT(300, "probe: texture conversion mode %u: %u units x %u rows x %u slices, in %llu KiB, out %llu KiB\n",
++                  p->mode, p->units, rows, slices, (unsigned long long)(in_size >> 10),
++                  (unsigned long long)(out_size >> 10));
+     const VkPhysicalDeviceLimits* lim = &g_vk.props.limits;
+     if (in_size > lim->maxStorageBufferRange || out_size > lim->maxStorageBufferRange ||
+         gx > lim->maxComputeWorkGroupCount[0] || rows > lim->maxComputeWorkGroupCount[1] ||
+diff --git a/src/nx/gpu/vk/texture.c b/src/nx/gpu/vk/texture.c
+index a8c8be32..67db8a1c 100644
+--- a/src/nx/gpu/vk/texture.c
++++ b/src/nx/gpu/vk/texture.c
+@@ -2217,7 +2217,16 @@ static int tex_upload_(Surf* t);
+     vk_stamp_runtime_begin();
++    u64 probe_t0 = probe_ns(); /* LAB PROBE (not a fix, never commit) */
+     int r = tex_upload_(t);
+     vk_stamp_runtime_end();
+     SNX_ZONE_END(z);
++    if (t->size > (8ull << 20)) /* LAB PROBE: an upload above 8 MiB, with its format and size */
++        LOG_LIMIT(300,
++                  "probe: texture upload %llu MiB at %llx: %ux%u, depth %u, %u layers, %u levels, VkFormat %d (bpp %u, "
++                  "block %ux%u, conversion %u), %s%s, took %llu ms%s\n",
++                  (unsigned long long)(t->size >> 20), (unsigned long long)t->gva, t->w, t->h, t->depth3d, t->layers,
++                  t->levels, (int)t->f.vk, t->f.bpp, t->f.bw, t->f.bh, t->f.conv, t->bl ? "block linear" : "pitch",
++                  t->msaa ? ", MSAA" : "", (unsigned long long)((probe_ns() - probe_t0) / 1000000),
++                  r ? "" : ", incomplete");
+     return r;
+ }
+ static int tex_upload_(Surf* t) {

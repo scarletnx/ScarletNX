@@ -31,6 +31,7 @@ void kthread_block(KThread* t) { (void)t, unreached("kthread_block"); }
 void kthread_unblock(KThread* t) { (void)t, unreached("kthread_unblock"); }
 static _Thread_local KThread* t_self;
 KThread* kthread_cur(void) { return t_self; }
+void arb_note(u64 addr, u32 op, u32 word, u32 res) { (void)addr, (void)op, (void)word, (void)res; }
 u32 svc_signal_addr(u64 addr, u32 type, i32 value, i32 count) {
     (void)addr, (void)type, (void)value, (void)count, unreached("svc_signal_addr");
 }

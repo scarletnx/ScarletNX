@@ -425,6 +425,7 @@ static u32 gq_take_one(void) {
 }
 static void gq_thread(void* arg) {
     (void)arg;
+    plat_thread_set_qos(PLAT_QOS_USER_INTERACTIVE); /* as the GPU thread: a frame waits for both */
     SNX_THREAD_NAME("GPU renderer");
     t_gq_taker = 1;
     for (;;) {

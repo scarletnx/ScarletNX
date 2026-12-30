@@ -1,0 +1,4 @@
+titulo: x
+tipo: ini
+variantes: opt=1 | opt=2
+corridas: 1

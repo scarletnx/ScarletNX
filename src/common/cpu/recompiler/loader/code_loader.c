@@ -53,6 +53,7 @@
 #include <mach/mach.h>
 #include <mach/vm_map.h>
 #include <sys/sysctl.h>
+#include <time.h>
 #endif
 #if defined(APPLE_JIT) || defined(IOS_JIT)
 #define APPLE_THREADS 1
@@ -206,38 +207,265 @@ static int apple_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
 }
 
 /* P_TRACED: a debugger is attached now. CS_DEBUGGED stays set after it lets go, so it says nothing about the brk */
-static int debugger_attached(void) {
+static int debugger_attached_flags(int* flags) {
     int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid()};
     struct kinfo_proc kp = {0};
     size_t n = sizeof(kp);
-    return sysctl(mib, 4, &kp, &n, NULL, 0) == 0 && (kp.kp_proc.p_flag & P_TRACED);
+    int ok = sysctl(mib, 4, &kp, &n, NULL, 0) == 0;
+    if (flags) *flags = ok ? kp.kp_proc.p_flag : 0;
+    return ok && (kp.kp_proc.p_flag & P_TRACED);
 }
 
-/* The arena on iOS. The debugger prepares the whole arena as one region (read-execute), and code and read-only data
-   are written through a read-write alias of their part of it (vm_remap, then vm_protect), which every load goes
-   through. The data region is the region's tail, given back and mapped again as ordinary memory at the same place:
-   the pages after a debugger's region are not always free (an arena of a device's app found them taken), and this way
-   the three regions stay one arena's reach apart whatever is around it. The debugger can be let go after this: the
-   prepared pages stay executable, and what is written into them later runs. 0, or -1 with the reason in error */
+static long ios_ms_since(const struct timespec* start) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0) return -1;
+    return (long)((now.tv_sec - start->tv_sec) * 1000 + (now.tv_nsec - start->tv_nsec) / 1000000);
+}
+
+/* Where an iOS app's code can run: below the address space of an app without the jumbo one (arm64's
+   MACH_VM_MAX_ADDRESS without it). An app with 512 GiB got its arena from the debugger at 0x7c00000000, and a call into
+   it failed with KERN_CODESIGN_ERROR, in four runs and two builds. Arenas at 0x14580c000 and 0x300000000 ran.
+   shortcut: one device and one StikDebug version measured this, measure again on another device */
+#define IOS_EXEC_TOP 0xfc0000000ull
+
+/* the free runs below IOS_EXEC_TOP, for the log: how many there are, the largest and where it starts */
+static void ios_low_runs(size_t* runs, size_t* largest, size_t* largest_at) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    /* from the task's lowest address: the free run at 0 is __PAGEZERO's 4 GiB, which no mapping can take */
+    size_t end = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS
+                     ? (size_t)info.min_address
+                     : 0;
+    vm_address_t at = (vm_address_t)end;
+    *runs = *largest = *largest_at = 0;
+    while (end < IOS_EXEC_TOP) {
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t region;
+        mach_msg_type_number_t n = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object;
+        int found = vm_region_64(mach_task_self(), &at, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&region,
+                                 &n, &object) == KERN_SUCCESS;
+        size_t stop = found && (size_t)at < IOS_EXEC_TOP ? (size_t)at : IOS_EXEC_TOP;
+        if (stop > end) {
+            ++*runs;
+            if (stop - end > *largest) *largest = stop - end, *largest_at = end;
+        }
+        if (!found) break;
+        end = (size_t)at + size;
+        at += size;
+    }
+}
+
+/* The JIT service's arena, and snx_code_loader_new's on iOS: address space and the debugger's preparing time (4 s a
+   GiB) are scarce on a device, and the code the JIT adds to a game's is small (17 KiB in a minute of one game) */
+#define IOS_JIT_ARENA ((size_t)1 << 27)
+
+/* Low address space held from the start of the process for the arenas. The debugger maps its region in the first free
+   run that is large enough, from the bottom (0x133c00000 when one fit, else right after the guest's reservation at
+   0x7100000000, where code does not run). By the time a game starts, the menu's Metal and heaps have cut the space
+   below IOS_EXEC_TOP into runs of at most 427 MiB, and a 639 MiB arena fits in none (2026-12-02). Both runs are taken
+   before main: a large one for the game's pack, and one of IOS_JIT_ARENA for the JIT service, which the pack's arena
+   would else leave no room (the largest low run left was 56 MiB, 2026-12-29). Each is given back just before the
+   debugger's call, so the debugger finds it first */
+typedef struct {
+    vm_address_t at;
+    vm_size_t size;
+} IosHold;
+static IosHold g_ios_holds[2];
+static int ios_hold_run(IosHold* hold, vm_size_t size) {
+    vm_address_t at = 0;
+    if (vm_allocate(mach_task_self(), &at, size, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) return 0;
+    if ((size_t)at + size > IOS_EXEC_TOP) {
+        vm_deallocate(mach_task_self(), at, size);
+        return 0;
+    }
+    hold->at = at, hold->size = size;
+    return 1;
+}
+[[gnu::constructor]] static void ios_hold_low(void) {
+    /* 1024 MiB may not fit simply because the largest low run is e.g. 600-900 MiB: smaller ones tried */
+    for (vm_size_t size = 1024ull << 20; size >= 512ull << 20; size -= 64ull << 20)
+        if (ios_hold_run(&g_ios_holds[0], size)) break;
+    ios_hold_run(&g_ios_holds[1], IOS_JIT_ARENA);
+}
+
+static void ios_unhold(IosHold* hold) {
+    if (!hold->size) return;
+    fprintf(stderr, "jit arena: gives back the %lu MiB held at %#lx since the start\n",
+            (unsigned long)(hold->size >> 20), (unsigned long)hold->at);
+    vm_deallocate(mach_task_self(), hold->at, hold->size);
+    hold->size = 0;
+}
+
+/* Gives back the smallest run held that takes an arena of size bytes, and returns where it was; every run when none
+   does (the pack's arena, which the game cannot do without, may then fit in them and what is free around), and 0 */
+static vm_address_t ios_give_back(size_t size) {
+    IosHold* best = NULL;
+    for (int i = 0; i < 2; ++i)
+        if (g_ios_holds[i].size >= size && (!best || g_ios_holds[i].size < best->size)) best = &g_ios_holds[i];
+    if (!best) {
+        ios_unhold(&g_ios_holds[0]);
+        ios_unhold(&g_ios_holds[1]);
+        return 0;
+    }
+    vm_address_t at = best->at;
+    ios_unhold(best);
+    return at;
+}
+
+/* size bytes of the app's own below IOS_EXEC_TOP, read-execute, at hint when it is free: what command 1 prepares when
+   given its address (skipping debugserver's _M allocation). Uses vm_allocate + vm_protect(RX) to match what _M...,rx
+   produces (cur=5, max=7). NULL when the system gives none there */
+static unsigned char* ios_map_low(vm_address_t hint, size_t size) {
+    vm_address_t at = hint;
+    kern_return_t kr = KERN_FAILURE;
+    if (hint && hint + size > hint && (size_t)hint + size <= IOS_EXEC_TOP) {
+        kr = vm_allocate(mach_task_self(), &at, size, VM_FLAGS_FIXED);
+        if (kr != KERN_SUCCESS)
+            fprintf(stderr, "jit arena: fixed vm_allocate of %lu MiB at %#lx failed (%d), trying anywhere\n",
+                    (unsigned long)(size >> 20), (unsigned long)hint, (int)kr);
+    }
+    if (kr != KERN_SUCCESS) {
+        at = 0;
+        kr = vm_allocate(mach_task_self(), &at, size, VM_FLAGS_ANYWHERE);
+    }
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "jit arena: vm_allocate of %lu MiB failed (%d)\n", (unsigned long)(size >> 20), (int)kr);
+        return NULL;
+    }
+    if (at + size <= at || (size_t)at + size > IOS_EXEC_TOP) {
+        fprintf(stderr, "jit arena: vm_allocate of %lu MiB landed at %#lx (above %#llx)\n", (unsigned long)(size >> 20),
+                (unsigned long)at, IOS_EXEC_TOP);
+        vm_deallocate(mach_task_self(), at, size);
+        return NULL;
+    }
+    kr = vm_protect(mach_task_self(), at, size, FALSE, VM_PROT_READ | VM_PROT_EXECUTE);
+    if (kr != KERN_SUCCESS) {
+        fprintf(stderr, "jit arena: vm_protect RX of %lu MiB at %#lx failed (%d)\n", (unsigned long)(size >> 20),
+                (unsigned long)at, (int)kr);
+        vm_deallocate(mach_task_self(), at, size);
+        return NULL;
+    }
+    return (unsigned char*)at;
+}
+
+/* Each prepare_memory_region call sends one gdb-remote $M packet per 16 KiB page (4,096 packets per 64 MiB). Preparing
+   a single 522 MiB call keeps the process stopped in brk #0xf00d for the full loop without progress. Chunking an
+   app-mapped low region keeps each breakpoint short and logs exact progress if the debugger drops or stalls */
+#define IOS_JIT_PREPARE_CHUNK ((size_t)64 << 20)
+
+static int ios_prepare_range(unsigned char* base, size_t len, char* error, size_t error_size) {
+    size_t chunks = (len + IOS_JIT_PREPARE_CHUNK - 1) / IOS_JIT_PREPARE_CHUNK;
+    size_t index = 0;
+    for (size_t off = 0; off < len;) {
+        size_t chunk = len - off;
+        if (chunk > IOS_JIT_PREPARE_CHUNK) chunk = IOS_JIT_PREPARE_CHUNK;
+        ++index;
+        int flags = 0;
+        if (!debugger_attached_flags(&flags)) {
+            fprintf(stderr,
+                    "jit arena: debugger detached before chunk %lu/%lu at %p (%lu MiB, p_flag=%#x)\n",
+                    (unsigned long)index, (unsigned long)chunks, (void*)(base + off), (unsigned long)(chunk >> 20),
+                    (unsigned)flags);
+            fflush(stderr);
+            snprintf(error, error_size,
+                     "the debugger detached before preparing chunk %lu/%lu (%lu MiB) of code memory",
+                     (unsigned long)index, (unsigned long)chunks, (unsigned long)(chunk >> 20));
+            return -1;
+        }
+        fprintf(stderr, "jit arena: prepare chunk %lu/%lu: x0=%p x1=%#zx (%lu MiB), p_flag=%#x\n",
+                (unsigned long)index, (unsigned long)chunks, (void*)(base + off), chunk, (unsigned long)(chunk >> 20),
+                (unsigned)flags);
+        fflush(stderr);
+        struct timespec t0 = {0};
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        unsigned char* got = (unsigned char*)ios_jit_prepare(base + off, chunk);
+        long ms = ios_ms_since(&t0);
+        fprintf(stderr, "jit arena: chunk %lu/%lu answered %p in %ld ms\n", (unsigned long)index,
+                (unsigned long)chunks, (void*)got, ms);
+        fflush(stderr);
+        if (got != base + off) {
+            snprintf(error, error_size,
+                     "the debugger did not prepare chunk %lu/%lu (%lu MiB at %p, answered %p)",
+                     (unsigned long)index, (unsigned long)chunks, (unsigned long)(chunk >> 20), (void*)(base + off),
+                     (void*)got);
+            return -1;
+        }
+        off += chunk;
+    }
+    return 0;
+}
+
+/* The arena on iOS. The debugger prepares the executable part (CODE and RODATA) of a region below IOS_EXEC_TOP; when
+   the app maps that region itself first (ios_map_low), universal.js skips _M and prepares it in IOS_JIT_PREPARE_CHUNK
+   slices so each brk #0xf00d stop stays short and logs progress. DATA is never executed and is left for vm_protect/
+   remapping below. Code and read-only data are written through a read-write alias (vm_remap, then vm_protect), which
+   every load goes through. If ios_map_low fails, falls back to asking the debugger to allocate with x0 = NULL. The
+   debugger can be let go after this: the prepared pages stay executable, and what is written into them later runs.
+   0, or -1 with the reason in error */
 static int ios_arena(SnxCodeLoader* loader, char* error, size_t error_size) {
     size_t code = loader->region[DATA].start; /* CODE and RODATA */
     vm_address_t alias = 0;
     vm_prot_t cur, max;
-    if (!debugger_attached()) {
+    int flags = 0;
+    if (!debugger_attached_flags(&flags)) {
         snprintf(error, error_size,
                  "iOS makes memory executable only for an attached debugger: enable JIT for this app (StikDebug, with "
                  "universal.js assigned to it) before opening a game");
         return -1;
     }
-    fprintf(stderr, "jit arena: debugger attached, asking it for %lu MiB (CODE %lu, RODATA %lu, DATA %lu MiB)\n",
+    fprintf(stderr,
+            "jit arena: debugger attached (p_flag=%#x), holds=[%lu MiB@%#lx, %lu MiB@%#lx], asking for %lu MiB "
+            "(CODE %lu, RODATA %lu, DATA %lu MiB)\n",
+            (unsigned)flags, (unsigned long)(g_ios_holds[0].size >> 20), (unsigned long)g_ios_holds[0].at,
+            (unsigned long)(g_ios_holds[1].size >> 20), (unsigned long)g_ios_holds[1].at,
             (unsigned long)(loader->reserved >> 20), (unsigned long)(loader->region[CODE].size >> 20),
             (unsigned long)(loader->region[RODATA].size >> 20), (unsigned long)(loader->region[DATA].size >> 20));
-    unsigned char* base = (unsigned char*)ios_jit_prepare(NULL, loader->reserved);
-    fprintf(stderr, "jit arena: the debugger answered %p\n", (void*)base);
-    if (!base || base == (unsigned char*)(size_t)-1 || (size_t)base % loader->page) {
-        snprintf(error, error_size, "the debugger did not prepare %lu MiB of code memory",
-                 (unsigned long)(loader->reserved >> 20));
-        return -1;
+    size_t runs, largest, largest_at;
+    ios_low_runs(&runs, &largest, &largest_at);
+    fprintf(stderr, "jit arena: below %#llx, %lu free runs, the largest %lu MiB at %#lx\n", IOS_EXEC_TOP,
+            (unsigned long)runs, (unsigned long)(largest >> 20), (unsigned long)largest_at);
+    fflush(stderr);
+    vm_address_t held = ios_give_back(loader->reserved);
+    unsigned char* base = ios_map_low(held, loader->reserved);
+    if (base) {
+        fprintf(stderr, "jit arena: mapped %lu MiB RX at %p (below %#llx), preparing %lu MiB (CODE+RODATA) in %lu MiB chunks\n",
+                (unsigned long)(loader->reserved >> 20), (void*)base, IOS_EXEC_TOP, (unsigned long)(code >> 20),
+                (unsigned long)(IOS_JIT_PREPARE_CHUNK >> 20));
+        fflush(stderr);
+        if (ios_prepare_range(base, code, error, error_size)) {
+            vm_deallocate(mach_task_self(), (vm_address_t)base, loader->reserved);
+            return -1;
+        }
+    } else {
+        if (!debugger_attached_flags(&flags)) {
+            snprintf(error, error_size, "the debugger detached before preparing %lu MiB of code memory",
+                     (unsigned long)(loader->reserved >> 20));
+            return -1;
+        }
+        fprintf(stderr, "jit arena: ios_map_low failed, fallback brk #0xf00d: x0=0x0 x1=%#zx (%lu MiB), p_flag=%#x\n",
+                loader->reserved, (unsigned long)(loader->reserved >> 20), (unsigned)flags);
+        fflush(stderr);
+        struct timespec t0 = {0};
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        base = (unsigned char*)ios_jit_prepare(NULL, loader->reserved);
+        long ms = ios_ms_since(&t0);
+        fprintf(stderr, "jit arena: the debugger answered %p in %ld ms\n", (void*)base, ms);
+        fflush(stderr);
+        if (!base || base == (unsigned char*)(size_t)-1 || (size_t)base % loader->page) {
+            snprintf(error, error_size, "the debugger did not prepare %lu MiB of code memory",
+                     (unsigned long)(loader->reserved >> 20));
+            return -1;
+        }
+        if ((size_t)base + loader->reserved > IOS_EXEC_TOP) {
+            snprintf(error, error_size,
+                     "the debugger put the %lu MiB of code memory at %p, above %#llx, where iOS does not run code, and "
+                     "the app cannot map as much below it (the largest free run there was %lu MiB)",
+                     (unsigned long)(loader->reserved >> 20), (void*)base, IOS_EXEC_TOP,
+                     (unsigned long)(largest >> 20));
+            vm_deallocate(mach_task_self(), (vm_address_t)base, loader->reserved);
+            return -1;
+        }
     }
     loader->base = base;
     kern_return_t kr = vm_remap(mach_task_self(), &alias, code, 0, VM_FLAGS_ANYWHERE, mach_task_self(),
@@ -453,9 +681,7 @@ static SnxCodeLoader* new_loader(size_t reserve, const size_t* sizes, unsigned m
         if (!reserve) {
             reserve = SNX_CODE_ARENA_DEFAULT;
 #ifdef IOS_JIT
-            /* address space and the debugger's preparing time (4 s a GiB) are scarce on a device, and the code the JIT
-               adds to a game's is small (17 KiB in a minute of one game) */
-            reserve = (size_t)1 << 27;
+            reserve = IOS_JIT_ARENA;
 #endif
         }
         if (reserve <= (size_t)1 << 31) reserve = (size_t)snx_align_up(reserve, 8 * page); /* whole pages */
@@ -825,8 +1051,10 @@ static int may_need_stub(const Load* ld, const Target* t) {
 
 /* A call's veneer key in a load with islands: the calling object's index, then t's key. 21 bytes and Target's key
    (with its NUL) hold it */
-#define VENEER_KEY (21 + sizeof(((Target*)0)->key))
-static void veneer_key(char* key, size_t object, const Target* t) { sprintf(key, "%zu|%s", object, t->key); }
+#define VENEER_KEY (21 + sizeof(((Target*)0)->key) + 22)
+static void veneer_key(char* key, size_t object, const Target* t, int64_t addend) {
+    sprintf(key, "%zu|%s|%lld", object, t->key, (long long)addend);
+}
 
 /* Section number section when it holds the relocations of a loaded section, which the two passes walk; else NULL */
 static const Elf64_Shdr* relocations(const SnxElfObject* o, size_t section) {
@@ -945,10 +1173,10 @@ static int scan(const SnxCodeLoader* loader, Load* ld, char* error, size_t error
                     }
                     if (!snx_link_find(&ld->got, t.key, &slot)) snx_link_insert(&ld->got, t.key, ld->got_count++);
                 } else if (ld->islands && snx_elf_call_relocation(ld->machine, type) && t.key[0] &&
-                           (!t.here || t.def_object != i)) {
+                           (!t.far || !r[k].r_addend) && (!t.here || t.def_object != i)) {
                     /* to the table or another object: the object's own call to its own code reaches it */
                     char key[VENEER_KEY];
-                    veneer_key(key, i, &t);
+                    veneer_key(key, i, &t, r[k].r_addend);
                     if (!snx_link_find(&ld->veneer, key, &slot)) snx_link_insert(&ld->veneer, key, o->veneers++);
                     if (t.far && !snx_link_find(&ld->got, t.key, &slot))
                         snx_link_insert(&ld->got, t.key, ld->got_count++);
@@ -1001,12 +1229,12 @@ static int island_stub(const SnxCodeLoader* loader, const Load* ld, size_t calle
                        int64_t A, uint64_t P) {
     char key[VENEER_KEY];
     size_t index;
-    if (A || !t->key[0]) return SNX_LINK_RANGE; /* the veneer goes to the symbol itself, shared by the object's calls */
-    veneer_key(key, caller, t);
+    if ((t->far && A) || !t->key[0]) return SNX_LINK_RANGE; /* external GOT veneers have no addend */
+    veneer_key(key, caller, t, A);
     if (!snx_link_find(&ld->veneer, key, &index)) return SNX_LINK_RANGE;
     uint64_t veneer = ld->text_address + ld->objs[caller].island + SNX_ELF_VENEER_SIZE * (uint64_t)index;
-    return snx_elf_branch_veneer(p, P, at(loader, veneer), veneer, t->far ? got_slot(loader, ld, t) : t->address,
-                                 t->far);
+    return snx_elf_branch_veneer(p, P, at(loader, veneer), veneer,
+                                 t->far ? got_slot(loader, ld, t) : t->address + (uint64_t)A, t->far);
 }
 
 /* PowerPC64's call (REL24, REL14) of relocation type at p (address P, addend A) to t: to its entry point, which keeps

@@ -1160,6 +1160,17 @@ static VkFormat later_bc7(VkFormat rgba8) {
 }
 /* t's image in format fmt: what tex_create makes it (vf has to live until it is made), storage where fmt is sampled
    so too (*storage) */
+/* A 32-bit packed float format the GPU won't store to: its images store through a view of their bytes as R32_UINT.
+   A raw store (the program's bits, no conversion) writes the same bytes */
+int vk_tex_storage_alias(VkFormat f) {
+    if (f != VK_FORMAT_B10G11R11_UFLOAT_PACK32 && f != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32) return 0;
+    VkFormatProperties fp;
+    /* one the GPU stores to itself takes no alias: its images are made without R32_UINT among their view formats */
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, f, &fp);
+    if (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) return 0;
+    vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_R32_UINT, &fp);
+    return (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
+}
 static void tex_info(const Surf* t, VkFormat fmt, VkImageCreateInfo* ii, VkViewFormats* vf, int* storage) {
     VkFormatProperties fp;
     const int is3d = t->type == VK_IMAGE_VIEW_TYPE_3D;
@@ -1180,6 +1191,8 @@ static void tex_info(const Surf* t, VkFormat fmt, VkImageCreateInfo* ii, VkViewF
         vk_both_queues(&ii->sharingMode, &ii->queueFamilyIndexCount, &ii->pQueueFamilyIndices);
     vkGetPhysicalDeviceFormatProperties(g_vk.phys, fmt, &fp);
     *storage = !t->msaa && (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+    const int alias = !*storage && !t->msaa && !t->f.depth && vk_tex_storage_alias(fmt);
+    if (alias) *storage = 1;
     if (*storage) ii->usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     if (!is3d && t->layers >= 6 && t->w == t->h && !t->msaa) ii->flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
     /* one its render targets can draw into (tex_create): each image made for it again keeps the usage */
@@ -1187,7 +1200,7 @@ static void tex_info(const Surf* t, VkFormat fmt, VkImageCreateInfo* ii, VkViewF
         ii->usage |= t->f.depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     /* a multisampled one is loaded by drawing its samples from the guest's layout of them, through a view of their
        raw bytes (gpu/vk/msaa.c) */
-    vk_view_formats(ii, vf, t->msaa ? vk_raw_format(t->f.bpp) : VK_FORMAT_UNDEFINED);
+    vk_view_formats(ii, vf, t->msaa ? vk_raw_format(t->f.bpp) : alias ? VK_FORMAT_R32_UINT : VK_FORMAT_UNDEFINED);
 }
 /* the textures whose BC7 images the encoder makes, in the order they were loaded, and what it did; the textures held
    Exact for their writes now */
@@ -4472,6 +4485,7 @@ static VkImageView tex_view(Surf* s, VkImageViewType type, int srgb, const VkCom
                  : type == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY ? s->layers / 6 * 6
                                                          : 1;
     VkFormat fmt = vk_tex_view_format(s, srgb);
+    if (storage && vk_tex_storage_alias(fmt)) fmt = VK_FORMAT_R32_UINT;
     stencil = stencil && s->f.stencil;
     u64 key = (u64)type | (u64)map->r << 4 | (u64)map->g << 8 | (u64)map->b << 12 | (u64)map->a << 16 | (u64)fmt << 20 |
               (u64)stencil << 60 | (u64)(levels != s->levels) << 61 | (u64)(storage != 0) << 62;

@@ -816,6 +816,7 @@ static inline uint32_t spv_emit_sample_grad_min_lod(SpvEmitter* e, uint32_t resu
 uint32_t spv_emit_sample_grad_offset(SpvEmitter* e, uint32_t result_type, uint32_t sampled_type, uint32_t sampler,
                                      uint32_t coordinates, uint32_t dx, uint32_t dy, uint32_t offset,
                                      int dynamic_offset, uint32_t min_lod);
+extern int g_spv_no_contraction;
 void spv_emit_no_contraction(SpvEmitter* e, uint32_t result);
 uint32_t spv_emit_storage_access_u32(SpvEmitter* e, uint32_t pointer_type, uint32_t buffer, uint32_t member_index,
                                      uint32_t element_index);

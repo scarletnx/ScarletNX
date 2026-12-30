@@ -1,0 +1,18 @@
+[system] == the system log of the run: the end of the app (2 lines, syslog.txt) ==
+[system] kernel[0] <Notice>: memorystatus: killing_specific_process pid 123 [scarletnx] (per-process-limit 3) 4100000KB
+[system] runningboardd[33] <Notice>: [app<org.scarletnx.X(123)>] termination reported by launchd (2, 9, 9)
+[system] == the memory report of iOS (JetsamEvent-2026-11-03-143918.ips), the largest process: scarletnx ==
+[system] app pid 123: 4096 MiB resident, at most 4140 MiB in its life, reason per-process-limit, states frontmost
+[system] the most resident: scarletnx 4096 MiB, SpringBoard 100 MiB
+[system] == MetricKit, crash report (metrickit-2026-11-03_144000.json, 2026-11-03 14:40:00 to 2026-11-03 14:40:00): exceptionType 1, signal 6 ==
+[system] its stack: libsystem_kernel.dylib+45520 < scarletnx(_bar+5)
+[system] == the app console of the last start: what the system did to the app (6 lines) ==
+[system] last start: pid 1 did not end with exit(). The system ended it
+[system] lifecycle: the system warns of low memory
+[system] state: thermal nominal, low power mode off
+[system] uncaught exception: NSInvalidArgumentException: -[X y]: unrecognized selector
+[system] 0 CoreFoundation 0x1 __exceptionPreprocess + 164
+[system] 1 libobjc.A.dylib 0x2 objc_exception_throw + 88
+[system] == the app's error log of this run (error.log) ==
+[system] error one
+[system] error two
